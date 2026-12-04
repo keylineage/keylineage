@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - `naming plan --entries --credential LABEL`: moves what refers to a credential's old Vault fields and Databricks keys to their standardized twins, the entries `rotate plan --link-names` writes. It changes no value and removes no entry. The plan's schema is 2.2; plans of names keep schema 2.1 and their hashes.
+- `naming purgeable`: a log of the old entries that have a standardized twin, each eligible to be removed (nothing refers to it any more) or held, with the file and line of what holds it. It deletes nothing; for an eligible entry it shows the command a person would run. As text, or `--format json` and `--out FILE`.
 
 ## [0.1.0] - 2026-12-03
 

@@ -90,6 +90,11 @@ LISTED = [{"key": "pinecone-api-key"}, {"key": TWIN}]
 
 @pytest.fixture
 def made(tmp_path):
+    return make_tree(tmp_path)
+
+
+def make_tree(tmp_path):
+    """The sample tree, its statement of copies, and a probe of the workspace that lists both keys."""
     root = write_tree(tmp_path / "work", TREE)
     (tmp_path / "work" / ".git").mkdir()
     statement = tmp_path / "copies.toml"

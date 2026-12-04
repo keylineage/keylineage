@@ -1,0 +1,211 @@
+"""`naming purgeable`: which old store entries may be removed now their references have moved, and what holds the rest."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from test_naming_entries import (
+    LABEL,
+    POLICY,
+    POLICY_TOML,
+    SCOPE_OLD,
+    SCOPE_TWIN,
+    TWIN,
+    VAULT_OLD,
+    VAULT_TWIN,
+    copies_of,
+    make_tree,
+    plan_of,
+)
+
+from keylineage.cli import main
+from keylineage.naming import purge
+from keylineage.naming.apply import apply_plan
+from keylineage.naming.entries import EntryPlanError, parse_entry
+
+
+@pytest.fixture
+def made(tmp_path):
+    return make_tree(tmp_path)
+
+
+def run(made, tmp_path, *more: str) -> list[str]:
+    root, statement, _ = made
+    policy = tmp_path / "naming.toml"
+    policy.write_text(POLICY_TOML)
+    return [
+        "naming",
+        "purgeable",
+        root,
+        "--policy",
+        str(policy),
+        "--copies",
+        str(statement),
+        "--probe",
+        str(tmp_path / "dbx.json"),
+        "--avp-backend",
+        "vault",
+        *more,
+    ]
+
+
+def test_an_old_entry_is_held_by_each_reference_until_they_move_then_eligible_and_nothing_is_deleted(
+    made, tmp_path, capfd
+):
+    root, statement, probe = made
+    assert main(run(made, tmp_path)) == 0
+    held = capfd.readouterr().out
+    assert held.startswith(
+        "keylineage naming purgeable: 0 eligible, 2 held. Nothing was deleted.\n"
+        + purge.NOT_SEEN
+        + "\n"
+    )
+    assert (
+        f"\nheld      {SCOPE_OLD}  (twin {SCOPE_TWIN})  [{LABEL}]\n  cluster.json:1  still names it\n  job.py:4  still names it\n"
+        in held
+    )
+    assert "  eso.yaml:26  still names it\n" in held and "to remove it" not in held
+
+    plan = plan_of(root, statement, probe)
+    apply_plan(plan, approve=plan.digest(), root=root, probes=[probe], copies=copies_of(statement))
+    out = tmp_path / "log.json"
+    assert main([*run(made, tmp_path), "--out", str(out)]) == 0
+    shown = capfd.readouterr().out
+    assert shown.startswith("keylineage naming purgeable: 2 eligible, 0 held.")
+    assert (
+        "  to remove it (check it first): databricks secrets delete-secret ml-scope pinecone-api-key\n"
+        in shown
+    )
+    assert (
+        "  to remove it (check it first): printf '%s' '{\"api_key\": null}' | vault kv patch -mount=secret ml/pinecone -\n"
+        in shown
+    )
+    assert (
+        f"  note: {purge.DATABRICKS_LOG}\n" in shown
+        and f"  note: {purge.VAULT_VERSIONS}\n" in shown
+    )
+    kept = json.loads(out.read_text())
+    assert kept["$keylineage"] == "naming-purgeable" and (kept["eligible"], kept["held"]) == (2, 0)
+    assert [(e["old"], e["twin"], e["status"]) for e in kept["entries"]] == [
+        (SCOPE_OLD, SCOPE_TWIN, "eligible"),
+        (VAULT_OLD, VAULT_TWIN, "eligible"),
+    ]
+    assert main([*run(made, tmp_path), "--format", "json", "--credential", LABEL]) == 0
+    assert json.loads(capfd.readouterr().out) == kept
+    # The store still holds both: the log only says what may go.
+    assert "pinecone-api-key" in (tmp_path / "dbx.json").read_text()
+
+
+def test_a_twin_that_cannot_be_relied_on_holds_its_old_entry_and_a_credential_named_must_have_copies(
+    made, tmp_path, capfd
+):
+    (tmp_path / "dbx.json").write_text(
+        json.dumps({**json.loads((tmp_path / "dbx.json").read_text()), "scopes": []})
+    )
+    assert main(run(made, tmp_path)) == 0
+    shown = capfd.readouterr().out
+    assert f"\nheld      {SCOPE_OLD}  [{LABEL}]\n  no probe listed its twin {SCOPE_TWIN}" in shown
+    assert main([*run(made, tmp_path), "--credential", "nobody"]) != 0
+    assert "no entry is a copy of nobody" in capfd.readouterr().err
+    assert (
+        main([*run(made, tmp_path)[:2], str(tmp_path / "missing"), *run(made, tmp_path)[3:]]) != 0
+    )
+    assert "is not a directory" in capfd.readouterr().err
+
+
+def test_a_runtime_read_of_the_secret_is_a_note_since_the_log_cannot_say_which_field(tmp_path):
+    secret = {
+        "id": "vault:[secret]ml/pinecone",
+        "kind": "vault",
+        "attrs": {"mount": "secret", "key": "ml/pinecone"},
+    }
+    other = {
+        "id": "vault:[secret]ml/other",
+        "kind": "vault",
+        "attrs": {"mount": "secret", "key": "ml/other"},
+    }
+    field = {
+        "id": VAULT_OLD,
+        "kind": "vault",
+        "attrs": {"mount": "secret", "key": "ml/pinecone", "field": "api_key"},
+    }
+    document = {
+        "nodes": [secret, other, field],
+        "edges": [
+            {"kind": "copy-of", "src": c, "dst": f"credential:{LABEL}", "evidence": []}
+            for c in (
+                VAULT_OLD,
+                VAULT_TWIN,
+                "databricks:[ws.example]s/old-key",
+                f"databricks:[ws.example]s/{TWIN}",
+            )
+        ]
+        + [
+            {
+                "kind": "read-at-runtime",
+                "src": "runtime:vault:app",
+                "dst": "vault:[secret]ml/pinecone",
+                "attrs": {"reads": "3", "last": "2026-12-01T00:00:00Z"},
+                "evidence": [],
+            },
+            {
+                "kind": "read-at-runtime",
+                "src": "runtime:vault:ops",
+                "dst": "vault:[secret]ml/pinecone",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "kind": "read-at-runtime",
+                "src": "runtime:vault:else",
+                "dst": "vault:[secret]ml/other",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "kind": "reads",
+                "src": "file:x",
+                "dst": "vault:[secret]ml/pinecone",
+                "attrs": {},
+                "evidence": [],
+            },
+        ],
+    }
+    document["nodes"].append(
+        {
+            "id": f"databricks:[ws.example]s/{TWIN}",
+            "kind": "databricks",
+            "attrs": {"workspace": "ws.example", "scope": "s", "key": TWIN},
+        }
+    )
+    log = purge.purgeable(str(tmp_path), document, POLICY)
+    vault = next(e for e in log["entries"] if e["old"] == VAULT_OLD)
+    assert vault["status"] == "eligible" and vault["notes"][:2] == [
+        "its secret is read at runtime by runtime:vault:app (3 times, last 2026-12-01T00:00:00Z); the audit log does not say which field: check that it reads the twin",
+        "its secret is read at runtime by runtime:vault:ops (? times); the audit log does not say which field: check that it reads the twin",
+    ]
+    dbx = next(e for e in log["entries"] if e["old"] == "databricks:[ws.example]s/old-key")
+    assert (
+        dbx["purge"] == "databricks secrets delete-secret s old-key  # in the workspace ws.example"
+    )
+    assert purge.render(log).count("\neligible  ") == 2
+
+
+def test_with_no_old_entry_the_log_says_so(tmp_path):
+    document = {
+        "nodes": [],
+        "edges": [
+            {"kind": "copy-of", "src": src, "dst": f"credential:{LABEL}"}
+            for src in (f"databricks:s/{TWIN}", "databricks:other/old-key")
+        ],
+    }
+    # An old entry with no twin stated is nothing for this log: there is nothing yet to move it to.
+    log = purge.purgeable(str(tmp_path), document, POLICY)
+    assert (log["eligible"], log["held"], log["entries"]) == (0, 0, [])
+    assert purge.render(log).endswith(
+        "\n\nNo old entry has a standardized twin stated as a copy of the same credential.\n"
+    )
+    with pytest.raises(purge.PurgeError):
+        purge.purgeable(str(tmp_path), document, POLICY, ["other"])
+    assert issubclass(EntryPlanError, ValueError) and parse_entry(SCOPE_OLD) is not None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import posixpath
 import sys
@@ -39,6 +40,7 @@ from .audit import audit
 from .diagram import markdown
 from .diff import PR_KINDS, diff
 from .model import MARKER_KEY, SCHEMA, bounded, open_to_write, read_json
+from .naming import purge
 from .progress import Progress
 from .readers import terraform as terraform_reader
 from .remote import api as remote_api
@@ -343,6 +345,32 @@ def _naming(args: argparse.Namespace) -> int:
             )
         sys.stdout.write(
             naming.check_json(report) if args.format == "json" else naming.check_text(report)
+        )
+        return 0
+    if args.naming_command == "purgeable":
+        if not os.path.isdir(args.root):
+            raise ValueError(f"{args.root} is not a directory")
+        policy = naming.load_policy(args.policy)
+        loaded = [probes.load(path) for path in args.probe]
+        with Progress(sys.stderr) as progress:
+            document = scan(
+                args.root,
+                args.exclude,
+                loaded,
+                args.avp_backend,
+                _deploys(args.deploys),
+                _copies(args.copies),
+                progress=progress,
+            )
+            progress.stage("finding what refers to each old entry")
+            log = purge.purgeable(os.path.abspath(args.root), document, policy, args.credential)
+        if args.out:
+            with open_to_write(args.out) as handle:
+                handle.write(json.dumps(log, indent=2, sort_keys=True) + "\n")
+        sys.stdout.write(
+            json.dumps(log, indent=2, sort_keys=True) + "\n"
+            if args.format == "json"
+            else purge.render(log)
         )
         return 0
     if args.naming_command == "plan":
@@ -1317,6 +1345,44 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         metavar="LABEL",
         help="with --entries: the credential, as the statement of copies labels it",
+    )
+
+    naming_purgeable = naming_commands.add_parser(
+        "purgeable",
+        help="list the old Vault fields and Databricks keys that may be removed, now their references have moved to standardized twins; deletes nothing",
+    )
+    naming_purgeable.add_argument("root", help="the directory to scan")
+    naming_purgeable.add_argument(
+        "--policy", required=True, metavar="FILE", help="naming policy (TOML)"
+    )
+    naming_purgeable.add_argument("--copies", required=True, metavar="FILE", help=HELP_COPIES)
+    naming_purgeable.add_argument(
+        "--credential",
+        action="append",
+        default=[],
+        metavar="LABEL",
+        help="only this credential, as the statement of copies labels it; may be repeated (default: every one)",
+    )
+    naming_purgeable.add_argument(
+        "--probe", action="append", default=[], metavar="FILE", help=HELP_PROBE
+    )
+    naming_purgeable.add_argument(
+        "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
+    )
+    naming_purgeable.add_argument(
+        "--avp-backend", default="", choices=[b for b in AVP_BACKENDS if b], help=HELP_AVP
+    )
+    naming_purgeable.add_argument(
+        "--deploys", action="append", default=[], metavar="DIR=REPOSITORY", help=HELP_DEPLOYS
+    )
+    naming_purgeable.add_argument(
+        "--format",
+        default="text",
+        choices=("text", "json"),
+        help="how the log is printed (default: %(default)s)",
+    )
+    naming_purgeable.add_argument(
+        "--out", metavar="FILE", help="also write the log to FILE, kept as JSON"
     )
 
     naming_apply = naming_commands.add_parser(
