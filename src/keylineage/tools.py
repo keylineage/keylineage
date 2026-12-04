@@ -1,10 +1,13 @@
 """The vendor tools keylineage asks through: whether each is installed, at what version, and as whom it is logged in.
 
 Every store and host is asked through its own command-line tool, which holds the login; keylineage
-holds none. This says, for each tool, what is ready: its version, and who it is logged in as,
-asked by a command that prints no secret (a name, an ARN, an email; never a token). It says how
-to install a missing one, and never installs it: an install that needs a Homebrew tap of the
-vendor's says so, since trusting a tap is the operator's to decide.
+holds none. A vendor with no tool of its own (OpenAI) is asked with `curl`, which holds no login: it
+sends an admin key the operator puts in an environment variable (`rotate/http.py`), and only `curl` is
+given that variable. This says, for each tool, what is ready: its version, and who it is logged in as,
+asked by a command that prints no secret (a name, an ARN, an email; never a token), and, for a command
+that needs an admin key, whether its variable is set (never its value). It says how to install a
+missing one, and never installs it: an install that needs a Homebrew tap of the vendor's says so,
+since trusting a tap is the operator's to decide.
 
 What each probe, recipe and remote walk needs is listed, so `keylineage tools --for "probe vault-kv"`
 can say whether that command can run, and exit non-zero when it cannot.
@@ -13,12 +16,14 @@ can say whether that command can run, and exit non-zero when it cannot.
 from __future__ import annotations
 
 import json
+import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from .model import bounded
 from .probe import Runner
+from .rotate import http
 
 _VERSION = re.compile(r"\d+\.\d+(?:\.\d+)?")
 
@@ -44,6 +49,9 @@ NEEDS = {
     "naming apply --pr": ("git", "gh", "glab"),
     "pr-check": ("git",),
 }
+# What a command needs set in the environment beside its tools: the admin key `curl` sends (`rotate/http.py`).
+# Only whether it is set is asked; its value is never read.
+VARIABLES = {"rotate openai-api-key": (http.VENDORS["openai"].variable,)}
 # commands that need only one of the source hosts' tools they list, each host asked through its own; and of the rest, all
 EITHER = {
     "repos list": frozenset({"gh", "glab"}),
@@ -119,7 +127,16 @@ TOOLS = (
         "pinecone-io/tap",
     ),
     # The vendors with no tool of their own are asked over HTTPS (`rotate/http.py`): curl 8.3 or later, for `--variable`.
-    Tool("curl", ("curl", "--version"), (), "", "brew install curl", "", minimum="8.3"),
+    # Homebrew's curl is keg-only: it is put on PATH by hand, ahead of the system's.
+    Tool(
+        "curl",
+        ("curl", "--version"),
+        (),
+        "",
+        'brew install curl && export PATH="$(brew --prefix curl)/bin:$PATH"',
+        "",
+        minimum="8.3",
+    ),
     Tool(
         "gcloud",
         ("gcloud", "--version"),
@@ -204,12 +221,15 @@ def check(tool: Tool, run: Runner) -> dict:
     return state
 
 
-def report(run: Runner, wanted: str = "") -> tuple[str, bool]:
+def report(
+    run: Runner, wanted: str = "", environ: Mapping[str, str] | None = None
+) -> tuple[str, bool]:
     """Every tool's state, or only those one keylineage command needs; and whether that command can run.
 
     Args:
         run: Runs one command and returns its exit code, standard output and standard error.
         wanted: A keylineage command, such as `probe vault-kv`; empty for every tool.
+        environ: The environment whose variables are asked to be set (`VARIABLES`); this process's when None.
 
     Returns:
         The report as text, and whether the command can run: True when every tool it needs is ready, or none is named.
@@ -228,7 +248,7 @@ def report(run: Runner, wanted: str = "") -> tuple[str, bool]:
             trust = f" (trusts the Homebrew tap {tool.tap})" if tool.tap else ""
             lines.append(f"  {tool.name:10} not installed: {tool.install}{trust}")
         elif state["too_old"]:
-            lines.append(f"  {tool.name:10} {state['version']:10} {state['said']}")
+            lines.append(f"  {tool.name:10} {state['version']:10} {state['said']}: {tool.install}")
         elif not state["logged_in"]:
             lines.append(
                 f"  {tool.name:10} {state['version'] or '?':10} not logged in: {state['said']}"
@@ -244,7 +264,13 @@ def report(run: Runner, wanted: str = "") -> tuple[str, bool]:
     # `repos fetch` clones with git whichever host it asks: git is needed, and one host's tool.
     needed = [yes for state, yes in zip(states, ready, strict=True) if state["tool"] not in either]
     one_of = [yes for state, yes in zip(states, ready, strict=True) if state["tool"] in either]
-    able = all(needed) and (any(one_of) or not either)
+    found = os.environ if environ is None else environ
+    unset = [name for name in VARIABLES.get(wanted, ()) if name not in found]
+    lines += [
+        f"  {name} {'not set: read -rs ' + name + ' && export ' + name if name in unset else 'set'}"
+        for name in VARIABLES.get(wanted, ())
+    ]
+    able = all(needed) and (any(one_of) or not either) and not unset
     head = (
         f"keylineage tools: {wanted}: " + ("ready" if able else "NOT ready")
         if wanted

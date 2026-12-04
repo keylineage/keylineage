@@ -1,4 +1,4 @@
-"""A rotation plan: steps, each a command line for a vendor tool, and the hash that approves it."""
+"""A rotation plan: steps, each a command line for a vendor tool or `curl` (`http.py`), and the hash that approves it."""
 
 from __future__ import annotations
 
@@ -15,8 +15,9 @@ from . import http
 PLAN_SCHEMA = "1.0"
 EFFECTS = ("read", "create", "write", "disable", "delete")
 # The tools a step may run, and the only other commands it may join to them: the filters the recipes
-# write (`stores.py`, `databricks.py`, `pinecone.py`), each exactly so. `check` runs a plan's reads unapproved,
-# and `sed` with any script can write a file (its `w`), so a plan read back may hold nothing else.
+# write (`stores.py`, `databricks.py`, `pinecone.py`, `openai.py`), each exactly so. `check` runs a plan's reads
+# unapproved, and `sed` with any script can write a file (its `w`), so a plan read back may hold nothing else.
+# `curl` is the one other program, and only in the shape `http.request` writes (`_allowed_programs`).
 TOOLS = frozenset({"aws", "az", "databricks", "pc", "vault"})
 STRIP_NEWLINES = ("tr", "-d", "\\n")
 NOT_EMPTY = ("grep", ".")
@@ -32,13 +33,20 @@ KEY_VALUE = (
     "-n",
     's/^ *"value": *"\\([^"]*\\)".*/\\1/p',
 )
-# From a vendor's JSON answer, indented or on one line: the one field named `value` (OpenAI's new key). A key's
-# listing names it `redacted_value`, which this does not take: the quote must come straight before `value`.
+# From a vendor's JSON answer, indented or on one line: the first field named `value` (OpenAI's new key), and no
+# later one, nested or not. The first is marked `""=`, which no JSON holds (of two quotes in a row, one closes a
+# string, and what follows that is `,`, `:`, `}`, `]` or a space), and the line is cut to what follows the mark;
+# then sed stops. A value holding an
+# escaped quote gives nothing, so the step fails at `grep .`, never storing part of it. A key's listing names its
+# value `redacted_value`, which this does not take: the quote must come straight before `value`. BSD's and GNU's sed
+# both run it as written.
 JSON_VALUE = (
     "sed",
     "-n",
-    's/.*"value": *"\\([^"]*\\)".*/\\1/p',
+    's/"value" *: *"/""=/;/""=/{s/^.*""=\\([^"\\\\]*\\)".*$/\\1/p;q;}',
 )
+# What a step that expects one of these takes a JSON true or false as (`choose`).
+FLAGS = ("true", "false")
 FILTERS = frozenset({STRIP_NEWLINES, NOT_EMPTY, TOKEN_VALUE, KEY_VALUE, JSON_VALUE})
 MAX_STEPS = 64
 MAX_ARGUMENT = 4096
@@ -324,7 +332,8 @@ def from_document(document: object) -> Plan:
     )
     if not all(_allowed_programs(step) for step in plan.steps):
         raise PlanError(
-            "a step runs a program keylineage does not run, or joins a command keylineage does not write"
+            "a step runs a program keylineage does not run, or joins a command keylineage does not write "
+            "(or a command an older or a newer keylineage writes: make the plan again with this one)"
         )
     if document.get("hash") != plan.hash:
         raise PlanError("the plan's hash does not fit its steps: it was changed after it was made")
@@ -352,12 +361,29 @@ def fill(command: tuple[str, ...], captured: dict[str, str]) -> tuple[str, ...]:
     return tuple(_PLACEHOLDER.sub(value, argument) for argument in command)
 
 
-def choose(output: str, select: tuple[str, ...]) -> str:
+def placeholders(command: tuple[str, ...]) -> list[str]:
+    """The names of the `<<name>>` placeholders in a command, in order.
+
+    Args:
+        command: A command, with `<<name>>` placeholders.
+
+    Returns:
+        The placeholders' names, as often as each is written.
+    """
+    return [found for argument in command for found in _PLACEHOLDER.findall(argument)]
+
+
+def choose(output: str, select: tuple[str, ...], flag: bool = False) -> str:
     """One value out of a tool's JSON output, as a step's `select` says. Empty when no item matches.
+
+    A JSON `true` or `false` is taken only as a flag (`flag`, for a step that expects one of `FLAGS`), and then
+    written as JSON writes it; nothing else is a flag. Anywhere else it is no value: an id that is a boolean is
+    no id, and a step that keeps one would fill `True` into a later command.
 
     Args:
         output: A tool's JSON output.
         select: The path of the item to take, as the step writes it.
+        flag: Whether the value taken must be a JSON `true` or `false`.
 
     Returns:
         The chosen value, or an empty string when no item matches.
@@ -369,6 +395,10 @@ def choose(output: str, select: tuple[str, ...]) -> str:
         raise PlanError("the output is not JSON") from None
     if field:
         if isinstance(found, dict):
+            # An API that leaves an empty list out answers `{}` (Databricks' token list, with no token). An answer
+            # with other fields and not the list (an error, another object) is no listing, and is not read as empty.
+            if found and list_key not in found:
+                raise PlanError("the output holds no list to choose from")
             found = found.get(list_key, [])
         if not isinstance(found, list):
             raise PlanError("the output holds no list to choose from")
@@ -381,6 +411,10 @@ def choose(output: str, select: tuple[str, ...]) -> str:
             raise PlanError(f"more than one item has that {field}")
         found = matching[0]
     taken = found.get(take) if isinstance(found, dict) else None
+    if flag:
+        if not isinstance(taken, bool):
+            raise PlanError(f"the output has no {take} that is true or false")
+        return FLAGS[0] if taken else FLAGS[1]
     # A list of plain words (a key's roles) is taken as one, in order, joined by commas: as a tool takes such a list back.
     if (
         isinstance(taken, list)

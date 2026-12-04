@@ -42,9 +42,13 @@ never holds the new value: that moves between the vendor tools through an operat
 
 ## What it asks
 
-- **Vendor tools only.** `keylineage` has no network code of its own. Remote requests are made by `gh`,
-  `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc` or `git`, each with the login its owner already
-  set up. keylineage never holds a token, never reads a credential file, and never asks for a scope.
+- **Vendor tools, and `curl` for a vendor with none.** `keylineage` has no network code of its own. Remote
+  requests are made by `gh`, `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc` or `git`, each with the
+  login its owner already set up. A vendor with no tool of its own (OpenAI) is asked with `curl`, in one
+  fixed shape that keylineage writes and checks, reading no `.curlrc`: `curl` sends that vendor's admin key,
+  which you put in an environment variable (`OPENAI_ADMIN_KEY`), and reads it there itself. keylineage
+  never reads that variable and gives it only to `curl`. It never holds a token, never reads a credential
+  file, and never asks for a scope.
 - **No shell.** Each tool is run with an argument list, never through a shell, and only five modules
   start a process. The test suite checks both.
 - **Read-only, unless you approve a change.** Probes and scans only read. A cleanup or rotation runs

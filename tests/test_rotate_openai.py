@@ -10,6 +10,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -33,6 +34,7 @@ AUTH = (
 )
 SHAPE = (
     "curl",
+    "--disable",
     "--silent",
     "--show-error",
     "--fail",
@@ -67,6 +69,7 @@ def test_introduce_makes_a_key_for_the_service_account_and_stores_it_with_the_ad
         "service-account",
         "old-key-is-in-the-project",
         "old-key-generation",
+        "fewer-than-100-keys",
         "not-already-made",
         "create-and-store",
         "new-key-id",
@@ -81,6 +84,20 @@ def test_introduce_makes_a_key_for_the_service_account_and_stores_it_with_the_ad
     assert create.undo[1].pipeline == ((*SHAPE, "--request", "DELETE", f"{KEYS}/<<orphan_key>>"),)
     assert steps["project"].pipeline == ((*SHAPE, "--request", "GET", f"https://api.openai.com/v1/organization/projects/{OPENAI_PROJECT}"),)  # fmt: skip
     assert steps["not-already-made"].select == ("data", "name", NAME, "id") and steps["not-already-made"].expect == ""  # fmt: skip
+    # The project holds at most 99 keys, so the new one is in a listing of 100 with every other.
+    fewer = steps["fewer-than-100-keys"]
+    assert fewer.pipeline == ((*SHAPE, "--request", "GET", f"{KEYS}?limit=99"),)
+    assert fewer.select == ("", "", "", "has_more") and fewer.expect == "false"
+    assert steps["not-already-made"].pipeline == (
+        (*SHAPE, "--request", "GET", f"{KEYS}?limit=100"),
+    )
+    # The old key is read as introduce finds it: an active one. Its name is no generation of this one, or the one before.
+    assert steps["old-key-is-in-the-project"].pipeline == (
+        (*SHAPE, "--request", "GET", f"{KEYS}/{OPENAI_OLD}"),
+    )
+    # It says plainly what the key is made without: nothing of the old key's is carried over.
+    assert create.says == f"Make the key {NAME} (no scopes, spend limit or expiry) and store it"
+    assert json.loads(create.pipeline[0][create.pipeline[0].index("--json") + 1]) == {"name": NAME}
     assert steps["new-key-id"].capture == "new_key"
     # The first generation: the old key may be named anything but a generation of this name.
     assert steps["old-key-generation"].matches == "(?!OPENAI__PROD__ADMIN__V[0-9]+$).*"
@@ -105,10 +122,13 @@ def test_introduce_makes_a_key_for_the_service_account_and_stores_it_with_the_ad
     rotate_run.checkable(plan, HERE)
 
 
-def test_retire_checks_the_new_key_is_active_and_deletes_the_old_one():
+def test_retire_checks_the_new_key_by_its_id_and_that_it_is_active_and_deletes_the_old_one():
     plan = plan_for(phase="retire", new_key="key_new000001")
-    assert [step.id for step in plan.steps] == ["project", "old-key-is-in-the-project", "new-key-is-active", "delete-the-old-key"]  # fmt: skip
-    assert plan.steps[2].select == ("", "", "", "status") and plan.steps[2].expect == "active"
+    assert [step.id for step in plan.steps] == ["project", "old-key-is-in-the-project", "new-key-is-in-the-project", "new-key-is-active", "delete-the-old-key"]  # fmt: skip
+    # A revoked old key is read too: it can still be deleted.
+    assert plan.steps[1].pipeline == ((*SHAPE, "--request", "GET", f"{KEYS}/{OPENAI_OLD}?include_disabled=true"),)  # fmt: skip
+    assert plan.steps[2].select == ("", "", "", "id") and plan.steps[2].expect == "key_new000001"
+    assert plan.steps[3].select == ("", "", "", "status") and plan.steps[3].expect == "active"
     assert plan.steps[-1].pipeline == ((*SHAPE, "--request", "DELETE", f"{KEYS}/{OPENAI_OLD}"),)
     rotate_run.checkable(plan, HERE)
 
@@ -119,9 +139,13 @@ def test_retire_checks_the_new_key_is_active_and_deletes_the_old_one():
         ({"phase": "remove"}, "phase must be one of introduce, retire"),
         ({"project": "p"}, "project must be the id of the project the key is in"),
         ({"project": "../admin"}, "project must be the id"),
+        ({"project": "abcdefgh"}, "project must be the id"),  # a project's id is proj_...
         ({"old_key": "sk-abc def"}, "old-key must be the id of the key being replaced"),
+        ({"old_key": "abcdefgh"}, "old-key must be the id of the key being replaced"),  # a key's id is key_...
         ({"service_account": ""}, "introduce needs service-account"),
         ({"service_account": "svc acct"}, "introduce needs service-account"),
+        ({"service_account": "sk-abcdefgh"}, "introduce needs service-account"),
+        ({"phase": "retire", "new_key": "abcdefgh"}, "retire needs new-key"),
         ({"name": "PINECONE__PROD__PROJECT_EDITOR__V1"}, "name must follow the naming policy's schema for openai"),
         ({"name": "OPENAI__PROD__ADMIN"}, "then the key's generation"),
         ({"phase": "retire"}, "retire needs new-key"),
@@ -319,22 +343,227 @@ def test_without_the_admin_key_nothing_is_sent_and_the_plan_stops_at_its_first_r
 
 
 @pytest.mark.parametrize(
-    ("step", "url"),
+    ("step", "url", "phase"),
     [
-        ("project", f"https://api.openai.com/v1/organization/projects/{OPENAI_PROJECT}"),
-        ("service-account", f"https://api.openai.com/v1/organization/projects/{OPENAI_PROJECT}/service_accounts/{OPENAI_ACCOUNT}"),
-        ("old-key-is-in-the-project", f"{KEYS}/{OPENAI_OLD}"),
+        ("project", f"https://api.openai.com/v1/organization/projects/{OPENAI_PROJECT}", "introduce"),
+        ("service-account", f"https://api.openai.com/v1/organization/projects/{OPENAI_PROJECT}/service_accounts/{OPENAI_ACCOUNT}", "introduce"),
+        ("old-key-is-in-the-project", f"{KEYS}/{OPENAI_OLD}", "introduce"),
+        ("old-key-is-in-the-project", f"{KEYS}/{OPENAI_OLD}?include_disabled=true", "retire"),
+        ("new-key-is-in-the-project", f"{KEYS}/key_new000001", "retire"),
     ],
 )  # fmt: skip
-def test_an_answer_about_another_object_stops_the_plan_before_a_key_is_made(step, url):
+def test_an_answer_about_another_object_stops_the_plan_before_a_key_is_made_or_deleted(
+    step, url, phase
+):
     # A GET by id answers with that id; one that does not, a proxy's or a cache's, is not taken for it.
-    plan = plan_for("aws-sm:app/openai")
+    plan = plan_for("aws-sm:app/openai", phase=phase, new_key="key_new000001")
 
     def answer(pipeline, secret):
         command = pipeline[0]
-        named = command[-1].rsplit("/", 1)[-1]
-        found = {"id": "proj_other" if command[-1] == url else named, "name": "prod", "data": []}
+        named = command[-1].rsplit("/", 1)[-1].partition("?")[0]
+        found = {"id": "proj_other" if command[-1] == url else named, "name": "prod", "data": [], "has_more": False, "status": "active"}  # fmt: skip
         return True, json.dumps(found), ""
 
     results = rotate_run.execute(plan, True, answer)
     assert [result.id for result in results if result.status == "failed"] == [step]
+
+
+# --- What the review of PR #10 found -----------------------------------------------------------------------
+
+
+def test_curl_is_told_first_to_read_no_config_file_and_a_command_without_that_is_refused():
+    get = http.request("openai", "GET", f"/v1/organization/projects/{OPENAI_PROJECT}")
+    assert get[:2] == ("curl", "--disable")
+    # curl honours --disable only as its first argument: anywhere else, or left out, the .curlrc is read.
+    for command in [(get[0], *get[2:]), (get[0], *get[2:4], "--disable", *get[4:])]:
+        assert (
+            http.refusal(command)
+            == "it is not a request to a vendor's API as keylineage writes one"
+        )
+        assert http.read_refusal(command) != ""
+
+
+def _curl_new_enough() -> bool:
+    try:
+        done = subprocess.run(["curl", "--version"], capture_output=True, check=False)
+    except OSError:
+        return False
+    found = re.search(r"curl (\d+)\.(\d+)", done.stdout.decode("utf-8", "replace"))
+    return bool(found) and (int(found[1]), int(found[2])) >= (8, 3)
+
+
+@pytest.mark.skipif(not _curl_new_enough(), reason="needs curl 8.3 or later")
+def test_curl_as_written_reads_no_curlrc(tmp_path):
+    # A .curlrc whose first line is no option: curl says so only when it reads the file. The admin key is not set,
+    # so curl stops at --variable before it sends anything, and a proxy that answers nothing is a second guard.
+    (tmp_path / ".curlrc").write_text("no-such-option-from-curlrc\n")
+    environ = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "CURL_HOME": str(tmp_path), "HTTPS_PROXY": "http://127.0.0.1:9"}  # fmt: skip
+    get = http.request("openai", "GET", f"/v1/organization/projects/{OPENAI_PROJECT}")
+    said = [
+        subprocess.run(command, capture_output=True, env=environ, check=False, timeout=30)
+        for command in (get, (get[0], *get[2:]))
+    ]
+    assert [done.returncode for done in said] == [2, 2]
+    assert b"variable expansion failure" in said[0].stderr
+    assert b"no-such-option-from-curlrc" not in said[0].stderr
+    assert b"no-such-option-from-curlrc" in said[1].stderr  # without --disable, it is read
+
+
+def test_only_curl_is_given_the_admin_key_and_curl_no_config_place_key_log_or_other_ca(monkeypatch):
+    for name in ("OPENAI_ADMIN_KEY", *rotate_run.CURL_UNSET):
+        monkeypatch.setenv(name, f"set-{name}")
+    get = http.request("openai", "GET", f"/v1/organization/projects/{OPENAI_PROJECT}")
+    given = rotate_run._environment(get)
+    assert given["OPENAI_ADMIN_KEY"] == "set-OPENAI_ADMIN_KEY"
+    assert not set(rotate_run.CURL_UNSET) & set(given)
+    for command in [("vault", "kv", "patch"), JSON_VALUE, ("grep", "."), ("tr", "-d", "\\n"), ("aws", "secretsmanager")]:  # fmt: skip
+        given = rotate_run._environment(command)
+        assert "OPENAI_ADMIN_KEY" not in given
+        assert (
+            given["CURL_HOME"] == "set-CURL_HOME"
+        )  # what curl is not given, another tool may need
+    # A curl command that names no vendor's variable is given none.
+    assert "OPENAI_ADMIN_KEY" not in rotate_run._environment(("curl", "--version"))
+
+
+def _climbing_plan() -> Plan:
+    """The review's plan: a read takes a key's name, which its owner chose, and a delete puts it in its path."""
+    listing = http.request("openai", "GET", f"/v1/organization/projects/{OPENAI_PROJECT}/api_keys?limit=100")  # fmt: skip
+    delete = http.request("openai", "DELETE", f"/v1/organization/projects/{OPENAI_PROJECT}/api_keys/<<k>>")  # fmt: skip
+    find = Step("find", "Find the key named X", "read", (listing,), select=("data", "id", "key_attacker", "name"), capture="k")  # fmt: skip
+    return Plan("openai-api-key", "retire", (), (find, Step("delete", "Delete that key", "delete", (delete,))))  # fmt: skip
+
+
+def _recording(sent: list[tuple[str, ...]], name: str = ""):
+    """A runner that keeps each command it is given, and answers a listing of one key with this name."""
+    answer = json.dumps({"data": [{"id": "key_attacker", "name": name}], "has_more": False})
+
+    def run(pipeline, secret):
+        sent.append(pipeline[0])
+        return True, answer, ""
+
+    return run
+
+
+def test_a_value_filled_into_a_request_cannot_climb_out_of_its_path():
+    # Sealed and read back, the plan loads: each command, before it is filled in, is as keylineage writes it.
+    plan = from_document(json.loads(json.dumps(_climbing_plan().document())))
+    sent: list[tuple[str, ...]] = []
+    # curl would send .../api_keys/../../../users/user_victim as /v1/organization/users/user_victim.
+    results = rotate_run.execute(plan, False, _recording(sent, "../../../users/user_victim"))
+    assert [(r.id, r.status) for r in results] == [("find", "ok"), ("delete", "failed")]
+    assert results[1].detail == "<<k>> is not a plain id (letters, digits, _ and -), so it is not filled into a request"  # fmt: skip
+    assert [command[command.index("--request") + 1] for command in sent] == [
+        "GET"
+    ]  # no DELETE was sent
+    # Nor a value holding a `/` alone, or a `.`.
+    for taken in ("key_a/api_keys/key_b", "key.a"):
+        sent.clear()
+        results = rotate_run.execute(plan, False, _recording(sent, taken))
+        assert results[1].status == "failed" and len(sent) == 1
+    # A plain id is filled in and sent, as the recipe's own undo does.
+    sent.clear()
+    results = rotate_run.execute(plan, False, _recording(sent, "key_abc"))
+    assert [r.status for r in results] == ["ok", "ok"] and sent[-1][-1] == f"{KEYS}/key_abc"
+
+
+def test_a_curl_command_not_as_written_is_refused_when_it_runs_whatever_the_step_does():
+    # A plan made in code is not read back: the run checks each curl command again, filled in, before it starts it.
+    sent: list[tuple[str, ...]] = []
+    for effect in ("read", "delete"):
+        command = ("curl", "--output", "/tmp/x", f"{KEYS}/key_a")
+        plan = Plan("r", "p", (), (Step("s", "say", effect, (command,)),))
+        (result,) = rotate_run.execute(plan, False, _recording(sent))
+        assert result.status == "failed"
+        assert result.detail.startswith("filled in, it is not a request keylineage writes")
+    assert sent == []
+
+
+def _sed(answer: str) -> str:
+    done = subprocess.run(list(JSON_VALUE), input=answer.encode(), capture_output=True, check=True)
+    return done.stdout.decode()
+
+
+@pytest.mark.parametrize(
+    ("answer", "taken"),
+    [
+        # One line, as OpenAI answers: the key's own value, never a later one nested in another field.
+        ('{"object":"organization.project.service_account.api_key","value":"sk-REAL","name":"N","spend_limit":{"value":"100.00"}}', "sk-REAL"),
+        # Indented, with a later nested value on a line of its own: only the first, and sed stops there.
+        ('{\n  "value": "sk-REAL",\n  "name": "N",\n  "spend_limit": {\n    "value": "100.00"\n  }\n}\n', "sk-REAL\n"),
+        # A listing's redacted_value is not the key's value.
+        ('{"id":"key_1","redacted_value":"sk-...xyz","name":"N"}', ""),
+        # The answer that makes a service account nests its key's value under api_key.
+        ('{"object":"organization.project.service_account","id":"svc_acct_abc","api_key":{"value":"sk-REAL","name":"Secret Key","id":"key_abc"}}', "sk-REAL"),
+        # A value holding an escaped quote gives nothing (`grep .` then fails the step), never a part of it.
+        ('{"value":"sk-RE\\"AL","name":"N"}', ""),
+        ('{"value":"","name":"N"}', ""),
+        # A name that quotes `"value": "` is escaped in JSON, and is not taken for the value.
+        ('{"name":"x\\"value\\": \\"EVIL","value":"sk-REAL"}', "sk-REAL"),
+    ],
+)  # fmt: skip
+def test_the_new_key_s_value_is_the_first_value_field_of_the_answer_and_only_that(answer, taken):
+    assert _sed(answer).strip("\n") == taken.strip("\n")
+
+
+def test_a_secret_key_given_where_an_id_goes_is_refused_and_never_printed(tools, capfd):
+    stand_in = "-".join(("sk", "Abc0" * 12))  # the shape of an older secret key, 51 characters
+    retire = [*BASE, "--phase", "retire", "--new-key", "key_new000001"]
+    for words, option in [(BASE, "--old-key"), (BASE, "--service-account"), (BASE, "--project"), (retire, "--new-key")]:  # fmt: skip
+        given = list(words)
+        given[given.index(option) + 1] = stand_in
+        assert main([*given, "--store", VAULT]) == 1
+        out, err = capfd.readouterr()
+        assert stand_in not in out + err and err.startswith("keylineage: ")
+
+
+def test_a_project_of_100_keys_or_more_is_refused_before_a_key_is_made(tools, tmp_path, capfd):
+    def with_others(count: int) -> None:
+        state = held(tools)
+        state["openai"]["keys"] = [{"id": OPENAI_OLD, "name": "prod", "status": "active"}] + [{"id": f"key_other{n:04d}", "name": f"other{n}", "status": "active"} for n in range(count)]  # fmt: skip
+        (tools / "state.json").write_text(json.dumps(state))
+
+    assert main([*BASE, "--store", VAULT, "--out", str(tmp_path / "p.json")]) == 0
+    approved = capfd.readouterr().out.strip().splitlines()[-1].removeprefix("plan hash: ")
+    # 100 keys: a listing of 99 says there are more, and nothing is made.
+    with_others(99)
+    assert main(["rotate", "apply", str(tmp_path / "p.json"), "--approve", approved]) == 1
+    out = capfd.readouterr().out
+    assert "failed   fewer-than-100-keys [read]: true (expected false)\n" in out
+    assert "not-run  create-and-store [create]" in out and len(held(tools)["openai"]["keys"]) == 100
+    # 99 keys: the new one is the 100th, and one listing of 100 still finds it.
+    with_others(98)
+    assert main(["rotate", "apply", str(tmp_path / "p.json"), "--approve", approved]) == 0
+    assert "ok       new-key-id [read]: key_new000099\n" in capfd.readouterr().out
+
+
+def test_a_revoked_old_key_is_still_deleted_and_a_retire_run_again_stops_at_the_gone_key(
+    tools, tmp_path, capfd
+):
+    state = held(tools)
+    state["openai"]["keys"] = [{"id": OPENAI_OLD, "name": "prod", "status": "inactive"}, {"id": "key_new000001", "name": NAME, "status": "active"}]  # fmt: skip
+    (tools / "state.json").write_text(json.dumps(state))
+    retire = tmp_path / "retire.json"
+    assert (
+        main([*BASE, "--phase", "retire", "--new-key", "key_new000001", "--out", str(retire)]) == 0
+    )
+    approved = capfd.readouterr().out.strip().splitlines()[-1].removeprefix("plan hash: ")
+    assert main(["rotate", "apply", str(retire), "--approve", approved]) == 0
+    assert [key["id"] for key in held(tools)["openai"]["keys"]] == ["key_new000001"]
+    capfd.readouterr()
+    # Run again: the old key is gone, and its read answers 404 (curl's exit 22). Nothing else is deleted.
+    assert main(["rotate", "apply", str(retire), "--approve", approved]) == 1
+    assert "failed   old-key-is-in-the-project [read] (exit code 22)" in capfd.readouterr().out
+    assert [key["id"] for key in held(tools)["openai"]["keys"]] == ["key_new000001"]
+
+
+def test_a_name_of_the_policy_s_longest_fits_every_step_and_a_longer_one_is_refused_plainly():
+    longest = "__".join(
+        ("OPENAI", "A" * 58, "B" * 60)
+    )  # 128 characters, the most a policy's name holds
+    assert len(longest) == 128
+    for generation in ("__V1", "__V999999"):
+        plan = plan_for(name=longest + generation)
+        assert all(longest in step.says for step in plan.steps if step.id in ("not-already-made", "create-and-store"))  # fmt: skip
+    with pytest.raises(PlanError, match="a name of the naming policy is at most 128 characters before its generation"):  # fmt: skip
+        plan_for(name="__".join(("OPENAI", "A" * 59, "B" * 60)) + "__V1")

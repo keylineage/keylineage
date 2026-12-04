@@ -139,11 +139,20 @@ def _openai(args: list[str], state: dict, save) -> int:
         return answer({"id": OPENAI_PROJECT, "name": "prod", "status": "active"})
     if method == "GET" and rest == f"service_accounts/{OPENAI_ACCOUNT}":
         return answer({"id": OPENAI_ACCOUNT, "name": "search", "role": "member"})
-    if method == "GET" and rest == "api_keys?limit=100":
+    if method == "GET" and rest.startswith("api_keys?limit="):
+        # Oldest first, one page of `limit`, and `has_more` when there are more: a key past the page is not seen.
+        limit = int(rest.removeprefix("api_keys?limit="))
         listed = [{**key, "redacted_value": "sk-...xyz"} for key in keys]
-        return answer({"object": "list", "data": listed, "has_more": False})
+        return answer({"object": "list", "data": listed[:limit], "has_more": len(listed) > limit})
     if method == "GET" and rest.startswith("api_keys/"):
-        found = [key for key in keys if key["id"] == rest.removeprefix("api_keys/")]
+        # A revoked key is described only with `include_disabled=true`; without it, a 404.
+        key_id, _, query = rest.removeprefix("api_keys/").partition("?")
+        found = [
+            key
+            for key in keys
+            if key["id"] == key_id
+            and (key["status"] == "active" or query == "include_disabled=true")
+        ]
         return answer({**found[0], "redacted_value": "sk-...xyz"}) if found else 22
     if method == "POST" and rest == f"service_accounts/{OPENAI_ACCOUNT}/api_keys":
         key = {
@@ -157,6 +166,8 @@ def _openai(args: list[str], state: dict, save) -> int:
             {"object": "organization.project.service_account.api_key", **key, "value": OPENAI_VALUE}
         )
     if method == "DELETE" and rest.startswith("api_keys/"):
+        if not any(key["id"] == rest.removeprefix("api_keys/") for key in keys):
+            return 22
         state["openai"]["keys"] = [
             key for key in keys if key["id"] != rest.removeprefix("api_keys/")
         ]

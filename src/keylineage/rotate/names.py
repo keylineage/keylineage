@@ -11,6 +11,7 @@ import re
 
 from ..model import bounded
 from ..naming.policy import (
+    MAX_NAME_LENGTH,
     Policy,
     PolicyError,
     Schema,
@@ -52,5 +53,9 @@ def generation(name: str, policy: Policy, provider: str) -> tuple[str, int, list
         raise PlanError(
             f"name must follow the naming policy's schema for {provider}, {'__'.join(s.upper() for s in schema.segments)}, "
             f"then the key's generation, __V1, __V2, ...: {bounded(name)!r} does not"
+        )
+    if len(found["base"]) > MAX_NAME_LENGTH:
+        raise PlanError(
+            f"a name of the naming policy is at most {MAX_NAME_LENGTH} characters before its generation"
         )
     return found["base"], int(found["n"]), parts, schema

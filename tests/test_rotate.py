@@ -1273,6 +1273,7 @@ KEYS = {"aws-iam-key": ("AKIAOLD1234567890123", "AKIANEW1234567890123"), "azure-
         "databricks-token": ("1" * 32, "2" * 32), "pinecone-api-key": ("aaaaaaaa-0000-0000-0000-000000000001", "aaaaaaaa-0000-0000-0000-000000000002"),
         "openai-api-key": ("key_old0001", "key_new0001")}  # fmt: skip
 NAMES = {"openai-api-key": "OPENAI__PROD__ADMIN__V1"}
+PROJECTS = {"openai-api-key": "proj_0001"}  # OpenAI's ids carry their kind's prefix
 PLANNED = [
     (r, p)
     for r, p in [
@@ -1300,7 +1301,7 @@ def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
     options = {
         "user": "ci", "old_key": old, "new_key": new, "resource_group": "g", "account": "acct", "in_use": "key1",
         "store": ["aws-sm:app/key", "azure-kv:kv-prod/key", "vault:[secret]app/key#api_key", "databricks:ml/key"] if recipe != "databricks-token" else ["databricks:ml/key"],
-        "app_id": "00000000-0000-0000-0000-000000000000", "years": 1, "lifetime_days": 90, "project": "pppppppp-0000-0000-0000-000000000000", "organization": "-Org_00000000000001", "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
+        "app_id": "00000000-0000-0000-0000-000000000000", "years": 1, "lifetime_days": 90, "project": PROJECTS.get(recipe, "pppppppp-0000-0000-0000-000000000000"), "organization": "-Org_00000000000001", "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
         "service_account": "svc_acct_0001",
     }  # fmt: skip
     environ = {"VAULT_ADDR": "https://vault.example.com:8200"}
@@ -1333,7 +1334,7 @@ def test_the_new_id_is_shown_before_any_copy_is_made(recipe):
             "app_id": "00000000-0000-0000-0000-000000000000",
             "years": 1,
             "lifetime_days": 90,
-            "project": "pppppppp-0000-0000-0000-000000000000",
+            "project": PROJECTS.get(recipe, "pppppppp-0000-0000-0000-000000000000"),
             "organization": "-Org_00000000000001",
             "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
             "service_account": "svc_acct_0001",

@@ -24,10 +24,17 @@ from ..model import bounded, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
 from . import http
-from .plan import Plan, PlanError, Step, capturable, choose, fill
+from .plan import FLAGS, Plan, PlanError, Step, capturable, choose, fill, placeholders
 
 STEP_TIMEOUT_SECONDS = 120
 MAX_OUTPUT_BYTES = 64 * 1024
+# What `curl` is not given (`http.py`): a config file's place, a file to write TLS session keys to, and a CA that a
+# machine-in-the-middle could hold. Each changes what the request does, or who can read it, in a way the plan's
+# command does not show. curl then checks the vendor's certificate against the CAs it was built to trust, so a proxy
+# that intercepts TLS stops the request (docs/configuration.md).
+CURL_UNSET = ("CURL_HOME", "SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")
+# What a value filled into a `curl` command may be: a plain id, never `.` or `/`, which change the path (`_filled_curl`).
+_PLAIN_FILLED = re.compile(r"[A-Za-z0-9_-]{1,200}")
 
 # What a check runs unapproved. A plan read back is a file like any other, and that a step is a "read"
 # is only what the file says: so a check runs a read step only when it is one keylineage writes. Each is
@@ -200,8 +207,18 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
 
     Strips `DATABRICKS_*` variables (except `DATABRICKS_CONFIG_FILE`) when a Databricks
     command explicitly names `--profile` so ambient variables cannot redirect it.
+
+    A vendor's admin key (`http.VENDORS`) is given only to the `curl` command that names it: no
+    other program a plan runs (a store's tool, `sed`, `grep`) needs it, and one that logs its
+    environment would log the key.
     """
-    environ = dict(os.environ)
+    curl = command[:1] == (http.PROGRAM,)
+    unset = {
+        vendor.variable
+        for vendor in http.VENDORS.values()
+        if not (curl and f"%{vendor.variable}" in command)
+    } | (set(CURL_UNSET) if curl else set())
+    environ = {name: value for name, value in os.environ.items() if name not in unset}
     if command[:1] == ("databricks",) and "--profile" in command:
         environ = {
             name: value
@@ -360,6 +377,32 @@ class StepResult:
     detail: str = ""
 
 
+def _filled_curl(
+    written: tuple[tuple[str, ...], ...],
+    filled: tuple[tuple[str, ...], ...],
+    captured: dict[str, str],
+) -> str:
+    """Why a `curl` command, filled in, is not one keylineage writes; empty when each is.
+
+    A plan read back is checked before its values are filled in, and a value an earlier step took from a vendor's
+    answer could change a request: `..` in a path climbs out of it, and curl sends `/a/b/../../c` as `/c`. So a
+    value filled into a `curl` command must be a plain id, and the command filled in is checked again, at a check
+    and at apply, whatever the step does.
+    """
+    for before, after in zip(written, filled, strict=True):
+        if after[0] != http.PROGRAM:
+            continue
+        unplain = [
+            name for name in placeholders(before) if not _PLAIN_FILLED.fullmatch(captured[name])
+        ]
+        if unplain:
+            return f"<<{unplain[0]}>> is not a plain id (letters, digits, _ and -), so it is not filled into a request"
+        why = http.refusal(after)
+        if why:
+            return f"filled in, it is not a request keylineage writes: {why}"
+    return ""
+
+
 def _one(
     step: Step,
     captured: dict[str, str],
@@ -377,6 +420,9 @@ def _one(
         pipeline = tuple(fill(command, captured) for command in step.pipeline)
     except PlanError as err:
         return StepResult(name, step.effect, "failed", detail=str(err))
+    why = _filled_curl(step.pipeline, pipeline, captured)
+    if why:
+        return StepResult(name, step.effect, "failed", detail=why)
     why = _unwritten(pipeline[0], here) if here is not None and step.effect == "read" else ""
     if why:
         return StepResult(
@@ -390,7 +436,7 @@ def _one(
         return StepResult(name, step.effect, "failed", detail=detail)
     if step.select:
         try:
-            output = choose(output, step.select)
+            output = choose(output, step.select, flag=step.expect in FLAGS)
         except PlanError as err:
             return StepResult(name, step.effect, "failed", detail=str(err))
     shown = bounded(output)

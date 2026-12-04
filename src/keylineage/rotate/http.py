@@ -4,9 +4,15 @@ Every request is one shape, written here and nowhere else, and a plan read back 
 only if it is exactly that shape for a host listed here (`refusal`): a plan is a file like any other, and
 `curl` with any other option could write a file, read one, or send to another host.
 
+- **No config file of the user's is read.** `--disable` comes first, the one place curl honours it: a
+  `.curlrc` (`$CURL_HOME`, `$XDG_CONFIG_HOME`, `$HOME`) could otherwise add any option to the shape
+  checked here, and send the request elsewhere or trace it to a file. The environment `curl` runs in is
+  narrowed too (`run._environment`).
+
 - **The vendor's admin key never reaches keylineage.** `curl` reads it from the environment itself
   (`--variable %NAME`, then `--expand-header`, curl 8.3 or later), so it is on no command line, in no
   plan, and in nothing keylineage prints. A variable not set stops `curl` before it sends anything.
+  No other program a plan runs is given it.
 - **Only HTTPS** (`--proto =https`), to the one host each vendor is listed with, with a time limit.
 - **A request body is a JSON object of plain strings**, given whole (`--json`), never read from a file.
 - **A check runs only a `GET`** to a path the vendor's recipe writes (`read_refusal`): a check runs a
@@ -30,7 +36,8 @@ _SEGMENT = r"(?:[A-Za-z0-9_-]+|<<[a-z][a-z0-9_]{0,31}>>)"
 _PATH = re.compile(
     rf"/{_SEGMENT}(?:/{_SEGMENT})*(?:\?[A-Za-z0-9_]+=[A-Za-z0-9_-]+(?:&[A-Za-z0-9_]+=[A-Za-z0-9_-]+)*)?"
 )
-_PLAIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .-]{0,127}")
+# A body's string: a key's name is the policy's (128 characters at most) and its generation (`__V` and 6 digits).
+_PLAIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .-]{0,199}")
 
 
 @dataclass(frozen=True)
@@ -59,7 +66,8 @@ VENDORS = {
             r"/v1/organization/projects/[A-Za-z0-9_-]+",
             r"/v1/organization/projects/[A-Za-z0-9_-]+/service_accounts/[A-Za-z0-9_-]+",
             r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys/[A-Za-z0-9_-]+",
-            r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys\?limit=100",
+            r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys/[A-Za-z0-9_-]+\?include_disabled=true",
+            r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys\?limit=(?:99|100)",
         ),
     ),
 }
@@ -93,6 +101,7 @@ def request(
     sent = ("--json", json.dumps(body, separators=(",", ":"))) if body is not None else ()
     return (
         PROGRAM,
+        "--disable",  # first, or curl reads the user's .curlrc
         "--silent",
         "--show-error",
         "--fail",

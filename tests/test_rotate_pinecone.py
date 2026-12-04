@@ -217,6 +217,9 @@ def test_the_name_is_read_by_the_policy_given():
         PlanError, match="the naming policy's schema for pinecone has no role segment"
     ):
         pinecone.named("PINECONE__X__V1", no_role)
+    # The policy is what is wrong first: a name it could never take says so before it is read.
+    with pytest.raises(PlanError, match="has no role segment"):
+        pinecone.named("bad_name", no_role)
     single = load_policy_bytes(b'[naming]\nseparator = "_"\n')
     with pytest.raises(PlanError, match="whose separator must be __"):
         pinecone.named("PINECONE_X_PROJECT_EDITOR_V1", single)
@@ -757,7 +760,7 @@ def test_introduce_writes_each_twin_once_and_says_which_stores_have_none():
 def test_twins_are_refused_where_they_mean_nothing():
     with pytest.raises(PlanError, match="retire writes nothing"):
         plan_for(phase="retire", new_key="aaaaaaaa-0000-0000-0000-000000000002", link_names=True)
-    with pytest.raises(PlanError, match="only pinecone-api-key is given"):
+    with pytest.raises(PlanError, match="which only pinecone-api-key does"):
         recipes.build(
             "databricks-token",
             "introduce",
@@ -768,9 +771,11 @@ def test_twins_are_refused_where_they_mean_nothing():
         plan_for(SCOPE, link_names=True)
     long = "PINECONE__" + "A" * 60 + "__" + "B" * 60 + "__PROJECT_EDITOR"
     policy = load_policy_bytes(b'[naming]\n[naming.schemas.pinecone]\nsegments = ["provider", "project", "team", "role"]\n')  # fmt: skip
+    # Longer than a policy's name may be, it names no key: so no twin either, which a Vault field or a Databricks key of
+    # 128 characters at most could not hold.
     with pytest.raises(
         PlanError,
-        match=f"--link-names: {long} cannot name a twin of {re.escape(VAULT)}: a Vault field or a Databricks key is at most 128",
+        match="a name of the naming policy is at most 128 characters before its generation",
     ):
         pinecone.plan(PROJECT, OLD, stores=[VAULT], name=f"{long}__V1", policy=policy, organization=ORGANIZATION, link=True)  # fmt: skip
 

@@ -239,25 +239,38 @@ keylineage naming apply names.json --approve HASH --root DIR
 
 ### An OpenAI API key (`rotate plan openai-api-key`)
 
-OpenAI has no command-line tool for its Administration API, so the recipe asks it with `curl`. The admin
-key (made in the dashboard's admin keys) stays in the environment as `OPENAI_ADMIN_KEY`: `curl` reads it
-there itself, so it is on no command line and in no plan, and keylineage never reads it. A plan holds a
-`curl` command only in the one shape keylineage writes, to `api.openai.com` over HTTPS, and a check runs
-only its `GET`s.
+OpenAI has no command-line tool for its Administration API, so the recipe asks it with `curl`, which
+holds no login of its own: it sends an admin key (made in the dashboard's admin keys) that you put in the
+environment as `OPENAI_ADMIN_KEY`. `curl` reads it there itself, so it is on no command line and in no
+plan, and keylineage never reads it; of the programs a plan runs, only `curl` is given it. A plan holds a
+`curl` command only in the one shape keylineage writes, to `api.openai.com` over HTTPS, reading no
+`.curlrc` of yours, and a check runs only its `GET`s.
 
 The new key is made for one of the project's service accounts, the only kind of key the API can make,
-and named by the policy then its generation, as Pinecone's is:
+and named by the policy then its generation, as Pinecone's is. A key keylineage did not make (any other
+name) is replaced by `__V1`; after that, each rotation is the next generation, and the old key must be
+named the generation before:
 
 ```sh
-export OPENAI_ADMIN_KEY=...   # never on the command line
+read -rs OPENAI_ADMIN_KEY && export OPENAI_ADMIN_KEY   # typed, not shown, and not in the shell's history
 keylineage rotate plan openai-api-key --project proj_... --service-account svc_acct_... \
-  --old-key key_... --name OPENAI__PROD__SEARCH__V2 --store 'vault:[secret]ml/openai#api_key' --out openai.json
+  --old-key key_... --name OPENAI__PROD__SEARCH__V1 --store 'vault:[secret]ml/openai#api_key' --out openai.json
 keylineage rotate apply openai.json --approve HASH
 keylineage rotate plan openai-api-key --phase retire --project proj_... --old-key key_... --new-key key_... --out retire.json
 ```
 
-A key a person made is replaced by one of the service account. Whether a key of the new name already
-exists is read from the project's first 100 keys.
+- **What the new key may do.** It is made with its name alone: no scopes, no spend limit and no expiry.
+  OpenAI's description of a key shows no scopes, so the old key's cannot be carried over, and its
+  reference does not say what a key made without scopes may do. Restrict the new key in the dashboard
+  before the code that reads it relies on it.
+- **A project of 100 keys or more is refused** before anything is made: the plan finds keys by name in
+  one listing of 100, and the new key must be in it.
+- **If `new-key-id` finds nothing**, the key was made and stored, but the listing did not show it yet. Find
+  its id in the dashboard, and give it to retire.
+- **`curl` is not given** `CURL_HOME`, `SSLKEYLOGFILE`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` or `SSL_CERT_DIR`:
+  it trusts only the CAs it was built with, so a proxy that intercepts TLS stops the request.
+- **Retire** deletes the old key even if it was revoked. Run again after a retire that deleted it, it stops
+  at the old key's read with a 404: the key is already gone.
 
 ### A Pinecone key's first generation (`rotate plan --phase create`)
 

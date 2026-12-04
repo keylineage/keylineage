@@ -909,6 +909,22 @@ def test_one_value_is_chosen_from_json_by_what_the_step_says(output, select, exp
         ),
         ("[1, 2]", ("", "", "", "userName"), "the output has no userName"),
         ("{}", ("", "", "", "userName"), "the output has no userName"),
+        # An answer with other fields and not the list is no listing: an error, or another object, is not "none".
+        (
+            json.dumps({"object": "list"}),
+            ("data", "name", "N", "id"),
+            "the output holds no list to choose from",
+        ),
+        (
+            json.dumps({"error": {"message": "x"}}),
+            ("data", "name", "N", "id"),
+            "the output holds no list to choose from",
+        ),
+        (
+            json.dumps({"error": "x"}),
+            ("", "name", "N", "id"),
+            "the output holds no list to choose from",
+        ),
     ],
 )
 def test_json_that_does_not_hold_what_the_step_needs_fails_the_step(output, select, message):
@@ -919,6 +935,46 @@ def test_json_that_does_not_hold_what_the_step_needs_fails_the_step(output, sele
     plan = Plan("r", "p", (), (Step("s", "say", "read", (("tool",),), select=select),))
     (result,) = execute(plan, False, lambda pipeline, secret: (True, output, ""))
     assert (result.status, result.detail, result.output) == ("failed", message, "")
+
+
+@pytest.mark.parametrize(
+    ("output", "flag", "expected"),
+    [
+        ('{"has_more": false}', True, "false"),
+        ('{"has_more": true}', True, "true"),
+        ('{"has_more": "false"}', True, None),  # a string is no flag
+        ('{"has_more": 0}', True, None),
+        ("{}", True, None),
+        (
+            '{"has_more": false}',
+            False,
+            None,
+        ),  # a boolean is a value only to a step that expects a flag
+    ],
+)
+def test_a_boolean_is_taken_only_by_a_step_that_expects_true_or_false(output, flag, expected):
+    if expected is None:
+        with pytest.raises(PlanError, match="the output has no has_more"):
+            choose(output, ("", "", "", "has_more"), flag=flag)
+    else:
+        assert choose(output, ("", "", "", "has_more"), flag=flag) == expected
+    # A step that expects true or false takes the flag; one that keeps or matches a value never does.
+    for step, status in [
+        (
+            Step("s", "say", "read", (("tool",),), select=("", "", "", "has_more"), expect="false"),
+            "ok",
+        ),
+        (
+            Step("s", "say", "read", (("tool",),), select=("", "", "", "has_more"), capture="x"),
+            "failed",
+        ),
+    ]:
+        (result,) = execute(
+            Plan("r", "p", (), (step,)),
+            False,
+            lambda pipeline, secret: (True, '{"has_more": false}', ""),
+        )
+        assert result.status == status
 
 
 def test_what_is_shown_is_the_chosen_value_and_never_the_whole_reply():
