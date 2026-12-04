@@ -7,9 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
-- Under a policy that declares no provider, the default included, `naming plan --entries` and `naming purgeable` found no standardized twin of a Pinecone key, though `rotate plan --link-names` had named and written them under that policy. A provider a rotation recipe names its keys after (Pinecone) is now known without being declared.
+- Under a policy that declares no provider, the default included, `naming plan --entries` and `naming purgeable` found no standardized twin of a Pinecone key, though `rotate plan --link-names` had named and written them under that policy. A provider a rotation recipe names its keys after (Pinecone, OpenAI) is now known without being declared.
 
 ### Added
+- `rotate plan openai-api-key`: rotates an OpenAI API key through OpenAI's Administration API, making the new key for a project's service account and deleting the old one at retire. OpenAI has no command-line tool for it, so the plan asks with `curl` (8.3 or later), which reads the admin key from `OPENAI_ADMIN_KEY` itself. A plan holds a `curl` command only in the one shape keylineage writes, to the vendor's own host over HTTPS; a check runs only its `GET`s.
+- `keylineage tools` says when a tool is older than keylineage can use (`curl` before 8.3).
 - `rotate plan pinecone-api-key --phase create`: makes a name's first key (`__V1`), which replaces none, and stores it, with `--link-names` too. The key goes from `pc` to the store through a pipe, as in `introduce`, and the plan is checked and approved by its hash the same way.
 
 ## [0.1.0] - 2026-12-04

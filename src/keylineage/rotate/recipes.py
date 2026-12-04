@@ -6,10 +6,10 @@ import dataclasses
 import re
 from collections.abc import Callable, Mapping
 
-from ..naming.policy import PolicyError, load_policy, load_policy_bytes
+from ..naming.policy import Policy, PolicyError, load_policy, load_policy_bytes
 from ..probe import PROFILE
 from ..vault_probe import asked as vault_asked
-from . import aws_iam, azure, databricks, pinecone
+from . import aws_iam, azure, databricks, openai, pinecone
 from . import stores as store_module
 from .plan import Plan, PlanError, Step
 
@@ -65,13 +65,30 @@ def _databricks_token(phase: str, o: Mapping[str, object]) -> Plan:
     )  # fmt: skip
 
 
-def _pinecone_api_key(phase: str, o: Mapping[str, object]) -> Plan:
-    # The new key's name follows the naming policy given, or the default one (`naming.toml` with an empty table).
+def _policy(o: Mapping[str, object]) -> Policy:
+    # A new key's name follows the naming policy given, or the default one (`naming.toml` with an empty table).
     path = _text(o, "policy")
     try:
-        policy = load_policy(path) if path else load_policy_bytes(b"[naming]\n")
+        return load_policy(path) if path else load_policy_bytes(b"[naming]\n")
     except PolicyError as err:
         raise PlanError(str(err)) from None
+
+
+def _openai_api_key(phase: str, o: Mapping[str, object]) -> Plan:
+    return openai.plan(
+        _text(o, "project"),
+        _text(o, "service_account"),
+        _text(o, "old_key"),
+        phase,
+        _stores(o),
+        _text(o, "new_key"),
+        _text(o, "name"),
+        _policy(o),
+    )
+
+
+def _pinecone_api_key(phase: str, o: Mapping[str, object]) -> Plan:
+    policy = _policy(o)
     return pinecone.plan(
         _text(o, "project"),
         _text(o, "old_key"),
@@ -92,6 +109,7 @@ RECIPES: dict[str, Callable[[str, Mapping[str, object]], Plan]] = {
     azure.AI: _azure_ai_key,
     azure.APP: _azure_app_secret,
     pinecone.RECIPE: _pinecone_api_key,
+    openai.RECIPE: _openai_api_key,
 }
 
 

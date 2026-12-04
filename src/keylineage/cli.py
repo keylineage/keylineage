@@ -1693,7 +1693,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--old-key",
         default="",
-        help="the id of the key, secret or token being replaced (aws-iam-key, azure-app-secret, databricks-token, pinecone-api-key)",
+        help="the id of the key, secret or token being replaced (aws-iam-key, azure-app-secret, databricks-token, openai-api-key, pinecone-api-key)",
     )
     plan_parser.add_argument(
         "--new-key", default="", help="the id the introduce phase gave, for retire"
@@ -1718,7 +1718,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     plan_parser.add_argument("--app-id", default="", help="azure-app-secret: the application's id")
     plan_parser.add_argument(
-        "--project", default="", help="pinecone-api-key: the id of the project the key is in"
+        "--project",
+        default="",
+        help="openai-api-key, pinecone-api-key: the id of the project the key is in",
+    )
+    plan_parser.add_argument(
+        "--service-account",
+        default="",
+        metavar="ID",
+        help="openai-api-key, introduce: the id of the project's service account the new key is made for (svc_acct_...)",
     )
     plan_parser.add_argument(
         "--link-names",
@@ -1734,7 +1742,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--name",
         default="",
-        help="pinecone-api-key: the new key's name, by the naming policy then its generation (PINECONE__PROJECT__PROJECT_EDITOR__V1)",
+        help="openai-api-key, pinecone-api-key: the new key's name, by the naming policy then its generation (PINECONE__PROJECT__PROJECT_EDITOR__V1)",
     )
     plan_parser.add_argument(
         "--policy",

@@ -9,6 +9,7 @@ from conftest import write_tree
 from keylineage.cli import main
 from keylineage.naming.check import (
     _credential,
+    _parse_compliant,
     check_json,
     check_text,
     collect_repo_words,
@@ -613,3 +614,11 @@ def test_a_name_only_a_binding_names_is_proven_and_not_checked_names_are_of_the_
         ("DB_URL", "missing-provider")
     ] and report["not_checked"][0]["name"] == "PAGE_SIZE"
     assert [i["name"] for i in evaluate(document, _policy(), "a")["not_checked"]] == ["PAGE_SIZE"]
+
+
+def test_a_provider_the_policy_does_not_know_is_taken_from_what_the_graph_proves():
+    bare = load_policy_bytes(b"[naming]\n")
+    # No recipe names keys after Stripe, and this policy declares none: only the proof makes the name compliant.
+    assert _parse_compliant(bare, "STRIPE__PROD__WEBHOOK", "") is None
+    assert _parse_compliant(bare, "STRIPE__PROD__WEBHOOK", "stripe")[0] == "stripe"
+    assert _parse_compliant(bare, "STRIPE__PROD__WEBHOOK", "openai") is None

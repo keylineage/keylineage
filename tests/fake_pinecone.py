@@ -1,4 +1,4 @@
-"""Stand-ins for `pc`, `vault` and `databricks`, as one program told apart by the name it is run by.
+"""Stand-ins for `pc`, `vault`, `databricks` and `curl` (OpenAI's API), as one program told apart by the name it is run by.
 
 Each keeps its state in the directory `FAKE_STORES` names, and logs each call. They print what the
 real tools print where the plan reads it (`pc`'s JSON, as `pinecone-io/cli` v1.0.1 writes it; `vault
@@ -18,6 +18,8 @@ OLD = "aaaaaaaa-0000-0000-0000-000000000001"
 ORGANIZATION = "-Org_00000000000001"
 # Made here, so that no file holds what a scanner of secrets takes for a vendor's key.
 NEW_VALUE = "_".join(("pcsk", "NewLb", "0123456789abcdef0123456789abcdef"))
+OPENAI_PROJECT, OPENAI_ACCOUNT, OPENAI_OLD = "proj_test0001", "svc_acct_test0001", "key_old000001"
+OPENAI_VALUE = "-".join(("sk", "svcacct", "NewOpenAi0123456789abcdef0123456789"))
 
 
 def _state(root: Path) -> dict:
@@ -29,6 +31,7 @@ def _state(root: Path) -> dict:
         "vault": {"secret/ml/pinecone": {"api_key": "old", "host": "h1"}},
         "kv1": [],
         "databricks": {},
+        "openai": {"keys": [{"id": OPENAI_OLD, "name": "prod", "status": "active"}]},
     }  # fmt: skip
 
 
@@ -107,11 +110,65 @@ def main() -> int:
             sys.stdout.write("3")
             return 0
         return 2
+    if tool == "curl":
+        return _openai(args, state, save)
     if tool == "databricks" and args[:2] == ["secrets", "put-secret"]:
         state["databricks"][f"{args[2]}/{args[3]}"] = sys.stdin.read()
         save()
         return 0
     return 2
+
+
+def _openai(args: list[str], state: dict, save) -> int:
+    """OpenAI's Administration API behind `curl`: its answers on one line, as compact JSON, the harder case for `sed`."""
+    if not os.environ.get("OPENAI_ADMIN_KEY") or "%OPENAI_ADMIN_KEY" not in args:
+        sys.stderr.write("curl: option --variable: variable expansion failure\n")
+        return 2
+    method, url = args[args.index("--request") + 1], args[-1]
+    path = url.removeprefix("https://api.openai.com/v1/organization/projects/")
+    project, _, rest = path.partition("/")
+    keys = state["openai"]["keys"]
+
+    def answer(found: object) -> int:
+        print(json.dumps(found, separators=(",", ":")))
+        return 0
+
+    if project != OPENAI_PROJECT:
+        return 22  # curl --fail on a 404
+    if method == "GET" and not rest:
+        return answer({"id": OPENAI_PROJECT, "name": "prod", "status": "active"})
+    if method == "GET" and rest == f"service_accounts/{OPENAI_ACCOUNT}":
+        return answer({"id": OPENAI_ACCOUNT, "name": "search", "role": "member"})
+    if method == "GET" and rest == "api_keys?limit=100":
+        listed = [{**key, "redacted_value": "sk-...xyz"} for key in keys]
+        return answer({"object": "list", "data": listed, "has_more": False})
+    if method == "GET" and rest.startswith("api_keys/"):
+        found = [key for key in keys if key["id"] == rest.removeprefix("api_keys/")]
+        return answer({**found[0], "redacted_value": "sk-...xyz"}) if found else 22
+    if method == "POST" and rest == f"service_accounts/{OPENAI_ACCOUNT}/api_keys":
+        key = {
+            "id": f"key_new{len(keys):06d}",
+            "name": json.loads(args[args.index("--json") + 1])["name"],
+            "status": "active",
+        }
+        keys.append(key)
+        save()
+        return answer(
+            {"object": "organization.project.service_account.api_key", **key, "value": OPENAI_VALUE}
+        )
+    if method == "DELETE" and rest.startswith("api_keys/"):
+        state["openai"]["keys"] = [
+            key for key in keys if key["id"] != rest.removeprefix("api_keys/")
+        ]
+        save()
+        return answer(
+            {
+                "object": "organization.project.api_key.deleted",
+                "id": rest.removeprefix("api_keys/"),
+                "deleted": True,
+            }
+        )
+    return 22
 
 
 if __name__ == "__main__":

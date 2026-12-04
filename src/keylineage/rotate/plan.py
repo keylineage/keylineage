@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ..model import MARKER_KEY, bounded
+from . import http
 
 PLAN_SCHEMA = "1.0"
 EFFECTS = ("read", "create", "write", "disable", "delete")
@@ -31,7 +32,14 @@ KEY_VALUE = (
     "-n",
     's/^ *"value": *"\\([^"]*\\)".*/\\1/p',
 )
-FILTERS = frozenset({STRIP_NEWLINES, NOT_EMPTY, TOKEN_VALUE, KEY_VALUE})
+# From a vendor's JSON answer, indented or on one line: the one field named `value` (OpenAI's new key). A key's
+# listing names it `redacted_value`, which this does not take: the quote must come straight before `value`.
+JSON_VALUE = (
+    "sed",
+    "-n",
+    's/.*"value": *"\\([^"]*\\)".*/\\1/p',
+)
+FILTERS = frozenset({STRIP_NEWLINES, NOT_EMPTY, TOKEN_VALUE, KEY_VALUE, JSON_VALUE})
 MAX_STEPS = 64
 MAX_ARGUMENT = 4096
 
@@ -276,7 +284,11 @@ class Plan:
 
 def _allowed_programs(step: Step) -> bool:
     return all(
-        command[0] in TOOLS or tuple(command) in FILTERS for command in step.pipeline
+        command[0] in TOOLS
+        or tuple(command) in FILTERS
+        # `curl` only as `http.request` writes it: to a vendor's own host, sending nothing from a file.
+        or (command[0] == http.PROGRAM and not http.refusal(command))
+        for command in step.pipeline
     ) and all(_allowed_programs(inner) for inner in step.undo)
 
 

@@ -1,0 +1,56 @@
+"""A new key's name, by the naming policy (`naming.toml`) then its generation: `<policy's name>__V<n>`.
+
+A recipe that names the key it makes (Pinecone's, OpenAI's) is given the name (`--name`) and seals it in
+the plan. Only the vendor's name for the key carries the generation: no code reads it, so the stores and
+the names the code reads keep one name across rotations.
+"""
+
+from __future__ import annotations
+
+import re
+
+from ..model import bounded
+from ..naming.policy import (
+    Policy,
+    PolicyError,
+    Schema,
+    normalize_segment,
+    provider_segment,
+    schema_for,
+)
+from .plan import PlanError
+
+_GENERATION = re.compile(r"(?P<base>.+)__V(?P<n>[1-9][0-9]{0,5})")
+
+
+def generation(name: str, policy: Policy, provider: str) -> tuple[str, int, list[str], Schema]:
+    """What a new key's name says: the name without its generation, the generation, its segments and their schema.
+
+    Args:
+        name: The name given, `<policy's name>__V<n>`.
+        policy: The naming policy the name follows.
+        provider: The provider the key is the vendor's, as the policy names providers (`pinecone`).
+
+    Returns:
+        The name without its generation, the generation, the name's segments, and the provider's schema.
+    """
+    if policy.separator != "__":
+        raise PlanError("a key's generation is read from its name, whose separator must be __")
+    schema = schema_for(policy, provider)
+    found = _GENERATION.fullmatch(name)
+    parts = found["base"].split("__") if found else []
+    try:
+        valid = bool(parts) and all(normalize_segment(part) == part for part in parts)
+    except PolicyError:
+        valid = False
+    if not (
+        found
+        and valid
+        and len(schema.segments) <= len(parts) <= len(schema.segments) + len(schema.optional)
+        and parts[0] == provider_segment(policy, provider)
+    ):
+        raise PlanError(
+            f"name must follow the naming policy's schema for {provider}, {'__'.join(s.upper() for s in schema.segments)}, "
+            f"then the key's generation, __V1, __V2, ...: {bounded(name)!r} does not"
+        )
+    return found["base"], int(found["n"]), parts, schema

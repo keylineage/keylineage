@@ -40,6 +40,7 @@ NEEDS = {
     "rotate azure-app-secret": ("az",),
     "rotate databricks-token": ("databricks",),
     "rotate pinecone-api-key": ("pc",),
+    "rotate openai-api-key": ("curl",),
     "naming apply --pr": ("git", "gh", "glab"),
     "pr-check": ("git",),
 }
@@ -61,6 +62,7 @@ class Tool:
     who_field: str  # a JSON field to take that from, when the command prints JSON
     install: str
     tap: str  # the Homebrew tap the install trusts, if any
+    minimum: str = ""  # the oldest version keylineage can use, if it cannot use every one
 
 
 TOOLS = (
@@ -116,6 +118,8 @@ TOOLS = (
         "brew tap pinecone-io/tap && brew install --cask pinecone-io/tap/pinecone",
         "pinecone-io/tap",
     ),
+    # The vendors with no tool of their own are asked over HTTPS (`rotate/http.py`): curl 8.3 or later, for `--variable`.
+    Tool("curl", ("curl", "--version"), (), "", "brew install curl", "", minimum="8.3"),
     Tool(
         "gcloud",
         ("gcloud", "--version"),
@@ -153,6 +157,7 @@ def check(tool: Tool, run: Runner) -> dict:
             "logged_in": False,
             "as": "",
             "said": "not installed",
+            "too_old": False,
         }
     found = _VERSION.search(_first_line(output))
     state = {
@@ -162,7 +167,21 @@ def check(tool: Tool, run: Runner) -> dict:
         "logged_in": not tool.who,
         "as": "",
         "said": "",
+        "too_old": False,
     }
+    version = tuple(int(part) for part in str(state["version"]).split(".") if part)
+    if (
+        code == 0
+        and tool.minimum
+        and version
+        and version < tuple(int(p) for p in tool.minimum.split("."))
+    ):
+        # An older one fails at its first use: not ready, and said why, before anything is asked of it.
+        return state | {
+            "logged_in": False,
+            "too_old": True,
+            "said": f"too old: {tool.minimum} or later is needed",
+        }
     if code != 0 or not tool.who:
         state["said"] = "" if code == 0 else f"the version could not be asked (exit code {code})"
         return state
@@ -208,6 +227,8 @@ def report(run: Runner, wanted: str = "") -> tuple[str, bool]:
         if not state["installed"]:
             trust = f" (trusts the Homebrew tap {tool.tap})" if tool.tap else ""
             lines.append(f"  {tool.name:10} not installed: {tool.install}{trust}")
+        elif state["too_old"]:
+            lines.append(f"  {tool.name:10} {state['version']:10} {state['said']}")
         elif not state["logged_in"]:
             lines.append(
                 f"  {tool.name:10} {state['version'] or '?':10} not logged in: {state['said']}"
