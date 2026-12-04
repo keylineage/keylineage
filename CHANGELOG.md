@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- Under a policy that declares no provider, the default included, `naming plan --entries` and `naming purgeable` found no standardized twin of a Pinecone key, though `rotate plan --link-names` had named and written them under that policy. A provider a rotation recipe names its keys after (Pinecone) is now known without being declared.
+
 ### Added
 - `rotate plan pinecone-api-key --phase create`: makes a name's first key (`__V1`), which replaces none, and stores it, with `--link-names` too. The key goes from `pc` to the store through a pipe, as in `introduce`, and the plan is checked and approved by its hash the same way.
 

@@ -209,3 +209,17 @@ def test_load_policy_errors(tmp_path):
             load_policy_bytes(raw)
 
     assert KeyRule().as_dict() == {}
+
+
+def test_a_provider_a_recipe_names_keys_after_is_known_without_being_declared():
+    # `rotate plan pinecone-api-key` names a key PINECONE__... under any policy: that name is the policy's.
+    bare = load_policy_bytes(b"[naming]\n")
+    assert provider_id_for_segment(bare, "PINECONE") == "pinecone"
+    assert provider_id_for_segment(bare, "OPENAI") is None  # no recipe names keys after it
+    # Renamed by the policy, it is known by its new segment, and the old one names nothing.
+    renamed = load_policy_bytes(b'[naming]\n[naming.providers]\npinecone = "PC"\n')
+    assert provider_id_for_segment(renamed, "PC") == "pinecone"
+    assert provider_id_for_segment(renamed, "PINECONE") is None
+    # A provider the policy declares is found first, even one whose segment a recipe's would take.
+    taken = load_policy_bytes(b'[naming]\n[naming.providers]\nvector-db = "PINECONE"\n')
+    assert provider_id_for_segment(taken, "PINECONE") == "vector-db"
