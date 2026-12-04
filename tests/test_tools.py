@@ -158,6 +158,16 @@ def test_a_tool_older_than_keylineage_can_use_is_not_ready_and_says_so(version, 
         )
 
 
+def test_a_version_that_cannot_be_read_is_not_ready_where_a_minimum_is_needed():
+    run, _ = machine({"curl": "curl (a build that says no number)"}, {})
+    text, able = report(run, "rotate openai-api-key", {"OPENAI_ADMIN_KEY": "set"})
+    assert not able
+    assert (
+        "  curl       ?          its version could not be read: 8.3 or later is needed: brew install curl"
+        in text
+    )
+
+
 def test_the_admin_key_curl_sends_must_be_set_and_its_value_is_never_shown(monkeypatch):
     run, _ = machine({"curl": "curl 8.7.1 (x)"}, {})
     text, able = report(run, "rotate openai-api-key", {})

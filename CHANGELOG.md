@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 - `rotate plan openai-api-key`: `curl` read the user's `.curlrc` (in `$CURL_HOME`, `$XDG_CONFIG_HOME` or `$HOME`), whose options apply to every request: one could send the request elsewhere, or trace the admin key and the new key to a file, though the plan's command was checked. The command now starts with `--disable`, the one place curl honours it, and a plan read back without it is refused. `curl` is also not given `CURL_HOME`, `SSLKEYLOGFILE`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` or `SSL_CERT_DIR`.
-- A value a step took from a vendor's answer and filled into a later `curl` command was not checked again, and a key's name holding `../` could have made a `DELETE` reach another path (curl sends `/a/b/../../c` as `/c`). Such a value must now be a plain id (letters, digits, `_` and `-`), and every `curl` command is checked again once filled in, at `check` and at `apply`, whatever its step does.
+- A value a step took from a vendor's answer and filled into a later command was not checked again: a key's name holding `../` could have made a `DELETE` reach another path (curl sends `/a/b/../../c` as `/c`), and a tool that reads a full resource name over its options could act elsewhere. In every step that changes something, and in every `curl` command, such a value must now be a plain id (letters, digits, `_` and `-`), and every `curl` command is checked again once filled in, at `check` and at `apply`. A read keeps its own checks.
 - `OPENAI_ADMIN_KEY` was in the environment of every program a plan runs (`vault`, `aws`, `sed`, ...). Only the `curl` command that names it is given it now.
 
 ### Fixed
@@ -20,11 +20,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Retire reads the old key with `include_disabled=true`, so a revoked one is still deleted, and checks the new key by its id as well as that it is active. Run again after it deleted the old key, it stops at a 404: the key is already gone.
   - The create step says the new key is made with no scopes, spend limit or expiry. OpenAI's description of a key shows no scopes, so the old key's cannot be carried over: restrict the new key in the dashboard.
   - A name as long as the policy allows (128 characters, then its generation) is taken; before, one over 102 characters was refused with "says must be one short line". A longer name is refused plainly.
-  - `keylineage tools --for "rotate openai-api-key"` is NOT ready while `OPENAI_ADMIN_KEY` is unset (it never reads the value), and its curl install hint puts Homebrew's keg-only curl on `PATH`.
+  - `keylineage tools --for "rotate openai-api-key"` is NOT ready while `OPENAI_ADMIN_KEY` is unset (it only asks whether it is set, never its value), nor when curl's version cannot be read. The curl install hint, shown on a too-old line too, puts Homebrew's keg-only curl on `PATH`.
   - The `--link-names` refusal and the `--policy` and `--name` help name openai-api-key where they apply to it.
   - A plan of `openai-api-key` made before these fixes is refused; make it again. keylineage 0.1.0 refuses every `openai-api-key` plan, since it does not run `curl`.
 - A read that chooses an item from a vendor's listing fails when the answer has other fields but not the list (an error, or another object), where it read as "no item"; an empty `{}` is still an empty listing.
-- `rotate plan pinecone-api-key` with a policy whose Pinecone schema has no role says so first again, before reading the name.
+- `rotate plan pinecone-api-key` checks the policy before the name again, in the words of 0.1.0: a separator other than `__` ("a key's role and generation are read from its name, ..."), then a schema with no role.
 
 ### Added
 - `rotate plan openai-api-key`: rotates an OpenAI API key through OpenAI's Administration API, making the new key for a project's service account and deleting the old one at retire. OpenAI has no command-line tool for it, so the plan asks with `curl` (8.3 or later), which reads the admin key from `OPENAI_ADMIN_KEY` itself. A plan holds a `curl` command only in the one shape keylineage writes, to the vendor's own host over HTTPS; a check runs only its `GET`s.

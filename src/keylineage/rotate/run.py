@@ -33,7 +33,8 @@ MAX_OUTPUT_BYTES = 64 * 1024
 # command does not show. curl then checks the vendor's certificate against the CAs it was built to trust, so a proxy
 # that intercepts TLS stops the request (docs/configuration.md).
 CURL_UNSET = ("CURL_HOME", "SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")
-# What a value filled into a `curl` command may be: a plain id, never `.` or `/`, which change the path (`_filled_curl`).
+# What a value filled into a step that changes something, or into `curl`, may be: a plain id, never `.`, `/`, `@` or `:`,
+# which can change where a command acts (`_filled`).
 _PLAIN_FILLED = re.compile(r"[A-Za-z0-9_-]{1,200}")
 
 # What a check runs unapproved. A plan read back is a file like any other, and that a step is a "read"
@@ -377,27 +378,25 @@ class StepResult:
     detail: str = ""
 
 
-def _filled_curl(
-    written: tuple[tuple[str, ...], ...],
-    filled: tuple[tuple[str, ...], ...],
-    captured: dict[str, str],
-) -> str:
-    """Why a `curl` command, filled in, is not one keylineage writes; empty when each is.
+def _filled(step: Step, filled: tuple[tuple[str, ...], ...], captured: dict[str, str]) -> str:
+    """Why a step's commands, filled in, may not run; empty when they may.
 
     A plan read back is checked before its values are filled in, and a value an earlier step took from a vendor's
-    answer could change a request: `..` in a path climbs out of it, and curl sends `/a/b/../../c` as `/c`. So a
-    value filled into a `curl` command must be a plain id, and the command filled in is checked again, at a check
-    and at apply, whatever the step does.
+    answer could change what a command does: `..` in a path climbs out of it (curl sends `/a/b/../../c` as `/c`), and
+    a tool may read a full resource name (`projects/-/.../keys/ID`) over the options that name where it acts. So in a
+    step that changes something, and in any `curl` command, a value filled in must be a plain id. A `curl` command,
+    filled in, is checked again too, at a check and at apply, whatever the step does. A read keeps its own checks
+    (`_unwritten`), and may be given a value that is not an id, such as a time.
     """
-    for before, after in zip(written, filled, strict=True):
-        if after[0] != http.PROGRAM:
-            continue
-        unplain = [
-            name for name in placeholders(before) if not _PLAIN_FILLED.fullmatch(captured[name])
-        ]
-        if unplain:
-            return f"<<{unplain[0]}>> is not a plain id (letters, digits, _ and -), so it is not filled into a request"
-        why = http.refusal(after)
+    for before, after in zip(step.pipeline, filled, strict=True):
+        curl = after[0] == http.PROGRAM
+        if step.effect != "read" or curl:
+            unplain = [
+                name for name in placeholders(before) if not _PLAIN_FILLED.fullmatch(captured[name])
+            ]
+            if unplain:
+                return f"<<{unplain[0]}>> is not a plain id (letters, digits, _ and -), so it is not filled in"
+        why = http.refusal(after) if curl else ""
         if why:
             return f"filled in, it is not a request keylineage writes: {why}"
     return ""
@@ -420,7 +419,7 @@ def _one(
         pipeline = tuple(fill(command, captured) for command in step.pipeline)
     except PlanError as err:
         return StepResult(name, step.effect, "failed", detail=str(err))
-    why = _filled_curl(step.pipeline, pipeline, captured)
+    why = _filled(step, pipeline, captured)
     if why:
         return StepResult(name, step.effect, "failed", detail=why)
     why = _unwritten(pipeline[0], here) if here is not None and step.effect == "read" else ""

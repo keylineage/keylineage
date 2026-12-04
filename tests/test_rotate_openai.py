@@ -18,6 +18,7 @@ import pytest
 from fake_pinecone import OPENAI_ACCOUNT, OPENAI_OLD, OPENAI_PROJECT, OPENAI_VALUE
 
 from keylineage.cli import main
+from keylineage.naming.policy import load_policy_bytes
 from keylineage.rotate import http, openai, recipes
 from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import JSON_VALUE, Plan, PlanError, Step, from_document
@@ -452,7 +453,7 @@ def test_a_value_filled_into_a_request_cannot_climb_out_of_its_path():
     # curl would send .../api_keys/../../../users/user_victim as /v1/organization/users/user_victim.
     results = rotate_run.execute(plan, False, _recording(sent, "../../../users/user_victim"))
     assert [(r.id, r.status) for r in results] == [("find", "ok"), ("delete", "failed")]
-    assert results[1].detail == "<<k>> is not a plain id (letters, digits, _ and -), so it is not filled into a request"  # fmt: skip
+    assert results[1].detail == "<<k>> is not a plain id (letters, digits, _ and -), so it is not filled in"  # fmt: skip
     assert [command[command.index("--request") + 1] for command in sent] == [
         "GET"
     ]  # no DELETE was sent
@@ -465,6 +466,44 @@ def test_a_value_filled_into_a_request_cannot_climb_out_of_its_path():
     sent.clear()
     results = rotate_run.execute(plan, False, _recording(sent, "key_abc"))
     assert [r.status for r in results] == ["ok", "ok"] and sent[-1][-1] == f"{KEYS}/key_abc"
+
+
+@pytest.mark.parametrize("taken", ["a/b", "a.b", "op@example.com", "a:b", "projects/-/keys/k"])
+def test_a_value_filled_into_any_tool_s_change_must_be_a_plain_id(taken):
+    # Not curl alone: a tool may read a full resource name over the options that say where it acts.
+    sent: list[tuple[str, ...]] = []
+    find = Step("find", "Find", "read", (("pc", "api-key", "list", "--id", "p", "--json"),), select=("data", "id", "key_attacker", "name"), capture="k")  # fmt: skip
+    delete = Step("delete", "Delete it", "delete", (("pc", "api-key", "delete", "--id", "<<k>>", "--json"),))  # fmt: skip
+    results = rotate_run.execute(Plan("r", "p", (), (find, delete)), False, _recording(sent, taken))
+    assert [(r.id, r.status) for r in results] == [("find", "ok"), ("delete", "failed")]
+    assert (
+        results[1].detail
+        == "<<k>> is not a plain id (letters, digits, _ and -), so it is not filled in"
+    )
+    assert len(sent) == 1  # the delete never ran
+    # A read is given such a value: it keeps its own checks, and may need a time or a name.
+    sent.clear()
+    again = Step(
+        "again", "Read again", "read", (("pc", "api-key", "describe", "--id", "<<k>>", "--json"),)
+    )
+    results = rotate_run.execute(Plan("r", "p", (), (find, again)), False, _recording(sent, taken))
+    assert [r.status for r in results] == ["ok", "ok"] and sent[-1][4] == taken
+    # A plain id is filled into a change.
+    sent.clear()
+    results = rotate_run.execute(
+        Plan("r", "p", (), (find, delete)), False, _recording(sent, "key_abc")
+    )
+    assert [r.status for r in results] == ["ok", "ok"] and sent[-1][4] == "key_abc"
+
+
+def test_a_name_under_a_policy_of_one_underscore_is_refused():
+    single = load_policy_bytes(b'[naming]\nseparator = "_"\n')
+    with pytest.raises(
+        PlanError, match="a key's generation is read from its name, whose separator must be __"
+    ):
+        openai.plan(
+            OPENAI_PROJECT, OPENAI_ACCOUNT, OPENAI_OLD, stores=[VAULT], name=NAME, policy=single
+        )
 
 
 def test_a_curl_command_not_as_written_is_refused_when_it_runs_whatever_the_step_does():

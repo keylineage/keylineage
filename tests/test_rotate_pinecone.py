@@ -221,7 +221,10 @@ def test_the_name_is_read_by_the_policy_given():
     with pytest.raises(PlanError, match="has no role segment"):
         pinecone.named("bad_name", no_role)
     single = load_policy_bytes(b'[naming]\nseparator = "_"\n')
-    with pytest.raises(PlanError, match="whose separator must be __"):
+    with pytest.raises(
+        PlanError,
+        match="a key's role and generation are read from its name, whose separator must be __",
+    ):
         pinecone.named("PINECONE_X_PROJECT_EDITOR_V1", single)
     with pytest.raises(PlanError, match="introduce needs the naming policy"):
         pinecone.plan(PROJECT, OLD, stores=[VAULT], name=NAME, organization=ORGANIZATION)

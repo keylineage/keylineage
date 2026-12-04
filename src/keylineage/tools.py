@@ -187,12 +187,14 @@ def check(tool: Tool, run: Runner) -> dict:
         "too_old": False,
     }
     version = tuple(int(part) for part in str(state["version"]).split(".") if part)
-    if (
-        code == 0
-        and tool.minimum
-        and version
-        and version < tuple(int(p) for p in tool.minimum.split("."))
-    ):
+    if code == 0 and tool.minimum and not version:
+        # A version that cannot be read is not known to be new enough: not ready, as an older one is not.
+        return state | {
+            "logged_in": False,
+            "too_old": True,
+            "said": f"its version could not be read: {tool.minimum} or later is needed",
+        }
+    if code == 0 and tool.minimum and version < tuple(int(p) for p in tool.minimum.split(".")):
         # An older one fails at its first use: not ready, and said why, before anything is asked of it.
         return state | {
             "logged_in": False,
@@ -248,7 +250,9 @@ def report(
             trust = f" (trusts the Homebrew tap {tool.tap})" if tool.tap else ""
             lines.append(f"  {tool.name:10} not installed: {tool.install}{trust}")
         elif state["too_old"]:
-            lines.append(f"  {tool.name:10} {state['version']:10} {state['said']}: {tool.install}")
+            lines.append(
+                f"  {tool.name:10} {state['version'] or '?':10} {state['said']}: {tool.install}"
+            )
         elif not state["logged_in"]:
             lines.append(
                 f"  {tool.name:10} {state['version'] or '?':10} not logged in: {state['said']}"
