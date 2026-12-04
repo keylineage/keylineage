@@ -4,10 +4,18 @@ r"""Rotating a Google Cloud service account's key, through the `gcloud` tool, in
     retire     once consumers have picked the new key up: disable the old key (it can be enabled again)
     remove     once nothing has broken: delete the old key, which cannot be undone
 
-A service account may have up to 10 keys, which is what gives the overlap. The first store receives
-the new key file straight from `gcloud iam service-accounts keys create -`: gcloud writes the file to
-standard output when it is named `-`, and its line "created key [...]" to standard error, which a step
-that carries a secret discards. Each further store is copied from the first.
+A service account may have up to 10 keys, which is what gives the overlap. The plan counts only the
+user-managed ones: Google does not say whether its own keys count too. If they do, the create step
+fails and nothing is made; counting them could refuse an account that has room.
+
+The first store receives the new key file straight from `gcloud iam service-accounts keys create -`,
+and the key file is never written to disk. Google's reference documents OUTPUT-FILE only as a path,
+and does not mention `-`; it is what Cloud SDK 594.0.1 does. Its `keys create` (lib/surface/iam/
+service_accounts/keys/create.py:85) calls `log.WriteToFileOrStdout`, which writes the bytes to
+standard output for `-` (lib/googlecloudsdk/core/log.py:902-919). The line "created key [ID] of type
+[json] as [-] for [ACCOUNT]" goes to `log.status`, standard error (log.py:880), which a step that
+carries a secret discards, so standard output is the key file alone. Each further store is copied
+from the first.
 
 The value is the whole JSON key file, as `GOOGLE_APPLICATION_CREDENTIALS` and the client libraries
 read it. On its way it loses its newlines (`tr -d '\n'`, as every value does) and is the same JSON
@@ -31,7 +39,8 @@ Commands and what they print are as Google's reference gives them (read 2026-12-
 source of Cloud SDK 594.0.1 has them (`keys create`'s output file, `--filter`'s comparison of times);
 no key has yet been made through this recipe. Not checked before anything is made: an organisation
 policy that forbids new keys (`iam.disableServiceAccountKeyCreation`, enforced by default in an
-organisation made on or after 3 May 2024). The create step then fails, and nothing was made.
+organisation made on or after 3 May 2024). The create step then fails (FAILED_PRECONDITION), the
+plan stops there, and nothing was made, so the undo finds no key and deletes none.
 """
 
 from __future__ import annotations
@@ -46,8 +55,9 @@ from .plan import Plan, PlanError, Step
 
 RECIPE = "gcp-service-account-key"
 PHASES = ("introduce", "retire", "remove")
-# A key's id: the 40 hexadecimal digits of a key file's `private_key_id`, and everything after `keys/` in its name.
-KEY_ID = r"[0-9a-f]{40}"
+# A key's id: everything after `keys/` in its name, and a key file's `private_key_id`. Google documents no form for
+# it; its examples are hexadecimal, 40 digits in a key file and 21 in gcloud's help, so any length near those is taken.
+KEY_ID = r"[0-9a-f]{16,64}"
 # A project's id: 6 to 30 small letters, digits and hyphens, starting with a letter and not ending with a hyphen.
 PROJECT = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
 # A service account's email: one made in a project (`NAME@PROJECT.iam.gserviceaccount.com`), or a default one
@@ -214,7 +224,7 @@ def plan(
         raise PlanError("project must be the id of the project the service account is in")
     if not _KEY_ID.fullmatch(old_key):
         raise PlanError(
-            "old-key must be the id of the key being replaced (40 hexadecimal digits), not the key file"
+            "old-key must be the id of the key being replaced (hexadecimal digits), not the key file"
         )
     inputs = {"service_account": account, "project": project, "old_key": old_key}
     steps = [
@@ -249,6 +259,7 @@ def plan(
                 pipeline=(_keys(account, project, f"--filter=name~/keys/{old_key}$", _IDS),),
                 expect=old_key,
             ),
+            # User-managed keys only, and 10 or more stop the plan: whether Google's own keys count is not documented.
             Step(
                 id="room-for-a-key",
                 says="Check that the account has at most 9 user-managed keys: a service account may have 10",

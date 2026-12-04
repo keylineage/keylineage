@@ -99,7 +99,7 @@ def test_introduce_reads_before_it_makes_the_key_and_pipes_the_key_file_into_the
         ([f"{n:040x}" for n in range(1, 10)], True),
         ([f"{n:040x}" for n in range(1, 11)], False),  # ten: no room for an eleventh
         ([], False),
-        ([GCP_OLD[:-1]], False),
+        (["not-a-key-id"], False),
     ],
 )
 def test_the_room_for_a_key_is_nine_keys_at_most(listed, room):
@@ -138,7 +138,9 @@ def test_retire_disables_the_old_key_and_remove_deletes_it_once_disabled():
         ({"project": "-ml-prod"}, "project must be the id of the project"),
         ({"project": "prod"}, "project must be the id of the project"),
         ({"old_key": "A" * 40}, "old-key must be the id of the key being replaced"),
-        ({"old_key": GCP_OLD[:-1]}, "old-key must be the id"),
+        ({"old_key": "0" * 15}, "old-key must be the id"),
+        ({"old_key": "0" * 65}, "old-key must be the id"),
+        ({"old_key": "b4f1037aeef9ab37deee9"}, ""),  # 21 digits, as gcloud's help writes one
         ({"old_key": f"{GCP_OLD}$"}, "old-key must be the id"),
         ({"phase": "retire"}, "retire needs new-key"),
         ({"phase": "remove", "new_key": GCP_OLD}, "remove needs new-key"),
@@ -377,8 +379,9 @@ def test_a_key_made_that_could_not_be_stored_is_deleted_again(tools, tmp_path, c
     assert held(tools)["vault"]["secret/ml/gcp"]["key_file"] == "old"
 
 
-def test_a_key_that_was_not_made_deletes_nothing(tools, tmp_path, capfd):
-    (tools / "fail").write_text("gcloud iam service-accounts keys create")
+def test_a_key_an_organisation_policy_forbids_is_not_made_and_nothing_is_deleted(tools, tmp_path, capfd):  # fmt: skip
+    # `iam.disableServiceAccountKeyCreation`, on by default in an organisation made on or after 3 May 2024.
+    write(tools, gcp_state(OTHER) | {"forbidden": True})
     assert main([*BASE, "--store", VAULT, "--out", str(tmp_path / "p.json")]) == 0
     assert main(["rotate", "apply", str(tmp_path / "p.json"), "--approve", approve(capfd)]) == 1
     out = capfd.readouterr().out
@@ -387,6 +390,7 @@ def test_a_key_that_was_not_made_deletes_nothing(tools, tmp_path, capfd):
         and "delete-the-new-key" not in out
     )
     assert [key["id"] for key in held(tools)["gcp"]["keys"]] == [GCP_OLD, OTHER]
+    assert held(tools)["vault"]["secret/ml/gcp"]["key_file"] == "old"
 
 
 def test_ten_keys_stop_the_plan_before_anything_is_made(tools, tmp_path, capfd):

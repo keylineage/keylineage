@@ -259,7 +259,8 @@ def _gcloud(args: list[str], state: dict, save) -> int:
             )
         return 0
     if words[3] == "create" and words[4:] == ["-"] and options.get("--key-file-type") == "json":
-        if len(keys) >= 10:
+        # Ten keys, or an organisation policy that forbids keys (`iam.disableServiceAccountKeyCreation`): nothing is made.
+        if len(keys) >= 10 or gcp.get("forbidden"):
             sys.stderr.write(
                 "ERROR: (gcloud.iam.service-accounts.keys.create) FAILED_PRECONDITION\n"
             )

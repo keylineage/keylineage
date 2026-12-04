@@ -275,14 +275,28 @@ finds the new one as the key made after the newest one there was before.
 keylineage rotate plan gcp-service-account-key --service-account deploy@my-project.iam.gserviceaccount.com \
   --project my-project --old-key KEY_ID --store 'vault:[secret]ml/gcp#key_file' --out gcp.json
 keylineage rotate apply gcp.json --approve HASH
+# later, once every consumer is confirmed to use the new key:
 keylineage rotate plan gcp-service-account-key --phase retire --service-account ... --project my-project \
   --old-key KEY_ID --new-key NEW_KEY_ID --out retire.json
 ```
 
-A key id is the 40 hexadecimal digits after `keys/` in `gcloud iam service-accounts keys list`, and a key
-file's `private_key_id`. An organisation policy may forbid new keys (`iam.disableServiceAccountKeyCreation`,
-on by default in an organisation made on or after 3 May 2024): the create step then fails, and nothing
-was made. Google says a new key may take 60 seconds or more to work.
+`keys create -` writes the key file to standard output. Google's reference does not document `-`
+(only a file path); it is what gcloud 594.0.1's source does, and its "created key" line goes to
+standard error, so the store holds the key file alone. The key file is never written to disk.
+
+A key id is what follows `keys/` in `gcloud iam service-accounts keys list`, and a key file's
+`private_key_id`. Google documents no form for it, so the plan takes 16 to 64 hexadecimal digits.
+
+Only user-managed keys are counted against the limit of 10, since Google does not say whether its own
+keys count. If they do, the create step fails and nothing is made.
+
+An organisation policy may forbid new keys: `iam.disableServiceAccountKeyCreation` is enforced by
+default in an organisation made on or after 3 May 2024. The create step then fails with
+FAILED_PRECONDITION, the plan stops there, and nothing was made.
+
+Google says a new key may take 60 seconds or more before it can be used. Never run `retire` straight
+after `introduce`: wait until every consumer is confirmed to use the new key, since retire disables
+the old one.
 
 ### A Pinecone key's first generation (`rotate plan --phase create`)
 
