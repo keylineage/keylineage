@@ -13,7 +13,7 @@ from . import aws_iam, azure, databricks, pinecone
 from . import stores as store_module
 from .plan import Plan, PlanError, Step
 
-PHASES = ("introduce", "retire", "remove")
+PHASES = ("introduce", "retire", "remove", "create")
 
 
 def _text(options: Mapping[str, object], name: str) -> str:
@@ -148,7 +148,7 @@ def build(
 
     Args:
         recipe: The recipe's name, such as `aws-iam-key`.
-        phase: The phase: `introduce`, `retire` or `remove`.
+        phase: The phase: `introduce`, `retire`, `remove`, or `create`.
         options: The options the recipe needs, by name.
         environ: The environment the Vault server and namespace are taken from; this process's when None.
 
@@ -219,7 +219,7 @@ def build(
     secrets = [
         store_module.parse(spec).secret
         for spec in _stores(options)
-        if spec.startswith("vault:") and phase == "introduce"
+        if spec.startswith("vault:") and phase in ("introduce", "create")
     ]
     if secrets:
         address, namespace = vault_asked(environ)

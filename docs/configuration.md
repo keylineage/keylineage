@@ -235,6 +235,23 @@ keylineage naming apply names.json --approve HASH --root DIR
 
 `naming check` always exits 0; it reports and does not fail.
 
+### A Pinecone key's first generation (`rotate plan --phase create`)
+
+A key that has never been rotated by keylineage, or that does not exist yet, starts with `create`.
+It makes the name's first key, `__V1`, with the role the name gives, and stores it. The key goes
+from `pc` to the first store through a pipe; keylineage reads and prints none of it. Each further
+store gets a copy, and `--link-names` adds the standardized twins, as `introduce` does:
+
+```sh
+keylineage rotate plan pinecone-api-key --phase create --organization=ORG_ID --project PROJECT_ID \
+  --name PINECONE__DEFAULT__PROJECT_EDITOR__V1 --store 'vault:[secret]ml/pinecone#api_key' --out first.json
+keylineage rotate apply first.json --approve HASH
+```
+
+It replaces no key, so it takes no `--old-key` and has no `retire`. The Vault secret must already
+exist: a field is written alone, and the secret's other fields are kept. The next rotation is an
+`introduce` of `__V2`, with the id `create` printed as `--old-key`.
+
 ### Standardized store entries (`naming plan --entries`)
 
 A rotation with `--link-names` writes the new key under its standardized name beside the old one:
