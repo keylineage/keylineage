@@ -348,10 +348,39 @@ def _naming(args: argparse.Namespace) -> int:
     if args.naming_command == "plan":
         if not os.path.isdir(args.root):
             raise ValueError(f"{args.root} is not a directory")
+        if args.entries != bool(args.credential):
+            raise ValueError(
+                "--entries needs --credential LABEL, the credential whose entries' references move; --credential is only for --entries"
+            )
+        if args.entries and (
+            args.name
+            or args.mode != "introduce"
+            or args.scope != "all"
+            or args.rewrite_default_reads
+            or args.rename_globals
+        ):
+            raise ValueError(
+                "--entries moves references to store entries, not names: --name, --mode, --scope, --rewrite-default-reads and --rename-globals do not apply"
+            )
         policy = naming.load_policy(args.policy)
         loaded = [probes.load(path) for path in args.probe]
         with Progress(sys.stderr) as progress:
-            plan = naming.build_plan(
+            plan = (
+                naming.build_entries_plan(
+                    args.root,
+                    policy,
+                    policy.raw_toml,
+                    args.credential,
+                    exclude=args.exclude,
+                    probes=loaded,
+                    avp_backend=args.avp_backend,
+                    deploys=_deploys(args.deploys),
+                    copies=_copies(args.copies),
+                    progress=progress,
+                )
+                if args.entries
+                else None
+            ) or naming.build_plan(
                 args.root,
                 policy,
                 policy.raw_toml,
@@ -1277,6 +1306,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--rename-globals",
         action="store_true",
         help="give a module-level Python name assigned straight from the key's variable the variable's new name, with its uses and the files of the same repository that import it",
+    )
+    naming_plan.add_argument(
+        "--entries",
+        action="store_true",
+        help="with --credential and --copies: move what refers to the credential's old Vault fields and Databricks keys to their standardized twins, the entries of the same secret or scope whose names follow the policy",
+    )
+    naming_plan.add_argument(
+        "--credential",
+        default="",
+        metavar="LABEL",
+        help="with --entries: the credential, as the statement of copies labels it",
     )
 
     naming_apply = naming_commands.add_parser(

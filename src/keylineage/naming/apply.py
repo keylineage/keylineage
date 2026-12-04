@@ -17,6 +17,7 @@ from ..remote.api import run_cli as _run_remote_cli
 from ..remote.fetch import _HARDENING, GitRunner, run_git
 from ..scan import scan
 from ..walk import walk
+from . import entries as entries_module
 from .check import _closures, evaluate
 from .plan import NamingPlan, NamingPlanError, PlannedFile
 from .policy import load_policy_bytes
@@ -221,15 +222,11 @@ def _verify_in_memory(
                 copies,
                 progress=progress,
             )
-    progress.stage("comparing before and after")
-
-    # 1. Zero new parse errors
-    new_parse_errors = _parse_notes(after_doc) - _parse_notes(before_doc)
-    if new_parse_errors:
-        file_name, note_kind = sorted(new_parse_errors)[0]
-        raise NamingPlanError(
-            f"verification failed: patched file {file_name} produced parse error {note_kind}"
-        )
+        progress.stage("comparing before and after")
+        _check_parsed(before_doc, after_doc)
+        if plan.credential:
+            _verify_entries(plan, before_doc, after_doc, target_root, tmp_root)
+            return
 
     # 2. Exact graph isomorphism per planned rename
     closures = _closures(before_doc)
@@ -320,6 +317,93 @@ def _verify_in_memory(
             )
 
 
+def _check_parsed(before_doc: dict, after_doc: dict) -> None:
+    """No file the edits touched fails to parse where it parsed before."""
+    new_parse_errors = _parse_notes(after_doc) - _parse_notes(before_doc)
+    if new_parse_errors:
+        file_name, note_kind = sorted(new_parse_errors)[0]
+        raise NamingPlanError(
+            f"verification failed: patched file {file_name} produced parse error {note_kind}"
+        )
+
+
+def _file_edges(document: dict, renamed: Mapping[str, str]) -> set[tuple[str, str, str, str, int]]:
+    """Each edge a file shows, by its kind, ends, file and line: an old entry's node by the id it has once moved.
+
+    The statement of copies is left out: it names the old entries and their twins alike, and the move changes neither.
+    """
+    return {
+        (
+            str(edge.get("kind")),
+            renamed.get(str(edge.get("src")), str(edge.get("src"))),
+            renamed.get(str(edge.get("dst")), str(edge.get("dst"))),
+            str(evidence.get("file")),
+            int(evidence.get("line") or 0),
+        )
+        for edge in document.get("edges", [])
+        if edge.get("kind") != "copy-of"
+        for evidence in edge.get("evidence", [])
+        if evidence.get("file")
+    }
+
+
+def _verify_entries(
+    plan: NamingPlan, before_doc: dict, after_doc: dict, before_root: str, after_root: str
+) -> None:
+    """After the edits, nothing refers to an old entry, its twin gains exactly the references moved, and nothing else changed."""
+    renamed: dict[str, str] = {}
+    left_unread: set[str] = (
+        set()
+    )  # an old entry nothing reads now: the finding the move is made for
+    for planned in plan.entries:
+        old = entries_module.parse_entry(planned.old)
+        new = entries_module.parse_entry(planned.new)
+        if old is None or new is None:
+            raise NamingPlanError(
+                f"verification failed: {planned.old} -> {planned.new} is not a Vault field or a Databricks key"
+            )
+        left, unmoved = entries_module.edits(after_root, after_doc, old, new)
+        if left or unmoved:
+            where = (left[0].rel, left[0].line) if left else (unmoved[0].file, unmoved[0].line)
+            raise NamingPlanError(
+                f"verification failed: {planned.old} is still referred to at {where[0]}:{where[1]}"
+            )
+        had, had_review = entries_module.edits(before_root, before_doc, new, new)
+        has, has_review = entries_module.edits(after_root, after_doc, new, new)
+        if len(has) != len(had) + planned.references or has_review != had_review:
+            raise NamingPlanError(
+                f"verification failed: the references to {planned.new} are not the ones moved to it"
+            )
+        left_unread |= entries_module.stored(after_doc, old)
+        for reference in entries_module.references(before_doc, old):
+            if reference.renamed:
+                renamed[reference.node] = reference.renamed + new.name
+    before, after = _file_edges(before_doc, renamed), _file_edges(after_doc, {})
+    if before != after:
+        changed = sorted(before ^ after)[0]
+        raise NamingPlanError(
+            f"verification failed: the graph changed beyond the references moved, at {changed[3]}:{changed[4]} ({changed[0]} {changed[1]} -> {changed[2]})"
+        )
+    gaps_before = {
+        (
+            str(g.get("kind")),
+            renamed.get(str(g.get("node")), str(g.get("node"))),
+            str(g.get("name")),
+        )
+        for g in before_doc.get("gaps", [])
+    }
+    new_gaps = {
+        (str(g.get("kind")), str(g.get("node")), str(g.get("name")))
+        for g in after_doc.get("gaps", [])
+    } - gaps_before
+    new_gaps = {
+        gap for gap in new_gaps if not (gap[0] == "no-reference-read" and gap[1] in left_unread)
+    }
+    if new_gaps:
+        kind, node, _ = sorted(new_gaps)[0]
+        raise NamingPlanError(f"verification failed: the move made a new finding, {kind} on {node}")
+
+
 def _repo_dir(target_root: str, repository: str) -> str:
     return (
         target_root
@@ -379,6 +463,8 @@ def _pr_body(
     repo_files: Sequence[PlannedFile],
     linked_prs: Sequence[PullRequest],
 ) -> str:
+    if plan.credential:
+        return _entries_pr_body(plan, repo, repo_files)
     renames = [r for r in plan.renames if r.repository == repo] or list(plan.renames)
     lines = [
         f"## Standardized Key Naming (`{plan.mode}`, scope `{plan.scope}`)",
@@ -422,6 +508,26 @@ def _pr_body(
     return "\n".join(lines) + "\n"
 
 
+def _entries_pr_body(plan: NamingPlan, repo: str, repo_files: Sequence[PlannedFile]) -> str:
+    lines = [
+        f"## Standardized store entries for `{plan.credential}`",
+        "",
+        "The references below move to each entry's standardized twin. Both hold the same value; the old entry stays.",
+        "",
+        "| Old entry | Standardized entry | References |",
+        "| --- | --- | --- |",
+        *[f"| `{e.old}` | `{e.new}` | {e.references} |" for e in plan.entries],
+        "",
+        "### Files Edited",
+        *[f"- `{_repo_rel(repo, pf.rel)}` ({len(pf.spans)} span(s))" for pf in repo_files],
+        "",
+        "### Verification",
+        f"- Plan hash: `{plan.digest()}`",
+        "- Post-edit in-memory `keylineage scan` passed: 0 new parse errors, no reference left to an old entry, and the graph otherwise unchanged.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def _is_gitlab_url(origin_url: str) -> bool:
     """Detect GitLab solely from the remote URL's hostname (never from a repository path like github.com/org/gitlab-tool)."""
     if "://" in origin_url:
@@ -446,7 +552,11 @@ def _create_pr_for_repo(
 ) -> PullRequest:
     env = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""}
     renames = [r for r in plan.renames if r.repository == repo] or list(plan.renames)
-    title = f"keylineage naming ({plan.mode}): standardize {len(renames)} secret env var(s)"
+    title = (
+        f"keylineage naming (entries of {plan.credential}): move references to {len(plan.entries)} standardized entr{'y' if len(plan.entries) == 1 else 'ies'}"
+        if plan.credential
+        else f"keylineage naming ({plan.mode}): standardize {len(renames)} secret env var(s)"
+    )
     body = _pr_body(plan, repo, repo_files, linked_prs)
     rel_paths = [_repo_rel(repo, pf.rel) for pf in repo_files]
 

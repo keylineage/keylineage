@@ -14,15 +14,29 @@ from ..model import MARKER_KEY, bounded, read_json, scrubbed
 from ..progress import QUIET, Progress
 from ..scan import scan
 from ..walk import repository_of, walk
+from . import entries as entries_module
 from .check import _closures, collect_repo_words, evaluate
+from .entries import PlannedEntry
 from .policy import Policy, load_policy_bytes
 from .spans import EditSpan, ManualHit, apply_spans, collect_key_plan_edits
 
 PLAN_SCHEMA = "2.1"
+# A plan that moves references from a credential's old store entries to their twins (`--entries`).
+ENTRIES_SCHEMA = "2.2"
 MODES = ("introduce", "retire", "atomic")
 SCOPES = ("all", "config", "code")
 # What an edit does: the first three change text in place; the rest are named for what `fallback` writes.
-SPAN_KINDS = ("replace", "insert", "delete", "fallback", "collapse", "argument", "import", "global")
+SPAN_KINDS = (
+    "replace",
+    "insert",
+    "delete",
+    "fallback",
+    "collapse",
+    "argument",
+    "import",
+    "global",
+    entries_module.KIND,
+)
 MAX_PLAN_BYTES = 32 * 1024 * 1024
 
 
@@ -126,6 +140,9 @@ class NamingPlan:
         skipped: Variables skipped or blocked during planning.
         rewrite_default_reads: Whether clients that read the key by default are given it.
         rename_globals: Whether module-level names that hold the key take its new name.
+        credential: For a plan of entries (`--entries`), the credential whose entries' references move; else empty.
+        entries: For a plan of entries, each old entry whose references move to its twin.
+        entries_review: For a plan of entries, the references no edit is made for: each keeps its entry from being planned.
     """
 
     mode: str
@@ -140,6 +157,9 @@ class NamingPlan:
     skipped: tuple[dict, ...]
     rewrite_default_reads: bool = False
     rename_globals: bool = False
+    credential: str = ""
+    entries: tuple[PlannedEntry, ...] = ()
+    entries_review: tuple[ManualHit, ...] = ()
 
     def body_document(self) -> dict:
         """Build the canonical plan dictionary prior to adding `plan_hash`.
@@ -147,9 +167,19 @@ class NamingPlan:
         Returns:
             The plan without its hash, as a dictionary in canonical form.
         """
-        return {
+        # A plan of names keeps schema 2.1, and so the hash it had; only a plan of entries says more.
+        more = (
+            {
+                "schema": ENTRIES_SCHEMA,
+                "credential": self.credential,
+                "entries": [entry.to_dict() for entry in self.entries],
+                "entries_review": [hit.to_dict() for hit in self.entries_review],
+            }
+            if self.credential
+            else {"schema": PLAN_SCHEMA}
+        )
+        return more | {
             MARKER_KEY: "naming-plan",
-            "schema": PLAN_SCHEMA,
             "mode": self.mode,
             "scope": self.scope,
             "rewrite_default_reads": self.rewrite_default_reads,
@@ -365,6 +395,27 @@ def build_plan(
             )
         )
 
+    planned_files = _planned_files(abs_root, spans_by_file, repositories)
+    return NamingPlan(
+        mode=mode,
+        scope=scope,
+        policy_sha256=policy.policy_sha256,
+        policy_toml=policy_toml,
+        exclude=tuple(exclude),
+        avp_backend=avp_backend,
+        deploys=tuple(deploys),
+        renames=tuple(planned_renames),
+        files=planned_files,
+        skipped=tuple(sorted(skipped, key=lambda s: (s["repository"], s["name"], s["status"]))),
+        rewrite_default_reads=rewrite_default_reads,
+        rename_globals=rename_globals,
+    )
+
+
+def _planned_files(
+    abs_root: str, spans_by_file: dict[str, list[EditSpan]], repositories: frozenset[str]
+) -> tuple[PlannedFile, ...]:
+    """Each file's edits, checked to combine, with the file's digest before and after."""
     planned_files: list[PlannedFile] = []
     for rel, raw_spans in sorted(spans_by_file.items()):
         path = os.path.join(abs_root, *rel.split("/"))
@@ -384,20 +435,94 @@ def build_plan(
                 spans=dedup_spans,
             )
         )
+    return tuple(planned_files)
 
+
+def build_entries_plan(
+    root: str,
+    policy: Policy,
+    policy_toml: str,
+    credential: str,
+    exclude: Sequence[str] = (),
+    probes: Sequence[dict] = (),
+    avp_backend: str = "",
+    deploys: Sequence[tuple[str, str]] = (),
+    copies: dict | None = None,
+    progress: Progress = QUIET,
+) -> NamingPlan:
+    """Plan the move of every reference to a credential's old store entries to their standardized twins.
+
+    Both entries hold the same value, so the plan is one step (`atomic`): no fallback is written,
+    and no old entry is removed (`naming/entries.py`).
+
+    Args:
+        root: The tree to plan for.
+        policy: The naming policy a standardized name follows.
+        policy_toml: The policy's text, as read.
+        credential: The credential's label, as the statement of copies gives it.
+        exclude: Path globs to leave out of the scan.
+        probes: Probe records to join to the scan: a Databricks twin must be one a probe listed.
+        avp_backend: The store the operator stated argocd-vault-plugin placeholders read from; empty when not stated.
+        deploys: The (directory, repository) pairs the operator stated.
+        copies: The statement of copies that gives the credential's entries and their twins.
+        progress: Reports progress as the work runs.
+
+    Returns:
+        The plan: each entry's move, its edits, and what needs a person's review.
+    """
+    if not copies:
+        raise NamingPlanError(
+            "--entries needs the statement of copies that lists the credential's entries and their twins (--copies FILE)"
+        )
+    abs_root = os.path.abspath(root)
+    document = scan(abs_root, exclude, probes, avp_backend, deploys, copies, progress=progress)
+    _, _, repositories = walk(abs_root, exclude)
+    try:
+        pairs, skipped = entries_module.twins(document, credential, policy)
+    except entries_module.EntryPlanError as err:
+        raise NamingPlanError(str(err)) from None
+    planned: list[PlannedEntry] = []
+    review: list[ManualHit] = []
+    spans_by_file: dict[str, list[EditSpan]] = {}
+    for old, new in progress.track("finding where each entry is read", pairs):
+        spans, manual = entries_module.edits(abs_root, document, old, new)
+        if manual:
+            review.extend(
+                ManualHit(hit.file, hit.line, bounded(f"{old.spec}: {hit.excerpt}"))
+                for hit in manual
+            )
+            detail = f"{len(manual)} reference(s) to it cannot be moved to {new.spec}: each is listed for review"
+            skipped.append(
+                {"repository": "", "name": old.spec, "status": "blocked", "detail": bounded(detail)}
+            )
+            continue
+        if not spans:
+            skipped.append(
+                {
+                    "repository": "",
+                    "name": old.spec,
+                    "status": "skipped",
+                    "detail": "nothing in the files refers to it",
+                }
+            )
+            continue
+        for span in spans:
+            spans_by_file.setdefault(span.rel, []).append(span)
+        planned.append(PlannedEntry(credential, old.spec, new.spec, len(spans)))
     return NamingPlan(
-        mode=mode,
-        scope=scope,
+        mode="atomic",
+        scope="all",
         policy_sha256=policy.policy_sha256,
         policy_toml=policy_toml,
         exclude=tuple(exclude),
         avp_backend=avp_backend,
         deploys=tuple(deploys),
-        renames=tuple(planned_renames),
-        files=tuple(planned_files),
-        skipped=tuple(sorted(skipped, key=lambda s: (s["repository"], s["name"], s["status"]))),
-        rewrite_default_reads=rewrite_default_reads,
-        rename_globals=rename_globals,
+        renames=(),
+        files=_planned_files(abs_root, spans_by_file, repositories),
+        skipped=tuple(sorted(skipped, key=lambda s: (s["name"], s["status"]))),
+        credential=credential,
+        entries=tuple(planned),
+        entries_review=tuple(sorted(review, key=lambda h: (h.file, h.line, h.excerpt))),
     )
 
 
@@ -424,8 +549,9 @@ def plan_from_document(doc: object) -> NamingPlan:
     """
     if not isinstance(doc, dict) or doc.get(MARKER_KEY) != "naming-plan":
         raise NamingPlanError("the plan file is not a keylineage naming plan")
-    if doc.get("schema") != PLAN_SCHEMA:
+    if doc.get("schema") not in (PLAN_SCHEMA, ENTRIES_SCHEMA):
         raise NamingPlanError(f"unsupported naming plan schema {doc.get('schema')!r}")
+    of_entries = doc["schema"] == ENTRIES_SCHEMA
     allowed = {
         MARKER_KEY,
         "schema",
@@ -442,10 +568,11 @@ def plan_from_document(doc: object) -> NamingPlan:
         "files",
         "skipped",
         "plan_hash",
-    }
+    } | ({"credential", "entries", "entries_review"} if of_entries else set())
     extra = set(doc) - allowed
     if extra:
         raise NamingPlanError(f"naming plan has unknown field {sorted(extra)[0]!r}")
+    credential, planned_entries, entries_review = _entries_of(doc) if of_entries else ("", (), ())
     mode, scope = doc.get("mode"), doc.get("scope")
     if mode not in MODES or scope not in SCOPES:
         raise NamingPlanError("naming plan has invalid mode or scope")
@@ -596,12 +723,56 @@ def plan_from_document(doc: object) -> NamingPlan:
         skipped=tuple(skipped_raw),
         rewrite_default_reads=flags[0] is True,
         rename_globals=flags[1] is True,
+        credential=credential,
+        entries=planned_entries,
+        entries_review=entries_review,
     )
     if plan.digest() != recorded_hash:
         raise NamingPlanError(
             "naming plan hash does not match its contents (the plan file was edited)"
         )
     return plan
+
+
+def _hits(raw: object) -> tuple[ManualHit, ...] | None:
+    if not isinstance(raw, list) or not all(
+        isinstance(h, dict)
+        and isinstance(h.get("file"), str)
+        and isinstance(h.get("line"), int)
+        and isinstance(h.get("excerpt"), str)
+        for h in raw
+    ):
+        return None
+    return tuple(ManualHit(h["file"], h["line"], h["excerpt"]) for h in raw)
+
+
+def _entries_of(doc: dict) -> tuple[str, tuple[PlannedEntry, ...], tuple[ManualHit, ...]]:
+    """A plan of entries' credential, its entries' moves and its references for review, checked."""
+    credential, raw = doc.get("credential"), doc.get("entries")
+    review = _hits(doc.get("entries_review"))
+    if (
+        not isinstance(credential, str)
+        or not credential
+        or not isinstance(raw, list)
+        or review is None
+        or not all(
+            isinstance(entry, dict)
+            and set(entry) == {"credential", "old", "new", "references"}
+            and entry["credential"] == credential
+            and isinstance(entry["old"], str)
+            and isinstance(entry["new"], str)
+            and type(entry["references"]) is int
+            and entry["references"] > 0
+            for entry in raw
+        )
+    ):
+        raise NamingPlanError("naming plan entries are malformed")
+    if doc.get("mode") != "atomic" or doc.get("scope") != "all" or doc.get("renames"):
+        raise NamingPlanError(
+            "a naming plan of entries is atomic, of every scope, and renames no name"
+        )
+    moves = tuple(PlannedEntry(credential, e["old"], e["new"], e["references"]) for e in raw)
+    return credential, moves, review
 
 
 def load_plan(path: str) -> NamingPlan:
@@ -663,6 +834,8 @@ def render_plan(root: str, plan: NamingPlan, out_path: str = "rename-plan.json")
         The preview: the hash, the renames, the diffs, and the manual review list.
     """
     digest = plan.digest()
+    if plan.credential:
+        return _render_entries(root, plan, out_path, digest)
     chosen = "".join(
         f", {flag}"
         for flag, given in (
@@ -721,8 +894,52 @@ def render_plan(root: str, plan: NamingPlan, out_path: str = "rename-plan.json")
         lines.append(diff.rstrip("\n"))
     if plan.files:
         lines.append("")
-        lines.append(
-            f"To apply: keylineage naming apply {shlex.quote(out_path)} --approve {digest}"
-            f" --root={shlex.quote(root)}"
-        )
+        lines.append(_apply_line(root, out_path, digest))
+    return "\n".join(lines) + "\n"
+
+
+def _apply_line(root: str, out_path: str, digest: str) -> str:
+    return (
+        f"To apply: keylineage naming apply {shlex.quote(out_path)} --approve {digest}"
+        f" --root={shlex.quote(root)}"
+    )
+
+
+def _render_entries(root: str, plan: NamingPlan, out_path: str, digest: str) -> str:
+    """A plan of entries shown: each entry's move, what is left for review, the diffs and how to apply it."""
+    lines = [
+        f"keylineage naming plan (entries of {plan.credential}): {len(plan.entries)} entr{'y' if len(plan.entries) == 1 else 'ies'}, {len(plan.files)} file(s)",
+        f"plan hash: {digest}",
+    ]
+    if plan.entries:
+        lines += [
+            "",
+            "References moved to the standardized twin (both hold the same value; the old entry stays):",
+        ]
+        lines += [f"  {e.old} -> {e.new}  ({e.references} reference(s))" for e in plan.entries]
+    if any(e.new.startswith("vault:") for e in plan.entries):
+        lines += [
+            "",
+            "A Vault twin is taken as stated: a probe cannot list a secret's fields without reading their values. "
+            "Apply this once the rotation that wrote the twins (--link-names) has run.",
+        ]
+    if plan.entries_review:
+        lines += [
+            "",
+            f"Review ({len(plan.entries_review)} reference(s) not edited; each keeps its entry from being planned):",
+        ]
+        lines += [f"  [ ] {hit.file}:{hit.line}  {hit.excerpt}" for hit in plan.entries_review]
+    if plan.skipped:
+        lines += ["", f"Skipped / blocked ({len(plan.skipped)}):"]
+        lines += [f"  {s['name']}  [{s['status']}] {s['detail']}" for s in plan.skipped]
+    # The diff hides values, and a reference is often a value's whole: each edit is named here too.
+    edits = [(pf.rel, span) for pf in plan.files for span in pf.spans]
+    if edits:
+        lines += ["", f"Edits ({len(edits)}):"]
+        lines += [f"  {rel}:{span.line}  {span.old_text} -> {span.new_text}" for rel, span in edits]
+    diff = render_diff(root, plan)
+    if diff:
+        lines += ["", diff.rstrip("\n")]
+    if plan.files:
+        lines += ["", _apply_line(root, out_path, digest)]
     return "\n".join(lines) + "\n"
