@@ -1,0 +1,856 @@
+"""Kubernetes manifests: which workload reads which Secret, and what fills that Secret.
+
+What fills a Secret: a value written in its own manifest, an argocd-vault-plugin placeholder, an
+External Secrets Operator `ExternalSecret`, or a Sealed Secrets `SealedSecret`. The last is read
+by the controller's own rule (`pkg/apis/sealedsecrets/v1alpha1`, `unseal`, v0.41.2, read
+2026-11-30): the Secret it makes has the `SealedSecret`'s own name and namespace, whatever its
+template says; its keys are those of `encryptedData`, and those of `template.data`, which the
+controller renders from them; a key whose template value is null is removed; and the deprecated
+`data` field holds a whole Secret, whose keys cannot be seen. An encrypted value is never read:
+only its key name.
+
+The YAML is composed to nodes, never constructed to objects, so every finding has its line and
+no value is turned into a Python object. Lookups follow known key paths only; nothing walks the
+whole tree, so an alias-heavy file costs no more than its size. A name reaches a node id only
+when it is plain; anything templated is listed as unresolved.
+
+What fills a Secret includes the Vault Secrets Operator's `VaultStaticSecret`, `VaultDynamicSecret`
+and `VaultPKISecret` (`secrets.hashicorp.com/`), read by the operator's own types and controllers
+(v1.6.2, read 2026-11-30): each writes the Secret `destination.name` in its own namespace, from
+`mount` and `path` (a KV secret, `kv-v1` or `kv-v2`, or a dynamic secret's path), or from
+`mount/[issuer/REF/]issue/ROLE` for a certificate. The Secret's keys are whatever Vault returns,
+or what a transformation makes of them, so the whole Secret is filled.
+
+A Secret manifest's values are never read into the output. A key whose value is written in the
+file is recorded by its key name alone.
+"""
+
+from __future__ import annotations
+
+import re
+
+import yaml
+
+from ..lines import LineIndex
+from ..model import (
+    NOT_WRITTEN,
+    Edge,
+    Evidence,
+    Facts,
+    Node,
+    Note,
+    RemoteRef,
+    StoreDef,
+    Unresolved,
+    attrs,
+    avp,
+    bounded,
+    file_node,
+    k8s_secret,
+    vault_mount,
+    workload,
+)
+from . import csi
+from .written import AVP_PLACEHOLDER
+
+READER_OBJECT = "k8s.object"
+READER_ENV = "k8s.env-secret-key-ref"
+READER_ENV_FROM = "k8s.env-from-secret"
+READER_MOUNT = "k8s.secret-volume"
+READER_PULL = "k8s.image-pull-secret"
+READER_SECRET = "k8s.secret-manifest"  # noqa: S105
+READER_AVP = "avp.secret-placeholder"
+READER_ES = "eso.external-secret"
+READER_STORE = "eso.secret-store"
+READER_VSO = "vso.vault-secret"
+READER_SEALED = "sealed-secrets.sealed-secret"
+READER_CSI = "csi.secret-provider-class"
+
+MAX_MERGE_DEPTH = 8
+_MERGE_TAG = "tag:yaml.org,2002:merge"
+_NULL_TAG = "tag:yaml.org,2002:null"
+
+_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?")
+_KEY = re.compile(r"[A-Za-z0-9._-]{1,253}")
+_ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,255}")
+_REMOTE = re.compile(r"[A-Za-z0-9_./@:+=-]{1,512}")
+_AVP_BARE = re.compile(r"<(?P<key>[A-Za-z0-9_.-]{1,200})(?:[ \t]*\|[^<>\n]{0,200})?>")
+_AVP_PATH = re.compile(r"[A-Za-z0-9_./@:+=-]{1,400}")
+
+_POD_SPEC: dict[str, tuple[str, ...]] = {
+    "Pod": ("spec",),
+    "Deployment": ("spec", "template", "spec"),
+    "StatefulSet": ("spec", "template", "spec"),
+    "DaemonSet": ("spec", "template", "spec"),
+    "ReplicaSet": ("spec", "template", "spec"),
+    "ReplicationController": ("spec", "template", "spec"),
+    "Job": ("spec", "template", "spec"),
+    "Rollout": ("spec", "template", "spec"),
+    "CronJob": ("spec", "jobTemplate", "spec", "template", "spec"),
+}
+
+# The Vault Secrets Operator's kinds, and the engine each reads (v1.6.2, `api/v1beta1`).
+_VSO_KINDS = {"VaultStaticSecret": "kv", "VaultDynamicSecret": "dynamic", "VaultPKISecret": "pki"}
+_KV_TYPES = {"kv-v1": "v1", "kv-v2": "v2"}
+# A KV version is an integer (`Version int`). Not `str.isdigit()`, which takes "²" and other scripts' digits.
+_KV_VERSION = re.compile(r"[0-9]{1,10}")
+_VAULT_PART = re.compile(r"[A-Za-z0-9_.@-]{1,200}(?:/[A-Za-z0-9_.@-]{1,200}){0,31}")
+POD_SPEC = _POD_SPEC  # where each workload kind holds its pod spec, for `suggest`
+
+# A file is composed only when it names a kind read here (or a List, which may hold one).
+_READ_KIND = re.compile(
+    r"kind[\"']?[ \t]*:[ \t]*[\"']?(?:"
+    + "|".join(
+        sorted(
+            [
+                *_POD_SPEC,
+                "Secret",
+                "ExternalSecret",
+                "SecretStore",
+                "ClusterSecretStore",
+                *_VSO_KINDS,
+                "SealedSecret",
+                "SecretProviderClass",
+                "List",
+            ]
+        )
+    )
+    + r")\b"
+)
+
+
+# --- YAML nodes ------------------------------------------------------------------------------
+
+
+def compose(text: str) -> tuple[list[yaml.Node], str]:
+    """The documents that compose, and what stopped the reading if something did.
+
+    The pure-Python loader is used on purpose: a document nested too deeply raises
+    RecursionError, which is caught here whatever libyaml the C loader was built against.
+    It is several times slower than the C loader, so `read` composes only files that name a
+    kind it reads.
+
+    Args:
+        text: The YAML text.
+
+    Returns:
+        The documents parsed, and the reason parsing stopped early, or an empty string when it did not.
+    """
+    documents: list[yaml.Node] = []
+    try:
+        for document in yaml.compose_all(text, Loader=yaml.SafeLoader):
+            documents.append(document)
+    except RecursionError:
+        return documents, "yaml-too-deep"
+    except (yaml.YAMLError, ValueError):
+        return documents, "yaml-error"
+    return documents, ""
+
+
+def child(node: yaml.Node | None, key: str) -> yaml.Node | None:
+    """The value under `key` in a mapping, through merge keys (`<<`) when it is not written directly.
+
+    Args:
+        node: A YAML node, or None.
+        key: The key to look up.
+
+    Returns:
+        The value under the key, or None.
+    """
+    return _child(node, key, 0, set())
+
+
+def _child(node: yaml.Node | None, key: str, depth: int, seen: set[int]) -> yaml.Node | None:
+    if not isinstance(node, yaml.MappingNode) or id(node) in seen:
+        return None
+    seen.add(id(node))
+    found: yaml.Node | None = None
+    merges: list[yaml.Node] = []
+    for key_node, value_node in node.value:
+        if not isinstance(key_node, yaml.ScalarNode):
+            continue
+        if key_node.tag == _MERGE_TAG:
+            merges.append(value_node)
+        elif key_node.value == key:
+            found = value_node  # a repeated key: the last one wins, as a YAML loader has it
+    if found is not None or depth >= MAX_MERGE_DEPTH:
+        return found
+    for merge in merges:
+        for source in merge.value if isinstance(merge, yaml.SequenceNode) else [merge]:
+            got = _child(source, key, depth + 1, seen)
+            if got is not None:
+                return got
+    return None
+
+
+def dig(node: yaml.Node | None, *keys: str) -> yaml.Node | None:
+    """Traverse nested YAML mappings in `node` along `keys`, returning `None` if absent.
+
+    Args:
+        node: A YAML node, or None.
+        *keys: The keys to follow, one level each.
+
+    Returns:
+        The value at the end of the keys, or None.
+    """
+    for key in keys:
+        node = child(node, key)
+        if node is None:
+            return None
+    return node
+
+
+def entries(node: yaml.Node | None) -> list[tuple[str, yaml.Node, yaml.Node]]:
+    """A mapping's entries as (key, key node, value node): written keys, then merged ones not overridden.
+
+    Args:
+        node: A YAML mapping, or None.
+
+    Returns:
+        Each entry as (key, key node, value node): the keys written out first, then merged ones not overridden.
+    """
+    found: dict[str, tuple[yaml.Node, yaml.Node]] = {}
+    _entries(node, 0, set(), found, True)
+    return [(key, pair[0], pair[1]) for key, pair in found.items()]
+
+
+def _entries(
+    node: yaml.Node | None,
+    depth: int,
+    seen: set[int],
+    found: dict[str, tuple[yaml.Node, yaml.Node]],
+    overwrite: bool,
+) -> None:
+    if not isinstance(node, yaml.MappingNode) or id(node) in seen:
+        return
+    seen.add(id(node))
+    merges: list[yaml.Node] = []
+    for key_node, value_node in node.value:
+        if not isinstance(key_node, yaml.ScalarNode):
+            continue
+        if key_node.tag == _MERGE_TAG:
+            merges.append(value_node)
+        elif overwrite or key_node.value not in found:
+            found[key_node.value] = (key_node, value_node)
+    if depth >= MAX_MERGE_DEPTH:
+        return
+    for merge in merges:
+        for source in merge.value if isinstance(merge, yaml.SequenceNode) else [merge]:
+            _entries(source, depth + 1, seen, found, False)
+
+
+def items(node: yaml.Node | None) -> list[yaml.Node]:
+    """A sequence's items, each node once: an alias repeated in a list would only repeat its facts.
+
+    Args:
+        node: A YAML sequence, or None.
+
+    Returns:
+        Each item of the sequence, once.
+    """
+    if not isinstance(node, yaml.SequenceNode):
+        return []
+    unique: dict[int, yaml.Node] = {}
+    for item in node.value:
+        unique.setdefault(id(item), item)
+    return list(unique.values())
+
+
+def scalar(node: yaml.Node | None) -> str:
+    """A scalar's text as written, or the empty string when there is none.
+
+    Args:
+        node: A YAML node, or None.
+
+    Returns:
+        The scalar's text as written, or an empty string when there is none.
+    """
+    return node.value if isinstance(node, yaml.ScalarNode) else ""
+
+
+# --- The reader ------------------------------------------------------------------------------
+
+
+class _Context:
+    def __init__(
+        self, rel: str, unit: str, repository: str, facts: Facts, index: LineIndex
+    ) -> None:
+        self.rel = rel
+        self.unit = unit
+        self.repository = repository
+        self.facts = facts
+        self.index = index
+
+    def line(self, at: yaml.Node) -> int:
+        """The node's line, counted as the other readers count: by newline, from its offset.
+
+        YAML also breaks lines at a lone carriage return and at three Unicode separators; using
+        its own line count would put one reference on two different lines in two readers.
+        """
+        return self.index.line_of(at.start_mark.index)
+
+    def evidence(self, at: yaml.Node, reader: str, text: str) -> Evidence:
+        return Evidence(self.rel, self.line(at), reader, bounded(text))
+
+    def edge(
+        self,
+        src: Node,
+        dst: Node,
+        kind: str,
+        name: str,
+        edge_attrs: tuple[tuple[str, str], ...],
+        evidence: Evidence,
+    ) -> None:
+        self.facts.edge(
+            Edge(self.facts.node(src), self.facts.node(dst), kind, name, edge_attrs), evidence
+        )
+
+    def unresolved(self, at: yaml.Node, reader: str, reason: str, text: str) -> None:
+        self.facts.unresolved.add(
+            Unresolved(self.rel, self.line(at), reader, reason, bounded(text))
+        )
+
+
+def read(rel: str, text: str, unit: str, repository: str, facts: Facts, index: LineIndex) -> None:
+    """Parse Kubernetes/ESO/Argo YAML manifests in `text` and record secret facts.
+
+    Args:
+        rel: Repository-relative POSIX file path.
+        text: Raw YAML document text.
+        unit: Deployment unit identifier scoping Kubernetes `Secret` and workload nodes.
+        repository: Repository identifier owning `rel`.
+        facts: Shared `Facts` accumulator mutated with discovered nodes, edges, and notes.
+        index: Precomputed `LineIndex` for `text`.
+    """
+    if "apiVersion" not in text or _READ_KIND.search(text) is None:
+        return
+    documents, problem = compose(text)
+    if problem:
+        kind = "template-not-parsed" if "{{" in text and problem == "yaml-error" else problem
+        facts.notes.add(
+            Note(rel, kind, "structure not read past the error; line patterns still apply")
+        )
+    context = _Context(rel, unit, repository, facts, index)
+    for document in documents:
+        if scalar(child(document, "kind")) == "List":
+            for item in items(child(document, "items")):
+                _object(context, item)
+        else:
+            _object(context, document)
+
+
+def _object(c: _Context, obj: yaml.Node) -> None:
+    kind = scalar(child(obj, "kind"))
+    api = scalar(child(obj, "apiVersion"))
+    is_eso = api.startswith("external-secrets.io/") and kind in (
+        "ExternalSecret",
+        "SecretStore",
+        "ClusterSecretStore",
+    )
+    is_vso = kind in _VSO_KINDS and api.startswith("secrets.hashicorp.com/")
+    is_sealed = kind == "SealedSecret" and api.startswith("bitnami.com/")
+    is_csi = kind == "SecretProviderClass" and api.startswith("secrets-store.csi.x-k8s.io/")
+    if not (
+        kind in _POD_SPEC
+        or (kind == "Secret" and api == "v1")
+        or is_eso
+        or is_vso
+        or is_sealed
+        or is_csi
+    ):
+        return
+    metadata = child(obj, "metadata")
+    name_node = child(metadata, "name")
+    name = scalar(name_node)
+    if not _NAME.fullmatch(name):
+        c.unresolved(name_node or obj, READER_OBJECT, f"{kind} name is templated or missing", name)
+        return
+    namespace_node = child(metadata, "namespace")
+    namespace = scalar(namespace_node)
+    if namespace_node is not None and namespace and not _NAME.fullmatch(namespace):
+        c.unresolved(namespace_node, READER_OBJECT, f"{kind} namespace is templated", namespace)
+        return
+    namespace = namespace or NOT_WRITTEN
+    if kind in _POD_SPEC:
+        _workload(c, obj, kind, namespace, name)
+    elif kind == "Secret":
+        _secret(c, obj, namespace, name)
+    elif kind == "ExternalSecret":
+        _external_secret(c, obj, namespace, name)
+    elif kind in _VSO_KINDS:
+        _vso_secret(c, obj, kind, namespace, name)
+    elif kind == "SealedSecret":
+        _sealed_secret(c, obj, namespace, name)
+    elif kind == "SecretProviderClass":
+        _provider_class(c, obj, namespace, name)
+    else:
+        _store(c, obj, kind, namespace, name)
+
+
+def _workload(c: _Context, obj: yaml.Node, kind: str, namespace: str, name: str) -> None:
+    spec = dig(obj, *_POD_SPEC[kind])
+    if spec is None:
+        return
+    consumer = workload(c.unit, kind, namespace, name)
+
+    def whole(
+        secret_node: yaml.Node | None,
+        at: yaml.Node,
+        reader: str,
+        edge_kind: str,
+        edge_name: str,
+        edge_attrs: tuple[tuple[str, str], ...],
+        shown: str,
+    ) -> None:
+        secret_name = scalar(secret_node)
+        if not _NAME.fullmatch(secret_name):
+            c.unresolved(
+                secret_node or at, reader, "secret name is templated or missing", secret_name
+            )
+            return
+        c.edge(
+            consumer,
+            k8s_secret(c.unit, namespace, secret_name),
+            edge_kind,
+            edge_name,
+            edge_attrs,
+            c.evidence(secret_node or at, reader, f"{shown} {secret_name}"),
+        )
+
+    for group in ("initContainers", "containers"):
+        for container in items(child(spec, group)):
+            container_name = scalar(child(container, "name"))
+            if not _KEY.fullmatch(container_name):
+                container_name = ""
+            for entry in items(child(container, "env")):
+                reference = dig(entry, "valueFrom", "secretKeyRef")
+                if reference is None:
+                    continue
+                env_name = scalar(child(entry, "name"))
+                secret_node = child(reference, "name")
+                secret_name, secret_key = scalar(secret_node), scalar(child(reference, "key"))
+                if not (
+                    _ENV.fullmatch(env_name)
+                    and _NAME.fullmatch(secret_name)
+                    and _KEY.fullmatch(secret_key)
+                ):
+                    c.unresolved(
+                        reference,
+                        READER_ENV,
+                        "a name here is templated or missing",
+                        f"{env_name} <- {secret_name}#{secret_key}",
+                    )
+                    continue
+                c.edge(
+                    consumer,
+                    k8s_secret(c.unit, namespace, secret_name, secret_key),
+                    "env",
+                    env_name,
+                    attrs(container=container_name),
+                    c.evidence(
+                        secret_node or reference,
+                        READER_ENV,
+                        f"secretKeyRef {secret_name}#{secret_key}",
+                    ),
+                )
+            for entry in items(child(container, "envFrom")):
+                reference = child(entry, "secretRef")
+                if reference is None:
+                    continue
+                prefix = scalar(child(entry, "prefix"))
+                if prefix and not _ENV.fullmatch(prefix):
+                    c.unresolved(reference, READER_ENV_FROM, "prefix is templated", prefix)
+                    continue
+                whole(
+                    child(reference, "name"),
+                    reference,
+                    READER_ENV_FROM,
+                    "env-from",
+                    "",
+                    attrs(container=container_name, prefix=prefix),
+                    "secretRef",
+                )
+
+    for volume in items(child(spec, "volumes")):
+        volume_name = scalar(child(volume, "name"))
+        if not _KEY.fullmatch(volume_name):
+            volume_name = ""
+        secret = child(volume, "secret")
+        if secret is not None:
+            whole(
+                child(secret, "secretName"),
+                secret,
+                READER_MOUNT,
+                "mount",
+                volume_name,
+                (),
+                "secretName",
+            )
+        for source in items(dig(volume, "projected", "sources")):
+            projected = child(source, "secret")
+            if projected is not None:
+                whole(
+                    child(projected, "name"),
+                    projected,
+                    READER_MOUNT,
+                    "mount",
+                    volume_name,
+                    (),
+                    "projected secret",
+                )
+
+    for pull in items(child(spec, "imagePullSecrets")):
+        whole(child(pull, "name"), pull, READER_PULL, "image-pull", "", (), "imagePullSecrets")
+
+
+def _secret(c: _Context, obj: yaml.Node, namespace: str, name: str) -> None:
+    avp_path = scalar(dig(obj, "metadata", "annotations", "avp.kubernetes.io/path"))
+    for section in ("data", "stringData"):
+        for key, key_node, value_node in entries(child(obj, section)):
+            if not _KEY.fullmatch(key):
+                c.unresolved(key_node, READER_SECRET, "key is templated", f"{section} key")
+                continue
+            value = scalar(value_node).strip()
+            if not value:
+                continue
+            target = k8s_secret(c.unit, namespace, name, key)
+            inline = AVP_PLACEHOLDER.fullmatch(value)
+            bare = _AVP_BARE.fullmatch(value)
+            if inline:
+                c.edge(
+                    target,
+                    avp(inline["path"], inline["key"]),
+                    "synced-from",
+                    "",
+                    attrs(version=inline["version"] or ""),
+                    c.evidence(value_node, READER_AVP, f"<path:{inline['path']}#{inline['key']}>"),
+                )
+            elif bare and _AVP_PATH.fullmatch(avp_path):
+                c.edge(
+                    target,
+                    avp(avp_path, bare["key"]),
+                    "synced-from",
+                    "",
+                    (),
+                    c.evidence(value_node, READER_AVP, f"<{bare['key']}> under {avp_path}"),
+                )
+            elif AVP_PLACEHOLDER.search(value):
+                # Placeholders inside a larger text (`postgres://u:<path:...#pw>@h`): AVP fills each, so the key is
+                # synced from each (the line reader lists each as a mention too; the second audit, L7).
+                for found in AVP_PLACEHOLDER.finditer(value):
+                    c.edge(
+                        target,
+                        avp(found["path"], found["key"]),
+                        "synced-from",
+                        "",
+                        attrs(version=found["version"] or "", embedded="yes"),
+                        c.evidence(
+                            value_node, READER_AVP, f"<path:{found['path']}#{found['key']}>"
+                        ),
+                    )
+            elif avp_path and _AVP_PATH.fullmatch(avp_path) and _AVP_BARE.search(value):
+                # Bare placeholders inside a larger text, under the Secret's own path: AVP fills each (L7).
+                for found in _AVP_BARE.finditer(value):
+                    c.edge(
+                        target,
+                        avp(avp_path, found["key"]),
+                        "synced-from",
+                        "",
+                        attrs(embedded="yes"),
+                        c.evidence(value_node, READER_AVP, f"<{found['key']}> under {avp_path}"),
+                    )
+            elif avp_path and _AVP_BARE.search(value):
+                # The Secret's path is templated (`secret/data/{{ .Values.env }}/app`): which entry fills it is not known (L7).
+                c.unresolved(
+                    value_node,
+                    READER_AVP,
+                    "the avp.kubernetes.io/path is templated or not a path",
+                    f"{section}.{key}",
+                )
+            elif "{{" in value and "}}" in value:
+                c.unresolved(value_node, READER_SECRET, "value is templated", f"{section}.{key}")
+            else:
+                # The value itself is in the repository. Only its key name is recorded.
+                c.edge(
+                    target,
+                    file_node(c.rel),
+                    "value-in-file",
+                    "",
+                    (),
+                    c.evidence(key_node, READER_SECRET, f"{section}.{key}"),
+                )
+
+
+def _vso_secret(c: _Context, obj: yaml.Node, kind: str, namespace: str, name: str) -> None:
+    """What a Vault Secrets Operator resource fills: the whole of its destination Secret, from Vault."""
+    spec = child(obj, "spec")
+    engine = _VSO_KINDS[kind]
+    destination = dig(spec, "destination", "name")
+    target = scalar(destination)
+    mount = scalar(child(spec, "mount")).strip("/")
+    if engine == "pki":
+        role, issuer = scalar(child(spec, "role")), scalar(child(spec, "issuerRef"))
+        parts = ("issuer", issuer, "issue", role) if issuer else ("issue", role)
+        path = "/".join(parts)
+        plain = bool(role) and all(_VAULT_PART.fullmatch(part) for part in parts)
+    else:
+        path = scalar(child(spec, "path")).strip("/")
+        plain = bool(_VAULT_PART.fullmatch(path))
+    space = scalar(child(spec, "namespace")).strip("/")
+    kv_type = scalar(child(spec, "type"))
+    version = scalar(child(spec, "version"))
+    if not (
+        _NAME.fullmatch(target)
+        and _VAULT_PART.fullmatch(mount)
+        and plain
+        and (not space or _VAULT_PART.fullmatch(space))
+        and (engine != "kv" or kv_type in _KV_TYPES)
+        and (not version or _KV_VERSION.fullmatch(version))
+    ):
+        c.unresolved(
+            destination or spec or obj,
+            READER_VSO,
+            "destination, mount, path or type is templated or missing",
+            f"{kind} {name}: {mount}/{path} -> {target}",
+        )
+        return
+    edge_attrs = (
+        attrs(kv_version=_KV_TYPES[kv_type], namespace=space, version=version)
+        if engine == "kv"
+        else attrs(engine=engine, namespace=space)
+    )
+    c.edge(
+        k8s_secret(c.unit, namespace, target),
+        vault_mount(mount, path),
+        "synced-from",
+        "",
+        edge_attrs,
+        c.evidence(child(spec, "mount") or obj, READER_VSO, f"{kind} {name}: [{mount}]{path}"),
+    )
+
+
+def _sealed_secret(c: _Context, obj: yaml.Node, namespace: str, name: str) -> None:
+    """What a `SealedSecret` fills: its own Secret's keys, each sealed in this file."""
+    spec = child(obj, "spec")
+    sealed = entries(child(spec, "encryptedData"))
+    whole = child(spec, "data")
+    if whole is not None:
+        if sealed:
+            c.unresolved(
+                whole, READER_SEALED, "both data and encryptedData: the controller refuses it", name
+            )
+        else:
+            # The deprecated form: one encrypted Secret, whose keys are inside it.
+            c.edge(
+                k8s_secret(c.unit, namespace, name),
+                file_node(c.rel),
+                "sealed-in-file",
+                "",
+                attrs(form="data"),
+                c.evidence(whole, READER_SEALED, "data (a whole Secret, sealed)"),
+            )
+        return
+    template = entries(dig(spec, "template", "data"))
+    removed = {key for key, _, value in template if value.tag == _NULL_TAG}
+    for key, key_node, _ in sealed:
+        if not _KEY.fullmatch(key):
+            c.unresolved(key_node, READER_SEALED, "key is templated", "encryptedData key")
+        elif key not in removed:
+            c.edge(
+                k8s_secret(c.unit, namespace, name, key),
+                file_node(c.rel),
+                "sealed-in-file",
+                "",
+                (),
+                c.evidence(key_node, READER_SEALED, f"encryptedData.{key}"),
+            )
+    known = {key for key, _, _ in sealed}
+    for key, key_node, value_node in template:
+        if key in known or key in removed:
+            continue  # an encrypted value takes precedence over a template of the same key
+        if not _KEY.fullmatch(key):
+            c.unresolved(key_node, READER_SEALED, "key is templated", "template.data key")
+        elif "{{" in scalar(value_node):
+            # Rendered by the controller from the sealed values: filled, and sealed.
+            c.edge(
+                k8s_secret(c.unit, namespace, name, key),
+                file_node(c.rel),
+                "sealed-in-file",
+                "",
+                attrs(form="template"),
+                c.evidence(key_node, READER_SEALED, f"template.data.{key}"),
+            )
+        else:
+            # Written out in the file, as a Secret manifest's own value would be. Only its key name is recorded.
+            c.edge(
+                k8s_secret(c.unit, namespace, name, key),
+                file_node(c.rel),
+                "value-in-file",
+                "",
+                (),
+                c.evidence(key_node, READER_SEALED, f"template.data.{key}"),
+            )
+
+
+def _provider_class(c: _Context, obj: yaml.Node, namespace: str, name: str) -> None:
+    """What a Secrets Store CSI `SecretProviderClass` mounts, and the Secret its `secretObjects` sync."""
+    spec = child(obj, "spec")
+    provider_node = child(spec, "provider")
+    provider = scalar(provider_node)
+    if provider not in csi.PROVIDERS:
+        reason = (
+            "a provider not read here"
+            if provider
+            else "no provider written: a patch, or a class made elsewhere"
+        )
+        c.unresolved(provider_node or obj, READER_CSI, reason, f"{name}: {provider}")
+        return
+    given = {key: (scalar(value), value) for key, _, value in entries(child(spec, "parameters"))}
+    key, mounted, problems = csi.read(provider, {key: text for key, (text, _) in given.items()})
+    where = given.get(key, ("", provider_node))[1] or obj
+
+    def line(inner: int) -> int:
+        # A block scalar's text starts on the line after its indicator.
+        block = isinstance(where, yaml.ScalarNode) and where.style in ("|", ">")
+        return c.line(where) + (1 + inner if block else 0)
+
+    for problem in problems:
+        c.facts.unresolved.add(
+            Unresolved(c.rel, line(problem.line), READER_CSI, problem.reason, bounded(problem.text))
+        )
+    by_file: dict[str, list[csi.Mounted]] = {}
+    for one in mounted:
+        by_file.setdefault(one.file, []).append(one)
+        c.facts.edge(
+            Edge(
+                c.facts.node(file_node(c.rel)),
+                c.facts.node(one.node),
+                "csi-object",
+                "",
+                tuple(sorted((*one.edge_attrs, ("class", name), ("file", one.file)))),
+            ),
+            Evidence(
+                c.rel, line(one.line), READER_CSI, bounded(f"{name}: {one.file} <- {one.node.id}")
+            ),
+        )
+    for synced in items(child(spec, "secretObjects")):
+        secret_name = scalar(child(synced, "secretName"))
+        if not _NAME.fullmatch(secret_name):
+            c.unresolved(synced, READER_CSI, "secretName is templated or missing", secret_name)
+            continue
+        for entry in items(child(synced, "data")):
+            file, secret_key = scalar(child(entry, "objectName")), scalar(child(entry, "key"))
+            sources = by_file.get(file, [])
+            if len(sources) != 1 or not _KEY.fullmatch(secret_key):
+                reason = (
+                    "key is templated or missing"
+                    if len(sources) == 1
+                    else "objectName is a file no object of the class mounts, or more than one"
+                )
+                c.unresolved(entry, READER_CSI, reason, f"{secret_name}.{secret_key} <- {file}")
+                continue
+            c.edge(
+                k8s_secret(c.unit, namespace, secret_name, secret_key),
+                sources[0].node,
+                "synced-from",
+                "",
+                sources[0].edge_attrs,
+                c.evidence(entry, READER_CSI, f"{name}: {secret_name}.{secret_key} <- {file}"),
+            )
+
+
+def _external_secret(c: _Context, obj: yaml.Node, namespace: str, name: str) -> None:
+    spec = child(obj, "spec")
+    target = child(spec, "target")
+    target_name = scalar(child(target, "name")) or name
+    if not _NAME.fullmatch(target_name):
+        c.unresolved(target or obj, READER_ES, "target name is templated", target_name)
+        return
+    # With a target template the Secret's keys are made by the template, not copied one to one.
+    templated_target = child(target, "template") is not None
+    default_store = child(spec, "secretStoreRef")
+
+    def remote(entry: yaml.Node, reference: yaml.Node | None, key_in_secret: str) -> None:
+        store = dig(entry, "sourceRef", "storeRef") or default_store
+        store_name = scalar(child(store, "name"))
+        store_kind = scalar(child(store, "kind")) or "SecretStore"
+        remote_key = scalar(child(reference, "key"))
+        prop = scalar(child(reference, "property"))
+        version = scalar(child(reference, "version"))
+        if not (
+            _NAME.fullmatch(store_name)
+            and store_kind in ("SecretStore", "ClusterSecretStore")
+            and _REMOTE.fullmatch(remote_key)
+            and (not prop or _REMOTE.fullmatch(prop))
+            and (not version or _REMOTE.fullmatch(version))
+        ):
+            c.unresolved(
+                reference or entry,
+                READER_ES,
+                "store or remote key is templated or missing",
+                f"{store_kind}/{store_name}: {remote_key}#{prop}",
+            )
+            return
+        at = child(reference, "key") or entry
+        shown = f"{remote_key}#{prop}" if prop else remote_key
+        c.facts.remote_refs.append(
+            RemoteRef(
+                repository=c.repository,
+                unit=c.unit,
+                namespace=namespace,
+                store_kind=store_kind,
+                store_name=store_name,
+                target=c.facts.node(k8s_secret(c.unit, namespace, target_name, key_in_secret)),
+                key=remote_key,
+                property=prop,
+                version=version,
+                evidence=c.evidence(at, READER_ES, f"remoteRef {shown}"),
+            )
+        )
+
+    for entry in items(child(spec, "data")):
+        secret_key = scalar(child(entry, "secretKey"))
+        if not _KEY.fullmatch(secret_key):
+            c.unresolved(entry, READER_ES, "secretKey is templated or missing", secret_key)
+            continue
+        remote(entry, child(entry, "remoteRef"), "" if templated_target else secret_key)
+
+    for entry in items(child(spec, "dataFrom")):
+        extract = child(entry, "extract")
+        if extract is not None:
+            remote(entry, extract, "")
+        elif child(entry, "key") is not None:
+            remote(entry, entry, "")  # the v1alpha1 form: the remote key sits on the entry
+        else:
+            c.unresolved(entry, READER_ES, "dataFrom selects by pattern or generator", "dataFrom")
+
+
+def _store(c: _Context, obj: yaml.Node, kind: str, namespace: str, name: str) -> None:
+    provider_node = dig(obj, "spec", "provider")
+    providers = entries(provider_node)
+    if len(providers) != 1:
+        c.unresolved(provider_node or obj, READER_STORE, "expected exactly one provider", name)
+        return
+    provider, key_node, settings = providers[0]
+    if not _KEY.fullmatch(provider):
+        c.unresolved(key_node, READER_STORE, "provider is templated", provider)
+        return
+    wanted = {
+        "vault": ("path", "version", "server", "namespace"),
+        "aws": ("service", "region"),
+        "azurekv": ("vaultUrl",),
+        "gcpsm": ("projectID", "location"),
+    }
+    params = {key: scalar(child(settings, key)) for key in wanted.get(provider, ())}
+    c.facts.stores.append(
+        StoreDef(
+            repository=c.repository,
+            unit=c.unit,
+            namespace=NOT_WRITTEN if kind == "ClusterSecretStore" else namespace,
+            kind=kind,
+            name=name,
+            provider=provider,
+            params=attrs(**params),
+            evidence=c.evidence(key_node, READER_STORE, f"{kind} {name}: {provider}"),
+        )
+    )

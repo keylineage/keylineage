@@ -1,0 +1,129 @@
+---
+# Source: rag-api/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-api
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          image: registry.example.internal/rag-api:1.4.2
+          env:
+            - name: PINECONE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: rag-api-providers
+                  key: pinecone
+            - name: LANGSMITH_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: rag-api-providers
+                  key: langsmith
+            - name: NIST_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: rag-api-nist
+                  key: api_key
+            - name: LOG_LEVEL
+              value: info
+          envFrom:
+            - secretRef:
+                name: rag-api-db
+      imagePullSecrets:
+        - name: registry-credentials
+
+---
+# Source: rag-api/templates/externalsecret.yaml
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: rag-api-providers
+spec:
+  secretStoreRef:
+    name: vault-ml
+    kind: SecretStore
+  data:
+    - secretKey: pinecone
+      remoteRef:
+        key: ml/pinecone
+        property: api_key
+    - secretKey: langsmith
+      remoteRef:
+        key: ml/langsmith
+        property: api_key
+
+---
+# Source: rag-api/templates/externalsecret.yaml
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: rag-api-db
+spec:
+  secretStoreRef:
+    name: platform-aws
+    kind: ClusterSecretStore
+  dataFrom:
+    - extract:
+        key: prod/rag-api/db
+
+---
+# Source: rag-api/templates/registry-credentials.yaml
+# Sealed with kubeseal: only the cluster's controller can unseal it, so it is safe in git.
+apiVersion: bitnami.com/v1alpha1
+kind: SealedSecret
+metadata:
+  name: registry-credentials
+spec:
+  encryptedData:
+    .dockerconfigjson: AgSAMPLEONLY-not-a-real-sealed-value
+  template:
+    type: kubernetes.io/dockerconfigjson
+
+---
+# Source: rag-api/templates/keyvault-class.yaml
+# The Secrets Store CSI Driver mounts Key Vault's pinecone-api-key as a file for pods that use this class.
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: rag-api-keyvault
+spec:
+  provider: azure
+  parameters:
+    keyvaultName: example-kv
+    tenantID: 00000000-0000-0000-0000-000000000000
+    objects: |
+      array:
+        - |
+          objectName: pinecone-api-key
+          objectAlias: pinecone
+          objectType: secret
+
+---
+# Source: rag-api/templates/secretstore.yaml
+apiVersion: external-secrets.io/v1beta1
+kind: SecretStore
+metadata:
+  name: vault-ml
+spec:
+  provider:
+    vault:
+      server: https://vault.example.internal
+      path: secret
+      version: v2
+
+---
+# Source: rag-api/templates/vault-nist.yaml
+# The Vault Secrets Operator syncs ml/nist into the Secret rag-api-nist.
+apiVersion: secrets.hashicorp.com/v1beta1
+kind: VaultStaticSecret
+metadata:
+  name: rag-api-nist
+spec:
+  type: kv-v2
+  mount: secret
+  path: ml/nist
+  destination:
+    name: rag-api-nist
+    create: true

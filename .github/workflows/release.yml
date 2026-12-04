@@ -1,0 +1,143 @@
+name: Release
+
+# Publishes `keylineage` to TestPyPI / PyPI using OIDC Trusted Publishing (no API tokens required).
+#
+# One-time setup (see docs/releasing.md):
+#   1. Create GitHub Environments named `testpypi` and `pypi` in repository Settings -> Environments.
+#   2. Register this workflow as a Trusted Publisher on https://test.pypi.org and https://pypi.org:
+#        Owner: keylineage | Repository: keylineage | Workflow: release.yml | Environment: testpypi / pypi
+#   3. Tag and push `vX.Y.Z` (matching `src/keylineage/__init__.py:__version__`). A manual run
+#      (workflow_dispatch) publishes to TestPyPI, for a rehearsal.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Package index to publish to"
+        required: true
+        default: "testpypi"
+        type: choice
+        options:
+          - testpypi
+          - pypi
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & verify distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Verify version and release readiness
+        run: |
+          uv run python -c '
+          import os, pathlib, sys, tomllib
+          from keylineage import __version__
+          data = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          classifiers = data.get("project", {}).get("classifiers", [])
+          if "Private :: Do Not Upload" in classifiers:
+              sys.exit("Refusing to publish while Private :: Do Not Upload is set in pyproject.toml")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_name.startswith("v") and ref_name[1:] != __version__:
+              sys.exit(f"Tag {ref_name!r} does not match keylineage.__version__ {__version__!r}")
+          print(f"Ready to build keylineage {__version__}")
+          '
+
+      - name: Run full test suite with 100% coverage
+        run: uv run pytest --cov
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Smoke-test wheel
+        run: |
+          uv venv /tmp/release-smoke
+          uv pip install --python /tmp/release-smoke/bin/python dist/*.whl
+          /tmp/release-smoke/bin/keylineage --version
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/keylineage
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to TestPyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/keylineage
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: true
+
+  github-release:
+    name: Create GitHub Release
+    needs: publish-pypi
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
+      - name: Write the Homebrew formula for the published release
+        run: python3 scripts/homebrew_formula.py --wait 300 --out keylineage.rb
+
+      - name: Create GitHub Release with build artifacts and the formula
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*
+            keylineage.rb

@@ -1,0 +1,52 @@
+keylineage audit: 1 repository; 14 store entries in use, 7 dead candidates, 0 broken references, 10 not known
+  stated: argocd-vault-plugin placeholders read from vault
+  probed: vault-kv prod-vault as ldap-operator, 2026-11-27T15:00:19Z, complete
+  not probed: aws-secretsmanager, aws-ssm, azure-keyvault, databricks, github-actions-secret. What is stored there and referenced by nothing cannot be seen from files.
+
+Dead candidates (7)
+  Bound to a name that the code it is bound for never names (1): code in a language that is not read, a name put together in a way that was not seen, or an image built elsewhere, may still read it
+    aws-sm:prod/rag-api/db#password   as DB_PASSWORD   aws/template.yaml:7
+  Filled, and read by no workload in its unit (2): a workload defined outside the files read may still read it
+    k8s-secret:argo:_/batch-providers#langsmith   argo/secret.yaml:9
+    k8s-secret:argo:_/batch-providers#pinecone   argo/secret.yaml:8
+  Stored, and referenced by nothing read (2): only the repositories read were looked at, and the store does not say here who reads from it
+    vault:[secret]ml/old-openai   last written 2023-03-14T11:30:00Z   sample.vault-probe.json:1
+    vault:[secret]ml/retired-serpapi   last written 2022-12-19T10:10:00Z   sample.vault-probe.json:1
+  Referenced only by one of the above, so nothing read uses it in the end (2): the same limits as what references it
+    aws-sm:prod/rag-api/db#password   through file:aws/template.yaml
+    vault:[secret]ml/batch   through k8s-secret:argo:_/batch-providers#langsmith   last written 2026-08-11T14:20:00Z
+
+Not known (10)
+  Read by code, and bound by nothing read (2)
+    In use as a key (1): sent where a credential goes, bound to a store entry, or named as its key by a vendor's own package
+      env:.:OPENAI_API_KEY   web/server.ts:7, web/server.ts:23
+    The rest (1)
+      env:.:SMOKE_TIMEOUT   ci/smoke.sh:4
+  Read by code, and bound in more than one place (3)
+    env:.:LANGSMITH_API_KEY   targets: azure-kv:langsmith-api-key, databricks:ml-scope/langsmith-api-key, k8s-secret:chart:_/rag-api-providers#langsmith   app/api.py:42, app/api.py:43, app/api.py:44, app/rag.py:10, app/rag.py:17, +3 more
+    env:.:NIST_API_KEY   targets: aws-ssm:/prod/nist/api-key, k8s-secret:chart:_/rag-api-nist#api_key   app/api.py:16, app/api.py:31, app/api.py:36, app/rag.py:15, app/rag.py:16, +4 more
+    env:.:PINECONE_API_KEY   targets: azure-kv:example-kv/pinecone-api-key, databricks:ml-scope/pinecone-api-key, k8s-secret:chart:_/rag-api-providers#pinecone   app/rag.py:9, azure/functionapp.bicep:10, chart/templates/deployment.yaml:15, databricks/job.json:5
+  Read by code, and set in a file that names no store (5)
+    In use as a key (1): sent where a credential goes, bound to a store entry, or named as its key by a vendor's own package
+      env:.:SERVICE_API_KEY   set: handed in by web/compose.yaml:6   app/api.py:12, app/api.py:20, web/env.ts:7, web/server.ts:8, web/server.ts:11, +1 more
+    The rest (4)
+      env:.:RAG_PAGE_SIZE   set: a literal in app/Dockerfile:2   app/settings.py:14
+      env:.:RAG_TWILIO_SID   set: empty in app/.env.example:2   app/settings.py:12
+      env:.:RELEASE   set: written for later steps by .github/workflows/deploy.yml:9   ci/smoke.sh:6
+      env:.:RESEND_FROM   set: a literal in web/compose.yaml:7   web/env.ts:8
+
+In use (14): something that was read references it
+  aws-sm:arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rag-api/admin-Ab12Cd#key   1 repository (.), 2 places
+  aws-ssm:/prod/nist/api-key   1 repository (.), 2 places   one of several bindings
+  azure-kv:example-kv/azure-openai-key   1 repository (.), 2 places
+  azure-kv:example-kv/pinecone-api-key   1 repository (.), 3 places   one of several bindings
+  azure-kv:langsmith-api-key   1 repository (.), 2 places   one of several bindings
+  databricks:ml-scope/anthropic-api-key   1 repository (.), 2 places
+  databricks:ml-scope/langsmith-api-key   1 repository (.), 2 places   one of several bindings
+  databricks:ml-scope/pinecone-api-key   1 repository (.), 2 places   one of several bindings
+  databricks:ml-scope/twilio-token   1 repository (.), 2 places
+  external:chart:ClusterSecretStore/platform-aws:prod/rag-api/db   1 repository (.), 1 place
+  gh-secret:.:RESEND_API_KEY   1 repository (.), 2 places
+  vault:[secret]ml/langsmith   1 repository (.), 1 place   one of several bindings   last written 2026-09-30T08:00:00Z
+  vault:[secret]ml/nist   1 repository (.), 2 places   one of several bindings   last written 2026-01-15T12:00:00Z
+  vault:[secret]ml/pinecone   1 repository (.), 1 place   one of several bindings   last written 2026-10-02T17:05:00Z

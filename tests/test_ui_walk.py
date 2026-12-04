@@ -1,0 +1,133 @@
+"""What a click on the page lights, and where its columns stand: the page's own script, run by Node."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from keylineage.scan import scan
+from keylineage.ui import _TEMPLATE
+
+SAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sample"
+
+ROUTE = "route:.:POST:/v2/summaries"
+CALL = "operation:openai:chat.completions.create"
+OPENAI, GUARD = "env:.:OPENAI_API_KEY", "env:.:SERVICE_API_KEY"
+
+
+def piece(start: str, end: str) -> str:
+    """The script's own text from `start` up to `end`."""
+    return _TEMPLATE[_TEMPLATE.index(start) : _TEMPLATE.index(end)]
+
+
+@pytest.fixture(scope="module")
+def graph() -> dict:
+    return scan(str(SAMPLE))
+
+
+def lit(graph: dict, picked: str) -> tuple[set[str], set[tuple[str, str, str]]]:
+    """The nodes and links a click on `picked` lights."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    walk = piece("// Everything a node leads to", "function heading(")
+    indexing = piece(
+        "  outOf = new Map(); into = new Map();", '  document.getElementById("counts")'
+    )
+    script = (
+        f"const graph = {json.dumps(graph)};\n"
+        "const edges = graph.edges, keep = new Set(graph.nodes.map((n) => n.id));\n"
+        "const byId = new Map(graph.nodes.map((n) => [n.id, n]));\n"
+        "let outOf, into, carrying;\n"
+        f"{indexing}\n{walk}\n"
+        f"const id = {json.dumps(picked)};\n"
+        'const [after, afterEdges] = reach(id, outOf, "dst"), [before, beforeEdges] = reach(id, into, "src");\n'
+        "console.log(JSON.stringify([[...after, ...before], [...afterEdges, ...beforeEdges].map((e) => [e.src, e.kind, e.dst])]));\n"
+    )
+    done = subprocess.run([node, "-"], input=script, capture_output=True, text=True, check=True)
+    nodes, links = json.loads(done.stdout)
+    return set(nodes), {tuple(link) for link in links}
+
+
+def test_a_route_lights_the_key_each_of_its_calls_carries(graph):
+    nodes, links = lit(graph, ROUTE)
+    assert {ROUTE, CALL, OPENAI, GUARD, "provider:openai"} <= nodes
+    assert (OPENAI, "sent-to", CALL) in links
+    # Where the guard's value comes from is lit; where others send a key is not.
+    assert (GUARD, "set-in", "file:web/compose.yaml") in links
+    assert not any(src == GUARD and kind == "sent-to" for src, kind, _ in links)
+
+
+def test_a_key_lights_the_routes_that_call_with_it_and_no_other_call(graph):
+    nodes, links = lit(graph, OPENAI)
+    assert (ROUTE, "calls", CALL) in links and ROUTE in nodes
+    # The route's guard is another key.
+    assert GUARD not in nodes
+
+    # A key sent to several places: each route that calls with it, and that route's own call.
+    nist = "env:.:NIST_API_KEY"
+    nodes, links = lit(graph, nist)
+    called = {
+        (e["src"], e["dst"])
+        for e in graph["edges"]
+        if e["kind"] == "calls" and e["attrs"].get("key") == nist
+    }
+    assert len(called) > 1
+    assert {(src, dst) for src, kind, dst in links if kind == "calls"} == called
+
+
+def test_a_place_a_key_is_sent_lights_no_call_to_anywhere_else(graph):
+    calls = [e for e in graph["edges"] if e["kind"] == "calls"]
+    nist = [e for e in calls if e["attrs"].get("key") == "env:.:NIST_API_KEY"]
+    picked = nist[0]["dst"]
+    _, links = lit(graph, picked)
+    assert {dst for _, kind, dst in links if kind == "calls"} == {picked}
+
+
+def test_environment_names_stand_first_and_a_file_that_only_sets_one_says_so():
+    titles = re.findall(r'^  \["([^"]+)", \[', piece("const COLUMNS = [", "const DERIVED"), re.M)
+    assert titles[:2] == ["Environment names", "Reads or sets a name"]
+    assert '(setters.has(node.id) ? "set in " : "")' in _TEMPLATE
+
+
+def hand_built() -> dict:
+    """A route whose guard another sends on, and whose call carries a key that a store holds."""
+    nodes = [
+        "route:r",
+        "file:other",
+        "env:guard",
+        "env:key",
+        "endpoint:ours",
+        "endpoint:theirs",
+        "vault:v",
+    ]
+    links = [
+        ("route:r", "reads", "env:guard", {}),
+        ("file:other", "reads", "env:guard", {}),
+        ("env:guard", "sent-to", "endpoint:theirs", {}),
+        ("route:r", "calls", "endpoint:ours", {"key": "env:key"}),
+        ("env:key", "sent-to", "endpoint:ours", {}),
+        ("env:key", "bound-to", "vault:v", {}),
+    ]
+    return {
+        "nodes": [{"id": i, "kind": i.split(":")[0]} for i in nodes],
+        "edges": [{"src": s, "kind": k, "dst": d, "attrs": a} for s, k, d, a in links],
+    }
+
+
+def test_a_route_does_not_light_where_others_send_the_key_that_guards_it():
+    nodes, _ = lit(hand_built(), "route:r")
+    assert nodes == {"route:r", "env:guard", "env:key", "endpoint:ours", "vault:v"}
+    # Picked itself, the guard lights where it is sent.
+    assert "endpoint:theirs" in lit(hand_built(), "env:guard")[0]
+
+
+def test_a_store_lights_the_route_that_calls_with_the_key_it_holds():
+    nodes, links = lit(hand_built(), "vault:v")
+    assert {"vault:v", "env:key", "route:r", "endpoint:ours"} <= nodes
+    assert ("route:r", "calls", "endpoint:ours") in links and "env:guard" not in nodes

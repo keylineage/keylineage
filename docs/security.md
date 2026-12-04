@@ -1,0 +1,96 @@
+# Security and privacy
+
+keylineage is built on one rule: **it reads no values, by default, and never stores, logs, or transmits one.** It maps
+where secrets are named, stored, and used. It does not look for values, so it is not a leak detector,
+and nothing it writes can contain one.
+
+This page says what keylineage reads, writes and asks, and what you have to trust. The short form of the
+rules is in [SECURITY.md](https://github.com/keylineage/keylineage/blob/main/SECURITY.md), which also says
+how to report a vulnerability.
+
+## What it reads
+
+- **Source files and configuration** in the trees you give it: code, deployment files, CI workflows,
+  Terraform, Helm renders, and the like. Files are read as text. It skips directories that hold tools
+  or installed packages (`.venv`, `node_modules`, `.terraform`), and its own worktrees (`.worktrees`,
+  `.claude/worktrees`). It never reads `.git`.
+- **Files you name**: probe records, statements, workspace files, Helm renders, Terraform variables
+  files. A variables file's path is not kept in the graph, only its SHA-256.
+- **Output of vendor tools**, when you run a probe or a remote walk. Each command is asked for names,
+  identifiers and dates, and for nothing else: list commands are given a query for named fields, so
+  free-text tags and descriptions are not printed.
+
+File reads refuse symbolic links and special files, so a link in a checked-out repository cannot send
+the reader to another file.
+
+## What it writes
+
+Every output is names, locations, and hashes:
+
+- the graph (`--json`), the audit, the `explain` and `who-uses` views, the `ui` page and the `diagram`
+  page;
+- probe records;
+- naming, cleanup and rotation plans, and the YAML patches of `clean bindings`;
+- the pull request comment.
+
+Locations are repository-relative paths and line numbers. A graph keeps no absolute path: the same
+tree checked out in two places gives the same bytes. A naming plan keeps no tree path either, so a
+reviewer can make the same plan and approve the same hash.
+
+A rotation plan holds the commands that rotate a credential, and the store identifiers they use. It
+never holds the new value: that moves between the vendor tools through an operating-system pipe.
+
+## What it asks
+
+- **Vendor tools only.** `keylineage` has no network code of its own. Remote requests are made by `gh`,
+  `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc` or `git`, each with the login its owner already
+  set up. keylineage never holds a token, never reads a credential file, and never asks for a scope.
+- **No shell.** Each tool is run with an argument list, never through a shell, and only five modules
+  start a process. The test suite checks both.
+- **Read-only, unless you approve a change.** Probes and scans only read. A cleanup or rotation runs
+  only when you approve its hash, and `check` runs a plan's read steps without changing anything.
+- **Copies are compared by keyed digests, and only when you ask.** With `--read-values`, `copies
+  verify` and `copies find` hash each value under a key made for that one run, in a separate program
+  the store's tool is piped into, and the digests are compared. No value passes through keylineage.
+- **A part of a value is shown only on a second word.** `copies find --show-part` prints a vendor's
+  public label inside its key, or the last four characters of a value of twenty or more, at your
+  terminal. It is in no graph, plan, log or file. Nothing else shows any part of a value.
+
+## What you have to trust
+
+- **The vendor tools and their logins.** keylineage takes the names and dates they print as true. It
+  reads what the tool says, not what the store holds beyond that.
+- **Your repositories.** Parsing is defensive: the tree-sitter parsers run on threads with stacks sized
+  to their input, and YAML and JSON loaders enforce size and nesting limits. But keylineage reads what you
+  point it at.
+- **Pull requests from forks.** The PR check reads the head of the change and never runs it. Use
+  `pull_request` (not `pull_request_target`) on GitHub so the head of a fork is never given your
+  secrets. See [pull request checks](ci.md).
+
+## Least privilege
+
+- **Probes need list and metadata access, never read-value access.** Give each probe a login that
+  can list names, and nothing that reads values. Each probe's access is in [probing secret
+  stores](probes.md#the-probes).
+- **Cleanup and rotation need write access.** Run `clean plan` or `rotate plan` first, read the steps,
+  check the read steps with `check`, then approve the hash it printed.
+- **Probe records are sensitive.** They list your secrets' names, their identifiers and their dates.
+  Keep them with your internal configuration, not in a public repository.
+- **Reports are names too.** A graph, audit or page shows which code uses which name. Treat them as
+  internal, even though they hold no value.
+
+## What it cannot tell you
+
+- **That something is safe to delete.** A dead candidate is a lead: a read it cannot see, a
+  workload outside the tree, or a consumer in another language may still use it. The audit says what
+  it could not see.
+- **Who read a secret.** keylineage learns this only from AWS CloudTrail and Vault's audit log, and only
+  when you run the matching probe. Other stores keep such logs too, and keylineage does not read them.
+- **Anything outside the trees and probes you gave it.** An image built elsewhere, a repository it was
+  not given, or a store it was not asked about is not in the graph.
+
+## Reporting a problem
+
+Report a security issue privately, as [SECURITY.md](https://github.com/keylineage/keylineage/blob/main/SECURITY.md)
+describes. Describe the class of problem and a minimal, synthetic reproduction. Never put a real secret
+value in a report, an issue, or a test fixture, and redact store identifiers that you would not share.

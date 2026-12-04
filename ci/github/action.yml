@@ -1,0 +1,99 @@
+# keylineage's pull request check, as a composite action.
+#
+#   on: pull_request                       # never pull_request_target: the head is a stranger's code
+#   permissions: {contents: read, pull-requests: write}
+#   jobs:
+#     keylineage:
+#       runs-on: ubuntu-latest
+#       steps:
+#         - uses: actions/checkout@v4
+#           with: {fetch-depth: 0}
+#         - uses: keylineage/keylineage/ci/github@v0.1.0
+#
+# It scans the pull request's base and its head, and comments on what the change adds: a name code
+# reads that nothing binds (no-binding-read), a broken reference (not-in-store) or a binding nothing
+# names (bound-not-named). One comment,
+# updated on each push; none until there is something to say. Nothing in the repository is run, and
+# no secret value is read: names and places only. keylineage is installed from this action's own
+# checkout, so nothing is fetched from a package index but keylineage's dependencies.
+name: keylineage pull request check
+description: Comment on a pull request that reads a secret name nothing binds, adds a broken secret reference or leaves a binding unused.
+inputs:
+  kinds:
+    description: The kinds of finding to report, separated by spaces.
+    default: no-binding-read not-in-store bound-not-named
+  comment:
+    description: Whether to comment on the pull request ("true" or "false"). The comment is in the job summary either way.
+    default: "true"
+  fail:
+    description: Whether the job fails when the change makes a finding ("true" or "false").
+    default: "true"
+  github-token:
+    description: The token the comment is posted with; it needs pull-requests write.
+    default: ${{ github.token }}
+  comment-author:
+    description: The login the token comments as, whose comment alone is updated (github-actions[bot] for the default token).
+    default: github-actions[bot]
+outputs:
+  findings:
+    description: '"1" when the change makes a finding of the kinds asked, else "0".'
+    value: ${{ steps.check.outputs.findings }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Install keylineage from this action's checkout
+      shell: bash
+      run: python -m pip install --quiet --disable-pip-version-check "$GITHUB_ACTION_PATH/../.."
+    - name: Scan the base and the head
+      id: check
+      shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        KINDS: ${{ inputs.kinds }}
+        OUT: ${{ runner.temp }}/keylineage-comment.md
+      run: |
+        set -u
+        if [ -z "$BASE" ]; then
+          echo "::error::keylineage pr-check runs on a pull_request event, which names the base"
+          exit 2
+        fi
+        set -- --base "$BASE" --out "$OUT"
+        for kind in $KINDS; do set -- "$@" --kind "$kind"; done
+        status=0
+        keylineage pr-check "$@" > /dev/null || status=$?
+        if [ "$status" -gt 1 ]; then exit "$status"; fi
+        cat "$OUT" >> "$GITHUB_STEP_SUMMARY"
+        echo "findings=$status" >> "$GITHUB_OUTPUT"
+    - name: Comment on the pull request
+      if: inputs.comment == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        AUTHOR: ${{ inputs.comment-author }}
+        PR: ${{ github.event.pull_request.number }}
+        FOUND: ${{ steps.check.outputs.findings }}
+        BODY: ${{ runner.temp }}/keylineage-comment.md
+      run: |
+        set -u
+        # The comment this check wrote before: by its first line, and by its author. Anyone may comment with the first
+        # line, and a comment the token may not edit would leave the check's own unwritten (the second audit, S4).
+        id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --jq ".[] | select(.user.login == \"$AUTHOR\" and (.body | startswith(\"<!-- keylineage pr-check -->\"))) | .id" 2>/dev/null | head -n 1) || id=""
+        posted=0
+        if [ -n "$id" ]; then
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$BODY" > /dev/null || posted=1
+        elif [ "$FOUND" = "1" ]; then
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F "body=@$BODY" > /dev/null || posted=1
+        fi
+        if [ "$posted" != "0" ]; then
+          # A pull request from a fork has a token that may not write: the job summary still has it.
+          echo "::warning::keylineage could not comment on the pull request; the comment is in the job summary"
+        fi
+    - name: Fail when the change makes a finding
+      if: inputs.fail == 'true' && steps.check.outputs.findings == '1'
+      shell: bash
+      run: |
+        echo "::error::this change makes a finding about secrets; see the comment or the job summary"
+        exit 1

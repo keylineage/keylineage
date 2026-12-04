@@ -1,0 +1,11 @@
+{
+  "name": "nightly-embeddings",
+  "new_cluster": {
+    "spark_env_vars": {
+      "PINECONE_API_KEY": "{{secrets/ml-scope/pinecone-api-key}}",
+      "LANGSMITH_API_KEY": "{{secrets/ml-scope/langsmith-api-key}}",
+      "RAG_TWILIO_TOKEN": "{{secrets/ml-scope/twilio-token}}",
+      "ANTHROPIC_API_KEY": "{{secrets/ml-scope/anthropic-api-key}}"
+    }
+  }
+}

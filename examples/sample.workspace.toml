@@ -1,0 +1,8 @@
+# The sample's inputs, in one file: `keylineage audit examples/sample.workspace.toml` gives
+# examples/sample.audit.txt. Each key is a flag's name and takes what the flag takes; a path is
+# from this file's folder.
+keylineage = "workspace"
+version = 1
+root = "sample"
+probe = ["sample.vault-probe.json"]
+avp_backend = "vault"

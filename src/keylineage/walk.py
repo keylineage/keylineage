@@ -1,0 +1,580 @@
+"""The walk: which files are read, in a fixed order, and which unit each belongs to.
+
+The scanned tree is untrusted. Symbolic links are never followed, a file over the size cap or
+not UTF-8 is skipped with a note, and exclusion happens here, so an excluded file is never read
+and defines no unit.
+"""
+
+from __future__ import annotations
+
+import os
+import posixpath
+import re
+import stat
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+
+from .model import Note, bounded
+
+MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_DIR_DEPTH = 64
+
+SKIP_DIRS = frozenset(
+    {
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".tox",
+        ".terraform",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".yarn",
+        "bower_components",
+        # Git worktrees kept inside a repository: each is another checkout of it, which would be read as one more.
+        ".worktrees",
+    }
+)
+
+# Routing is by extension only; content is never sniffed.
+WRITTEN_EXTS = frozenset(
+    {
+        ".yaml",
+        ".yml",
+        ".json",
+        ".tf",
+        ".tofu",
+        ".tfvars",
+        ".hcl",
+        ".bicep",
+        ".bicepparam",
+        ".tpl",
+        ".tmpl",
+        ".ctmpl",
+        ".toml",
+        ".py",
+    }
+)
+YAML_EXTS = frozenset({".yaml", ".yml"})
+JAVASCRIPT_EXTS = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
+CODE_EXTS = frozenset({".rs", ".go", ".java"})  # read for their environment reads, and their words
+SHELL_EXTS = frozenset({".sh", ".bash"})
+# C and C++, by their extension exactly, as their compilers take them (item 34): `.c` is C; a `.h` may be either
+C_FAMILY_EXTS = frozenset({".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"})
+# Buildkite's repository hooks: shell scripts with no extension, under `.buildkite/hooks/` (`readers/buildkite.py`)
+BUILDKITE_HOOKS = frozenset(
+    {
+        "post-checkout",
+        "pre-command",
+        "command",
+        "post-command",
+        "pre-artifact",
+        "post-artifact",
+        "pre-exit",
+    }
+)  # shell scripts: their environment reads, the keys curl sends, and their words
+# Spring's configuration files: read for the placeholders in their values
+SPRING_CONFIG = re.compile(r"(?:application|bootstrap)(?:-[A-Za-z0-9_.-]+)?\.(?:properties|ya?ml)")
+# Files that set environment variables, by name (`readers/places.py`): Compose files, Dockerfiles, .env files
+COMPOSE_FILE = re.compile(r"(?:docker-)?compose(?:[-.][A-Za-z0-9_.-]+)?\.ya?ml")
+DOCKERFILE = re.compile(
+    r"(?:Dockerfile|Containerfile)(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_.-]+\.[Dd]ockerfile"
+)
+DOTENV = re.compile(r"\.env(?:\.[A-Za-z0-9_.-]+)?|[A-Za-z0-9_.-]+\.env")
+
+KUSTOMIZATION_FILES = frozenset({"kustomization.yaml", "kustomization.yml", "Kustomization"})
+UNIT_MARKERS = frozenset({"Chart.yaml"}) | KUSTOMIZATION_FILES
+
+
+def compile_glob(pattern: str) -> re.Pattern[str]:
+    """A glob over the whole relative path: `*` stays inside one name, `**` crosses directories.
+
+    Args:
+        pattern: A glob, relative to the tree's root.
+
+    Returns:
+        The regular expression that matches whole relative paths.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        if pattern.startswith("**/", i):
+            out.append("(?:[^/]+/)*")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif c == "*":
+            out.append("[^/]*")
+            i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return re.compile("".join(out))
+
+
+def _plain_name(name: str) -> bool:
+    return all(ord(c) >= 32 and ord(c) != 127 for c in name)
+
+
+def _agent_worktrees(rel: str) -> bool:
+    """Whether a directory is where Claude Code keeps its worktrees: `.claude/worktrees`, at any depth.
+
+    By the two names together: a directory called `worktrees` may be anyone's, and what else
+    `.claude` holds is read.
+    """
+    return rel == ".claude/worktrees" or rel.endswith("/.claude/worktrees")
+
+
+def walk(
+    root: str, exclude: Sequence[str] = (), prefix: str = "", own: Sequence[str] = ()
+) -> tuple[list[str], list[Note], frozenset[str]]:
+    """Walk `root` and collect regular files, skip notes, and repository roots.
+
+    Args:
+        root: Directory path to traverse without following symlinks.
+        exclude: Glob patterns of paths or directories to omit, in the tree's paths.
+        prefix: Where `root` sits in the tree (a root's `as`); "" when it is the tree. Every
+            path returned is under it, and `root`'s own top is a repository of that name.
+        own: Glob patterns to omit from `root`'s own top, as a root's `exclude` names them.
+
+    Returns:
+        Tuple of `(sorted_posix_files, notes, repository_roots)`.
+    """
+    patterns = [compile_glob(p) for p in exclude]
+    owned = [compile_glob(p) for p in own]
+    lead = f"{prefix}/" if prefix else ""
+
+    def excluded(rel: str, is_dir: bool) -> bool:
+        tree = lead + rel
+        return any(
+            p.fullmatch(tree) or (is_dir and p.fullmatch(tree + "/")) for p in patterns
+        ) or any(p.fullmatch(rel) or (is_dir and p.fullmatch(rel + "/")) for p in owned)
+
+    files: list[str] = []
+    notes: list[Note] = []
+    repositories: set[str] = set()
+    stack: list[tuple[str, str, int]] = [(root, "", 0)]
+    while stack:
+        abs_dir, rel_dir, depth = stack.pop()
+        try:
+            entries = sorted(os.scandir(abs_dir), key=lambda e: e.name)
+        except OSError as err:
+            notes.append(Note(rel_dir or ".", "unreadable", err.strerror or ""))
+            continue
+        for entry in entries:
+            rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
+            if entry.name == ".git":
+                # A directory, or the file a worktree or submodule has. Never read, only noted.
+                repositories.add(rel_dir or ".")
+                continue
+            if not _plain_name(entry.name):
+                notes.append(Note(bounded(rel), "name-has-control-characters"))
+                continue
+            if entry.is_symlink():
+                notes.append(Note(rel, "symlink-not-followed"))
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                if entry.name in SKIP_DIRS or _agent_worktrees(rel) or excluded(rel, True):
+                    continue
+                if depth + 1 >= MAX_DIR_DEPTH:
+                    notes.append(Note(rel, "too-deep"))
+                    continue
+                stack.append((entry.path, rel, depth + 1))
+            elif entry.is_file(follow_symlinks=False) and not excluded(rel, False):
+                files.append(rel)
+    if prefix:
+        files = [lead + rel for rel in files]
+        notes = [Note(bounded(lead + note.file), note.kind, note.detail) for note in notes]
+        repositories = {lead + rel if rel != "." else prefix for rel in repositories} | {prefix}
+    files.sort()
+    return files, notes, frozenset(repositories)
+
+
+@dataclass(frozen=True)
+class Root:
+    """One directory read into the tree: where it is, the name its files are read under, and what of it is read.
+
+    `name` is the root's `as`: "" for a root that is the tree's top (one checkout, or the work
+    folder `repos fetch` wrote, whose clones carry their names), else the path its files sit
+    under, which is a repository of that name. `exclude` is from the root's own top.
+    `repositories`, when given, are the only ones read, by their names in the tree.
+    """
+
+    path: str
+    name: str = ""
+    exclude: tuple[str, ...] = field(default=())
+    repositories: tuple[str, ...] = field(default=())
+
+
+def walk_roots(
+    roots: Sequence[Root], exclude: Sequence[str] = ()
+) -> tuple[list[str], list[Note], frozenset[str], dict[str, tuple[str, str]]]:
+    """Walk each root into one tree: its files, notes and repositories, and where each file is read from.
+
+    The last is each file's (root directory, path from it). Refused, naming the roots: two roots
+    giving one repository or one file, a root whose `as` is inside another's, and a repository
+    picked that the root does not hold.
+
+    Args:
+        roots: The roots to walk, each with its `as` name.
+        exclude: Path globs to leave out.
+
+    Returns:
+        The files, the notes, the repositories, and each file's (root directory, path from it).
+    """
+    files: list[str] = []
+    notes: list[Note] = []
+    repositories: set[str] = set()
+    where: dict[str, tuple[str, str]] = {}
+    given: dict[str, int] = {}
+    named = [root.name for root in roots if root.name]
+    for at, first in enumerate(named):
+        for second in named[at + 1 :]:
+            if first == second or first.startswith(f"{second}/") or second.startswith(f"{first}/"):
+                raise ValueError(
+                    f"two roots are read as {bounded(first)!r} and {bounded(second)!r}: one would be inside the other"
+                )
+    for number, root in enumerate(roots):
+        found, found_notes, found_repositories = walk(root.path, exclude, root.name, root.exclude)
+        if root.repositories:
+            missing = sorted(set(root.repositories) - found_repositories)
+            if missing:
+                raise ValueError(
+                    f"the root at {bounded(root.path)} holds no repository {bounded(missing[0])!r}; it holds: "
+                    f"{bounded(', '.join(sorted(found_repositories)) or 'none')}"
+                )
+
+            def picked(rel: str, chosen: tuple[str, ...] = root.repositories) -> bool:
+                return any(rel == pick or rel.startswith(f"{pick}/") for pick in chosen)
+
+            found = [rel for rel in found if picked(rel)]
+            found_notes = [note for note in found_notes if picked(note.file)]
+            found_repositories = frozenset(rel for rel in found_repositories if picked(rel))
+        for repository in sorted(found_repositories):
+            if repository in given:
+                raise _twice(repository, roots[given[repository]], root)
+            given[repository] = number
+        for other in roots:
+            if other is not root and other.name:
+                inside = next((rel for rel in found if rel.startswith(f"{other.name}/")), None)
+                if inside is not None:
+                    raise _twice(other.name, root, other)
+        for rel in found:
+            where[rel] = (root.path, rel[len(root.name) + 1 :] if root.name else rel)
+        files += found
+        notes += found_notes
+        repositories |= found_repositories
+    files.sort()
+    return files, notes, frozenset(repositories), where
+
+
+def _twice(repository: str, first: Root, second: Root) -> ValueError:
+    """The refusal of a repository two roots give: which one is meant is the operator's to say.
+
+    The hint is to leave it out of the unnamed root (the work folder), where its path from the
+    root's top is its name: two named roots cannot give one, since one would be inside the other.
+    """
+    keep, drop = (second, first) if second.name else (first, second)
+    return ValueError(
+        f"{bounded(repository)!r} is given by two roots, {bounded(first.path)} and {bounded(second.path)}: "
+        f'leave one out. To read the one at {bounded(keep.path)}, add exclude = ["{bounded(repository)}"] '
+        f"to the root at {bounded(drop.path)}"
+    )
+
+
+def is_kustomization(rel: str) -> bool:
+    """Return whether `rel` is a Kustomize manifest (`kustomization.yaml`, `.yml`, or `Kustomization`).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a Kustomize manifest: `kustomization.yaml`, `.yml`, or `Kustomization`.
+    """
+    return posixpath.basename(rel) in KUSTOMIZATION_FILES
+
+
+def routed(rel: str) -> bool:
+    """Return whether any scanner reader handles `rel`.
+
+    Go, Rust, Java, C/C++, and shell files match exact extension case just as their
+    toolchains do (for example, `go build` ignores `Main.GO`).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when some reader reads the file.
+    """
+    ext = posixpath.splitext(rel)[1]
+    return (
+        ext.lower() in WRITTEN_EXTS | JAVASCRIPT_EXTS
+        or ext in CODE_EXTS | SHELL_EXTS | C_FAMILY_EXTS
+        or is_spring_config(rel)
+        or is_dockerfile(rel)
+        or is_dotenv(rel)
+        or is_buildkite_hook(rel)
+        or is_kustomization(rel)
+    )
+
+
+def is_buildkite_hook(rel: str) -> bool:
+    """A Buildkite repository hook, by its place and name: read as a shell script, wherever its repository's top is.
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a Buildkite repository hook, read as a shell script.
+    """
+    folder, name = posixpath.split(rel)
+    return name in BUILDKITE_HOOKS and (
+        folder == ".buildkite/hooks" or folder.endswith("/.buildkite/hooks")
+    )
+
+
+def is_python(rel: str) -> bool:
+    """Return whether `rel` is a Python source file (`.py`).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a Python source file (`.py`).
+    """
+    return posixpath.splitext(rel)[1].lower() == ".py"
+
+
+def is_javascript(rel: str) -> bool:
+    """Return whether `rel` is a JavaScript or TypeScript source file.
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a JavaScript or TypeScript source file.
+    """
+    return posixpath.splitext(rel)[1].lower() in JAVASCRIPT_EXTS
+
+
+def is_rust(rel: str) -> bool:
+    """Return whether `rel` is a Rust source file (`.rs`).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a Rust source file (`.rs`).
+    """
+    return posixpath.splitext(rel)[1] == ".rs"
+
+
+def is_java(rel: str) -> bool:
+    """Return whether `rel` is a Java source file (`.java`).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a Java source file (`.java`).
+    """
+    return posixpath.splitext(rel)[1] == ".java"
+
+
+def is_shell(rel: str) -> bool:
+    """Return whether `rel` is a shell script (`.sh`, `.bash`, `.zsh`).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a shell script (`.sh`, `.bash` or `.zsh`).
+    """
+    return posixpath.splitext(rel)[1] in SHELL_EXTS
+
+
+def is_compose(rel: str) -> bool:
+    """Return whether `rel` is a Docker Compose file.
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a Docker Compose file.
+    """
+    return COMPOSE_FILE.fullmatch(posixpath.basename(rel)) is not None
+
+
+def is_dockerfile(rel: str) -> bool:
+    """Return whether `rel` is a Dockerfile.
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a Dockerfile.
+    """
+    return DOCKERFILE.fullmatch(posixpath.basename(rel)) is not None
+
+
+def is_dotenv(rel: str) -> bool:
+    """Return whether `rel` is a `.env` file.
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a `.env` file.
+    """
+    return DOTENV.fullmatch(posixpath.basename(rel)) is not None
+
+
+def is_spring_config(rel: str) -> bool:
+    """Return whether `rel` is a Spring Boot configuration file.
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a Spring Boot configuration file.
+    """
+    return SPRING_CONFIG.fullmatch(posixpath.basename(rel)) is not None
+
+
+def is_c_family(rel: str) -> bool:
+    """Return whether `rel` is a C or C++ source or header file.
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a C or C++ source or header file.
+    """
+    return posixpath.splitext(rel)[1] in C_FAMILY_EXTS
+
+
+def is_go(rel: str) -> bool:
+    """Return whether `rel` is a Go source file (`.go`).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a Go source file (`.go`).
+    """
+    return posixpath.splitext(rel)[1] == ".go"
+
+
+def is_yaml(rel: str) -> bool:
+    """Return whether `rel` is a YAML file (`.yaml` or `.yml`).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a YAML file (`.yaml` or `.yml`).
+    """
+    return posixpath.splitext(rel)[1].lower() in YAML_EXTS
+
+
+def read_text(root: str, rel: str, inner: str = "") -> str | Note:
+    """The file's text, or a note saying why it was not read.
+
+    `inner` is the file's path from `root` when it is not `rel`, its path in the tree: a file of a
+    root read under its `as`. A note names the file by `rel`.
+
+    Args:
+        root: The root directory of the tree.
+        rel: The file's path, as the tree names it.
+        inner: The file's path from `root` when it differs from `rel`, as for a root read under its `as`; empty otherwise.
+
+    Returns:
+        The file's text, or a note saying why it was not read.
+    """
+    path = os.path.join(root, *(inner or rel).split("/"))
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode):
+            return Note(rel, "not-a-regular-file")
+        if info.st_size > MAX_FILE_BYTES:
+            return Note(rel, "too-large", f"over {MAX_FILE_BYTES} bytes")
+        # Opened without following a link, and checked again once open: the path may have changed since lstat.
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(descriptor, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return Note(rel, "not-a-regular-file")
+            data = handle.read(MAX_FILE_BYTES + 1)
+    except OSError as err:
+        return Note(rel, "unreadable", err.strerror or "")
+    if len(data) > MAX_FILE_BYTES:
+        return Note(rel, "too-large", f"over {MAX_FILE_BYTES} bytes")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return Note(rel, "not-utf8")
+
+
+def unit_roots(files: Sequence[str]) -> frozenset[str]:
+    """Directories that hold a chart or a kustomization: each is one unit.
+
+    Args:
+        files: The files of the tree.
+
+    Returns:
+        The directories that hold a chart or a kustomization: each is one unit.
+    """
+    return frozenset(
+        posixpath.dirname(f) or "." for f in files if posixpath.basename(f) in UNIT_MARKERS
+    )
+
+
+def repository_of(rel: str, repositories: frozenset[str]) -> str:
+    """The nearest repository root above `rel`, else the scan root itself.
+
+    Args:
+        rel: The file's path.
+        repositories: The repository roots of the tree.
+
+    Returns:
+        The nearest repository root above the file, or the scan root itself when there is none.
+    """
+    current = posixpath.dirname(rel) or "."
+    while current != "." and current not in repositories:
+        current = posixpath.dirname(current) or "."
+    return current
+
+
+def unit_of(rel: str, roots: frozenset[str], repository: str = ".") -> str:
+    """The nearest directory above `rel` that is a unit root, else the file's own directory.
+
+    Names join only inside one unit, so two services in one repository never link by name.
+    The search stops at the file's repository root: a unit never spans two repositories.
+
+    Args:
+        rel: The file's path.
+        roots: The unit roots of the tree.
+        repository: The repository the file belongs to.
+
+    Returns:
+        The nearest unit root above the file, or the file's own directory when there is none.
+    """
+    own = posixpath.dirname(rel) or "."
+    current = own
+    while True:
+        if current in roots:
+            return current
+        if current in (repository, "."):
+            return own
+        current = posixpath.dirname(current) or "."

@@ -1,0 +1,1251 @@
+"""The graph as one page to open in a browser: the audit first, then columns of nodes and the links between them.
+
+The page is a single file with the graph inside it. It loads nothing from anywhere, so it works
+from disk and says nothing to any server. Text from the graph reaches the page only as text:
+the data sits in a JSON block with every angle bracket and ampersand escaped, and the script
+puts it on the page with `textContent`, never as markup.
+
+What the page adds to the graph is worked out here, in Python, and put beside it in the data:
+
+- **The audit**, as `keylineage audit` gives it, for all repositories and for each one, so the first
+  thing the page shows is what nothing uses, what is broken, what is not known and what is in use.
+- **What repositories share** (`overlap.shared`), for the page to keep to the ones a person ticks:
+  the same store entry, the same credential under different entries, the same name bound
+  differently, and calls between them.
+- **Rotation commands.** For each store entry a recipe can write to, the `keylineage rotate plan`
+  command for it, with what the graph cannot know left as `<PLACEHOLDERS>`. The page shows them to
+  copy. It runs nothing: a plan is made, read and approved in the terminal.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import re
+import shlex
+
+from .audit import findings
+from .copies import Sent
+from .model import bounded
+from .naming.check import evaluate as naming_evaluate
+from .naming.policy import Policy
+from .overlap import shared as overlap_shared
+from .probe import PROFILE as _DBX_PROFILE
+from .rotate import stores as store_module
+from .rotate.plan import PlanError
+from .whouses import every as who_uses_every
+
+# store node kind -> how `keylineage rotate plan --store` names such an entry
+STORE_KINDS = {
+    "aws-secretsmanager": "aws-sm",
+    "azure-keyvault": "azure-kv",
+    "databricks": "databricks",
+    "vault": "vault",
+}
+_STORE_SPEC = re.compile(
+    r"aws-sm:[A-Za-z0-9/_+=.@:][A-Za-z0-9/_+=.@:-]{0,2047}"
+    # one of several AWS probes listed it: named by its account and region, as `rotate plan --store` takes it
+    r"|aws-sm:\[[0-9]{12}/[a-z]{2}(?:-[a-z]{1,12}){1,3}-[0-9]\][A-Za-z0-9/_+=.@-]{1,512}"
+    r"|azure-kv:[A-Za-z0-9][A-Za-z0-9-]{0,23}/[0-9A-Za-z][0-9A-Za-z-]{0,126}"
+    r"|databricks:(?:\[[a-z0-9.-]{1,253}\])?[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127}/[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127}"
+    # a field of a Vault secret: a plan writes one field, so one named without its field is replaced by hand
+    r"|vault:\[[A-Za-z0-9_.][A-Za-z0-9_./-]{0,200}\][A-Za-z0-9_.@/-]{1,512}#[A-Za-z0-9_.][A-Za-z0-9_.-]{0,127}"
+)
+_AWS_ACCOUNT = re.compile(r"aws-sm:\[([0-9]{12})/")
+_PLACEHOLDERS = re.compile(r"__TITLE__|__DATA__")
+# recipe -> the options it needs that a graph does not hold, with what to put there
+RECIPE_OPTIONS = {
+    "aws-iam-key": ("--user <IAM_USER>", "--old-key <ACCESS_KEY_ID>"),
+    "azure-storage-key": (
+        "--resource-group <RESOURCE_GROUP>",
+        "--account <STORAGE_ACCOUNT>",
+        "--in-use <key1|key2>",
+    ),
+    "azure-ai-key": (
+        "--resource-group <RESOURCE_GROUP>",
+        "--account <AI_ACCOUNT>",
+        "--in-use <key1|key2>",
+    ),
+    "azure-app-secret": ("--app-id <APPLICATION_ID>", "--old-key <SECRET_KEY_ID>"),
+    "databricks-token": ("--old-key <TOKEN_ID>",),
+    "pinecone-api-key": (
+        "--organization=<ORG_ID>",
+        "--project <PROJECT_ID>",
+        "--old-key <API_KEY_ID>",
+        "--name <KEY_NAME>",
+    ),
+}
+# what an entry is sent to -> the recipe that makes that kind of credential
+BY_PROVIDER = {
+    "azure-openai": "azure-ai-key",
+    "databricks": "databricks-token",
+    "pinecone": "pinecone-api-key",
+}
+
+
+_IN_WORKSPACE = re.compile(r"databricks:\[([^\]]+)\]")
+
+
+_TEMPLATE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="keylineage">
+<title>__TITLE__</title>
+<style>
+:root {
+  --bg: #fbfaf7; --panel: #ffffff; --ink: #1d1c1a; --muted: #6b6860; --line: #dedbd3;
+  --edge: #b9b5aa; --accent: #1f5fbf; --accent-soft: #e4edfb; --warn: #b4540a; --warn-soft: #fdf0e1;
+  --bad: #b3261e; --bad-soft: #fbe9e7; --ok: #2e7d32; --ok-soft: #e8f5e9; --node: #ffffff; --derived: #c9c5ba;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #171716; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09d94; --line: #36352f;
+    --edge: #5c5a52; --accent: #7fb0ff; --accent-soft: #1d2c44; --warn: #f0a155; --warn-soft: #3a2a17;
+    --bad: #ff8a80; --bad-soft: #3d1d1a; --ok: #81c784; --ok-soft: #1b3320; --node: #262623; --derived: #4a4841;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; display: flex; flex-direction: column; }
+header { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; padding: 12px 20px 10px; border-bottom: 1px solid var(--line); }
+h1 { font-size: 17px; margin: 0; font-weight: 650; }
+#counts { color: var(--muted); }
+.controls { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+.toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: var(--muted); cursor: pointer; }
+.toggle[hidden] { display: none; }
+select { max-width: 260px; }
+select, input[type=search] { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit; }
+input[type=search] { min-width: 220px; }
+main { flex: 1; display: flex; min-height: 0; }
+#canvas { flex: 1; overflow: auto; padding: 8px 12px 24px; }
+aside { width: 440px; max-width: 48vw; border-left: 1px solid var(--line); background: var(--panel); overflow: auto; padding: 16px 18px 28px; }
+aside h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 20px 0 6px; font-weight: 600; }
+aside h2:first-child { margin-top: 0; }
+aside h3 { font-size: 13px; margin: 12px 0 4px; font-weight: 600; }
+aside h4 { font-size: 12.5px; margin: 8px 0 2px; font-weight: 600; color: var(--muted); }
+details.rest > summary { cursor: pointer; font-size: 12.5px; margin: 8px 0 2px; font-weight: 600; color: var(--muted); }
+#picked { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; font-weight: 600; }
+.kind { color: var(--muted); margin: 2px 0 0; }
+.summary { font-weight: 600; margin: 0 0 6px; }
+.rests { color: var(--muted); font-size: 12.5px; margin: 0; }
+ul { list-style: none; margin: 0; padding: 0; }
+li { padding: 5px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+li:last-child { border-bottom: 0; }
+li.deeper { padding-left: 14px; }
+.mono { font: 12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.where { color: var(--muted); font-size: 12.5px; }
+button.link { all: unset; cursor: pointer; color: var(--accent); font: 12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+button.link:hover, button.link:focus-visible { text-decoration: underline; }
+button.copy { font: 12px system-ui, sans-serif; padding: 2px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--ink); cursor: pointer; }
+.tag { display: inline-block; font-size: 11.5px; padding: 0 6px; border-radius: 9px; background: var(--warn-soft); color: var(--warn); margin-right: 6px; }
+.tag.ok { background: var(--ok-soft); color: var(--ok); }
+.tag.bad { background: var(--bad-soft); color: var(--bad); }
+.group { border-radius: 8px; padding: 8px 10px; margin: 8px 0; border: 1px solid var(--line); }
+.group > summary { cursor: pointer; font-weight: 650; }
+.group.dead > summary { color: var(--warn); }
+.group.broken > summary { color: var(--bad); }
+.group.use > summary { color: var(--ok); }
+.caveat { color: var(--muted); font-size: 12px; margin: 0 0 4px; }
+pre.command { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; margin: 4px 0; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.empty { color: var(--muted); }
+details.more > summary { cursor: pointer; color: var(--muted); font-size: 13px; text-transform: uppercase; letter-spacing: .05em; margin-top: 18px; }
+svg { display: block; }
+.column-title { font-size: 12px; fill: var(--muted); text-transform: uppercase; letter-spacing: .05em; font-weight: 600; }
+.node rect { fill: var(--node); stroke: var(--line); stroke-width: 1; }
+.node text { fill: var(--ink); font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; pointer-events: none; }
+.repository-title { font-size: 11.5px; fill: var(--muted); font-weight: 600; }
+.node { cursor: pointer; }
+.node:focus-visible rect { stroke: var(--accent); stroke-width: 2; }
+.node.naming-ok rect { stroke: var(--ok); fill: var(--ok-soft); }
+.node.naming-bad rect { stroke: var(--bad); fill: var(--bad-soft); }
+.node.gap rect { stroke: var(--warn); fill: var(--warn-soft); }
+.node.on rect { stroke: var(--accent); stroke-width: 2; fill: var(--accent-soft); }
+.node.shared rect { stroke: var(--accent); stroke-width: 2.5; stroke-dasharray: 5 2; }
+details.picker { position: relative; }
+details.picker > summary { list-style: none; cursor: pointer; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+details.picker .choices { position: absolute; right: 0; z-index: 5; margin-top: 4px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); min-width: 260px; max-height: 60vh; overflow: auto; }
+details.picker fieldset { border: 0; margin: 6px 0 0; padding: 0; }
+details.picker legend { font-size: 12px; color: var(--muted); }
+details.picker label { display: block; padding: 2px 0; white-space: nowrap; }
+.edge { fill: none; stroke: var(--edge); stroke-width: 1.2; }
+.edge.derived { stroke: var(--derived); stroke-dasharray: 3 3; }
+.edge.on { stroke: var(--accent); stroke-width: 2; }
+svg.picking .node:not(.on), svg.picking .edge:not(.on) { opacity: .22; }
+svg.searching .node:not(.hit) { opacity: .22; }
+</style>
+</head>
+<body>
+<header>
+  <h1>__TITLE__</h1>
+  <span id="counts"></span>
+  <div class="controls">
+    <label class="toggle" id="non-secret-wrap" hidden><input id="show-non-secrets" type="checkbox"><span id="non-secret-label"></span></label>
+    <details id="repositories" class="picker" hidden><summary id="chosen"></summary><div class="choices"><button id="compare-all" class="link" type="button">Compare all</button> &middot; <button id="clear-repos" class="link" type="button">Clear</button><fieldset id="repository-list"><legend>Tick one to see it alone, or more to see what they share</legend></fieldset></div></details>
+    <select id="naming" aria-label="Key naming" hidden></select>
+    <input id="search" type="search" placeholder="Find a name" aria-label="Find a name">
+  </div>
+</header>
+<main>
+  <div id="canvas"></div>
+  <aside id="side" aria-live="polite"></aside>
+</main>
+<script id="graph" type="application/json">__DATA__</script>
+<script>
+"use strict";
+const DATA = JSON.parse(document.getElementById("graph").textContent);
+const graph = DATA.graph || {}, audits = DATA.audits || {}, rotations = DATA.rotations || {}, naming = DATA.naming || null, who = DATA.who || {};
+const SHARED = DATA.shared || null;
+const allNodes = graph.nodes || [], allEdges = graph.edges || [], gaps = graph.gaps || [];
+const unresolved = graph.unresolved || [], notes = graph.notes || [];
+const repositories = (graph.repositories || []).slice().sort((a, b) => b.length - a.length);
+const COLUMNS = [
+  ["Environment names", ["env"]],
+  ["Reads or sets a name", ["workload", "file", "route"]],
+  ["Read at runtime", ["runtime-reader"]],
+  ["The developer's shell", ["shell-env"]],
+  ["Kubernetes Secrets", ["k8s-secret"]],
+  ["Stores", ["vault", "aws-secretsmanager", "aws-ssm", "azure-keyvault", "databricks", "databricks-scope", "vault-mount", "avp", "external", "github-actions-secret", "github-store", "aws-store", "azure-vault", "gcp-secretmanager", "gcp-store"]],
+  ["Credentials", ["credential"]],
+  ["Endpoints", ["endpoint", "operation", "pinecone-index"]],
+  ["Sent to", ["provider", "host", "action", "mcp-server"]],
+];
+// Files a name is set in that read, name and call nothing: they stand among the readers, and are not one.
+const doers = new Set(allEdges.filter((edge) => edge.kind !== "set-in").map((edge) => edge.src));
+const setters = new Set(allEdges.filter((edge) => edge.kind === "set-in" && !doers.has(edge.dst)).map((edge) => edge.dst));
+const DERIVED = new Set(["part-of", "in-scope", "in-mount", "in-secret", "in-store"]);
+const GAP = 48, ROW = 30, TOP = 44, BOX = 22, LEFT = 12;
+const SVG = "http://www.w3.org/2000/svg";
+
+function make(name, attributes, text) {
+  const element = name === "svg" || ["g", "rect", "text", "path", "title"].includes(name)
+    ? document.createElementNS(SVG, name) : document.createElement(name);
+  for (const key in attributes || {}) element.setAttribute(key, attributes[key]);
+  if (text !== undefined) element.textContent = text;
+  return element;
+}
+
+// The repository a node belongs to: what it says, or the repository its path or unit lies in. Shared things belong to none.
+function inside(path) {
+  for (const name of repositories) if (name !== "." && (path === name || path.startsWith(name + "/"))) return name;
+  return repositories.includes(".") ? "." : "";
+}
+function repositoryOf(node) {
+  const a = node.attrs || {};
+  if (a.repository) return a.repository;
+  if (node.kind === "file") return inside(a.path || "");
+  if (a.unit !== undefined && ["workload", "k8s-secret", "external"].includes(node.kind)) return inside(a.unit || ".");
+  return "";
+}
+function within(path, repository) {
+  return repository && repository !== "." && path.startsWith(repository + "/") ? path.slice(repository.length + 1) : path;
+}
+function last(repository) { return repository.split("/").pop(); }
+
+function label(node) {
+  const a = node.attrs || {}, own = repositoryOf(node);
+  const unit = (where) => { const short = within(where || ".", own); return short && short !== "." && short !== where.split("/").pop() + "/" ? " (" + short + ")" : ""; };
+  if (node.kind === "workload") return (a.workload_kind || "") + " " + (a.name || "") + unit(a.unit);
+  if (node.kind === "file") return (setters.has(node.id) ? "set in " : "") + within(a.path || node.id, own);
+  if (node.kind === "env" || node.kind === "shell-env" || node.kind === "github-actions-secret") return a.name || node.id;
+  if (node.kind === "github-store") return (a.organisation ? "Organisation " + a.organisation + ": " : "") + "Actions secrets" + (a.outcome && a.outcome !== "listed" ? " (" + a.outcome + ")" : "");
+  if (node.kind === "action") return a.name || node.id;
+  if (node.kind === "mcp-server") return "MCP server " + (a.name || node.id);
+  if (node.kind === "route") return (a.method || "") + " " + (a.path || "");
+  if (node.kind === "endpoint") return (a.method || "") + " " + (a.host || "") + (a.path || "");
+  if (node.kind === "operation") return (a.provider || "") + ": " + (a.call || "");
+  if (node.kind === "pinecone-index") return "pinecone index " + (a.host || a.name || "");
+  if (node.kind === "k8s-secret") return (a.name || "") + (a.key ? " \\u00b7 " + a.key : "") + unit(a.unit);
+  if (node.kind === "databricks-scope") return (a.workspace ? a.workspace + " \\u00b7 " : "") + (a.scope || "") + (a.outcome === "readable" ? "" : " (" + (a.outcome || "not asked") + ")");
+  if (node.kind === "credential") return a.label || node.id;
+  if (node.kind === "runtime-reader") return (a.name || "someone") + (a.address ? " from " + a.address : "");
+  if (node.kind === "vault-mount") return (a.mount || "") + (a.outcome === "listed" ? "" : " (" + (a.outcome || "not asked") + ")");
+  const colon = node.id.indexOf(":");
+  return colon === -1 ? node.id : node.id.slice(colon + 1);
+}
+
+function short(text, limit) {
+  return text.length > limit ? text.slice(0, limit - 1) + "\\u2026" : text;
+}
+
+const byId = new Map(allNodes.map((node) => [node.id, node]));
+const gapsOf = new Map();
+for (const gap of gaps) {
+  if (!gapsOf.has(gap.node)) gapsOf.set(gap.node, []);
+  gapsOf.get(gap.node).push(gap);
+}
+
+// What two or more of the chosen repositories share, from what the page holds (`overlap.among`, which a test runs this against).
+function sharedAmong(found, chosen) {
+  const picked = new Set(chosen), keepTo = (by) => Object.fromEntries(Object.entries(by).filter(([repository]) => picked.has(repository)));
+  const entries = [], credentials = [], names = [], calls = [];
+  for (const item of found.entries || []) {
+    const mine = keepTo(item.repositories);
+    if (Object.keys(mine).length >= 2) entries.push(Object.assign({}, item, { repositories: mine }));
+  }
+  for (const item of found.credentials || []) {
+    const used = item.entries.map((one) => ({ entry: one.entry, repositories: one.repositories.filter((repository) => picked.has(repository)) })).filter((one) => one.repositories.length);
+    const spread = new Set(used.flatMap((one) => one.repositories));
+    if (used.length >= 2 && spread.size >= 2) credentials.push(Object.assign({}, item, { entries: used }));
+  }
+  for (const item of found.names || []) {
+    const mine = keepTo(item.repositories), sets = Object.values(mine).map((held) => JSON.stringify(held));
+    if (Object.keys(mine).length >= 2 && new Set(sets).size > 1) names.push(Object.assign({}, item, { repositories: mine }));
+  }
+  for (const item of found.calls || []) {
+    const callers = item.callers.filter((repository) => picked.has(repository));
+    if (picked.has(item.serves) && callers.length) calls.push(Object.assign({}, item, { callers }));
+  }
+  return { entries, credentials, names, calls };
+}
+
+// One repository, several, or all: their own nodes, and the shared ones they lead to or come from.
+function shown(chosen) {
+  if (!chosen.length) return new Set(allNodes.map((node) => node.id));
+  const picked = new Set(chosen);
+  const keep = new Set(allNodes.filter((node) => picked.has(repositoryOf(node))).map((node) => node.id));
+  const queue = [...keep];
+  const near = new Map();
+  for (const edge of allEdges) {
+    if (!near.has(edge.src)) near.set(edge.src, []);
+    if (!near.has(edge.dst)) near.set(edge.dst, []);
+    near.get(edge.src).push(edge.dst);
+    near.get(edge.dst).push(edge.src);
+  }
+  while (queue.length) {
+    for (const other of near.get(queue.pop()) || []) {
+      const node = byId.get(other);
+      if (node && !keep.has(other) && repositoryOf(node) === "") { keep.add(other); queue.push(other); }
+    }
+  }
+  return keep;
+}
+
+const canvas = document.getElementById("canvas"), side = document.getElementById("side");
+const picker = document.getElementById("repositories"), chosenSummary = document.getElementById("chosen"), repositoryList = document.getElementById("repository-list"), namingFilter = document.getElementById("naming");
+const nonSecretWrap = document.getElementById("non-secret-wrap"), showNonSecretsBox = document.getElementById("show-non-secrets"), nonSecretLabel = document.getElementById("non-secret-label");
+let svg, nodeShapes = new Map(), edgeShapes = [], outOf = new Map(), into = new Map(), carrying = new Map(), current = "", namingMode = "", showNonSecrets = false;
+// The repositories ticked: none is all of them, one is that one alone (`current`), more is a comparison.
+let chosen = [], onlyShared = false;
+const comparing = () => chosen.length >= 2;
+const ownName = (repository) => repository === "." ? "the tree's top (.)" : last(repository);
+
+const nonSecretIds = new Set(allNodes.filter((n) => (n.attrs || {}).non_secret === "yes").map((n) => n.id));
+if (nonSecretIds.size) {
+  nonSecretWrap.hidden = false;
+  nonSecretLabel.textContent = "Show config in secrets (" + nonSecretIds.size + ")";
+  showNonSecretsBox.addEventListener("change", () => { showNonSecrets = showNonSecretsBox.checked; draw(); overview(); });
+}
+
+const NAMING_LABELS = {
+  rename: "Ready to rename",
+  "wrong-provider": "Wrong provider",
+  collision: "Collision",
+  blocked: "Blocked",
+  "needs-metadata": "Needs metadata",
+  "ambiguous-provider": "Ambiguous provider",
+  "missing-provider": "Missing provider",
+  "not-proven": "Name only, not proven",
+};
+
+function matchesNaming(item, mode) {
+  if (!mode || !item) return true;
+  if (mode === "compliant") return Boolean(item.compliant);
+  if (mode === "non-compliant") return !item.compliant;
+  return item.status === mode;
+}
+
+// The naming counts and keys of what is chosen: all, one repository, or several together.
+function namingScope() {
+  const byRepo = naming.by_repo || {}, empty = { counts: { total: 0, compliant: 0, non_compliant: 0, by_status: {} }, nodes: [] };
+  if (!comparing()) return byRepo[current] || byRepo[""] || empty;
+  const counts = { total: 0, compliant: 0, non_compliant: 0, by_status: {} }, nodes = [];
+  for (const repository of chosen) {
+    const one = byRepo[repository];
+    if (!one) continue;
+    nodes.push(...(one.nodes || []));
+    for (const key of ["total", "compliant", "non_compliant"]) counts[key] += (one.counts || {})[key] || 0;
+    for (const [key, value] of Object.entries((one.counts || {}).by_status || {})) counts.by_status[key] = (counts.by_status[key] || 0) + value;
+  }
+  return { counts, nodes };
+}
+
+function populateNamingFilter() {
+  if (!naming) return;
+  const scoped = namingScope();
+  const c = scoped.counts || { total: 0, compliant: 0, non_compliant: 0, by_status: {} };
+  const prev = namingMode;
+  namingFilter.replaceChildren();
+  namingFilter.append(
+    make("option", { value: "" }, "Key naming: all (" + (c.total || 0) + ")"),
+    make("option", { value: "compliant" }, "Compliant naming (" + (c.compliant || 0) + ")"),
+    make("option", { value: "non-compliant" }, "Non-compliant naming (" + (c.non_compliant || 0) + ")")
+  );
+  const byStatus = c.by_status || {};
+  for (const key of Object.keys(NAMING_LABELS)) {
+    if (byStatus[key]) namingFilter.append(make("option", { value: key }, NAMING_LABELS[key] + " (" + byStatus[key] + ")"));
+  }
+  const hasPrev = [...namingFilter.options].some((o) => o.value === prev);
+  namingMode = hasPrev ? prev : "";
+  namingFilter.value = namingMode;
+  namingFilter.hidden = false;
+}
+
+if (naming) {
+  populateNamingFilter();
+  namingFilter.addEventListener("change", () => { namingMode = namingFilter.value; draw(); overview(); });
+}
+
+const ordered = repositories.slice().sort();
+function choose(names) {
+  chosen = ordered.filter((name) => names.includes(name));
+  current = chosen.length === 1 ? chosen[0] : "";
+  if (!comparing()) onlyShared = false;
+  for (const box of repositoryList.querySelectorAll("input")) box.checked = chosen.includes(ordered[Number(box.value)]);
+  chosenSummary.textContent = !chosen.length ? "All " + ordered.length + " repositories"
+    : chosen.length <= 2 ? "Repositories: " + chosen.map(ownName).join(", ") : chosen.length + " of " + ordered.length + " repositories";
+  populateNamingFilter(); draw(); overview();
+}
+if (repositories.length > 1) {
+  picker.hidden = false;
+  ordered.forEach((name, at) => {
+    // The value is the repository's place in the list: its name is text, and is only ever shown as text.
+    const box = make("input", { type: "checkbox", value: String(at) }), row = make("label");
+    box.addEventListener("change", () => choose(ordered.filter((_, place) => repositoryList.querySelectorAll("input")[place].checked)));
+    row.append(box, document.createTextNode(" " + ownName(name) + (name === "." || last(name) === name ? "" : "  \\u2014  " + name)));
+    repositoryList.append(row);
+  });
+  document.getElementById("compare-all").addEventListener("click", () => choose(ordered));
+  document.getElementById("clear-repos").addEventListener("click", () => choose([]));
+  chosenSummary.textContent = "All " + ordered.length + " repositories";
+}
+
+function filteredByNaming(baseKeep) {
+  if (!naming || !namingMode) return baseKeep;
+  const byNode = naming.by_node || {};
+  const seeds = [];
+  for (const id of baseKeep) {
+    const item = byNode[id];
+    if (item && matchesNaming(item, namingMode)) seeds.push(id);
+  }
+  const kept = new Set(seeds);
+  const outAll = new Map(), inAll = new Map();
+  for (const edge of allEdges) {
+    if (!baseKeep.has(edge.src) || !baseKeep.has(edge.dst)) continue;
+    if (!outAll.has(edge.src)) outAll.set(edge.src, []);
+    if (!inAll.has(edge.dst)) inAll.set(edge.dst, []);
+    outAll.get(edge.src).push(edge.dst);
+    inAll.get(edge.dst).push(edge.src);
+  }
+  for (const seed of seeds) {
+    for (const adj of [outAll, inAll]) {
+      const seen = new Set([seed]), q = [seed];
+      while (q.length) {
+        for (const nxt of adj.get(q.pop()) || []) {
+          if (!seen.has(nxt)) { seen.add(nxt); kept.add(nxt); q.push(nxt); }
+        }
+      }
+    }
+  }
+  return kept;
+}
+
+// What the chosen repositories share now, and the entries (with their fields) to mark on the canvas.
+function sharedNow() {
+  if (!comparing() || !SHARED) return { entries: [], credentials: [], names: [], calls: [] };
+  return sharedAmong(SHARED, chosen);
+}
+function sharedIds(found) {
+  const ids = new Set();
+  for (const item of found.entries) { ids.add(item.entry); for (const field of item.fields || []) ids.add(field); }
+  return ids;
+}
+// With "only what they share": each shared entry, and what in the chosen repositories leads to it, as `who-uses` names it.
+function onlyWhatTheyShare(baseKeep, found) {
+  const keep = sharedIds(found);
+  for (const item of found.entries) {
+    for (const group of (who[item.entry] || {}).uses || []) if (chosen.includes(group.repository)) for (const row of group.rows || []) keep.add(row.node);
+    for (const how of Object.values(item.repositories)) for (const id of how.how || []) keep.add(id);
+  }
+  return new Set([...keep].filter((id) => baseKeep.has(id)));
+}
+
+function draw() {
+  const found = sharedNow(), marked = sharedIds(found);
+  let baseKeep = shown(chosen);
+  if (onlyShared) baseKeep = onlyWhatTheyShare(baseKeep, found);
+  if (!showNonSecrets && nonSecretIds.size) {
+    for (const id of nonSecretIds) baseKeep.delete(id);
+  }
+  const keep = filteredByNaming(baseKeep);
+  const nodes = allNodes.filter((node) => keep.has(node.id));
+  const edges = allEdges.filter((edge) => keep.has(edge.src) && keep.has(edge.dst));
+  outOf = new Map(); into = new Map(); carrying = new Map();
+  for (const edge of edges) {
+    const key = edge.kind === "calls" && (edge.attrs || {}).key;
+    if (key && keep.has(key)) {
+      if (!carrying.has(key)) carrying.set(key, []);
+      carrying.get(key).push(edge);
+    }
+    if (!outOf.has(edge.src)) outOf.set(edge.src, []);
+    if (!into.has(edge.dst)) into.set(edge.dst, []);
+    outOf.get(edge.src).push(edge);
+    into.get(edge.dst).push(edge);
+  }
+  document.getElementById("counts").textContent =
+    ((graph.files || {}).read || 0) + " files read \\u00b7 " + nodes.length + " nodes \\u00b7 " + edges.length + " links \\u00b7 " +
+    gaps.length + " gaps \\u00b7 " + unresolved.length + " unresolved";
+  // One column per group that has nodes; within a column, a repository's nodes stay together.
+  const order = (a, b) => ((repositoryOf(a) || "\\uffff") + "\\u0000" + label(a)).localeCompare((repositoryOf(b) || "\\uffff") + "\\u0000" + label(b));
+  const used = COLUMNS.map(([title, kinds]) => [title, nodes.filter((node) => kinds.includes(node.kind)).sort(order)]).filter(([, members]) => members.length);
+  const known = new Set(COLUMNS.flatMap(([, kinds]) => kinds));
+  const other = nodes.filter((node) => !known.has(node.kind)).sort(order);
+  if (other.length) used.push(["Other", other]);
+  // Columns share the width there is, within limits; past that the canvas scrolls. A label that does not fit is cut,
+  // and its full id is in the tooltip and in the panel.
+  const room = canvas.clientWidth - 2 * LEFT - 24;
+  const WIDTH = Math.max(150, Math.min(300, Math.floor((room - (used.length - 1) * GAP) / Math.max(1, used.length))));
+  const LETTERS = Math.max(12, Math.floor((WIDTH - 16) / 7.3));
+  // With every repository shown, each column names the repository above its own boxes, and shared things come last.
+  const headed = !current && repositories.length > 1;  // all, or several: each headed by its repository
+  const position = new Map(), headings = [];
+  let tallest = 0;
+  used.forEach(([, members], column) => {
+    let row = 0, previous = null;
+    for (const node of members) {
+      const own = repositoryOf(node);
+      if (headed && own !== previous) {
+        headings.push([column, row, own ? last(own) : "shared"]);
+        row += 0.8;
+        previous = own;
+      }
+      position.set(node.id, { x: LEFT + column * (WIDTH + GAP), y: TOP + row * ROW, column });
+      row += 1;
+    }
+    tallest = Math.max(tallest, row);
+  });
+  svg = make("svg", {
+    width: LEFT * 2 + Math.max(1, used.length) * (WIDTH + GAP) - GAP, height: TOP + Math.max(1, tallest) * ROW + 10, role: "img",
+    "aria-label": "Graph of what reads which secret and where it is stored",
+  });
+  const edgeLayer = make("g"), nodeLayer = make("g");
+  svg.append(edgeLayer, nodeLayer);
+  used.forEach(([title], column) => svg.append(make("text", { class: "column-title", x: LEFT + column * (WIDTH + GAP), y: 20 }, title)));
+  for (const [column, row, name] of headings) svg.append(make("text", { class: "repository-title", x: LEFT + column * (WIDTH + GAP) + 2, y: TOP + row * ROW + 14 }, short(name, LETTERS)));
+  edgeShapes = [];
+  for (const edge of edges) {
+    const from = position.get(edge.src), to = position.get(edge.dst);
+    const y1 = from.y + BOX / 2, y2 = to.y + BOX / 2;
+    let d;
+    if (from.column === to.column) {
+      const x = from.x + WIDTH, bulge = 26 + Math.min(40, Math.abs(y2 - y1) / 6);
+      d = "M" + x + " " + y1 + " C" + (x + bulge) + " " + y1 + "," + (x + bulge) + " " + y2 + "," + x + " " + y2;
+    } else {
+      const forward = from.column < to.column;
+      const x1 = forward ? from.x + WIDTH : from.x, x2 = forward ? to.x : to.x + WIDTH, middle = (x1 + x2) / 2;
+      d = "M" + x1 + " " + y1 + " C" + middle + " " + y1 + "," + middle + " " + y2 + "," + x2 + " " + y2;
+    }
+    const shape = make("path", { class: "edge" + (DERIVED.has(edge.kind) ? " derived" : ""), d });
+    shape.append(make("title", {}, edge.kind + (edge.name ? " " + edge.name : "")));
+    edgeLayer.append(shape);
+    edgeShapes.push([edge, shape]);
+  }
+  nodeShapes = new Map();
+  const namingNodes = naming ? naming.by_node || {} : {};
+  for (const node of nodes) {
+    const at = position.get(node.id);
+    const nInfo = namingNodes[node.id];
+    const namingClass = nInfo ? (nInfo.compliant ? " naming-ok" : " naming-bad") : "";
+    const group = make("g", { class: "node" + namingClass + (gapsOf.has(node.id) ? " gap" : "") + (marked.has(node.id) ? " shared" : ""), tabindex: 0, role: "button", transform: "translate(" + at.x + "," + at.y + ")" });
+    group.append(make("rect", { width: WIDTH, height: BOX, rx: 6 }), make("text", { x: 8, y: 15 }, short(label(node), LETTERS)), make("title", {}, node.id));
+    group.addEventListener("click", () => pick(node.id));
+    group.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(node.id); } });
+    nodeLayer.append(group);
+    nodeShapes.set(node.id, group);
+  }
+  canvas.replaceChildren(svg);
+  if (onlyShared && !nodes.length) canvas.replaceChildren(make("p", { class: "empty" }, "The repositories chosen share nothing the files show."));
+  search();
+}
+
+// Everything a node leads to, and everything that leads to it. A call says which key it carries, and
+// that key's link to where it is sent goes from the key, not from the route that calls: so the walk
+// takes it along. From a route, a key is sent only where the route's own calls carry it: the key that
+// guards a route is read by it, and sent elsewhere by others.
+function reach(start, table, end) {
+  const seen = new Set([start]), found = new Set(), queue = [start];
+  const forward = end === "dst", fromRoute = forward && (byId.get(start) || {}).kind === "route";
+  const visit = (id) => { if (!seen.has(id)) { seen.add(id); queue.push(id); } };
+  const sends = (key, to) => (outOf.get(key) || []).filter((edge) => edge.kind === "sent-to" && edge.dst === to);
+  // Backward to a key: the routes that call with it, and where, without walking to what else calls there.
+  const callers = (key) => {
+    for (const call of carrying.get(key) || []) {
+      for (const edge of [call, ...sends(key, call.dst)]) found.add(edge);
+      seen.add(call.dst);
+      visit(call.src);
+    }
+  };
+  if (!forward) callers(start);
+  while (queue.length) {
+    for (const edge of table.get(queue.pop()) || []) {
+      if (fromRoute && edge.kind === "sent-to") continue;
+      found.add(edge);
+      visit(edge[end]);
+      const key = edge.kind === "calls" && (edge.attrs || {}).key;
+      if (forward && key && byId.has(key)) {
+        for (const sent of sends(key, edge.dst)) found.add(sent);
+        visit(key);
+      }
+      if (!forward && edge.kind !== "sent-to") callers(edge.src);
+    }
+  }
+  return [seen, found];
+}
+
+function heading(text, into) { (into || side).append(make("h2", {}, text)); }
+
+function places(edge) {
+  const found = (edge.evidence || []).map((e) => e.file + ":" + e.line);
+  return found.length > 4 ? found.slice(0, 4).join(", ") + ", +" + (found.length - 4) + " more" : found.join(", ");
+}
+
+function linkTo(id, text) {
+  if (!byId.has(id)) return make("span", { class: "mono" }, text || id);
+  const button = make("button", { class: "link", type: "button", title: id }, text || id);
+  button.addEventListener("click", () => pick(id));
+  return button;
+}
+
+function listEdges(title, found, end) {
+  if (!found.length) return;
+  heading(title);
+  const list = make("ul");
+  for (const edge of found) {
+    const item = make("li");
+    item.append(make("span", { class: "where" }, edge.kind + (edge.name ? " " + edge.name : "") + " "), linkTo(edge[end]));
+    const told = edge.attrs || {};
+    if (told.key) item.append(make("span", { class: "where" }, " with "), linkTo(told.key));
+    if (told.how && told.how !== "handler") item.append(make("span", { class: "where" }, " (" + told.how + ")"));
+    if (told.binding === "one-of-several") item.append(make("span", { class: "where" }, told.where ? " [one of several: " + told.where + "]" : " [one of several]"));
+    const where = places(edge);
+    if (where) item.append(make("div", { class: "where" }, where));
+    list.append(item);
+  }
+  side.append(list);
+}
+
+// A line of the audit, with the node it is about made a link: the line as `keylineage audit` prints it, after its id.
+function finding(item) {
+  const entry = make("li");
+  const text = (item.line || "").trim(), id = item.node || "";
+  const rest = text.startsWith(id) ? text.slice(id.length).trim() : text;
+  const node = byId.get(id), own = node ? repositoryOf(node) : "";
+  entry.append(linkTo(id, node ? label(node) + (own && own !== "." && !current ? "  (" + last(own) + ")" : "") : id));
+  if (rest) entry.append(make("div", { class: "where" }, rest.replace(/ {3}/g, " \\u00b7 ")));
+  return entry;
+}
+
+const CLASSES = { "Dead candidates": "dead", "Broken references": "broken", "Not known": "unknown" };
+
+// A list of the panel, folded past 30, each item a line built by `row`.
+function sharedList(title, items, row, caveat) {
+  const box = make("details", { class: "group use" });
+  box.open = items.length <= 30;
+  box.append(make("summary", {}, title + " (" + items.length + ")"));
+  if (caveat) box.append(make("p", { class: "caveat" }, caveat));
+  const list = make("ul");
+  for (const item of items) list.append(row(item));
+  box.append(list);
+  side.append(box);
+}
+function byRepository(repositories, show) {
+  const lines = make("div");
+  for (const [repository, held] of Object.entries(repositories)) {
+    const line = make("div", { class: "where" }, ownName(repository) + ": ");
+    show(line, held);
+    lines.append(line);
+  }
+  return lines;
+}
+
+function compare() {
+  side.replaceChildren();
+  heading("What " + (chosen.length <= 3 ? chosen.map(ownName).join(", ") : chosen.length + " repositories") + " share");
+  for (const repository of chosen) {
+    const line = make("p", { class: "summary" });
+    const alone = make("button", { class: "link", type: "button" }, ownName(repository));
+    alone.addEventListener("click", () => choose([repository]));
+    line.append(alone, document.createTextNode(": " + ((audits[repository] || {}).summary || "").replace(/^keylineage audit: /, "")));
+    side.append(line);
+  }
+  const toggle = make("label", { class: "toggle" }), box = make("input", { type: "checkbox" });
+  box.checked = onlyShared;
+  box.addEventListener("change", () => { onlyShared = box.checked; draw(); });
+  toggle.append(box, document.createTextNode(" Only what they share"));
+  side.append(toggle);
+  if (!SHARED) {
+    side.append(make("p", { class: "empty" }, "This page holds no who-uses data, so what the repositories share cannot be told: make it again with this version of keylineage."));
+    return;
+  }
+  const found = sharedNow();
+  if (found.entries.length) sharedList("The same store entry", found.entries, (item) => {
+    const entry = make("li");
+    entry.append(linkTo(item.entry, byId.has(item.entry) ? label(byId.get(item.entry)) : item.entry));
+    if ((item.fields || []).length) entry.append(make("div", { class: "where" }, "fields: " + item.fields.map((id) => id.split("#").pop()).join(", ")));
+    entry.append(byRepository(item.repositories, (line, held) => {
+      held.how.forEach((id, at) => { if (at) line.append(document.createTextNode(", ")); line.append(linkTo(id, byId.has(id) ? label(byId.get(id)) : id)); });
+      if (held.more) line.append(document.createTextNode(" and " + held.more + " more"));
+      if (held.stated) line.append(document.createTextNode(" (stated by a person, not shown by the files)"));
+    }));
+    return entry;
+  }, "Each repository uses it, as who-uses follows it: through Secrets, workloads and --deploys.");
+  if (found.credentials.length) sharedList("The same credential, under different entries", found.credentials, (item) => {
+    const entry = make("li");
+    entry.append(make("span", { class: "mono" }, item.credential));
+    for (const one of item.entries) {
+      const line = make("div", { class: "where" });
+      line.append(linkTo(one.entry, byId.has(one.entry) ? label(byId.get(one.entry)) : one.entry), document.createTextNode(": " + one.repositories.map(ownName).join(", ")));
+      entry.append(line);
+    }
+    return entry;
+  }, "A statement of copies says these entries hold one credential: a rotation replaces each.");
+  if (found.names.length) sharedList("The same name, bound differently", found.names, (item) => {
+    const entry = make("li");
+    entry.append(make("span", { class: "mono" }, item.name));
+    entry.append(byRepository(item.repositories, (line, held) => {
+      if (!held.length) line.append(document.createTextNode("bound to no entry traced"));
+      held.forEach((id, at) => { if (at) line.append(document.createTextNode(", ")); line.append(linkTo(id, byId.has(id) ? label(byId.get(id)) : id)); });
+    }));
+    return entry;
+  }, "A question, not a finding: the same name may hold different keys, or one key kept in two places.");
+  if (found.calls.length) sharedList("Calls between them", found.calls, (item) => {
+    const entry = make("li");
+    entry.append(document.createTextNode(item.callers.map(ownName).join(", ") + " calls "), linkTo(item.route, byId.has(item.route) ? label(byId.get(item.route)) : item.route), document.createTextNode(" of " + ownName(item.serves)));
+    for (const detail of item.mismatch) {
+      const line = make("p");
+      line.append(make("span", { class: "tag" }, "key-mismatch"), document.createTextNode(detail));
+      entry.append(line);
+    }
+    return entry;
+  });
+  if (!found.entries.length && !found.credentials.length && !found.names.length && !found.calls.length) {
+    side.append(make("p", { class: "empty" }, "They share nothing the files show. A key shared through a store keylineage did not read, or by copying a value by hand, does not show here; nothing joins across repositories by a name alone."));
+  }
+}
+
+function overview() {
+  if (comparing()) return compare();
+  side.replaceChildren();
+  const found = audits[current] || audits[""] || { summary: "", rests_on: [], groups: [], in_use: [] };
+  heading(current ? "Audit of " + last(current) : "Audit");
+  side.append(make("p", { class: "summary" }, (found.summary || "").replace(/^keylineage audit: /, "")));
+  for (const line of found.rests_on || []) side.append(make("p", { class: "rests" }, line.trim()));
+  for (const group of found.groups || []) {
+    const box = make("details", { class: "group " + (CLASSES[group.title] || "") });
+    box.open = group.total <= 30;
+    box.append(make("summary", {}, group.title + " (" + group.total + ")"));
+    for (const section of group.sections || []) {
+      const [title, ...caveat] = (section.line || "").trim().split(": ");
+      box.append(make("h3", {}, title));
+      if (caveat.length) box.append(make("p", { class: "caveat" }, caveat.join(": ")));
+      // A group put in order shows each part of it under its own line, and folds the rest: every name is still there.
+      for (const rank of section.ranks || []) {
+        const [name, ...why] = (rank.line || "").trim().split(": ");
+        const list = make("ul");
+        for (const item of rank.items || []) list.append(finding(item));
+        if (rank.rank === "rest") {
+          const fold = make("details", { class: "rest" });
+          fold.append(make("summary", {}, name), list);
+          box.append(fold);
+          continue;
+        }
+        box.append(make("h4", {}, name));
+        if (why.length) box.append(make("p", { class: "caveat" }, why.join(": ")));
+        box.append(list);
+      }
+      if ((section.ranks || []).length) continue;
+      const list = make("ul");
+      for (const item of section.items || []) list.append(finding(item));
+      box.append(list);
+    }
+    side.append(box);
+  }
+  if ((found.in_use || []).length) {
+    const box = make("details", { class: "group use" });
+    box.append(make("summary", {}, "In use (" + found.in_use.length + ")"));
+    const list = make("ul");
+    for (const item of found.in_use) list.append(finding(item));
+    box.append(list);
+    side.append(box);
+  }
+  if (naming) {
+    const scoped = namingScope();
+    const byNode = naming.by_node || {};
+    const items = (scoped.nodes || []).map((id) => byNode[id]).filter((item) => item && matchesNaming(item, namingMode));
+    const c = scoped.counts || { total: 0, compliant: 0, non_compliant: 0 };
+    const box = make("details", { class: "group " + (c.non_compliant ? "broken" : "use") });
+    box.open = Boolean(namingMode) || c.non_compliant > 0;
+    box.append(make("summary", {}, "Key naming: " + (c.compliant || 0) + " compliant, " + (c.non_compliant || 0) + " non-compliant"));
+    if (items.length) {
+      const list = make("ul");
+      for (const item of items) {
+        const entry = make("li");
+        const tagClass = item.compliant ? "tag ok" : "tag bad";
+        entry.append(make("span", { class: tagClass }, item.status), linkTo(item.node, item.name + (item.repository && item.repository !== "." && !current ? "  (" + last(item.repository) + ")" : "")));
+        const arrow = item.target && item.target !== item.name ? " -> " + item.target + " \\u00b7 " : "";
+        entry.append(make("div", { class: "where" }, arrow + (item.detail || "")));
+        list.append(entry);
+      }
+      box.append(list);
+    } else {
+      box.append(make("p", { class: "empty" }, "No keys match the active naming filter."));
+    }
+    side.append(box);
+  }
+  if ((found.config_in_secrets || []).length) {
+    const box = make("details", { class: "group" });
+    box.append(make("summary", {}, "Config in secrets (" + found.config_in_secrets.length + ")"));
+    box.append(make("p", { class: "caveat" }, "Stored in GitHub Actions Secrets, looks like non-secret configuration; consider moving to Actions vars.*"));
+    const list = make("ul");
+    for (const item of found.config_in_secrets) list.append(finding(item));
+    box.append(list);
+    side.append(box);
+  }
+  if (!(found.groups || []).length && !(found.in_use || []).length && !(found.config_in_secrets || []).length && !naming) side.append(make("p", { class: "empty" }, "Nothing to report."));
+  side.append(make("p", { class: "empty" }, "Click any box to see what it reads, what fills it, and where each fact was read."));
+  const more = make("details", { class: "more" });
+  more.append(make("summary", {}, "Unresolved (" + unresolved.length + ")" + (notes.length ? " and not read (" + notes.length + ")" : "")));
+  const unresolvedList = make("ul");
+  for (const entry of unresolved) {
+    const item = make("li");
+    item.append(make("div", { class: "mono" }, entry.text || ""), make("div", { class: "where" }, entry.file + ":" + entry.line + " \\u00b7 " + (entry.reason || "")));
+    unresolvedList.append(item);
+  }
+  for (const note of notes) unresolvedList.append(make("li", { class: "where" }, note.file + " \\u00b7 " + note.kind));
+  more.append(unresolvedList);
+  side.append(more);
+}
+
+function copyable(text) {
+  const box = make("div");
+  const button = make("button", { class: "copy", type: "button" }, "Copy");
+  button.addEventListener("click", () => {
+    const done = () => { button.textContent = "Copied"; setTimeout(() => { button.textContent = "Copy"; }, 1500); };
+    if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, () => { button.textContent = "Select it and copy"; });
+    else button.textContent = "Select it and copy";
+  });
+  box.append(make("pre", { class: "command" }, text), button);
+  return box;
+}
+
+function rotation(id) {
+  const found = rotations[id];
+  if (!found) return;
+  heading("Rotate");
+  const told = found.providers.length ? "It is sent to " + found.providers.join(", ") + ". " : "Which credential this is, the files do not say. ";
+  side.append(make("p", { class: "where" }, told + "Fill in what is in <ANGLE BRACKETS>, run it in a terminal, read the plan, then approve its hash with `keylineage rotate apply`. This page runs nothing."));
+  if (found.copies.length) {
+    const written = found.copies.filter((copy) => !found.by_hand.includes(copy));
+    side.append(make("p", { class: "where" }, "This is a copy of a credential also held in " + found.copies.join(", ") + ". " +
+      (written.length ? "The plan writes " + written.join(", ") + " as well. " : "") +
+      (found.by_hand.length ? "Replace " + found.by_hand.join(", ") + " by hand, or with a plan of its own: no recipe writes there with this one." : "")));
+  }
+  const recipes = found.suggested.length ? found.suggested : Object.keys(found.commands);
+  for (const recipe of recipes) {
+    side.append(make("h3", {}, recipe + (found.suggested.includes(recipe) ? " (what it is sent to points here)" : "")));
+    side.append(copyable(found.commands[recipe]));
+  }
+  if (found.suggested.length) {
+    const others = make("details", { class: "more" });
+    others.append(make("summary", {}, "Other recipes"));
+    for (const recipe of Object.keys(found.commands).filter((name) => !found.suggested.includes(name))) others.append(make("h3", {}, recipe), copyable(found.commands[recipe]));
+    side.append(others);
+  }
+}
+
+// Who uses a store entry, as `keylineage who-uses` says it: its consumers by repository, its copies', and, apart, what may hold the same key.
+function whoRows(rows, list) {
+  for (const row of rows || []) {
+    const item = make("li", row.depth ? { class: "deeper" } : {});
+    item.append(make("span", { class: "where" }, row.what + " "), linkTo(row.node));
+    if (row.note) item.append(make("span", { class: "where" }, row.note));
+    if (row.places) item.append(make("div", { class: "where" }, row.places));
+    list.append(item);
+  }
+}
+function whoGroups(groups) {
+  for (const group of groups || []) {
+    side.append(make("h3", {}, group.repository || "in no repository"));
+    const list = make("ul");
+    whoRows(group.rows, list);
+    side.append(list);
+  }
+}
+// Every node `who-uses` names for an entry: what a pick of it lights too, since what a name is sent to lies the other way from the entry.
+function whoNodes(id) {
+  const found = who[id], nodes = new Set();
+  if (!found) return nodes;
+  for (const group of [...(found.uses || []), ...(found.copies || []).flatMap((copy) => copy.uses || [])]) for (const row of group.rows || []) nodes.add(row.node);
+  return nodes;
+}
+function whoUses(id) {
+  const found = who[id];
+  if (!found) return;
+  heading("Who uses it");
+  if (!(found.uses || []).length) side.append(make("p", { class: "empty" }, "Nothing that was read."));
+  whoGroups(found.uses);
+  if ((found.unused || []).length) {
+    side.append(make("h3", {}, "References nothing read uses (" + found.unused.length + ")"));
+    const list = make("ul");
+    whoRows(found.unused, list);
+    side.append(list);
+  }
+  for (const copy of found.copies || []) {
+    heading("Copy of " + copy.credential);
+    side.append(linkTo(copy.entry));
+    whoGroups(copy.uses);
+  }
+  for (const [same, title] of [[true, "Stated to hold this key"], [false, "Stated to hold another key"]]) {
+    const said = (found.stated || []).filter((item) => item.same === same);
+    if (!said.length) continue;
+    heading(title + " (" + said.length + ")");
+    side.append(make("p", { class: "caveat" }, "What a person said, not what the files show."));
+    const list = make("ul");
+    for (const item of said) {
+      const entry = make("li");
+      entry.append(linkTo(item.node), make("div", { class: "where" }, item.file + ":" + item.line + (item.known ? "" : " \u00b7 no such read is in this graph")));
+      list.append(entry);
+      whoRows(item.rows, list);
+    }
+    side.append(list);
+  }
+  if ((found.possibly || []).length) {
+    heading("Possibly also (" + found.possibly.length + ")");
+    side.append(make("p", { class: "caveat" }, "May hold the same key; not joined to this entry, and counted nowhere."));
+    const list = make("ul");
+    for (const item of found.possibly) {
+      const entry = make("li");
+      entry.append(linkTo(item.node), make("div", { class: "where" }, item.why));
+      list.append(entry);
+      whoRows(item.rows, list);
+    }
+    side.append(list);
+  }
+}
+
+function namingDetail(id) {
+  if (!naming) return;
+  const item = (naming.by_node || {})[id];
+  if (!item) return;
+  heading("Key naming");
+  const statusLine = make("p");
+  statusLine.append(make("span", { class: item.compliant ? "tag ok" : "tag bad" }, item.status), document.createTextNode(item.detail || ""));
+  side.append(statusLine);
+  if (item.target && item.target !== item.name) {
+    side.append(make("p", { class: "mono" }, item.name + " -> " + item.target));
+  }
+  const segs = Object.entries(item.segments || {});
+  if (segs.length) {
+    const list = make("ul");
+    for (const [k, v] of segs) list.append(make("li", { class: "mono" }, k + " = " + v));
+    side.append(list);
+  }
+  if (item.command) {
+    side.append(make("p", { class: "where" }, "Run this in a terminal, review the diff and hash, then approve with `keylineage naming apply`. This page runs nothing."));
+    side.append(copyable(item.command));
+  }
+}
+
+function pick(id) {
+  const node = byId.get(id);
+  if (!node) return;
+  if (!nodeShapes.has(id)) {
+    if (nonSecretIds.has(id) && !showNonSecrets) { showNonSecrets = true; showNonSecretsBox.checked = true; }
+    if (naming) namingMode = "";
+    if (chosen.length || onlyShared) { onlyShared = false; choose([]); } else { if (naming) populateNamingFilter(); draw(); }
+  }
+  const [after, afterEdges] = reach(id, outOf, "dst"), [before, beforeEdges] = reach(id, into, "src");
+  const using = whoNodes(id);
+  for (const [nodeId, shape] of nodeShapes) shape.classList.toggle("on", after.has(nodeId) || before.has(nodeId) || using.has(nodeId));
+  for (const [edge, shape] of edgeShapes) shape.classList.toggle("on", afterEdges.has(edge) || beforeEdges.has(edge) || (using.has(edge.src) && using.has(edge.dst)));
+  svg.classList.add("picking");
+  side.replaceChildren();
+  const back = make("button", { class: "link", type: "button" }, "\\u2190 the audit");
+  back.addEventListener("click", clear);
+  side.append(back, make("h2", {}, "Selected"), make("div", { id: "picked" }, id), make("p", { class: "kind" }, node.kind + (repositoryOf(node) ? " \\u00b7 " + repositoryOf(node) : "")));
+  for (const gap of gapsOf.get(id) || []) {
+    const line = make("p");
+    line.append(make("span", { class: "tag" }, gap.kind), document.createTextNode(gap.detail || ""));
+    side.append(line);
+  }
+  namingDetail(id);
+  whoUses(id);
+  rotation(id);
+  listEdges("Points to", outOf.get(id) || [], "dst");
+  listEdges("Pointed to by", into.get(id) || [], "src");
+  const attributes = Object.entries(node.attrs || {});
+  if (attributes.length) {
+    heading("Recorded");
+    const list = make("ul");
+    for (const [key, value] of attributes) list.append(make("li", { class: "mono" }, key + " = " + value));
+    side.append(list);
+  }
+  nodeShapes.get(id).scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+function clear() {
+  for (const shape of nodeShapes.values()) shape.classList.remove("on");
+  for (const [, shape] of edgeShapes) shape.classList.remove("on");
+  svg.classList.remove("picking");
+  overview();
+}
+
+function search() {
+  const wanted = document.getElementById("search").value.trim().toLowerCase();
+  svg.classList.toggle("searching", wanted !== "");
+  for (const [id, shape] of nodeShapes) shape.classList.toggle("hit", wanted !== "" && id.toLowerCase().includes(wanted));
+}
+document.getElementById("search").addEventListener("input", search);
+document.addEventListener("keydown", (event) => { if (event.key === "Escape") { picker.open = false; clear(); } });
+// The list of repositories closes when anything else is clicked.
+document.addEventListener("click", (event) => { if (picker.open && !picker.contains(event.target)) picker.open = false; });
+draw();
+overview();
+</script>
+</body>
+</html>
+"""
+
+
+def _writes(node: dict, profiles: dict[str, str]) -> tuple[str, tuple[str, ...], str] | None:
+    """How `rotate plan` names a store entry a recipe can write to, the options it needs, and its Databricks workspace; None for any other."""
+    kind, attrs = node.get("kind"), node.get("attrs") or {}
+    if kind not in STORE_KINDS or (
+        kind == "azure-keyvault" and attrs.get("object_type", "secret") != "secret"
+    ):
+        return None
+    named = _IN_WORKSPACE.match(str(node.get("id", ""))) if kind == "databricks" else None
+    if named is not None:
+        # A key in a named workspace, listed or stated: always named with its host, so the plan checks the workspace it
+        # writes to, and asked by the profile a probe of that workspace used. With none known (a probe through
+        # DATABRICKS_HOST), `rotate plan` says to name one rather than write to whichever workspace the shell points at.
+        profile = profiles.get(named[1], "")
+        found = (str(node["id"]), ("--databricks-profile", profile) if profile else (), named[1])
+    else:
+        # A Vault secret is written one field at a time, so its field stays in its name; any other's is rotated with it.
+        node_id = str(node.get("id", ""))
+        found = (node_id if kind == "vault" else node_id.split("#", 1)[0], (), "")
+    if kind == "vault":
+        try:
+            store_module.parse(found[0])
+        except PlanError:
+            return None
+    return found if _STORE_SPEC.fullmatch(found[0]) else None
+
+
+def rotations(document: dict) -> dict[str, dict]:
+    """Compute rotation recipe options and commands for each writable store entry.
+
+    Fields (`#key`) rotate with their parent entry, and credential copies (`copies.py`)
+    are grouped into a single multi-store plan with non-writable copies listed under `by_hand`.
+
+    Args:
+        document: A graph document.
+
+    Returns:
+        The rotation options and commands for each writable store entry, by entry id.
+    """
+    edges = document.get("edges", [])
+    sent = Sent(document)
+    holders: dict[str, set[str]] = {}  # by credential, its copies
+    held: dict[str, set[str]] = {}  # by entry, the credentials it is a copy of
+    for edge in edges:
+        if edge.get("kind") == "copy-of":
+            holders.setdefault(str(edge.get("dst", "")), set()).add(str(edge.get("src", "")))
+            held.setdefault(str(edge.get("src", "")), set()).add(str(edge.get("dst", "")))
+    found: dict[str, dict] = {}
+    by_id = {str(node.get("id", "")): node for node in document.get("nodes", [])}
+    # By workspace host, the profile its probe asked with.
+    profiles = {
+        str(a["host"]): str(a["profile"])
+        for n in by_id.values()
+        if n.get("kind") == "databricks-scope"
+        and (a := n.get("attrs") or {}).get("host")
+        and _DBX_PROFILE.fullmatch(str(a.get("profile") or ""))
+    }
+    for node in document.get("nodes", []):
+        mine = _writes(node, profiles)
+        if mine is None:
+            continue
+        node_id = str(node["id"])
+        # A field (`#key`) is rotated with its entry, so the copies of the entry are its copies too.
+        base = node_id.split("#", 1)[0]
+        credentials = held.get(node_id, set()) | held.get(base, set())
+        siblings = sorted(
+            {other for credential in credentials for other in holders.get(credential, ())}
+            - {node_id, base}
+        )
+        writable = [(node_id, mine)]
+        by_hand = []
+        for other in siblings:
+            theirs = _writes(by_id.get(other, {"id": other}), profiles)
+            if theirs is None:
+                by_hand.append(other)
+            else:
+                writable.append((other, theirs))
+        elsewhere = [(entry, w) for entry, w in writable if not w[0].startswith("databricks:")]
+        # A plan writes to one AWS account (`recipes.build`): the entry's own, else the first a copy names. A copy
+        # named by another account is replaced by hand, or by a plan of its own.
+        accounts = [_AWS_ACCOUNT.match(w[0]) for _, w in elsewhere]
+        account = next((placed[1] for placed in accounts if placed), "")
+        apart = [
+            entry
+            for (entry, _), placed in zip(elsewhere, accounts, strict=True)
+            if placed and placed[1] != account
+        ]
+        by_hand += apart
+        elsewhere = [(entry, w) for entry, w in elsewhere if entry not in apart]
+        scopes = [(entry, w) for entry, w in writable if w[0].startswith("databricks:")]
+        workspace = scopes[0][1][2] if scopes else ""
+        kept = [(entry, w) for entry, w in scopes if w[2] == workspace][: None if elsewhere else 1]
+        by_hand += [entry for entry, _ in scopes if (entry, _) not in kept]
+        ordered = list(dict.fromkeys(w[0] for _, w in (*elsewhere, *kept)))
+        extra = kept[0][1][1] if kept else ()
+        # Each copy, a field of it, or a reference joined to it, sent to a provider itself or through the environment name it
+        # is bound to: the provider says which credential it is.
+        providers = sent.providers({node_id, *siblings})
+        suggested = sorted(
+            {BY_PROVIDER[provider] for provider in providers if provider in BY_PROVIDER}
+        )
+        # Quoted for the shell it is pasted into: `[HOST]` is a pattern to zsh, which then runs nothing.
+        stores = " ".join(f"--store {shlex.quote(store)}" for store in ordered)
+        found[node_id] = {
+            "store": mine[0],
+            "copies": siblings,
+            "by_hand": sorted(by_hand),
+            "providers": providers,
+            "suggested": suggested,
+            "commands": {
+                recipe: " ".join(
+                    ["keylineage rotate plan", recipe, stores, *extra, *options, "--out plan.json"]
+                )
+                for recipe, options in sorted(RECIPE_OPTIONS.items())
+            },
+        }
+    return found
+
+
+def naming_view(document: dict, policy: Policy, policy_path: str = "naming.toml") -> dict:
+    """Naming compliance data for the page: all repositories, each repository, and per-node lookup with copyable commands.
+
+    Args:
+        document: A graph document.
+        policy: The parsed naming policy.
+        policy_path: The policy's file name, shown in the commands.
+
+    Returns:
+        The naming compliance data for the page.
+    """
+    repositories = sorted(str(name) for name in document.get("repositories", []))
+    all_report = naming_evaluate(document, policy)
+    quoted_policy = shlex.quote(policy_path or "naming.toml")
+    by_node: dict[str, dict] = {}
+    for item in all_report["items"]:
+        enriched = dict(item)
+        if item["status"] in ("rename", "wrong-provider") and item["target"]:
+            enriched["command"] = (
+                f"keylineage naming plan <DIR> --policy {quoted_policy} --name {shlex.quote(item['name'])} --out rename-plan.json"
+            )
+        else:
+            enriched["command"] = ""
+        by_node[item["node"]] = enriched
+    by_repo = {
+        "": {
+            "counts": all_report["counts"],
+            "nodes": [item["node"] for item in all_report["items"]],
+        }
+    }
+    if len(repositories) > 1:
+        for repo in repositories:
+            repo_items = [item for item in all_report["items"] if item["repository"] == repo]
+            by_status: dict[str, int] = {}
+            for item in repo_items:
+                by_status[item["status"]] = by_status.get(item["status"], 0) + 1
+            compliant = by_status.get("compliant", 0)
+            by_repo[repo] = {
+                "counts": {
+                    "total": len(repo_items),
+                    "compliant": compliant,
+                    "non_compliant": len(repo_items) - compliant,
+                    "by_status": dict(sorted(by_status.items())),
+                },
+                "nodes": [item["node"] for item in repo_items],
+            }
+    return {"policy_sha256": policy.policy_sha256, "by_repo": by_repo, "by_node": by_node}
+
+
+def data(document: dict, policy: Policy | None = None, policy_path: str = "naming.toml") -> dict:
+    """What the page holds: the graph, the audit of all of it and of each repository, the rotation commands, and optional naming compliance.
+
+    Args:
+        document: A graph document.
+        policy: The parsed naming policy, or None to leave naming compliance out.
+        policy_path: The policy's file name, shown in the commands.
+
+    Returns:
+        The page's data: the graph, the audit, the rotation commands, and naming compliance when a policy is given.
+    """
+    repositories = sorted(str(name) for name in document.get("repositories", []))
+    audits = {"": findings(document)}
+    if len(repositories) > 1:
+        audits |= {name: findings(document, name) for name in repositories}
+    who = who_uses_every(document)
+    payload: dict[str, object] = {
+        "graph": document,
+        "audits": audits,
+        "rotations": rotations(document),
+        "who": who,
+    }
+    if len(repositories) > 1:
+        payload["shared"] = overlap_shared(document, who)
+    if policy is not None:
+        payload["naming"] = naming_view(document, policy, policy_path)
+    return payload
+
+
+def embedded(document: dict) -> str:
+    """The data as JSON that is safe inside a script element: no `<`, `>` or `&` survives as itself.
+
+    Args:
+        document: A graph document.
+
+    Returns:
+        The data as JSON text, safe inside a script element.
+    """
+    text = json.dumps(document, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+def page(
+    document: dict,
+    title: str = "Where secrets are referenced and stored",
+    policy: Policy | None = None,
+    policy_path: str = "naming.toml",
+) -> str:
+    """Render a standalone interactive HTML report embedding the graph document.
+
+    Args:
+        document: Linked secrets graph JSON document.
+        title: HTML page title (escaped and bounded).
+        policy: Optional parsed naming policy for the naming-compliance tab.
+        policy_path: Display path shown for the naming policy file.
+
+    Returns:
+        Self-contained HTML string with safely escaped embedded JSON data.
+    """
+    values = {
+        "__TITLE__": html.escape(bounded(title)),
+        "__DATA__": embedded(data(document, policy, policy_path)),
+    }
+    return _PLACEHOLDERS.sub(lambda match: values[match[0]], _TEMPLATE)

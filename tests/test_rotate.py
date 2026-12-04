@@ -1,0 +1,1499 @@
+"""Rotation: a plan a person approves by its hash, run through a stand-in for the `aws` program.
+
+The stand-in is a real program on the path, so the pipes between programs are real. Its new
+secret is a planted string: no test may ever find it in anything keylineage prints or writes.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import os as system
+import stat
+import subprocess
+import sys
+import time as clock
+from pathlib import Path
+
+import pytest
+from fake_aws import NEW_KEY, SECRET
+
+from keylineage.cli import main
+from keylineage.rotate import aws_iam, guard, recipes, stores
+from keylineage.rotate import run as rotate_run
+from keylineage.rotate.plan import (
+    MAX_STEPS,
+    Plan,
+    PlanError,
+    Step,
+    capturable,
+    fill,
+    from_document,
+    render,
+)
+from keylineage.rotate.run import StepResult, execute, run_pipeline, succeeded
+from keylineage.scan import scan, to_json
+
+OLD = "AKIAOLDOLDOLDOLDOLD1"
+USER = "svc-rag"
+
+
+class Aws:
+    def __init__(self, state: Path) -> None:
+        self.state = state
+
+    def keys(self) -> dict[str, str]:
+        return json.loads((self.state / "keys.json").read_text())
+
+    def set_keys(self, keys: dict[str, str]) -> None:
+        (self.state / "keys.json").write_text(json.dumps(keys))
+
+    def store(self, name: str) -> str | None:
+        path = self.state / "stores" / name.replace("/", "__")
+        return path.read_text() if path.exists() else None
+
+    def calls(self) -> list[list[str]]:
+        log = self.state / "log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def commands(self) -> list[str]:
+        return [" ".join(call[:2]) for call in self.calls()]
+
+    def fail(self, *commands: str) -> None:
+        (self.state / "fail").write_text(" ".join(commands))
+
+
+@pytest.fixture
+def aws(tmp_path: Path, monkeypatch) -> Aws:
+    state = tmp_path / "aws-state"
+    (state / "stores").mkdir(parents=True)
+    (state / "stores" / "prod__rag__aws").write_text(
+        '{"access_key_id": "old", "secret_access_key": "old-secret"}'
+    )
+    (state / "stores" / "prod__batch__aws").write_text("old")
+    (state / "keys.json").write_text(json.dumps({OLD: "Active"}))
+    program = tmp_path / "bin" / "aws"
+    program.parent.mkdir()
+    program.write_text(
+        f'#!/bin/sh\nexec {sys.executable} {Path(__file__).parent / "fake_aws.py"} "$@"\n'
+    )
+    program.chmod(program.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{program.parent}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    monkeypatch.setenv("FAKE_AWS", str(state))
+    return Aws(state)
+
+
+def make_plan(tmp_path: Path, capfd, *extra: str) -> tuple[str, str, str]:
+    """Run `rotate plan`; give the plan file, its hash, and what was printed."""
+    path = tmp_path / "plan.json"
+    assert (
+        main(
+            [
+                "rotate",
+                "plan",
+                "aws-iam-key",
+                "--user",
+                USER,
+                "--old-key",
+                OLD,
+                "--out",
+                str(path),
+                *extra,
+            ]
+        )
+        == 0
+    )
+    printed = capfd.readouterr().out
+    return str(path), printed.strip().splitlines()[-1].removeprefix("plan hash: "), printed
+
+
+INTRODUCE = ("--store", "prod/rag/aws", "--store", "prod/batch/aws")
+
+
+# --- The whole change, through real pipes ------------------------------------------------------------
+
+
+def test_introduce_puts_the_new_key_in_every_store_and_never_shows_its_secret(aws, tmp_path, capfd):
+    path, plan_hash, printed = make_plan(
+        tmp_path,
+        capfd,
+        *INTRODUCE,
+        "--id-field",
+        "AWS_ACCESS_KEY_ID",
+        "--secret-field",
+        "AWS_SECRET_ACCESS_KEY",
+    )
+
+    assert main(["rotate", "apply", path, "--approve", plan_hash]) == 0
+    captured = capfd.readouterr()
+
+    assert captured.out == (
+        "ok       who [read]: arn:aws:iam::123456789012:user/operator\n"
+        f"ok       only-the-old-key [read]: {OLD}\n"
+        "ok       create-and-store [create]\n"
+        f"ok       new-key-id [read]: {NEW_KEY}\n"
+        "ok       copy-to-store-2 [write]\n"
+    )
+    assert json.loads(aws.store("prod/rag/aws")) == {
+        "AWS_ACCESS_KEY_ID": NEW_KEY,
+        "AWS_SECRET_ACCESS_KEY": SECRET,
+    }
+    assert json.loads(aws.store("prod/batch/aws")) == json.loads(aws.store("prod/rag/aws"))
+    # The old key is untouched: both work until the retire phase.
+    assert aws.keys() == {OLD: "Active", NEW_KEY: "Active"}
+    # The secret went from one program to the other. keylineage printed and wrote none of it.
+    for text in (captured.out, captured.err, printed, Path(path).read_text()):
+        assert SECRET not in text
+    assert all(SECRET not in " ".join(call) for call in aws.calls())
+    assert all("file:///dev/stdin" in call for call in aws.calls() if call[1] == "put-secret-value")
+
+
+def test_nothing_runs_without_the_plans_own_hash(aws, tmp_path, capfd):
+    path, plan_hash, _ = make_plan(tmp_path, capfd, *INTRODUCE)
+
+    for approval in ("", "0" * 64, plan_hash[:-1], plan_hash.upper()):
+        assert main(["rotate", "apply", path, "--approve", approval]) == 1
+        assert (
+            capfd.readouterr().err == f"keylineage: not approved: this plan's hash is {plan_hash}\n"
+        )
+    assert aws.calls() == []
+
+
+def test_a_plan_edited_after_it_was_made_is_refused_even_with_its_old_hash(aws, tmp_path, capfd):
+    path, plan_hash, _ = make_plan(tmp_path, capfd, *INTRODUCE)
+    document = json.loads(Path(path).read_text())
+    document["steps"][2]["pipeline"][3][4] = "someone/elses/secret"
+    Path(path).write_text(json.dumps(document))
+
+    for command in (["rotate", "apply", path, "--approve", plan_hash], ["rotate", "check", path]):
+        assert main(command) == 1
+        assert "it was changed after it was made" in capfd.readouterr().err
+    assert aws.calls() == []
+
+
+def test_a_check_runs_the_reads_and_changes_nothing(aws, tmp_path, capfd):
+    path, _, _ = make_plan(tmp_path, capfd, *INTRODUCE)
+
+    assert main(["rotate", "check", path]) == 0
+    out = capfd.readouterr().out
+
+    assert out == (
+        "ok       who [read]: arn:aws:iam::123456789012:user/operator\n"
+        f"ok       only-the-old-key [read]: {OLD}\n"
+        "not-run  create-and-store [create] (a check changes nothing)\n"
+        # Nothing was made, so there is no second key to look for.
+        "not-run  new-key-id [read] (it follows a change, which a check does not make)\n"
+        "not-run  copy-to-store-2 [write] (a check changes nothing)\n"
+    )
+    assert aws.commands() == ["sts get-caller-identity", "iam list-access-keys"]
+    assert aws.keys() == {OLD: "Active"}
+
+
+def test_a_user_with_no_free_key_slot_stops_before_anything_is_made(aws, tmp_path, capfd):
+    aws.set_keys({OLD: "Active", "AKIASOMEOTHERKEY0003": "Active"})
+    path, plan_hash, _ = make_plan(tmp_path, capfd, *INTRODUCE)
+
+    assert main(["rotate", "apply", path, "--approve", plan_hash]) == 1
+    out = capfd.readouterr().out
+
+    assert f"failed   only-the-old-key [read]: {OLD},AKIASOMEOTHERKEY0003 (expected {OLD})\n" in out
+    assert "not-run  create-and-store [create] (an earlier step failed)\n" in out
+    assert "iam create-access-key" not in aws.commands()
+    assert aws.store("prod/rag/aws").startswith('{"access_key_id": "old"')
+
+
+def test_a_key_that_could_not_be_stored_is_deleted_again_and_its_secret_is_not_in_the_error(
+    aws, tmp_path, capfd
+):
+    aws.fail("put-secret-value")
+    path, plan_hash, _ = make_plan(tmp_path, capfd, *INTRODUCE)
+
+    assert main(["rotate", "apply", path, "--approve", plan_hash]) == 1
+    captured = capfd.readouterr()
+
+    assert captured.out == (
+        "ok       who [read]: arn:aws:iam::123456789012:user/operator\n"
+        f"ok       only-the-old-key [read]: {OLD}\n"
+        "failed   create-and-store [create] (aws secretsmanager failed (exit code 254))\n"
+        f"ok       create-and-store/undo/find-the-new-key [read]: {NEW_KEY}\n"
+        "ok       create-and-store/undo/delete-the-new-key [delete]\n"
+        "not-run  new-key-id [read] (an earlier step failed)\n"
+        "not-run  copy-to-store-2 [write] (an earlier step failed)\n"
+    )
+    # The stand-in printed the secret to both its outputs when it failed. None of that was kept.
+    assert SECRET not in captured.out + captured.err
+    assert aws.keys() == {OLD: "Active"}
+    assert aws.store("prod/rag/aws").startswith('{"access_key_id": "old"')
+
+
+def test_a_key_that_could_not_be_made_is_never_stored_as_an_empty_value(aws, tmp_path, capfd):
+    aws.fail("create-access-key")
+    path, plan_hash, _ = make_plan(tmp_path, capfd, *INTRODUCE)
+
+    assert main(["rotate", "apply", path, "--approve", plan_hash]) == 1
+    captured = capfd.readouterr()
+
+    assert "failed   create-and-store [create] (aws iam failed (exit code 254))\n" in captured.out
+    # The storing program was never started, so the old value is still there.
+    assert "secretsmanager put-secret-value" not in aws.commands()
+    assert aws.store("prod/rag/aws").startswith('{"access_key_id": "old"')
+    # With no new key, the undo finds nothing to delete and stops.
+    assert (
+        "failed   create-and-store/undo/find-the-new-key [read]: None (the output is not of the expected form)\n"
+        in captured.out
+    )
+    assert "iam delete-access-key" not in aws.commands()
+    assert SECRET not in captured.out + captured.err
+
+
+def test_a_copy_that_fails_leaves_the_first_store_and_both_keys_as_they_are(aws, tmp_path, capfd):
+    aws.fail("get-secret-value")
+    path, plan_hash, _ = make_plan(tmp_path, capfd, *INTRODUCE)
+
+    assert main(["rotate", "apply", path, "--approve", plan_hash]) == 1
+    out = capfd.readouterr().out
+
+    assert "ok       create-and-store [create]\n" in out
+    assert "failed   copy-to-store-2 [write] (aws secretsmanager failed (exit code 254))\n" in out
+    # The new key's id was shown before the copy failed: the retire phase needs it (the review of 2026-11-29).
+    assert out.index(f"ok       new-key-id [read]: {NEW_KEY}\n") < out.index(
+        "failed   copy-to-store-2"
+    )
+    assert json.loads(aws.store("prod/rag/aws"))["access_key_id"] == NEW_KEY
+    assert aws.store("prod/batch/aws") == "old" and aws.keys() == {OLD: "Active", NEW_KEY: "Active"}
+    assert SECRET not in out
+
+
+def test_retire_shows_when_each_key_was_used_and_switches_the_old_one_off(aws, tmp_path, capfd):
+    aws.set_keys({OLD: "Active", NEW_KEY: "Active"})
+    path, plan_hash, printed = make_plan(tmp_path, capfd, "--phase", "retire", "--new-key", NEW_KEY)
+
+    assert "--status Inactive" in printed and "switches it back on" in printed
+    assert main(["rotate", "check", path]) == 0
+    assert aws.keys() == {OLD: "Active", NEW_KEY: "Active"}
+    capfd.readouterr()
+
+    assert main(["rotate", "apply", path, "--approve", plan_hash]) == 0
+    assert capfd.readouterr().out == (
+        "ok       who [read]: arn:aws:iam::123456789012:user/operator\n"
+        f"ok       both-keys [read]: {NEW_KEY},{OLD}\n"
+        "ok       new-key-last-used [read]: None\n"
+        "ok       old-key-last-used [read]: 2026-11-20T10:00:00+00:00\n"
+        "ok       switch-off-the-old-key [disable]\n"
+    )
+    assert aws.keys() == {OLD: "Inactive", NEW_KEY: "Active"}
+
+
+def test_remove_deletes_the_old_key_only_once_it_is_switched_off(aws, tmp_path, capfd):
+    aws.set_keys({OLD: "Active", NEW_KEY: "Active"})
+    path, plan_hash, _ = make_plan(tmp_path, capfd, "--phase", "remove")
+
+    assert main(["rotate", "apply", path, "--approve", plan_hash]) == 1
+    assert "failed   old-key-is-off [read]: Active (expected Inactive)\n" in capfd.readouterr().out
+    assert aws.keys() == {OLD: "Active", NEW_KEY: "Active"}
+
+    aws.set_keys({OLD: "Inactive", NEW_KEY: "Active"})
+    assert main(["rotate", "apply", path, "--approve", plan_hash]) == 0
+    assert aws.keys() == {NEW_KEY: "Active"}
+
+    assert main(["rotate", "apply", path, "--approve", plan_hash]) == 1
+    assert "failed   old-key-is-off [read]: None (expected Inactive)\n" in capfd.readouterr().out
+
+
+# --- The plan as a document ------------------------------------------------------------------------
+
+
+def test_the_printed_plan_shows_every_command_and_ends_with_its_hash(tmp_path, capfd):
+    path, plan_hash, printed = make_plan(tmp_path, capfd, *INTRODUCE)
+    plan = aws_iam.plan(USER, OLD, stores=["prod/rag/aws", "prod/batch/aws"])
+
+    # Given no graph, it says what was not checked, over the hash and no part of the plan.
+    assert printed == render(plan, [guard.NOT_CHECKED]) and plan_hash == plan.hash
+    assert len(plan_hash) == 64
+    assert printed.startswith(
+        "aws-iam-key: introduce\n  id_field = access_key_id\n  old_key = AKIAOLDOLDOLDOLDOLD1\n"
+    )
+    assert (
+        "3. [create] Make a second access key for svc-rag and put it in aws-sm:prod/rag/aws\n"
+        in printed
+    )
+    assert (
+        "    aws iam create-access-key --user-name svc-rag --query "
+        "'{access_key_id: AccessKey.AccessKeyId, secret_access_key: AccessKey.SecretAccessKey}' --output json |\n"
+        "      grep . |\n"
+        "      tr -d '\\n' |\n"
+        "      aws secretsmanager put-secret-value --secret-id prod/rag/aws --secret-string file:///dev/stdin\n"
+        "    carries a secret: the programs are joined directly; keylineage reads and prints nothing of it\n"
+    ) in printed
+    assert "    must print exactly: AKIAOLDOLDOLDOLDOLD1\n" in printed
+    assert (
+        "    if this fails, 2: [delete] Delete that key: its secret was never kept anywhere\n"
+        in printed
+    )
+    assert "        its output is kept as <<orphan_key>>\n" in printed
+    document = json.loads(Path(path).read_text())
+    assert document["$keylineage"] == "rotation-plan" and document["hash"] == plan_hash
+    assert from_document(document) == plan
+
+
+def test_without_out_the_plan_is_only_printed(tmp_path, capfd, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert (
+        main(["rotate", "plan", "aws-iam-key", "--user", USER, "--old-key", OLD, "--store", "s"])
+        == 0
+    )
+    assert "plan hash: " in capfd.readouterr().out and list(tmp_path.iterdir()) == []
+
+
+def test_any_change_to_what_would_run_changes_the_hash():
+    base = dict(user=USER, old_key=OLD, stores=["a", "b"])
+    hashes = {
+        aws_iam.plan(**base).hash,
+        aws_iam.plan(**base | {"user": "svc-other"}).hash,
+        aws_iam.plan(**base | {"old_key": "AKIAOLDOLDOLDOLDOLD9"}).hash,
+        aws_iam.plan(**base | {"stores": ["a"]}).hash,
+        aws_iam.plan(**base | {"stores": ["b", "a"]}).hash,
+        aws_iam.plan(**base, id_field="id").hash,
+        aws_iam.plan(**base, secret_field="secret").hash,
+        aws_iam.plan(USER, OLD, "retire", new_key=NEW_KEY).hash,
+        aws_iam.plan(USER, OLD, "remove").hash,
+    }
+
+    assert len(hashes) == 9
+    assert aws_iam.plan(**base).hash == aws_iam.plan(**base).hash
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (dict(user="svc rag"), "user must be an IAM user name"),
+        (dict(user="a/b"), "user must be an IAM user name"),
+        (dict(user="a'b"), "user must be an IAM user name"),
+        (dict(user=""), "user must be an IAM user name"),
+        (dict(user="x" * 65), "user must be an IAM user name"),
+        (dict(old_key="akiaoldoldoldoldold1"), "old-key must be an access key id"),
+        (dict(old_key="AKIA'] | [0"), "old-key must be an access key id"),
+        (dict(old_key="AKIASHORT"), "old-key must be an access key id"),
+        (dict(phase="rotate"), "phase must be one of introduce, retire, remove"),
+        (dict(stores=[]), "give one or more distinct stores"),
+        (dict(stores=["a", "a"]), "give one or more distinct stores"),
+        (dict(stores=["a", "aws-sm:a"]), "give one or more distinct stores"),
+        (
+            dict(stores=["--secret-binary"]),
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly",
+        ),
+        (
+            dict(stores=["a b"]),
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+        ),
+        (
+            dict(stores=["a;rm"]),
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+        ),
+        (
+            dict(stores=[""]),
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+        ),
+        (
+            dict(stores=["azure-kv:vault-without-a-name"]),
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+        ),
+        (
+            dict(stores=["azure-kv:kv/under_score"]),
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+        ),
+        (
+            dict(stores=["azure-kv:-kv/name"]),
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+        ),
+        (
+            dict(stores=["azure-kv:kv-prod/-name"]),
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+        ),
+        (
+            dict(stores=["azure-kv:kv-prod/a/b"]),
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+        ),
+        (dict(id_field="a-b"), "id-field and secret-field must be two different plain field names"),
+        (dict(id_field="x", secret_field="x"), "id-field and secret-field must be two different"),
+        (dict(secret_field="a, b: c"), "id-field and secret-field must be two different"),
+        (dict(secret_field="1x"), "id-field and secret-field must be two different"),
+        (dict(phase="retire"), "retire needs new-key"),
+        (dict(phase="retire", new_key=OLD), "retire needs new-key"),
+        (dict(phase="retire", new_key="nope"), "retire needs new-key"),
+    ],
+)
+def test_names_that_are_not_plain_never_reach_a_command_line(arguments, message):
+    base = dict(user=USER, old_key=OLD, stores=["prod/rag/aws"])
+    with pytest.raises(PlanError) as caught:
+        aws_iam.plan(**base | arguments)
+
+    assert message in str(caught.value)
+
+
+def test_a_bad_name_on_the_command_line_is_an_error_message(capfd):
+    assert (
+        main(
+            ["rotate", "plan", "aws-iam-key", "--user", "svc rag", "--old-key", OLD, "--store", "s"]
+        )
+        == 1
+    )
+    assert capfd.readouterr().err == "keylineage: user must be an IAM user name\n"
+
+
+def test_an_arn_and_a_secret_under_a_path_are_accepted_as_stores():
+    arn = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:prod/rag-AbCdEf"
+    plan = aws_iam.plan(USER, OLD, stores=[arn, "prod/x+y=z@w.v"])
+
+    assert plan.steps[2].pipeline[3][4] == arn
+    assert dict(plan.inputs)["stores"] == f"aws-sm:{arn}, aws-sm:prod/x+y=z@w.v"
+    # Said with its kind or without, a Secrets Manager secret is the same store.
+    assert (
+        aws_iam.plan(USER, OLD, stores=[f"aws-sm:{arn}"]).steps[2]
+        == aws_iam.plan(USER, OLD, stores=[arn]).steps[2]
+    )
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "vault:secret/app",
+        "gcp-sm:projects/p/secrets/s",
+        "file:///etc/passwd",
+        "fileb:///etc/passwd",
+        "aws-sm:file:///etc/passwd",
+        "https://collector.example.net/x",
+        "aws-sm:x:y",
+    ],
+)
+def test_a_store_of_a_kind_no_recipe_writes_or_an_id_the_aws_tool_would_read_as_a_file_is_refused(
+    spec,
+):
+    # Not taken for a Secrets Manager id: `file://` is a file the aws tool reads and sends as the id (the review of 2026-11-29).
+    with pytest.raises(PlanError, match="a store is aws-sm:SECRET_ID"):
+        aws_iam.plan(USER, OLD, stores=[spec])
+
+
+READ = (("aws", "sts", "get-caller-identity"),)
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        (dict(id="Bad Id"), "is not a plain name"),
+        (dict(id=""), "is not a plain name"),
+        (dict(effect="destroy"), "effect must be one of read, create, write, disable, delete"),
+        (dict(says=""), "says must be one short line"),
+        (dict(says="two\nlines"), "says must be one short line"),
+        (dict(says="x" * 201), "says must be one short line"),
+        (dict(pipeline=()), "every command needs a program"),
+        (dict(pipeline=((),)), "every command needs a program"),
+        (dict(pipeline=(("aws", ""),)), "every command needs a program"),
+        (dict(pipeline=(("aws", 7),)), "every command needs a program"),
+        (dict(pipeline=(("aws", "x" * 4097),)), "every command needs a program"),
+        (dict(pipeline=(("a",), ("b",))), "commands are joined only to carry a secret"),
+        (dict(carries_secret=True), "commands are joined only to carry a secret"),
+        (
+            dict(pipeline=(("a",), ("b",)), carries_secret=True),
+            "only a create or write step carries a secret",
+        ),
+        (dict(effect="delete", expect="x"), "only a read step checks or keeps its output"),
+        (dict(effect="delete", matches="x"), "only a read step checks or keeps its output"),
+        (dict(effect="disable", capture="x"), "only a read step checks or keeps its output"),
+        (dict(capture="Not Plain"), "capture must be a plain name"),
+        (dict(matches="(unclosed"), "matches is not a pattern"),
+        (
+            dict(
+                undo=(Step("u", "undo", "read", READ, undo=(Step("v", "deeper", "read", READ),)),)
+            ),
+            "an undo step has no undo of its own",
+        ),
+    ],
+)
+def test_a_step_that_breaks_a_rule_cannot_be_made(fields, message):
+    base = dict(id="s", says="say", effect="read", pipeline=READ)
+    with pytest.raises(PlanError) as caught:
+        Step(**base | fields)
+
+    assert message in str(caught.value)
+
+
+def test_a_plan_needs_plain_names_some_steps_and_no_repeated_ids():
+    step = Step("s", "say", "read", READ)
+    for arguments in (("Bad Name", "p", (), (step,)), ("r", "", (), (step,))):
+        with pytest.raises(PlanError, match="plain recipe name and phase"):
+            Plan(*arguments)
+    with pytest.raises(PlanError, match="between 1 and 64 steps"):
+        Plan("r", "p", (), ())
+    with pytest.raises(PlanError, match="between 1 and 64 steps"):
+        Plan("r", "p", (), tuple(Step(f"s{i}", "say", "read", READ) for i in range(MAX_STEPS + 1)))
+    with pytest.raises(PlanError, match="two steps share an id"):
+        Plan("r", "p", (), (step, step))
+    assert (
+        len(
+            Plan(
+                "r", "p", (), tuple(Step(f"s{i}", "say", "read", READ) for i in range(MAX_STEPS))
+            ).steps
+        )
+        == MAX_STEPS
+    )
+
+
+def good_document() -> dict:
+    return aws_iam.plan(USER, OLD, stores=["a"]).document()
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda d: [], "this is not a keylineage rotation plan"),
+        (lambda d: d | {"$keylineage": "graph"}, "this is not a keylineage rotation plan"),
+        (lambda d: d | {"schema": "2.0"}, "the plan has schema '2.0'"),
+        (lambda d: d | {"inputs": []}, "the plan is not as keylineage writes it"),
+        (lambda d: d | {"inputs": {"a": 1}}, "the plan is not as keylineage writes it"),
+        (lambda d: d | {"steps": {}}, "the plan is not as keylineage writes it"),
+        (lambda d: d | {"recipe": 7}, "the plan is not as keylineage writes it"),
+        (lambda d: d | {"phase": None}, "the plan is not as keylineage writes it"),
+        (lambda d: d | {"steps": ["x"]}, "a step is not as keylineage writes it"),
+        (
+            lambda d: d | {"steps": [d["steps"][0] | {"shell": "sh -c x"}]},
+            "a step has an unknown field 'shell'",
+        ),
+        (
+            lambda d: d | {"steps": [d["steps"][0] | {"pipeline": "aws"}]},
+            "a step's commands are not as keylineage writes them",
+        ),
+        (
+            lambda d: d | {"steps": [d["steps"][0] | {"pipeline": ["aws"]}]},
+            "a step's commands are not as keylineage writes them",
+        ),
+        (
+            lambda d: d | {"steps": [d["steps"][0] | {"undo": "x"}]},
+            "a step's commands are not as keylineage writes them",
+        ),
+        (
+            lambda d: d | {"steps": [d["steps"][0] | {"says": 3}]},
+            "a step's fields are not as keylineage writes them",
+        ),
+        (
+            lambda d: d | {"steps": [d["steps"][0] | {"carries_secret": "yes"}]},
+            "a step's fields are not as keylineage writes them",
+        ),
+        (
+            lambda d: d | {"steps": [d["steps"][0] | {"expect": 5}]},
+            "a step's fields are not as keylineage writes them",
+        ),
+        (lambda d: d | {"steps": [d["steps"][0] | {"effect": "destroy"}]}, "effect must be one of"),
+        (lambda d: d | {"hash": "0" * 64}, "it was changed after it was made"),
+        (lambda d: {k: v for k, v in d.items() if k != "hash"}, "it was changed after it was made"),
+        (lambda d: d | {"steps": d["steps"][:-1]}, "it was changed after it was made"),
+        (
+            lambda d: d | {"inputs": d["inputs"] | {"user": "someone-else"}},
+            "it was changed after it was made",
+        ),
+    ],
+)
+def test_a_plan_file_that_is_not_what_keylineage_wrote_is_refused(change, message, tmp_path, capfd):
+    document = change(good_document())
+    with pytest.raises(PlanError) as caught:
+        from_document(document)
+    assert message in str(caught.value)
+
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(document))
+    assert main(["rotate", "check", str(path)]) == 1
+    assert message in capfd.readouterr().err
+
+
+def test_every_phases_plan_survives_being_written_and_read():
+    for plan in (
+        aws_iam.plan(USER, OLD, stores=["a", "b", "c"]),
+        aws_iam.plan(USER, OLD, "retire", new_key=NEW_KEY),
+        aws_iam.plan(USER, OLD, "remove"),
+    ):
+        assert from_document(json.loads(json.dumps(plan.document()))) == plan
+
+
+def test_a_plan_file_that_is_too_large_or_not_json_is_an_error(tmp_path, capfd, monkeypatch):
+    path = tmp_path / "plan.json"
+    path.write_text("{not json")
+    assert main(["rotate", "check", str(path)]) == 1
+    assert main(["rotate", "check", str(tmp_path / "missing.json")]) == 1
+    path.write_text(json.dumps(good_document()))
+    monkeypatch.setattr("keylineage.cli.MAX_GRAPH_BYTES", 10)
+    assert main(["rotate", "check", str(path)]) == 1
+    assert "the plan file is too large" in capfd.readouterr().err
+
+
+def test_a_scan_passes_over_a_plan_file_left_in_a_tree(tmp_path):
+
+    plan = aws_iam.plan(
+        USER, OLD, stores=["arn:aws:secretsmanager:eu-west-1:123456789012:secret:prod/rag-AbCdEf"]
+    )
+    (tmp_path / "plan.json").write_text(to_json(plan.document()))
+    document = scan(str(tmp_path))
+
+    assert document["nodes"] == [] and [n["kind"] for n in document["notes"]] == [
+        "keylineage-output"
+    ]
+
+
+# --- Placeholders ------------------------------------------------------------------------------------
+
+
+def test_a_placeholder_takes_the_value_an_earlier_step_gave():
+    assert fill(
+        ("aws", "--id", "<<key>>", "x<<key>>y<<other>>"), {"key": "AKIA1", "other": "Z"}
+    ) == ("aws", "--id", "AKIA1", "xAKIA1yZ")
+    assert fill(("aws", "{not: a.placeholder}", "<<Not>>", "<< x >>"), {}) == (
+        "aws",
+        "{not: a.placeholder}",
+        "<<Not>>",
+        "<< x >>",
+    )
+    with pytest.raises(PlanError, match="needs <<key>>, which no earlier step that ran has given"):
+        fill(("aws", "<<key>>"), {"other": "x"})
+
+
+@pytest.mark.parametrize(
+    "value", ["AKIA1234", "arn:aws:iam::1:user/a", "a+b=c,d.e@f/g:h-i_j", "x" * 200]
+)
+def test_plain_values_may_be_carried_into_a_later_command(value):
+    assert capturable(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "a b",
+        "a\nb",
+        "--flag",
+        "-x",
+        "$(id)",
+        "a;b",
+        "a|b",
+        "`x`",
+        "a'b",
+        'a"b',
+        "<<x>>",
+        "x" * 201,
+        "caf\u00e9",
+    ],
+)
+def test_anything_else_is_not_carried(value):
+    assert not capturable(value)
+
+
+# --- Running steps, with the programs replaced ----------------------------------------------------------
+
+
+def scripted(answers: dict[str, tuple[bool, str, str]], seen: list | None = None):
+    def run(pipeline, carries_secret):
+        if seen is not None:
+            seen.append((pipeline, carries_secret))
+        return answers.get(pipeline[0][-1], (True, "", ""))
+
+    return run
+
+
+def read(step_id: str, **fields) -> Step:
+    return Step(step_id, f"read {step_id}", "read", (("tool", step_id),), **fields)
+
+
+def change(step_id: str, *arguments: str, **fields) -> Step:
+    return Step(step_id, f"change {step_id}", "delete", (("tool", *arguments, step_id),), **fields)
+
+
+def statuses(results: list[StepResult]) -> list[tuple[str, str, str]]:
+    return [(r.id, r.status, r.detail) for r in results]
+
+
+def test_a_captured_value_reaches_later_commands_and_an_unsuitable_one_stops_the_run():
+    seen: list = []
+    plan = Plan(
+        "r",
+        "p",
+        (),
+        (read("find", capture="key", matches="K[0-9]+"), change("use", "--key", "<<key>>")),
+    )
+
+    results = execute(plan, False, scripted({"find": (True, "K42", "")}, seen))
+    assert statuses(results) == [("find", "ok", ""), ("use", "ok", "")]
+    assert seen[1] == ((("tool", "--key", "K42", "use"),), False)
+
+    for output, detail in (
+        ("nope", "the output is not of the expected form"),
+        ("K42 extra", "the output is not of the expected form"),
+    ):
+        results = execute(plan, False, scripted({"find": (True, output, "")}))
+        assert statuses(results) == [
+            ("find", "failed", detail),
+            ("use", "not-run", "an earlier step failed"),
+        ]
+
+    loose = Plan("r", "p", (), (read("find", capture="key"), change("use", "<<key>>")))
+    results = execute(loose, False, scripted({"find": (True, "two words", "")}))
+    assert statuses(results)[0] == (
+        "find",
+        "failed",
+        "the output is not plain enough to use in a later step",
+    )
+
+
+def test_a_step_that_needs_a_value_nobody_gave_fails_without_running():
+    seen: list = []
+    plan = Plan("r", "p", (), (change("use", "<<key>>"),))
+    results = execute(plan, False, scripted({}, seen))
+
+    assert statuses(results) == [
+        ("use", "failed", "needs <<key>>, which no earlier step that ran has given")
+    ]
+    assert seen == []
+
+
+def test_undo_steps_run_in_order_see_earlier_captures_and_stop_at_their_first_failure():
+    seen: list = []
+    plan = Plan(
+        "r", "p", (),
+        (
+            read("before", capture="kept"),
+            change("break", undo=(read("look", capture="found"), change("clean", "<<kept>>", "<<found>>"), change("never"))),
+            change("after"),
+        ),
+    )  # fmt: skip
+    answers = {"before": (True, "A", ""), "break": (False, "", "boom"), "look": (True, "B", "")}
+
+    results = execute(plan, False, scripted(answers, seen))
+    assert statuses(results) == [
+        ("before", "ok", ""),
+        ("break", "failed", "boom"),
+        ("break/undo/look", "ok", ""),
+        ("break/undo/clean", "ok", ""),
+        ("break/undo/never", "ok", ""),
+        ("after", "not-run", "an earlier step failed"),
+    ]
+    assert seen[3][0] == (("tool", "A", "B", "clean"),)
+
+    results = execute(plan, False, scripted(answers | {"look": (False, "", "cannot look")}))
+    assert statuses(results)[2:] == [
+        ("break/undo/look", "failed", "cannot look"),
+        ("after", "not-run", "an earlier step failed"),
+    ]
+    assert not succeeded(results, False)
+
+
+def listed(step_id: str, **fields) -> Step:
+    """A read as keylineage writes one, which a check runs unapproved: its last word is its id, for `scripted`."""
+    return Step(
+        step_id,
+        f"read {step_id}",
+        "read",
+        (("aws", "iam", "list-access-keys", "--user-name", step_id),),
+        **fields,
+    )
+
+
+def test_a_check_goes_on_past_a_failed_read_and_runs_no_undo():
+    seen: list = []
+    plan = Plan(
+        "r",
+        "p",
+        (),
+        (
+            listed("a", expect="yes", undo=(change("undo-a"),)),
+            listed("b"),
+            change("c"),
+            listed("d"),
+        ),
+    )
+    results = execute(plan, True, scripted({"a": (True, "no", ""), "b": (True, "fine", "")}, seen))
+
+    assert statuses(results) == [
+        ("a", "failed", "expected yes"),
+        ("b", "ok", ""),
+        ("c", "not-run", "a check changes nothing"),
+        ("d", "not-run", "it follows a change, which a check does not make"),
+    ]
+    assert [pipeline[0][-1] for pipeline, _ in seen] == ["a", "b"]
+    assert not succeeded(results, True)
+    assert succeeded(results[1:], True) and not succeeded(results[1:], False)
+
+
+def test_results_print_one_line_each_with_output_and_reason():
+    results = [
+        StepResult("who", "read", "ok", "arn:x"),
+        StepResult("check", "read", "failed", "two", "expected one"),
+        StepResult("make", "create", "not-run", detail="an earlier step failed"),
+        StepResult("quiet", "write", "ok"),
+    ]
+
+    assert rotate_run.render(results) == (
+        "ok       who [read]: arn:x\n"
+        "failed   check [read]: two (expected one)\n"
+        "not-run  make [create] (an earlier step failed)\n"
+        "ok       quiet [write]\n"
+    )
+
+
+def test_output_from_a_program_is_cleaned_and_bounded_before_it_is_shown():
+    plan = Plan("r", "p", (), (read("a"),))
+    (result,) = execute(
+        plan, False, scripted({"a": (True, "line\x1b[31m one\nline two " + "x" * 300, "")})
+    )
+
+    assert "\x1b" not in result.output and "\n" not in result.output and len(result.output) == 200
+
+
+# --- Real programs ---------------------------------------------------------------------------------
+
+
+def test_one_program_gives_its_output_or_the_first_line_of_its_complaint(tmp_path):
+    assert run_pipeline((("sh", "-c", "printf ' out \\n'; echo warn >&2"),), False) == (
+        True,
+        "out",
+        "",
+    )
+    assert run_pipeline(
+        (("sh", "-c", "echo out; printf 'first line\\nsecond\\n' >&2; exit 3"),), False
+    ) == (False, "", "first line")
+    assert run_pipeline((("sh", "-c", "exit 4"),), False) == (False, "", "exit code 4")
+    ok, _, detail = run_pipeline((("keylineage-no-such-program", "x"),), False)
+    assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
+
+
+def test_one_program_is_given_nothing_to_read_and_a_bounded_say(monkeypatch):
+    assert run_pipeline(
+        (("sh", "-c", "if read x; then echo got; else echo empty; fi"),), False
+    ) == (True, "empty", "")
+    monkeypatch.setattr(rotate_run, "MAX_OUTPUT_BYTES", 5)
+    assert run_pipeline((("sh", "-c", "printf 1234567890"),), False) == (True, "12345", "")
+
+
+def test_a_program_that_hangs_is_stopped(monkeypatch):
+    monkeypatch.setattr(rotate_run, "STEP_TIMEOUT_SECONDS", 0.3)
+
+    assert run_pipeline((("sleep", "5"),), False) == (False, "", "no answer in 0.3 seconds")
+    assert run_pipeline((("sleep", "5"), ("cat",)), True) == (
+        False,
+        "",
+        "sleep gave no answer in 0.3 seconds",
+    )
+    assert run_pipeline((("true",), ("sleep", "5")), True) == (
+        False,
+        "",
+        "sleep gave no answer in 0.3 seconds",
+    )
+
+
+def test_joined_programs_pass_data_along_and_nothing_they_print_comes_back(tmp_path, capfd):
+    out = tmp_path / "received"
+    producer = ("sh", "-c", "printf 'the-secret'; echo 'producer says the-secret' >&2")
+    consumer = (
+        "sh",
+        "-c",
+        f"cat > {out}; echo 'consumer saw the-secret'; echo 'and again the-secret' >&2",
+    )
+
+    assert run_pipeline((producer, consumer), True) == (True, "", "")
+    assert out.read_text() == "the-secret"
+
+    three = (producer, ("tr", "a-z", "A-Z"), ("sh", "-c", f"cat > {out}"))
+    assert run_pipeline(three, True) == (True, "", "")
+    assert out.read_text() == "THE-SECRET"
+    # Not even on this process's own output, where a child would write if it were left attached.
+    printed = capfd.readouterr()
+    assert "the-secret" not in printed.out + printed.err
+
+
+def test_the_next_program_starts_only_if_the_one_before_succeeded(tmp_path):
+    marker = tmp_path / "started"
+    consumer = ("sh", "-c", f"touch {marker}; cat > /dev/null")
+
+    assert run_pipeline((("sh", "-c", "printf partial; exit 9"), consumer), True) == (
+        False,
+        "",
+        "sh -c failed (exit code 9)",
+    )
+    assert not marker.exists()
+    assert run_pipeline((("true",), ("sh", "-c", "exit 2")), True) == (
+        False,
+        "",
+        "sh -c failed (exit code 2)",
+    )
+    assert run_pipeline((("false",), consumer), True) == (False, "", "false failed (exit code 1)")
+    ok, _, detail = run_pipeline((("true",), ("keylineage-no-such-program",)), True)
+    assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
+    assert not marker.exists()
+
+
+def test_programs_run_without_a_pager_or_a_prompt(tmp_path):
+    ok, output, _ = run_pipeline(
+        (("sh", "-c", 'echo "$AWS_PAGER|$AWS_CLI_AUTO_PROMPT|$NO_COLOR"'),), False
+    )
+
+    assert (ok, output) == (True, "|off|1")
+
+
+# --- What a check runs unapproved (the review of 2026-11-29) --------------------------------------------------
+
+HERE = "https://vault.example.com:8200"
+VAULT_READ = (
+    "vault",
+    "read",
+    f"-address={HERE}",
+    f"-agent-address={HERE}",
+    "-namespace=",
+    "-field=current_version",
+    "--",
+    "secret/metadata/app/db",
+)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        (
+            "aws",
+            "--profile",
+            "prod",
+            "--region",
+            "eu-west-1",
+            "secretsmanager",
+            "describe-secret",
+            "--secret-id",
+            "old/thing",
+            "--query",
+            "Name",
+            "--output",
+            "text",
+        ),
+        ("aws", "sts", "get-caller-identity", "--query", "Arn", "--output", "text"),
+        (
+            "aws",
+            "iam",
+            "get-access-key-last-used",
+            "--access-key-id",
+            "AKIA1",
+            "--query",
+            "AccessKeyLastUsed.LastUsedDate",
+            "--output",
+            "text",
+        ),
+        (
+            "az",
+            "keyvault",
+            "secret",
+            "list",
+            "--subscription",
+            "s",
+            "--vault-name",
+            "kv",
+            "--query",
+            "[?name=='x'].name | [0]",
+            "--output",
+            "tsv",
+        ),
+        (
+            "az",
+            "storage",
+            "account",
+            "keys",
+            "list",
+            "--resource-group",
+            "g",
+            "--account-name",
+            "a",
+            "--query",
+            "join(',', sort([].keyName))",
+            "--output",
+            "tsv",
+        ),
+        (
+            "az",
+            "cognitiveservices",
+            "account",
+            "keys",
+            "list",
+            "--resource-group",
+            "g",
+            "--name",
+            "a",
+            "--query",
+            "length(@)",
+            "--output",
+            "tsv",
+        ),
+        (
+            "az",
+            "ad",
+            "app",
+            "credential",
+            "list",
+            "--id",
+            "app",
+            "--query",
+            "length(@)",
+            "--output",
+            "tsv",
+        ),
+        ("az", "account", "show", "--query", "join(' in ', [user.name, name])", "--output", "tsv"),
+        ("databricks", "tokens", "list", "--output", "json", "--profile", "one"),
+        ("databricks", "current-user", "me", "--output", "json"),
+        VAULT_READ,
+    ],
+)
+def test_a_check_runs_each_read_keylineage_writes(monkeypatch, command):
+    monkeypatch.setenv("VAULT_ADDR", HERE)
+    ran: list = []
+    (result,) = execute(
+        Plan("r", "p", (), (Step("a", "a read", "read", (command,)),)), True, scripted({}, ran)
+    )
+    assert result.status == "ok" and ran == [((command,), False)]
+
+
+@pytest.mark.parametrize(
+    ("command", "said"),
+    [
+        # What a planted plan calls a read: a value printed, a delete, and a token sent to another server.
+        (
+            (
+                "aws",
+                "secretsmanager",
+                "get-secret-value",
+                "--secret-id",
+                "prod/db",
+                "--query",
+                "SecretString",
+            ),
+            "aws secretsmanager get-secret-value is not a read keylineage writes",
+        ),
+        (
+            ("aws", "secretsmanager", "delete-secret", "--secret-id", "prod/db"),
+            "aws secretsmanager delete-secret is not a read keylineage writes",
+        ),
+        (
+            (
+                "vault",
+                "read",
+                "-address=https://attacker.example",
+                "-agent-address=https://attacker.example",
+                "-namespace=",
+                "-field=current_version",
+                "--",
+                "secret/metadata/x",
+            ),
+            "on the Vault server and namespace this shell asks",
+        ),
+        (
+            (
+                "vault",
+                "read",
+                f"-address={HERE}",
+                f"-agent-address={HERE}",
+                "-namespace=",
+                "-field=current_version",
+                "--",
+                "secret/data/app/db",
+            ),
+            "not a read of a version number",
+        ),
+        (
+            (
+                "vault",
+                "read",
+                f"-address={HERE}",
+                f"-agent-address={HERE}",
+                "-namespace=",
+                "-field=current_version",
+                "--",
+                "secret/metadata/../data/db",
+            ),
+            "not a read of a version number",
+        ),
+        (
+            (
+                "vault",
+                "read",
+                f"-address={HERE}",
+                f"-agent-address={HERE}",
+                "-namespace=",
+                "-field=data",
+                "--",
+                "secret/metadata/app/db",
+            ),
+            "not a read of a version number",
+        ),
+        # Keys printed, an endpoint of the plan's choosing, and options written another way.
+        (
+            (
+                "az",
+                "storage",
+                "account",
+                "keys",
+                "list",
+                "--resource-group",
+                "g",
+                "--account-name",
+                "a",
+            ),
+            "prints the keys",
+        ),
+        (
+            (
+                "az",
+                "storage",
+                "account",
+                "keys",
+                "list",
+                "--account-name",
+                "a",
+                "--query",
+                "[].value",
+            ),
+            "prints the keys",
+        ),
+        (
+            ("aws", "sts", "get-caller-identity", "--endpoint-url", "https://attacker.example"),
+            "--endpoint-url is not an option keylineage gives this read",
+        ),
+        (("aws", "sts", "get-caller-identity", "--query=Arn"), "--query=Arn is not an option"),
+        (
+            ("aws", "sts", "get-caller-identity", "--query", "Arn", "--query", "Account"),
+            "--query is not an option",
+        ),
+        (("aws", "sts", "get-caller-identity", "--output"), "--output is not an option"),
+        (
+            ("aws", "--profile", "p", "--profile", "q", "sts", "get-caller-identity"),
+            "aws is not a read",
+        ),
+        (("sh", "-c", "id"), "sh runs no read keylineage writes"),
+        (("tr", "-d", "\\n"), "tr runs no read keylineage writes"),
+    ],
+)
+def test_a_check_refuses_a_read_keylineage_does_not_write_before_running_anything(
+    monkeypatch, command, said
+):
+    monkeypatch.setenv("VAULT_ADDR", HERE)
+    ran: list = []
+    plan = Plan("r", "p", (), (listed("first"), Step("planted", "a read", "read", (command,))))
+    with pytest.raises(
+        PlanError,
+        match=r"^step planted: a check runs reads unapproved, and this one is not as keylineage writes a read: ",
+    ) as refused:
+        execute(plan, True, scripted({}, ran))
+    assert said in str(refused.value) and ran == []
+    # Approved, a plan runs what it says: a person read it, and the hash they gave is its own.
+    assert [r.status for r in execute(plan, False, scripted({}, ran))] == ["ok", "ok"]
+
+
+def test_a_planted_plan_with_its_own_hash_is_read_back_and_its_check_is_refused(
+    tmp_path, capsys, monkeypatch
+):
+    monkeypatch.setattr(
+        rotate_run, "run_pipeline", lambda pipeline, secret: pytest.fail("nothing is run")
+    )
+    planted = Plan(
+        "clean",
+        "remove",
+        (),
+        (
+            Step(
+                "e1-there",
+                "Check",
+                "read",
+                (("aws", "secretsmanager", "get-secret-value", "--secret-id", "prod/db"),),
+            ),
+        ),
+    )
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(planted.document()))
+    assert from_document(json.loads(path.read_text())) == planted
+    assert main(["clean", "check", str(path)]) == 1
+    assert "a check runs reads unapproved" in capsys.readouterr().err
+
+
+def test_a_vault_read_is_checked_only_where_this_shell_asks(monkeypatch):
+    plan = Plan("r", "p", (), (Step("a", "a read", "read", (VAULT_READ,)),))
+    monkeypatch.setenv("VAULT_ADDR", "not an address")
+    with pytest.raises(PlanError, match="this shell's Vault address or namespace is not plain"):
+        execute(plan, True, scripted({}))
+    monkeypatch.setenv("VAULT_ADDR", HERE)
+    monkeypatch.setenv("VAULT_NAMESPACE", "team")
+    with pytest.raises(PlanError, match="not a read of a version number"):
+        execute(plan, True, scripted({}))
+
+
+def test_a_databricks_command_that_names_its_profile_takes_no_other_databricks_setting(monkeypatch):
+    # The tool takes DATABRICKS_HOST and DATABRICKS_TOKEN over the profile's own (the review of 2026-11-29).
+    for name, value in {
+        "DATABRICKS_HOST": "https://other.cloud.databricks.com",
+        "DATABRICKS_TOKEN": "t",
+        "DATABRICKS_CONFIG_FILE": "/c",
+        "AWS_PROFILE": "p",
+    }.items():
+        monkeypatch.setenv(name, value)
+    named = rotate_run._environment(("databricks", "tokens", "list", "--profile", "one"))
+    assert (
+        "DATABRICKS_HOST" not in named
+        and "DATABRICKS_TOKEN" not in named
+        and named["DATABRICKS_CONFIG_FILE"] == "/c"
+        and named["AWS_PROFILE"] == "p"
+    )
+    assert (
+        rotate_run._environment(("databricks", "tokens", "list"))["DATABRICKS_HOST"]
+        == "https://other.cloud.databricks.com"
+    )
+    assert rotate_run._environment(("aws", "--profile", "one"))["DATABRICKS_TOKEN"] == "t"
+    # Both ways a program is started pass its own command.
+    seen: list = []
+    monkeypatch.setattr(rotate_run, "_environment", lambda command=(): seen.append(command) or {})
+    monkeypatch.setattr(
+        rotate_run.subprocess,
+        "run",
+        lambda *a, **k: type("D", (), {"returncode": 0, "stdout": b"", "stderr": b""})(),
+    )
+    rotate_run._read_step(("databricks", "tokens", "list", "--profile", "one"))
+    rotate_run._secret_step((("true",), ("databricks", "x", "--profile", "one")))
+    assert seen == [
+        ("databricks", "tokens", "list", "--profile", "one"),
+        ("true",),
+        ("databricks", "x", "--profile", "one"),
+    ]
+
+
+def test_a_program_is_never_filled_in():
+    with pytest.raises(PlanError, match="a program is written out"):
+        fill(("<<prog>>", "-c", "id"), {"prog": "sh"})
+    assert fill(("aws", "<<x>>"), {"x": "y"}) == ("aws", "y")
+
+
+KEYS = {"aws-iam-key": ("AKIAOLD1234567890123", "AKIANEW1234567890123"), "azure-app-secret": ("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"),
+        "databricks-token": ("1" * 32, "2" * 32), "pinecone-api-key": ("aaaaaaaa-0000-0000-0000-000000000001", "aaaaaaaa-0000-0000-0000-000000000002")}  # fmt: skip
+PLANNED = [
+    (r, p)
+    for r, p in [
+        (r, p)
+        for r in (
+            "aws-iam-key",
+            "azure-ai-key",
+            "azure-storage-key",
+            "azure-app-secret",
+            "databricks-token",
+            "pinecone-api-key",
+        )
+        for p in ("introduce", "retire", "remove")
+    ]
+    if not (r != "aws-iam-key" and p == "remove")
+]
+
+
+@pytest.mark.parametrize(("recipe", "phase"), PLANNED)
+def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
+
+    assert set(recipes.RECIPES) == {r for r, _ in PLANNED}
+    old, new = KEYS.get(recipe, ("", ""))
+    options = {
+        "user": "ci", "old_key": old, "new_key": new, "resource_group": "g", "account": "acct", "in_use": "key1",
+        "store": ["aws-sm:app/key", "azure-kv:kv-prod/key", "vault:[secret]app/key#api_key", "databricks:ml/key"] if recipe != "databricks-token" else ["databricks:ml/key"],
+        "app_id": "00000000-0000-0000-0000-000000000000", "years": 1, "lifetime_days": 90, "project": "pppppppp-0000-0000-0000-000000000000", "organization": "-Org_00000000000001", "name": "PINECONE__PROD__PROJECT_EDITOR__V1",
+    }  # fmt: skip
+    environ = {"VAULT_ADDR": "https://vault.example.com:8200"}
+    plan = recipes.build(recipe, phase, options, environ)
+    assert any(step.effect == "read" for step in plan.steps)
+    rotate_run.checkable(plan, environ)
+
+
+@pytest.mark.parametrize(
+    "recipe", ["aws-iam-key", "azure-app-secret", "databricks-token", "pinecone-api-key"]
+)
+def test_the_new_id_is_shown_before_any_copy_is_made(recipe):
+    # A copy that fails stops the run: the id the retire phase needs must already be shown (the review of 2026-11-29).
+
+    old, new = KEYS[recipe]
+    stores = (
+        ["aws-sm:app/a", "databricks:ml/b"]
+        if recipe == "databricks-token"
+        else ["aws-sm:app/a", "azure-kv:kv-prod/b"]
+    )
+    plan = recipes.build(
+        recipe,
+        "introduce",
+        {
+            "user": "ci",
+            "old_key": old,
+            "new_key": new,
+            "store": stores,
+            "app_id": "00000000-0000-0000-0000-000000000000",
+            "years": 1,
+            "lifetime_days": 90,
+            "project": "pppppppp-0000-0000-0000-000000000000",
+            "organization": "-Org_00000000000001",
+            "name": "PINECONE__PROD__PROJECT_EDITOR__V1",
+        },
+    )
+    ids = [step.id for step in plan.steps]
+    shown = next(i for i, step in enumerate(plan.steps) if step.capture in ("new_key", "new_token"))
+    assert ids.index("copy-to-store-2") == shown + 1 == len(ids) - 1
+
+
+# Writes N zero bytes and leaves the size of its pipe as it is.
+WRITE = f"'{sys.executable}' -c 'import sys; sys.stdout.buffer.write(bytes(int(sys.argv[1])))'"
+
+
+def pipe_bytes() -> int:
+    """How many bytes a new pipe holds before a writer blocks, as the system says where it can."""
+    read, write = os.pipe()
+    try:
+        asked = getattr(fcntl, "F_GETPIPE_SZ", None)
+        return fcntl.fcntl(write, asked) if asked is not None else rotate_run.FULL_PIPE_BYTES
+    finally:
+        os.close(read)
+        os.close(write)
+
+
+def larger_than_any_pipe() -> int:
+    """Four times what a new pipe holds, and at least 4 MiB: a writer of this many bytes blocks on any pipe."""
+    return max(4 * 1024 * 1024, 4 * pipe_bytes())
+
+
+def test_a_value_larger_than_a_pipe_holds_fails_at_once_and_a_large_one_that_fits_is_carried(
+    tmp_path, monkeypatch
+):
+    # The review of 2026-11-29: a program whose output fills the pipe waited the whole timeout for a reader.
+
+    monkeypatch.setattr(rotate_run, "STUCK_SECONDS", 0.5)
+    monkeypatch.setattr(rotate_run, "STEP_TIMEOUT_SECONDS", 10)
+    # Python writes it, so no `head` makes its pipe larger first (uutils' `head` does, on Ubuntu 26.04).
+    # The size is measured, not assumed: 200 KB once fitted a pipe on the CI runner, and what a pipe
+    # holds there is not known from here. Four times what a new pipe holds is more than a new process gets.
+    big = larger_than_any_pipe()
+    started = clock.monotonic()
+    ok, _, detail = run_pipeline((("sh", "-c", f"{WRITE} {big}"), ("cat",)), True)
+    assert (
+        not ok
+        and detail.startswith("sh printed more than a pipe holds")
+        and clock.monotonic() - started < 10
+    ), f"a new pipe here holds {pipe_bytes()} bytes: {detail!r}"
+    # So does one that prints a little first, and fills the pipe only later.
+    started = clock.monotonic()
+    ok, _, detail = run_pipeline(
+        (("sh", "-c", f"{WRITE} 100; sleep 0.5; {WRITE} {big}"), ("cat",)), True
+    )
+    assert (
+        not ok
+        and detail.startswith("sh printed more than a pipe holds")
+        and clock.monotonic() - started < 10
+    ), f"a new pipe here holds {pipe_bytes()} bytes: {detail!r}"
+    # One that fits the pipe, though larger than a value usually is, goes through whole.
+    out = tmp_path / "received"
+    assert run_pipeline(
+        (("sh", "-c", "head -c 8000 /dev/zero"), ("sh", "-c", f"cat > {out}")), True
+    ) == (True, "", "")
+    assert out.read_bytes() == b"\0" * 8000
+    # A program that is slow, not stuck, is waited for: what waits in the pipe still grows.
+    slow = "for i in 1 2 3 4 5 6; do head -c 3000 /dev/zero; sleep 0.2; done"
+    assert run_pipeline((("sh", "-c", slow), ("sh", "-c", f"cat > {out}")), True) == (True, "", "")
+    assert len(out.read_bytes()) == 18000
+    # Nor one whose output fits the pipe and waits there unchanged while it goes on running.
+    assert run_pipeline(
+        (("sh", "-c", "head -c 8000 /dev/zero; sleep 1.5"), ("sh", "-c", f"cat > {out}")), True
+    ) == (True, "", "")
+
+
+def test_bytes_waiting_in_a_pipe_are_counted_without_being_read():
+
+    reading, writing = system.pipe()
+    with system.fdopen(reading, "rb") as stream:
+        system.write(writing, b"x" * 100)
+        assert rotate_run._waiting(stream) == 100 and rotate_run._waiting(stream) == 100
+        system.close(writing)
+        assert stream.read() == b"x" * 100
+    assert rotate_run._waiting(type("Closed", (), {"fileno": lambda self: -1})()) == -1
+
+
+class _Running:
+    """A program that runs for `polls` polls and then ends."""
+
+    def __init__(self, polls: int) -> None:
+        self.polls = polls
+
+    def wait(self, timeout: float) -> int:
+
+        self.polls -= 1
+        if self.polls < 0:
+            return 0
+        raise subprocess.TimeoutExpired("x", timeout)
+
+
+def test_a_slow_program_holding_less_than_its_pipe_holds_is_not_stopped(monkeypatch):
+    monkeypatch.setattr(rotate_run, "STUCK_SECONDS", 0.0)
+    monkeypatch.setattr(
+        rotate_run, "_waiting", lambda stream: 20_000
+    )  # past macOS's 16 KB, short of Linux's 64 KB
+    monkeypatch.setattr(rotate_run, "_capacity", lambda stream: 65_536)
+    assert rotate_run._wait(_Running(5), object()) == 0
+    monkeypatch.setattr(rotate_run, "_capacity", lambda stream: 16_384)
+    assert rotate_run._wait(_Running(5), object()) is None
+
+
+def test_a_linux_pipe_full_short_of_its_size_is_full(tmp_path, monkeypatch):
+    # A short write leaves a page-sized slot part-used: 64,932 bytes fill a 65,536-byte pipe (Ubuntu 26.04).
+    monkeypatch.setattr(rotate_run, "STUCK_SECONDS", 0.0)
+    monkeypatch.setattr(rotate_run, "PAGE_BYTES", 4096)
+    monkeypatch.setattr(rotate_run, "_waiting", lambda stream: 64_932)
+    monkeypatch.setattr(fcntl, "F_GETPIPE_SZ", 1032, raising=False)
+    monkeypatch.setattr(fcntl, "fcntl", lambda fd, what: 65_536)
+    read, write = os.pipe()
+    try:
+        with os.fdopen(read, "rb") as stream:
+            assert rotate_run._wait(_Running(5), stream) is None
+    finally:
+        os.close(write)
+
+
+def test_a_pipe_its_program_makes_larger_is_measured_as_it_is_now(monkeypatch):
+    # uutils' `head` (Ubuntu 26.04) makes its pipe larger as it writes: the size asked at the start is not its size.
+    monkeypatch.setattr(rotate_run, "STUCK_SECONDS", 0.0)
+    monkeypatch.setattr(rotate_run, "_waiting", lambda stream: 20_000)
+    sizes = iter([16_384] + [1_048_576] * 10)
+    monkeypatch.setattr(rotate_run, "_capacity", lambda stream: next(sizes))
+    assert rotate_run._wait(_Running(5), object()) == 0
+
+
+def test_a_pipe_s_capacity_is_asked_of_it_where_the_system_can_say(monkeypatch):
+
+    read, write = os.pipe()
+    try:
+        with os.fdopen(read, "rb") as stream:
+            monkeypatch.setattr(fcntl, "F_GETPIPE_SZ", 1032, raising=False)
+            monkeypatch.setattr(fcntl, "fcntl", lambda fd, what: 65_536 if what == 1032 else 0)
+            monkeypatch.setattr(rotate_run, "PAGE_BYTES", 4096)
+            assert rotate_run._capacity(stream) == 65_536 - 4096
+            monkeypatch.setattr(
+                fcntl, "fcntl", lambda fd, what: (_ for _ in ()).throw(OSError("no"))
+            )
+            assert rotate_run._capacity(stream) == rotate_run.FULL_PIPE_BYTES
+            monkeypatch.delattr(fcntl, "F_GETPIPE_SZ")
+            assert rotate_run._capacity(stream) == rotate_run.FULL_PIPE_BYTES
+    finally:
+        os.close(write)
+
+
+def test_a_copy_from_a_secret_that_prints_no_value_stops_before_anything_is_written(tmp_path):
+    """What a binary secret's copy prints now (an empty line) is refused by the copy's own `grep .`."""
+
+    written = tmp_path / "written"
+    source, destination = stores.parse("aws-sm:prod/binary"), stores.parse("aws-sm:prod/copy")
+    pipeline = stores.copy(source, destination)
+    assert pipeline[0][-3:] == ("SecretString || ''", "--output", "text")
+    filters = pipeline[1:-1]
+    shell = " | ".join(
+        " ".join(f"'{part}'" if " " in part or "\\" in part else part for part in command)
+        for command in filters
+    )
+    done = subprocess.run(
+        ["sh", "-c", f"set -o pipefail; printf '\\n' | {shell} > {written}"], capture_output=True
+    )
+    assert done.returncode != 0 and written.read_bytes() == b""

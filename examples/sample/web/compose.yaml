@@ -1,0 +1,7 @@
+# Running the TypeScript service locally: its key comes from the shell that runs Compose.
+services:
+  web:
+    build: .
+    environment:
+      SERVICE_API_KEY:
+      RESEND_FROM: noreply@example.com

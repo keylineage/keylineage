@@ -1,0 +1,12 @@
+# The Vault Secrets Operator syncs ml/nist into the Secret rag-api-nist.
+apiVersion: secrets.hashicorp.com/v1beta1
+kind: VaultStaticSecret
+metadata:
+  name: rag-api-nist
+spec:
+  type: kv-v2
+  mount: secret
+  path: ml/nist
+  destination:
+    name: rag-api-nist
+    create: true

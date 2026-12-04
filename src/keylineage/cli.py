@@ -1,0 +1,1791 @@
+"""The command line."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import posixpath
+import sys
+import time
+from collections.abc import Sequence
+from datetime import UTC, datetime
+
+from . import (
+    __version__,
+    aws_probe,
+    aws_reads,
+    azure_probe,
+    clean,
+    copyfind,
+    gcp_probe,
+    github_probe,
+    naming,
+    prcheck,
+    probes,
+    rendered,
+    samekey,
+    suggest,
+    tools,
+    unbind,
+    vault_audit,
+    vault_probe,
+    verify,
+    whouses,
+    workspace,
+)
+from . import copies as copies_module
+from . import probe as probe_module
+from .audit import audit
+from .diagram import markdown
+from .diff import PR_KINDS, diff
+from .model import MARKER_KEY, SCHEMA, bounded, open_to_write, read_json
+from .progress import Progress
+from .readers import terraform as terraform_reader
+from .remote import api as remote_api
+from .remote import config as remote_config
+from .remote import fetch as remote_fetch
+from .remote import inventory
+from .remote.discover import discover
+from .report import explain, summary
+from .rotate import fanout, guard, recipes
+from .rotate import plan as rotate_plan
+from .rotate import run as rotate_run
+from .scan import AVP_BACKENDS, scan, to_json
+from .ui import page as ui_page
+from .walk import Root
+
+INCOMPLETE = 3
+
+MAX_GRAPH_BYTES = 256 * 1024 * 1024
+
+
+ALREADY_MADE = (
+    "a probe and what you state are joined when a directory is read; this graph was already made"
+)
+NOT_LEFT_OUT = "--exclude leaves files unread when a directory is read; this graph was already made"
+
+# Said before any value is read, by `copies verify` and `copies find`.
+READING = "keylineage: reading each copy's value into a keyed digest. A store records the read: Secrets Manager's last-retrieved date becomes today.\n"
+# What an option says of itself wherever a command takes it: one wording, so `--help` and the command reference agree.
+HELP_EXCLUDE = "a path glob to leave unread (`**` crosses directories); may be repeated"
+HELP_EXCLUDE_TREE = (
+    HELP_EXCLUDE + ". Taken when a directory is read, and refused with a saved graph"
+)
+HELP_PROBE = (
+    "a probe written by `keylineage probe`, to join with what the files reference; may be repeated"
+)
+HELP_AVP = "where argocd-vault-plugin placeholders in this tree read from, when you know"
+HELP_DEPLOYS = (
+    "a directory of deployment files, and the repository whose code it deploys; may be repeated"
+)
+HELP_COPIES = (
+    "a statement of which store entries hold the same credential under different names (TOML)"
+)
+HELP_SAME_KEY = "a statement of which reads hold an entry's key, or another: what was said of what `who-uses` lists as possible (TOML)"
+HELP_TITLE = "the heading of the page written (default: %(default)s)"
+
+# What the progress line says while a command that has its graph makes what it prints.
+MAKING = {
+    "audit": "making the audit",
+    "who-uses": "finding who uses it",
+    "explain": "finding it in the graph",
+    "diagram": "drawing the chart",
+    "ui": "making the page",
+}
+
+
+def _load_graph(path: str) -> dict:
+    document = read_json(path, MAX_GRAPH_BYTES, "graph")
+    # A probe record, an inventory or a plan is a keylineage document too, and none of them is a graph.
+    if not isinstance(document, dict) or document.get(MARKER_KEY) != "graph":
+        raise ValueError("the graph file is not a keylineage graph")
+    major = str(document.get("schema", "")).split(".", 1)[0]
+    if major != SCHEMA.split(".", 1)[0]:
+        raise ValueError(
+            f"the graph file has schema {document.get('schema')!r}; this build reads {SCHEMA}"
+        )
+
+    def records(key: str, text_fields: tuple[str, ...]) -> list:
+        found = document.get(key, [])
+        if not isinstance(found, list) or not all(
+            isinstance(item, dict)
+            and all(isinstance(item.get(field), str) for field in text_fields)
+            for item in found
+        ):
+            raise ValueError(f"the graph file's {key} are not as keylineage writes them")
+        return found
+
+    for item in [*records("nodes", ("id", "kind")), *records("edges", ("src", "dst", "kind"))]:
+        if not isinstance(item.get("attrs", {}), dict):
+            raise ValueError("the graph file's attrs are not as keylineage writes them")
+        evidence = item.get("evidence", [])
+        if not isinstance(evidence, list) or not all(isinstance(place, dict) for place in evidence):
+            raise ValueError("the graph file's evidence is not as keylineage writes it")
+    records("gaps", ("kind", "node"))
+    for key in ("unresolved", "notes", "probes"):
+        records(key, ())
+    if not isinstance(document.get("files", {}), dict):
+        raise ValueError("the graph file's files are not as keylineage writes them")
+    repositories = document.get("repositories", [])
+    if not isinstance(repositories, list) or not all(
+        isinstance(name, str) for name in repositories
+    ):
+        raise ValueError("the graph file's repositories are not as keylineage writes them")
+    stated = document.get("stated", {})
+    deploys = stated.get("deploys", []) if isinstance(stated, dict) else None
+    if not isinstance(deploys, list) or not all(isinstance(pair, dict) for pair in deploys):
+        raise ValueError("the graph file's stated links are not as keylineage writes them")
+    return document
+
+
+def _repos(args: argparse.Namespace) -> int:
+    """Ask each source which repositories to read; with `fetch`, bring them into the work folder.
+
+    Each host is asked through its own tool (`gh`, `glab`), and git takes credentials from a
+    credential helper. No credential passes through this process.
+    """
+    sources = remote_config.load(args.config)
+    fetched: list[remote_fetch.Fetched] = []
+    unlisted: list[str] = []
+    with Progress(sys.stderr) as progress:
+        progress.stage("listing repositories", unit="requests")
+        run = progress.counted(remote_api.run_cli)
+        discoveries = [
+            discover(source, remote_api.cli_transport(source, run)) for source in sources
+        ]
+        if args.repos_command == "fetch":
+            os.makedirs(args.into, exist_ok=True)
+            helpers = {source.host: remote_fetch.helper_for(source) for source in sources}
+            chosen = [repository for found in discoveries for repository in found.repositories]
+            fetched = remote_fetch.fetch_all(
+                chosen, args.into, helpers, remote_fetch.run_git, progress
+            )
+    if args.repos_command == "fetch":
+        unlisted = sorted(
+            set(remote_fetch.clones_under(args.into)) - {item.directory for item in fetched}
+        )
+    document = inventory.to_document(discoveries, fetched, unlisted)
+    if args.repos_command == "fetch":
+        with open(
+            os.path.join(args.into, inventory.INVENTORY_FILE), "w", encoding="utf-8"
+        ) as handle:
+            handle.write(to_json(document))
+    if args.json == "-":
+        sys.stdout.write(to_json(document))
+    else:
+        if args.json:
+            with open_to_write(args.json) as handle:
+                handle.write(to_json(document))
+        sys.stdout.write(inventory.summary(document))
+    return 0 if inventory.complete(document) else INCOMPLETE
+
+
+def _verify(args: argparse.Namespace) -> int:
+    """0: every credential's copies agree; 1: one holds another value; 2: an error, nothing compared; 3: one could not be compared.
+
+    An error is never 1, which says the copies differ (the second audit, contracts).
+    """
+    try:
+        return _verify_copies(args)
+    except (OSError, ValueError) as err:
+        sys.stderr.write(f"keylineage: {err}\n")
+        return 2
+
+
+def _read_options(args: argparse.Namespace, known: dict[str, str] | None = None) -> verify.Options:
+    """How copies are read, as `copies verify` and `copies find` are told: the aws profile and region, and each workspace's profile.
+
+    `known` is each Databricks workspace's profile where a graph records the one its probe asked with: one given here is taken over it.
+    """
+    for name, value in (("aws-profile", args.aws_profile), ("aws-region", args.aws_region)):
+        if value and not verify.PROFILE.fullmatch(value):
+            raise ValueError(f"--{name} must be a plain name")
+    profiles: dict[str, str] = {}
+    for pair in args.databricks_profile:
+        host, separator, profile = pair.partition("=")
+        if (
+            not separator
+            or not verify.HOST.fullmatch(host)
+            or not verify.PROFILE.fullmatch(profile)
+        ):
+            raise ValueError(
+                "--databricks-profile is HOST=PROFILE: a workspace's host, and a profile's plain name"
+            )
+        profiles[host] = profile
+    return verify.Options(args.aws_profile, args.aws_region, {**(known or {}), **profiles})
+
+
+def _find_copies(args: argparse.Namespace) -> int:
+    """The copies of one credential nobody stated, found by what they hold. 0: every candidate was compared; 3: one could not be."""
+    if args.show_part and not args.read_values:
+        raise ValueError("--show-part shows a part of each value read: give --read-values with it")
+    with Progress(sys.stderr) as progress:
+        if os.path.isdir(args.source) or workspace.is_workspace(args.source):
+            document, _ = _scan(args.source, args, progress)
+        else:
+            progress.stage("reading the graph")
+            document = _load_graph(args.source)
+        found = copyfind.candidates(document, args.provider, args.entry, args.all)
+    options = _read_options(args, copyfind.profiles(document))
+    if not found:
+        sys.stdout.write(
+            "No store entry in the graph is a candidate: none is sent to that provider or named for it. "
+            "Name one with --entry, or give --all.\n"
+        )
+        return 0
+    if not args.read_values:
+        sys.stdout.write(
+            copyfind.plan(found, options)
+            + "Nothing was read. Give --read-values to compare: each value goes from its store's tool to a digest, and not through keylineage.\n"
+        )
+        return 0
+    sys.stderr.write(READING)
+    if args.show_part:
+        sys.stderr.write(
+            "keylineage: --show-part: a part of each value is printed below, for you alone; it is written to no file.\n"
+        )
+    readable = sum(not isinstance(copyfind.how_to_read(one, options), str) for one in found)
+    with Progress(sys.stderr) as progress:
+        progress.stage("comparing candidates", readable)
+        text, code = copyfind.find(
+            found,
+            options,
+            copyfind.stated_copies(document),
+            args.provider,
+            args.show_part,
+            progress.counted(copyfind.run_each),
+        )
+    sys.stdout.write(text)
+    return code
+
+
+def _verify_copies(args: argparse.Namespace) -> int:
+    if args.copies_command == "find":
+        return _find_copies(args)
+    options = _read_options(args)
+    stated = copies_module.load(args.copies)["copies"]
+    if args.label:
+        unknown = sorted(set(args.label) - {label for label, _, _ in stated})
+        if unknown:
+            raise ValueError(f"{unknown[0]!r} is not a credential the statement names")
+        stated = [item for item in stated if item[0] in args.label]
+    if not args.read_values:
+        sys.stdout.write(
+            verify.plan(stated, options)
+            + "Nothing was read. Give --read-values to compare: each value goes from its store's tool to a digest, and not through keylineage.\n"
+        )
+        return 0
+    sys.stderr.write(READING)
+    # A copy with no command to read it by is said so at once: only the others are waited for.
+    readable = sum(
+        not isinstance(verify.how_to_read(entry, options), str) for _, entry, _ in stated
+    )
+    with Progress(sys.stderr) as progress:
+        progress.stage("comparing copies", readable)
+        text, code = verify.verify(stated, options, progress.counted(verify.run_pair))
+    sys.stdout.write(text)
+    return code
+
+
+def _pr_check(args: argparse.Namespace) -> int:
+    """0: the change makes no finding of the kinds asked; 1: it makes one or more; 2: the check could not be made."""
+    try:
+        # A root that is no repository fails where git is asked to check out the base in it.
+        with Progress(sys.stderr) as progress:
+            text, found = prcheck.check(
+                args.root,
+                args.base,
+                tuple(args.kind) or PR_KINDS,
+                [probes.load(path) for path in args.probe],
+                addresses=_addresses(args.address),
+                progress=progress,
+            )
+        if args.out:
+            with open_to_write(args.out) as handle:
+                handle.write(text)
+    except (prcheck.CheckError, OSError, ValueError) as err:
+        sys.stderr.write(f"keylineage: {err}\n")
+        return 2
+    sys.stdout.write(text)
+    return 1 if found else 0
+
+
+def _naming(args: argparse.Namespace) -> int:
+    """Check naming compliance, build a deterministic rename plan, or apply an approved plan."""
+    if args.naming_command == "check":
+        policy = naming.load_policy(args.policy)
+        with Progress(sys.stderr) as progress:
+            if os.path.isdir(args.source):
+                loaded = [probes.load(path) for path in args.probe]
+                document = scan(
+                    args.source,
+                    args.exclude,
+                    loaded,
+                    args.avp_backend,
+                    _deploys(args.deploys),
+                    _copies(args.copies),
+                    (*policy.non_secrets, *args.non_secret),
+                    progress=progress,
+                )
+                progress.stage("checking names")
+                words = naming.collect_repo_words(args.source, args.exclude)
+            else:
+                if args.probe or args.avp_backend or args.deploys or args.copies or args.non_secret:
+                    raise ValueError(ALREADY_MADE)
+                if args.exclude:
+                    raise ValueError(NOT_LEFT_OUT)
+                progress.stage("reading the graph")
+                document = _load_graph(args.source)
+                words = None
+                progress.stage("checking names")
+            report = naming.evaluate(
+                document, policy, args.repository, extra_words=words, all_names=args.all_names
+            )
+        sys.stdout.write(
+            naming.check_json(report) if args.format == "json" else naming.check_text(report)
+        )
+        return 0
+    if args.naming_command == "plan":
+        if not os.path.isdir(args.root):
+            raise ValueError(f"{args.root} is not a directory")
+        policy = naming.load_policy(args.policy)
+        loaded = [probes.load(path) for path in args.probe]
+        with Progress(sys.stderr) as progress:
+            plan = naming.build_plan(
+                args.root,
+                policy,
+                policy.raw_toml,
+                names=args.name,
+                mode=args.mode,
+                scope=args.scope,
+                exclude=args.exclude,
+                probes=loaded,
+                avp_backend=args.avp_backend,
+                deploys=_deploys(args.deploys),
+                copies=_copies(args.copies),
+                progress=progress,
+                rewrite_default_reads=args.rewrite_default_reads,
+                rename_globals=args.rename_globals,
+            )
+        if args.out:
+            with open_to_write(args.out) as handle:
+                handle.write(naming.plan_to_json(plan))
+        sys.stdout.write(naming.render_plan(args.root, plan, args.out or "rename-plan.json"))
+        return 0
+    plan = naming.load_plan(args.plan)
+    loaded = [probes.load(path) for path in args.probe]
+    with Progress(sys.stderr) as progress:
+        result = naming.apply_plan(
+            plan,
+            approve=args.approve,
+            root=args.root,
+            probes=loaded,
+            copies=_copies(args.copies),
+            create_pr=args.pr,
+            base=args.base,
+            draft=args.draft,
+            progress=progress,
+        )
+    sys.stdout.write(
+        f"keylineage naming apply: updated {len(result.files_written)} file(s) (verified, plan {result.plan_hash})\n"
+    )
+    for rel in result.files_written:
+        sys.stdout.write(f"  {rel}\n")
+    for pr in result.pull_requests:
+        sys.stdout.write(f"  PR ({pr.repository}, {pr.branch}): {pr.url}\n")
+    return 0
+
+
+def _load_plan(path: str) -> rotate_plan.Plan:
+    return rotate_plan.from_document(read_json(path, MAX_GRAPH_BYTES, "plan"))
+
+
+def _aws_profile(args: argparse.Namespace) -> tuple[str, str]:
+    """Determine the AWS profile for a probe and where it came from.
+
+    Resolves `--profile`, then `AWS_PROFILE`, then `default`, and always passes the
+    chosen profile explicitly to the `aws` CLI.
+    """
+    if args.profile:
+        return args.profile, "--profile"
+    if os.environ.get("AWS_PROFILE"):
+        return os.environ["AWS_PROFILE"], "AWS_PROFILE"
+    return "default", "default"
+
+
+def _probe(args: argparse.Namespace) -> int:
+    """Ask a store what it holds that this login can see, slowly, and write down every answer."""
+    with Progress(sys.stderr) as progress:
+        if args.what == vault_audit.KIND:  # a log is read: no tool is run
+            progress.stage("reading the log")
+        else:
+            progress.stage(f"asking {args.what}", unit="tool calls")
+        document, shown = _ask(args, progress.counted(probe_module.run_tool))
+    with open_to_write(args.out) as handle:
+        handle.write(to_json(document))
+    sys.stdout.write(shown)
+    return 0 if document["complete"] else INCOMPLETE
+
+
+def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict, str]:
+    """The record of the probe asked for, and its summary as text."""
+
+    def now() -> datetime:
+        return datetime.now(UTC)
+
+    if args.what == aws_reads.KIND:
+        pause = aws_reads.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
+        profile, chosen = _aws_profile(args)
+        regions = aws_probe.enabled_regions(profile, run_tool) if args.all_regions else args.region
+        if not regions:
+            raise ValueError(
+                "aws-secret-reads asks CloudTrail region by region: give --region, or --all-regions"
+            )
+        document = aws_reads.probe_reads(
+            profile,
+            regions,
+            run_tool,
+            now,
+            time.sleep,
+            args.days,
+            args.max_events,
+            pause,
+        ) | {"profile_from": chosen}
+        shown = aws_reads.summary(document)
+    elif args.what == vault_audit.KIND:
+        if not args.log:
+            raise ValueError("vault-audit reads the log a file audit device wrote: give --log FILE")
+        document = vault_audit.read_log(args.log, now())
+        shown = vault_audit.summary(document)
+    elif args.what == vault_probe.KIND:
+        pause = vault_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
+        bound = vault_probe.DEFAULT_MAX_REQUESTS if args.max_requests is None else args.max_requests
+        document = vault_probe.probe_vault(
+            args.server,
+            run_tool,
+            now,
+            time.sleep,
+            args.mount,
+            pause,
+            bound,
+            args.metadata,
+        )
+        shown = vault_probe.summary(document)
+    elif args.what == azure_probe.KIND:
+        pause = azure_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
+        document = azure_probe.probe_azure(run_tool, now, time.sleep, pause, args.max_vaults)
+        shown = azure_probe.summary(document)
+    elif args.what == gcp_probe.KIND:
+        pause = gcp_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
+        document = gcp_probe.probe_gcp(
+            args.project, args.location, run_tool, now, time.sleep, pause
+        )
+        shown = gcp_probe.summary(document)
+    elif args.what == aws_probe.KIND:
+        pause = aws_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
+        profile, chosen = _aws_profile(args)
+        regions = aws_probe.enabled_regions(profile, run_tool) if args.all_regions else args.region
+        document = aws_probe.probe_aws(profile, regions, run_tool, now, time.sleep, pause) | {
+            "profile_from": chosen
+        }
+        shown = aws_probe.summary(document)
+    elif args.what == github_probe.KIND:
+        pause = github_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
+        bound = (
+            github_probe.DEFAULT_MAX_REQUESTS if args.max_requests is None else args.max_requests
+        )
+        repositories = [
+            *args.repository,
+            *(
+                one
+                for path in args.inventory
+                for one in github_probe.from_inventory(path, args.host)
+            ),
+        ]
+        document = github_probe.probe_github(
+            args.host, repositories, run_tool, now, time.sleep, pause, bound
+        )
+        shown = github_probe.summary(document)
+    else:
+        pause = probe_module.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
+        document = probe_module.probe_scopes(
+            args.workspace,
+            run_tool,
+            now,
+            time.sleep,
+            pause,
+            args.max_scopes,
+            args.profile or "",
+        )
+        shown = probe_module.summary(document)
+    return document, shown
+
+
+def _addresses(stated: Sequence[str]) -> list[tuple[str, str]]:
+    """Parse `DIR=HOST/OWNER/NAME` repository-address overrides from CLI flags.
+
+    Maps a local directory (such as `.` in CI) to its remote GitHub repository so a
+    probe record can join against it.
+    """
+    pairs = []
+    for item in stated:
+        directory, equals, address = item.partition("=")
+        parts = address.split("/")
+        if (
+            not equals or not directory or directory.startswith("/") or ".." in directory.split("/") or len(parts) != 3
+            or not github_probe.HOST.fullmatch(parts[0]) or "." not in parts[0] or not github_probe.OWNER.fullmatch(parts[1]) or not github_probe.REPOSITORY.fullmatch(parts[2])
+        ):  # fmt: skip
+            raise ValueError(
+                f"--address takes DIR=HOST/OWNER/NAME (.=github.com/acme/api), not {item!r}"
+            )
+        pairs.append((directory.strip("/") or ".", address))
+    return pairs
+
+
+def _deploys(stated: Sequence[str]) -> list[tuple[str, str]]:
+    """`DIR=REPOSITORY` pairs as the command line gave them."""
+    pairs = []
+    for item in stated:
+        directory, equals, code = item.partition("=")
+        if not equals or not directory or not code:
+            raise ValueError(f"--deploys takes DIR=REPOSITORY, not {item!r}")
+        pairs.append((directory, code))
+    return pairs
+
+
+def _inputs(source: str, args: argparse.Namespace) -> tuple[str | tuple[Root, ...], dict]:
+    """The tree to read and the inputs of its scan: a workspace file's with the flags beside it, or the flags alone.
+
+    The tree is a directory, or a workspace's several roots.
+    """
+    given: dict = {key: list(getattr(args, key, [])) for key in workspace.LISTS} | {
+        key: getattr(args, key, "") for key in ("avp_backend", "copies", "same_key")
+    }
+    if not workspace.is_workspace(source):
+        return source, given
+    found = workspace.load(source)
+    for key in workspace.LISTS:
+        given[key] = [*getattr(found, key), *given[key]]
+    for key in ("avp_backend", "copies", "same_key"):
+        if getattr(found, key) and given[key]:
+            raise ValueError(
+                f"--{key.replace('_', '-')} is given by the workspace and on the command line: say it once"
+            )
+        given[key] = given[key] or getattr(found, key)
+    if given["avp_backend"] not in AVP_BACKENDS:
+        raise ValueError(
+            f"the workspace's avp_backend is one of {', '.join(b for b in AVP_BACKENDS if b)}"
+        )
+    return found.root or found.roots, given
+
+
+def _scan(
+    source: str, args: argparse.Namespace, progress: Progress
+) -> tuple[dict, list[rendered.Render]]:
+    """Read a tree, or a workspace's, with every input the command was given; and the renders read with it."""
+    root, given = _inputs(source, args)
+    for path in [root] if isinstance(root, str) else [item.path for item in root]:
+        if not os.path.isdir(path):
+            raise ValueError(f"{path} is not a directory")
+    renders = [rendered.load(stated) for stated in given["rendered"]]
+    found = [probes.load(path) for path in given["probe"]]
+    return scan(
+        root,
+        given["exclude"],
+        found,
+        given["avp_backend"],
+        _deploys(given["deploys"]),
+        _copies(given["copies"]),
+        given["non_secret"],
+        _addresses(given["address"]),
+        _same_key(given["same_key"]),
+        given["serves"],
+        progress=progress,
+        renders=renders,
+        probe_for=_probe_for(given["probe_for"], given["probe"]),
+        var_files=[terraform_reader.load_var_file(stated) for stated in given["var_file"]],
+        github_owners=[_github_owner(stated) for stated in given["github_owner"]],
+    ), renders
+
+
+def _github_owner(stated: str) -> tuple[str, str]:
+    """`DIR=ORG` as given: a root module's directory in the tree, and the organisation its GitHub provider manages."""
+    directory, equals, owner = stated.rpartition("=")
+    directory = posixpath.normpath(directory.strip() or ".").strip("/") or "."
+    if (
+        not equals
+        or not terraform_reader._ORGANISATION.fullmatch(owner)
+        or directory.startswith("..")
+    ):
+        raise ValueError(
+            f"--github-owner takes DIR=ORG, a root module's directory and an organisation's login, not {bounded(stated)!r}"
+        )
+    return directory, owner
+
+
+def _probe_for(stated: Sequence[str], given: Sequence[str]) -> list[tuple[str, int]]:
+    """`DIR=FILE` pairs as given, each FILE by its place among the probes given with --probe."""
+    places = {os.path.realpath(path): at for at, path in enumerate(given)}
+    pairs = []
+    for item in stated:
+        directory, equals, path = item.rpartition("=")
+        if not equals or not directory or not path:
+            raise ValueError(f"--probe-for takes DIR=FILE, not {bounded(item)!r}")
+        at = places.get(os.path.realpath(path))
+        if at is None:
+            raise ValueError(
+                f"{bounded(path)} is not a probe given with --probe: give it there too, and state here which directory reads it"
+            )
+        pairs.append((directory, at))
+    return pairs
+
+
+def _copies(path: str) -> dict | None:
+    """The statement of copies a command was given, read and checked; None when it was given none."""
+    return copies_module.load(path) if path else None
+
+
+def _same_key(path: str) -> dict | None:
+    """The statement of reads a command was given, read and checked; None when it was given none."""
+    return samekey.load(path) if path else None
+
+
+def _who_uses(document: dict, entries: Sequence[str]) -> list[str]:
+    """What a graph says of who uses each entry a plan touches, to print over the plan's hash. No part of the plan."""
+    lines: list[str] = []
+    known = set(whouses.entries(document))
+    for entry in dict.fromkeys(entries):
+        lines.append(f"Who uses {entry} (not part of the plan):")
+        found = (
+            whouses.lists(whouses.who_uses(document, entry))
+            if entry in known
+            else ["no such entry is in the graph given"]
+        )
+        lines += [f"  {line}" for line in found]
+    return lines
+
+
+def _clean(args: argparse.Namespace) -> int:
+    """Plan the removal of dead store entries; check or run a plan, as `rotate` does, once its hash is approved."""
+    if args.clean_command == "bindings":
+        if not os.path.isdir(args.root):
+            raise ValueError(
+                f"{args.root} is not a directory: a patch is of files, so a tree is scanned, not a saved graph"
+            )
+        with Progress(sys.stderr) as progress:
+            document = scan(
+                args.root, args.exclude, deploys=_deploys(args.deploys), progress=progress
+            )
+            progress.stage("writing the patch")
+            text, refused = unbind.patch(args.root, document, args.name)
+        if args.out:
+            with open_to_write(args.out) as handle:
+                handle.write(text)
+        else:
+            sys.stdout.write(text)
+        for line in refused:
+            sys.stderr.write(f"keylineage: {line}\n")
+        if not text:
+            sys.stderr.write("keylineage: no binding to remove that a patch can remove exactly\n")
+        return 0
+    if args.clean_command != "plan":
+        args.rotate_command = args.clean_command
+        return _rotate(args, cleanup=True)
+    with Progress(sys.stderr) as progress:
+        if os.path.isdir(args.source):
+            document = scan(
+                args.source,
+                args.exclude,
+                [probes.load(path) for path in args.probe],
+                args.avp_backend,
+                _deploys(args.deploys),
+                _copies(args.copies),
+                same_key=_same_key(args.same_key),
+                progress=progress,
+            )
+        elif args.probe or args.avp_backend or args.deploys or args.copies or args.same_key:
+            raise ValueError(ALREADY_MADE)
+        elif args.exclude:
+            raise ValueError(NOT_LEFT_OUT)
+        else:
+            progress.stage("reading the graph")
+            document = _load_graph(args.source)
+        progress.stage("making the plan")
+        plan, bindings = clean.plan(
+            document,
+            args.entry,
+            args.unread_since,
+            remove_copies=args.remove_copy,
+            accept_unread=args.accept_unread,
+        )
+        above = _who_uses(document, args.entry)
+    if args.out:
+        with open_to_write(args.out) as handle:
+            handle.write(to_json(plan.document()))
+    sys.stdout.write(rotate_plan.render(plan, above))
+    held = clean.copies(document, args.entry)
+    if held:
+        sys.stdout.write(
+            "\nCopies of a credential this plan removes one of, and where each is (not part of the plan):\n"
+            + "".join(f"  {line}\n" for line in held)
+        )
+    if bindings:
+        sys.stdout.write(
+            "\nBindings nothing reads, to remove in a pull request (not part of the plan):\n"
+            + "".join(f"  {line}\n" for line in bindings)
+        )
+    return 0
+
+
+def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
+    """Make a rotation plan, check it, or run it once its hash is approved."""
+    if args.rotate_command == "plan":
+        if args.credential and (args.store or not args.graph):
+            raise ValueError(
+                "--credential takes the stores from a graph's copies of it: give --graph, and no --store"
+            )
+        if args.by_hand and not args.credential:
+            raise ValueError("--by-hand names a copy of the credential --credential names")
+        graph = _load_graph(args.graph) if args.graph else None
+        options = vars(args)
+        by_hand: list[str] = []
+        listed: list[str] = []
+        if args.credential and graph is not None:
+            written, by_hand = fanout.stores_of(graph, args.credential, args.by_hand)
+            listed = [*written, *by_hand]
+            options = options | {"store": written}
+            # A workspace's key is asked by the profile its probe used, unless one is named here.
+            hosts = {
+                spec.split("]")[0].removeprefix("databricks:[")
+                for spec in written
+                if spec.startswith("databricks:[")
+            }
+            known = copyfind.profiles(graph)
+            if len(hosts) == 1 and not args.databricks_profile and known.get(next(iter(hosts))):
+                options["databricks_profile"] = known[next(iter(hosts))]
+        plan = recipes.build(args.recipe, args.phase, options)
+        # Who uses each store the new credential is written to, when a graph is given: what to restart or check after.
+        stores = [spec for spec in dict(plan.inputs).get("stores", "").split(", ") if spec]
+        twins = [
+            pair.split(" -> ")[1]
+            for pair in dict(plan.inputs).get("links", "none").split(", ")
+            if pair != "none"
+        ]
+        # A twin is written too, so it is guarded as every store is: Terraform may write it, or not say where it is.
+        refused = guard.refusals(graph, [*stores, *twins]) if graph is not None else []
+        if refused:
+            raise ValueError("not rotated in place:\n  " + "\n  ".join(refused))
+        above = (
+            _who_uses(graph, stores)
+            if graph is not None
+            else ([guard.NOT_CHECKED] if stores else [])
+        )
+        if args.credential:
+            above += [
+                *(
+                    [f"Copies of {args.credential} replaced by hand (not part of the plan):"]
+                    + [f"  {entry}" for entry in by_hand]
+                    if by_hand
+                    else []
+                ),
+                f"Once it has run, check every copy holds the new value: keylineage copies verify --copies FILE --label {args.credential} --read-values",
+            ]
+        if twins:
+            # The credential's whole list, its copies and their twins: it takes the place of the one the statement has.
+            above += [
+                "Once it has run, state the twins as copies of the credential: in the statement of copies (--copies FILE), this list takes the place of its own:",
+                "  [copies]",
+                f"  {args.credential or 'LABEL'} = [",
+                *(f'    "{entry}",' for entry in [*(listed or stores), *twins]),
+                "  ]",
+            ]
+        if args.out:
+            with open_to_write(args.out) as handle:
+                handle.write(to_json(plan.document()))
+        sys.stdout.write(rotate_plan.render(plan, above))
+        return 0
+    plan = _load_plan(args.plan)
+    if cleanup and plan.recipe != clean.RECIPE:
+        raise ValueError("this is a rotation plan, not a cleanup plan: use `keylineage rotate`")
+    if not cleanup and plan.recipe == clean.RECIPE:
+        raise ValueError("this is a cleanup plan, not a rotation plan: use `keylineage clean`")
+    reads_only = args.rotate_command == "check"
+    if not reads_only and args.approve != plan.hash:
+        raise ValueError(f"not approved: this plan's hash is {plan.hash}")
+    with Progress(sys.stderr) as progress:
+        results = rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress)
+    sys.stdout.write(rotate_run.render(results))
+    # Each run is logged beside its plan, a line a step, so what ran and how it ended outlasts the terminal.
+    log = f"{args.plan}.log"
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(
+            rotate_run.log_lines(
+                plan, results, reads_only, datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            )
+        )
+    sys.stderr.write(f"keylineage: logged to {log}\n")
+    return 0 if rotate_run.succeeded(results, reads_only) else 1
+
+
+def _view(args: argparse.Namespace, document: dict) -> str | None:
+    """What a command makes of a graph, as text; None when `explain` finds no such node."""
+    if args.command == "audit":
+        return audit(document, args.repository, args.include_non_secrets)
+    if args.command == "who-uses":
+        entry = whouses.resolve(document, args.entry)
+        return whouses.render(whouses.who_uses(document, entry))
+    if args.command == "diagram":
+        return markdown(document, args.title)
+    if args.command == "ui":
+        loaded_policy = naming.load_policy(args.policy) if args.policy else None
+        return ui_page(document, args.title, loaded_policy, args.policy or "naming.toml")
+    return explain(document, args.name)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The command-line parser: every command, its arguments and its help, in one place.
+
+    Kept apart from `main` so that the documentation can be generated from the same definitions.
+
+    Returns:
+        The `keylineage` argument parser.
+    """
+    parser = argparse.ArgumentParser(
+        prog="keylineage",
+        description="Map where secrets are referenced and stored, from the files you can read.",
+    )
+    parser.add_argument("--version", action="version", version=f"keylineage {__version__}")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    scan_parser = commands.add_parser("scan", help="read a directory and print what it references")
+    scan_parser.add_argument("root", help="the directory to read, or a workspace file (.toml)")
+    scan_parser.add_argument(
+        "--json",
+        metavar="FILE",
+        help="write the graph as JSON to FILE; `-` prints it and nothing else",
+    )
+    scan_parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="a path glob to leave unread (`**` crosses directories); may be repeated",
+    )
+    suggest_parser = commands.add_parser(
+        "suggest",
+        help="list the --deploys and --serves statements the files suggest, each with its evidence; applies none",
+    )
+    suggest_parser.add_argument("root", help="the directory to read, or a workspace file (.toml)")
+    suggest_parser.add_argument(
+        "--json",
+        metavar="FILE",
+        help="write the suggestions as JSON to FILE; `-` prints them and nothing else",
+    )
+    suggest_parser.add_argument(
+        "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE
+    )
+    tools_parser = commands.add_parser(
+        "tools", help="say which vendor tools are installed and logged in, and what each is for"
+    )
+    tools_parser.add_argument(
+        "--for",
+        dest="wanted",
+        default="",
+        metavar="COMMAND",
+        help='one keylineage command, such as "probe vault-kv": exit 1 when what it needs is not ready',
+    )
+    diff_parser = commands.add_parser(
+        "diff", help="say what changed between two graphs saved by `scan --json`"
+    )
+    diff_parser.add_argument("old", help="the earlier graph")
+    diff_parser.add_argument("new", help="the later graph")
+    copies_parser = commands.add_parser(
+        "copies",
+        help="compare the copies of each credential a statement names, or find the copies nobody stated",
+    )
+    copies_commands = copies_parser.add_subparsers(dest="copies_command", required=True)
+    verify_parser = copies_commands.add_parser(
+        "verify",
+        help="whether each credential's copies hold the same value, by keyed digests; no value passes through keylineage",
+    )
+    verify_parser.add_argument(
+        "--copies",
+        required=True,
+        metavar="FILE",
+        help="the statement of copies (TOML) whose entries to compare",
+    )
+    verify_parser.add_argument(
+        "--label", action="append", default=[], help="only this credential; may be repeated"
+    )
+    find_parser = copies_commands.add_parser(
+        "find",
+        help="which store entries hold one value, and so are copies nobody stated, by keyed digests; no value passes through keylineage",
+    )
+    find_parser.add_argument(
+        "source",
+        help="a graph written by `scan --json`, a workspace file (.toml), or a directory to read",
+    )
+    find_parser.add_argument(
+        "--provider",
+        default="",
+        metavar="NAME",
+        help="the provider whose key is looked for, as the graph names it (pinecone): entries sent to it, or named for it, are compared",
+    )
+    find_parser.add_argument(
+        "--entry",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="a store entry to compare whatever the graph says of it, as the audit names one; may be repeated",
+    )
+    find_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="compare every entry of a store whose values can be read. Each is read, and its store records the read",
+    )
+    find_parser.add_argument(
+        "--show-part",
+        action="store_true",
+        help="with --read-values, also print a part of each value: the public label a vendor puts in its keys, or the last four characters of one of twenty or more. Printed here and written nowhere",
+    )
+    for reads in (verify_parser, find_parser):
+        reads.add_argument(
+            "--read-values",
+            action="store_true",
+            help="read each copy's value into its digest. Without it, the commands are printed and nothing is read",
+        )
+        reads.add_argument(
+            "--aws-profile",
+            default="",
+            help="the aws tool's profile for Secrets Manager and Parameter Store copies",
+        )
+        reads.add_argument(
+            "--aws-region",
+            default="",
+            help="the region of those copies; one that names its own, aws-sm:[ACCOUNT/REGION]NAME, is read there",
+        )
+        reads.add_argument(
+            "--databricks-profile",
+            action="append",
+            default=[],
+            metavar="HOST=PROFILE",
+            help="the profile in ~/.databrickscfg that asks a workspace's host; may be repeated",
+        )
+    check_parser = commands.add_parser(
+        "pr-check",
+        help="say what a change adds: scan its base and the tree as it is, and write the comment for its pull request",
+    )
+    check_parser.add_argument(
+        "--base",
+        required=True,
+        metavar="COMMIT",
+        help="the commit the change is made on (the pull request's base)",
+    )
+    check_parser.add_argument(
+        "--root", default=".", help="the repository, checked out at the change (default: here)"
+    )
+    check_parser.add_argument(
+        "--kind",
+        action="append",
+        default=[],
+        choices=PR_KINDS,
+        help="a kind of finding to report; may be repeated (default: all three)",
+    )
+    check_parser.add_argument(
+        "--out", default="", metavar="FILE", help="also write the comment to FILE"
+    )
+    check_parser.add_argument(
+        "--probe",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="a probe record, joined to both trees: what a store holds, so a reference to an entry it lacks is found; may be repeated",
+    )
+    check_parser.add_argument(
+        "--address",
+        action="append",
+        default=[],
+        metavar="DIR=HOST/OWNER/NAME",
+        help="which repository the checkout is, for a GitHub probe (.=github.com/$GITHUB_REPOSITORY)",
+    )
+    audit_parser = commands.add_parser(
+        "audit", help="say what nothing uses, what is broken and what is in use"
+    )
+    audit_parser.add_argument(
+        "source",
+        help="a directory to read, a graph written by `scan --json`, or a workspace file (.toml)",
+    )
+    audit_parser.add_argument(
+        "--repository",
+        default="",
+        metavar="NAME",
+        help="only what is about this one repository, as the graph names it",
+    )
+    audit_parser.add_argument(
+        "--include-non-secrets",
+        action="store_true",
+        help="include non-secret config entries stored in GitHub Actions Secrets in normal audit sections",
+    )
+    audit_parser.add_argument(
+        "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
+    )
+    who_parser = commands.add_parser(
+        "who-uses",
+        help="say what reaches one store entry and its copies, and what may hold the same key",
+    )
+    who_parser.add_argument(
+        "source",
+        help="a directory to read, a graph written by `scan --json`, or a workspace file (.toml)",
+    )
+    who_parser.add_argument(
+        "entry", help="a store entry's id, or text that the id of one entry alone contains"
+    )
+    who_parser.add_argument(
+        "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
+    )
+    for with_probes in (scan_parser, audit_parser, who_parser):
+        with_probes.add_argument(
+            "--probe",
+            action="append",
+            default=[],
+            metavar="FILE",
+            help="a probe written by `keylineage probe`, to join with what the files reference; one of each kind, or of AWS one for each account and of Vault one for each server",
+        )
+        with_probes.add_argument(
+            "--probe-for",
+            action="append",
+            default=[],
+            metavar="DIR=FILE",
+            help="of several AWS or Vault probes, the one (given with --probe) that holds what is read under a directory; may be repeated",
+        )
+        with_probes.add_argument(
+            "--avp-backend",
+            default="",
+            choices=[b for b in AVP_BACKENDS if b],
+            help="where argocd-vault-plugin placeholders in this tree read from, when you know",
+        )
+        with_probes.add_argument(
+            "--deploys",
+            action="append",
+            default=[],
+            metavar="DIR=REPOSITORY",
+            help="a directory of deployment files, and the repository whose code it deploys; may be repeated",
+        )
+        with_probes.add_argument(
+            "--copies",
+            default="",
+            metavar="FILE",
+            help="a statement of which store entries hold the same credential under different names (TOML)",
+        )
+        with_probes.add_argument(
+            "--same-key",
+            default="",
+            metavar="FILE",
+            help="a statement of which reads hold an entry's key, or another: what was said of what `who-uses` lists as possible (TOML)",
+        )
+        with_probes.add_argument(
+            "--non-secret",
+            action="append",
+            default=[],
+            metavar="NAME",
+            help="treat this GitHub Actions secret name as non-secret configuration; may be repeated",
+        )
+        with_probes.add_argument(
+            "--serves",
+            action="append",
+            default=[],
+            metavar="HOST[/BASE]=REPOSITORY",
+            help="which repository serves the API at a host (api.acme.com/v1=github.com/acme/api): its endpoints are joined to that repository's routes and the keys compared; may be repeated",
+        )
+        with_probes.add_argument(
+            "--github-owner",
+            action="append",
+            default=[],
+            metavar="DIR=ORG",
+            help="the organisation the GitHub provider of the Terraform root module at DIR manages: the owner of each organisation secret it manages; may be repeated",
+        )
+        with_probes.add_argument(
+            "--var-file",
+            action="append",
+            default=[],
+            metavar="DIR=FILE",
+            help="a Terraform variables file for the root module at DIR in this tree, as `terraform -var-file` takes it: over its auto-loaded .tfvars, in the order given; may be repeated",
+        )
+        with_probes.add_argument(
+            "--rendered",
+            action="append",
+            default=[],
+            metavar="CHART=FILE",
+            help="what `helm template` wrote for the chart at CHART in this tree: its documents are read as the templates' manifests; may be repeated",
+        )
+        with_probes.add_argument(
+            "--address",
+            action="append",
+            default=[],
+            metavar="DIR=HOST/OWNER/NAME",
+            help="which repository a directory is, where its path does not say (.=github.com/acme/api); may be repeated",
+        )
+
+    explain_parser = commands.add_parser(
+        "explain", help="show one secret or workload and its links"
+    )
+    explain_parser.add_argument(
+        "source",
+        help="a directory to read, a graph written by `scan --json`, or a workspace file (.toml)",
+    )
+    explain_parser.add_argument("name", help="text an id must contain")
+    explain_parser.add_argument(
+        "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
+    )
+
+    diagram_parser = commands.add_parser(
+        "diagram", help="write the graph as a Mermaid chart in a Markdown page"
+    )
+    diagram_parser.add_argument(
+        "source",
+        help="a directory to read, a graph written by `scan --json`, or a workspace file (.toml)",
+    )
+    diagram_parser.add_argument(
+        "--out", metavar="FILE", help="write the page to FILE instead of printing it"
+    )
+    diagram_parser.add_argument(
+        "--title", default="Where secrets are referenced and stored", help=HELP_TITLE
+    )
+    diagram_parser.add_argument(
+        "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
+    )
+
+    ui_parser = commands.add_parser("ui", help="write the graph as one page to open in a browser")
+    ui_parser.add_argument(
+        "source",
+        help="a directory to read, a graph written by `scan --json`, or a workspace file (.toml)",
+    )
+    ui_parser.add_argument(
+        "--out", required=True, metavar="FILE", help="the page to write; open it in a browser"
+    )
+    ui_parser.add_argument(
+        "--title", default="Where secrets are referenced and stored", help=HELP_TITLE
+    )
+    ui_parser.add_argument(
+        "--policy",
+        default="",
+        metavar="FILE",
+        help="naming policy (TOML) to evaluate and enable key-naming filters in the page",
+    )
+    ui_parser.add_argument(
+        "--non-secret",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="treat this GitHub Actions secret name as non-secret configuration; may be repeated",
+    )
+    ui_parser.add_argument(
+        "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
+    )
+
+    naming_parser = commands.add_parser(
+        "naming", help="check secret env-var naming compliance and plan/apply AST-safe renames"
+    )
+    naming_commands = naming_parser.add_subparsers(dest="naming_command", required=True)
+    naming_check = naming_commands.add_parser(
+        "check", help="check env-var names against naming.toml; changes nothing"
+    )
+    naming_check.add_argument(
+        "source", help="a directory to scan, or a graph saved by `scan --json`"
+    )
+    naming_check.add_argument(
+        "--policy", required=True, metavar="FILE", help="naming policy (TOML)"
+    )
+    naming_check.add_argument(
+        "--repository", default="", metavar="NAME", help="only this one repository"
+    )
+    naming_check.add_argument(
+        "--format",
+        default="text",
+        choices=("text", "json"),
+        help="how the report is printed (default: %(default)s)",
+    )
+    naming_check.add_argument(
+        "--all-names",
+        action="store_true",
+        help="check every name read from the environment, not only those the graph shows hold a secret",
+    )
+    naming_check.add_argument(
+        "--non-secret",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="treat this GitHub Actions secret name as non-secret configuration; may be repeated",
+    )
+    naming_check.add_argument(
+        "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
+    )
+    naming_check.add_argument(
+        "--probe", action="append", default=[], metavar="FILE", help=HELP_PROBE
+    )
+    naming_check.add_argument(
+        "--avp-backend", default="", choices=[b for b in AVP_BACKENDS if b], help=HELP_AVP
+    )
+    naming_check.add_argument(
+        "--deploys", action="append", default=[], metavar="DIR=REPOSITORY", help=HELP_DEPLOYS
+    )
+    naming_check.add_argument("--copies", default="", metavar="FILE", help=HELP_COPIES)
+
+    naming_plan = naming_commands.add_parser(
+        "plan", help="build a deterministic, hash-approved rename plan; changes nothing"
+    )
+    naming_plan.add_argument("root", help="the directory to scan and plan edits for")
+    naming_plan.add_argument("--policy", required=True, metavar="FILE", help="naming policy (TOML)")
+    naming_plan.add_argument(
+        "--name",
+        action="append",
+        default=[],
+        help="only this env var (or REPO:NAME); may be repeated",
+    )
+    naming_plan.add_argument(
+        "--mode",
+        default="introduce",
+        choices=naming.MODES,
+        help="introduce (dual-bind; code reads the new name and falls back to the old), retire (remove old), or atomic (single-PR)",
+    )
+    naming_plan.add_argument(
+        "--scope",
+        default="all",
+        choices=naming.SCOPES,
+        help="which sites to edit: all, config, or code",
+    )
+    naming_plan.add_argument("--out", metavar="FILE", help="write the plan JSON to FILE")
+    naming_plan.add_argument(
+        "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE
+    )
+    naming_plan.add_argument(
+        "--probe", action="append", default=[], metavar="FILE", help=HELP_PROBE
+    )
+    naming_plan.add_argument(
+        "--avp-backend", default="", choices=[b for b in AVP_BACKENDS if b], help=HELP_AVP
+    )
+    naming_plan.add_argument(
+        "--deploys", action="append", default=[], metavar="DIR=REPOSITORY", help=HELP_DEPLOYS
+    )
+    naming_plan.add_argument("--copies", default="", metavar="FILE", help=HELP_COPIES)
+    naming_plan.add_argument(
+        "--rewrite-default-reads",
+        action="store_true",
+        help="give a Python client that reads the key by its own default (Pinecone()) the key instead, so the name it reads can change",
+    )
+    naming_plan.add_argument(
+        "--rename-globals",
+        action="store_true",
+        help="give a module-level Python name assigned straight from the key's variable the variable's new name, with its uses and the files of the same repository that import it",
+    )
+
+    naming_apply = naming_commands.add_parser(
+        "apply", help="verify and apply an approved rename plan (optionally opening PRs)"
+    )
+    naming_apply.add_argument("plan", help="a plan written by `naming plan --out`")
+    naming_apply.add_argument(
+        "--approve", required=True, metavar="HASH", help="the plan hash that `naming plan` printed"
+    )
+    naming_apply.add_argument(
+        "--root",
+        default=".",
+        help="the directory the plan was made from, checked out anywhere (default: the current one)",
+    )
+    naming_apply.add_argument(
+        "--probe",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="a probe the plan was made with: the edited tree is scanned with it again, to check the graph is the same but for the names; may be repeated",
+    )
+    naming_apply.add_argument(
+        "--copies",
+        default="",
+        metavar="FILE",
+        help="the statement of copies (TOML) the plan was made with, for the same check",
+    )
+    naming_apply.add_argument(
+        "--pr",
+        action="store_true",
+        help="also branch, commit, push, and open PR/MR via ambient gh/glab",
+    )
+    naming_apply.add_argument(
+        "--base", default="main", help="target base branch for --pr (default: main)"
+    )
+    naming_apply.add_argument(
+        "--draft", action="store_true", help="open pull/merge requests as drafts"
+    )
+
+    repos_parser = commands.add_parser(
+        "repos", help="find the repositories to read on each source host"
+    )
+    repos_commands = repos_parser.add_subparsers(dest="repos_command", required=True)
+    list_parser = repos_commands.add_parser(
+        "list", help="say which repositories would be read; fetch nothing"
+    )
+    fetch_parser = repos_commands.add_parser(
+        "fetch", help="clone or update each repository under a work folder"
+    )
+    for sub_parser in (list_parser, fetch_parser):
+        sub_parser.add_argument("config", help="the sources file (TOML)")
+        sub_parser.add_argument(
+            "--json",
+            metavar="FILE",
+            help="write the inventory as JSON to FILE; `-` prints it and nothing else",
+        )
+    fetch_parser.add_argument(
+        "--into", required=True, metavar="DIR", help="the work folder to fetch into"
+    )
+
+    probe_parser = commands.add_parser(
+        "probe", help="ask a store what it holds that this login can read"
+    )
+    probe_parser.add_argument(
+        "what",
+        choices=[
+            probe_module.KIND,
+            vault_probe.KIND,
+            github_probe.KIND,
+            aws_probe.KIND,
+            azure_probe.KIND,
+            gcp_probe.KIND,
+            vault_audit.KIND,
+            aws_reads.KIND,
+        ],
+        help="what to ask: a store, for the names of what it holds; or who read each secret, "
+        "from a Vault audit device's log file (vault-audit) or from CloudTrail (aws-secret-reads)",
+    )
+    probe_parser.add_argument(
+        "--out", required=True, metavar="FILE", help="where to write the probe's record"
+    )
+    probe_parser.add_argument(
+        "--pause",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="how long to wait between requests (2 for Databricks, 1 for Vault and GitHub)",
+    )
+    probe_parser.add_argument(
+        "--workspace",
+        default="",
+        help="databricks: a short label for the workspace; without it, the first part of its host",
+    )
+    probe_parser.add_argument(
+        "--max-scopes",
+        type=int,
+        default=probe_module.DEFAULT_MAX_SCOPES,
+        help="databricks: stop asking after this many scopes",
+    )
+    probe_parser.add_argument(
+        "--server",
+        default="default",
+        help="vault: a short label for the server the vault tool is logged in to",
+    )
+    probe_parser.add_argument(
+        "--mount",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="vault: a KV mount to list; may be repeated. Without it, every KV mount this login can see",
+    )
+    probe_parser.add_argument(
+        "--metadata",
+        action="store_true",
+        help="vault: also ask each KV v2 secret when it was last written (one more request per secret)",
+    )
+    probe_parser.add_argument(
+        "--max-requests",
+        type=int,
+        default=None,
+        help="vault and github: stop asking after this many requests (2000 for Vault, 1000 for GitHub)",
+    )
+    probe_parser.add_argument(
+        "--host", default="github.com", help="github: the host gh is logged in to"
+    )
+    probe_parser.add_argument(
+        "--profile",
+        default=None,
+        help="aws: the profile of the aws tool to ask with (default: AWS_PROFILE, else default); databricks: the profile in ~/.databrickscfg that names the workspace (default: the tool's default profile)",
+    )
+    probe_parser.add_argument(
+        "--max-vaults",
+        type=int,
+        default=azure_probe.DEFAULT_MAX_VAULTS,
+        help="azure: stop asking after this many vaults",
+    )
+    probe_parser.add_argument(
+        "--region",
+        action="append",
+        default=[],
+        help="aws: a region to list; may be repeated. Without it, the profile's own region",
+    )
+    probe_parser.add_argument(
+        "--all-regions",
+        action="store_true",
+        help="aws and aws-secret-reads: every region the account has enabled (ec2 describe-regions)",
+    )
+    probe_parser.add_argument(
+        "--days",
+        type=int,
+        default=aws_reads.DEFAULT_DAYS,
+        help="aws-secret-reads: how many days back to ask CloudTrail (at most 90)",
+    )
+    probe_parser.add_argument(
+        "--max-events",
+        type=int,
+        default=aws_reads.DEFAULT_MAX_EVENTS,
+        help="aws-secret-reads: stop reading a region's events after this many",
+    )
+    probe_parser.add_argument(
+        "--log",
+        default="",
+        metavar="FILE",
+        help="vault-audit: the log a file audit device wrote; read, never asked of Vault",
+    )
+    probe_parser.add_argument(
+        "--project", default="", help="gcp: the project to list (default: the one gcloud is set to)"
+    )
+    probe_parser.add_argument(
+        "--location",
+        action="append",
+        default=[],
+        help="gcp: a location whose regional secrets to list too; may be repeated. Without it, the global secrets alone",
+    )
+    probe_parser.add_argument(
+        "--repository",
+        action="append",
+        default=[],
+        metavar="OWNER/NAME",
+        help="github: a repository to ask about; may be repeated",
+    )
+    probe_parser.add_argument(
+        "--inventory",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="github: every repository of this host in an inventory `keylineage repos fetch` wrote",
+    )
+
+    clean_parser = commands.add_parser(
+        "clean", help="plan, check and run the recoverable removal of dead store entries"
+    )
+    clean_commands = clean_parser.add_subparsers(dest="clean_command", required=True)
+    clean_plan = clean_commands.add_parser(
+        "plan", help="print the steps and their hash; changes nothing"
+    )
+    clean_plan.add_argument("source", help="a directory to scan, or a graph saved by `scan --json`")
+    clean_plan.add_argument(
+        "--entry",
+        action="append",
+        default=[],
+        metavar="NODE_ID",
+        help="a dead store entry to remove, as the audit names it; may be repeated",
+    )
+    clean_plan.add_argument(
+        "--unread-since",
+        default="",
+        metavar="DATE",
+        help="refuse an AWS secret retrieved on or after this date (2026-01-01)",
+    )
+    clean_plan.add_argument(
+        "--remove-copy",
+        action="append",
+        default=[],
+        metavar="NODE_ID",
+        help="remove this --entry although another copy of its credential is in use; may be repeated",
+    )
+    clean_plan.add_argument(
+        "--accept-unread",
+        action="append",
+        default=[],
+        metavar="NODE_ID",
+        help="remove this --entry although files that may reference it could not be read in full; may be repeated",
+    )
+    clean_plan.add_argument(
+        "--out", metavar="FILE", help="also write the plan to FILE, for `check` and `apply`"
+    )
+    clean_plan.add_argument(
+        "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
+    )
+    clean_plan.add_argument("--probe", action="append", default=[], metavar="FILE", help=HELP_PROBE)
+    clean_plan.add_argument(
+        "--avp-backend", default="", choices=[b for b in AVP_BACKENDS if b], help=HELP_AVP
+    )
+    clean_plan.add_argument(
+        "--deploys", action="append", default=[], metavar="DIR=REPOSITORY", help=HELP_DEPLOYS
+    )
+    clean_plan.add_argument("--copies", default="", metavar="FILE", help=HELP_COPIES)
+    clean_plan.add_argument("--same-key", default="", metavar="FILE", help=HELP_SAME_KEY)
+    clean_bindings = clean_commands.add_parser(
+        "bindings",
+        help="write a patch that removes each binding nothing names (bound-not-named); changes nothing",
+    )
+    clean_bindings.add_argument("root", help="the directory to scan, whose files the patch edits")
+    clean_bindings.add_argument(
+        "--name", action="append", default=[], help="only bindings of this name; may be repeated"
+    )
+    clean_bindings.add_argument(
+        "--out", metavar="FILE", help="write the patch to FILE instead of printing it"
+    )
+    clean_bindings.add_argument(
+        "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE
+    )
+    clean_bindings.add_argument(
+        "--deploys", action="append", default=[], metavar="DIR=REPOSITORY", help=HELP_DEPLOYS
+    )
+    for name, said in (
+        ("check", "run the plan's read steps only; changes nothing"),
+        ("apply", "run the plan, if its hash is approved"),
+    ):
+        parser_for = clean_commands.add_parser(name, help=said)
+        parser_for.add_argument("plan", help="a plan written by `clean plan --out`")
+        if name == "apply":
+            parser_for.add_argument(
+                "--approve",
+                required=True,
+                metavar="HASH",
+                help="the plan hash that `clean plan` printed",
+            )
+    rotate_parser = commands.add_parser(
+        "rotate", help="plan, check and run the replacement of a credential"
+    )
+    rotate_commands = rotate_parser.add_subparsers(dest="rotate_command", required=True)
+    plan_parser = rotate_commands.add_parser(
+        "plan", help="print the steps and their hash; changes nothing"
+    )
+    plan_parser.add_argument(
+        "recipe", choices=sorted(recipes.RECIPES), help="the kind of credential to rotate"
+    )
+    plan_parser.add_argument(
+        "--phase",
+        default="introduce",
+        choices=recipes.PHASES,
+        help="which part of the rotation to plan: introduce the new credential beside the old (the default); "
+        "retire the old one once consumers have picked the new one up; remove, for aws-iam-key alone, deletes the key retired",
+    )
+    plan_parser.add_argument(
+        "--store",
+        action="append",
+        default=[],
+        metavar="STORE",
+        help="where the credential is kept: aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:[HOST]SCOPE/KEY or vault:[MOUNT]KEY#FIELD; may be repeated",
+    )
+    plan_parser.add_argument(
+        "--credential",
+        default="",
+        metavar="LABEL",
+        help="write to every copy of this credential the --graph knows (a statement of copies, or a store's tag), in place of --store",
+    )
+    plan_parser.add_argument(
+        "--by-hand",
+        action="append",
+        default=[],
+        metavar="ENTRY",
+        help="with --credential: a copy no recipe writes to, replaced another way; each such copy must be named; may be repeated",
+    )
+    plan_parser.add_argument(
+        "--old-key",
+        default="",
+        help="the id of the key, secret or token being replaced (aws-iam-key, azure-app-secret, databricks-token, pinecone-api-key)",
+    )
+    plan_parser.add_argument(
+        "--new-key", default="", help="the id the introduce phase gave, for retire"
+    )
+    plan_parser.add_argument("--user", default="", help="aws-iam-key: the IAM user")
+    plan_parser.add_argument(
+        "--id-field", default="access_key_id", help="aws-iam-key: the stored field for the key id"
+    )
+    plan_parser.add_argument(
+        "--secret-field",
+        default="secret_access_key",
+        help="aws-iam-key: the stored field for the secret",
+    )
+    plan_parser.add_argument("--resource-group", default="", help="azure-storage-key, azure-ai-key")
+    plan_parser.add_argument(
+        "--account", default="", help="azure-storage-key, azure-ai-key: the account's name"
+    )
+    plan_parser.add_argument(
+        "--in-use",
+        default="",
+        help="azure-storage-key, azure-ai-key: key1 or key2, the one consumers have today",
+    )
+    plan_parser.add_argument("--app-id", default="", help="azure-app-secret: the application's id")
+    plan_parser.add_argument(
+        "--project", default="", help="pinecone-api-key: the id of the project the key is in"
+    )
+    plan_parser.add_argument(
+        "--link-names",
+        action="store_true",
+        help="pinecone-api-key, introduce: also write the new key under its standardized name (--name without __V<n>) beside each Vault or Databricks store: the same secret's field, the same scope's key",
+    )
+    plan_parser.add_argument(
+        "--organization",
+        default="",
+        metavar="ORG_ID",
+        help="pinecone-api-key: the id of the organization the project is in (pc auth whoami --json); write --organization=ORG_ID, since an id may start with -",
+    )
+    plan_parser.add_argument(
+        "--name",
+        default="",
+        help="pinecone-api-key: the new key's name, by the naming policy then its generation (PINECONE__PROJECT__PROJECT_EDITOR__V1)",
+    )
+    plan_parser.add_argument(
+        "--policy",
+        default="",
+        metavar="FILE",
+        help="pinecone-api-key: the naming policy (TOML) --name follows; the default policy if not given",
+    )
+    plan_parser.add_argument(
+        "--years",
+        type=int,
+        default=1,
+        help="azure-app-secret: how long the new secret is valid, 1 or 2",
+    )
+    plan_parser.add_argument(
+        "--databricks-profile",
+        default="",
+        metavar="NAME",
+        help="the profile in ~/.databrickscfg every databricks command asks with; needed for a store named with its workspace's host",
+    )
+    plan_parser.add_argument(
+        "--lifetime-days",
+        type=int,
+        default=90,
+        help="databricks-token: how long the new token is valid",
+    )
+    plan_parser.add_argument(
+        "--graph",
+        default="",
+        metavar="FILE",
+        help="a graph written by `scan --json`: who uses each --store is printed over the plan's hash, and a store Terraform writes, or one whose account is not pinned, is refused",
+    )
+    plan_parser.add_argument(
+        "--out", metavar="FILE", help="also write the plan to FILE, for `check` and `apply`"
+    )
+    check_parser = rotate_commands.add_parser(
+        "check", help="run the plan's read steps only; changes nothing"
+    )
+    check_parser.add_argument("plan", help="a plan written by `rotate plan --out`")
+    apply_parser = rotate_commands.add_parser("apply", help="run the plan, if its hash is approved")
+    apply_parser.add_argument("plan", help="a plan written by `rotate plan --out`")
+    apply_parser.add_argument(
+        "--approve", required=True, metavar="HASH", help="the plan hash that `rotate plan` printed"
+    )
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the `keylineage` command-line interface.
+
+    Args:
+        argv: Optional argument sequence; defaults to `sys.argv[1:]`.
+
+    Returns:
+        Process exit code (`0` on success, `INCOMPLETE` for partial probes, non-zero on error).
+    """
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "rotate":
+            return _rotate(args)
+        if args.command == "clean":
+            return _clean(args)
+        if args.command == "naming":
+            return _naming(args)
+        if args.command == "probe":
+            return _probe(args)
+        if args.command == "repos":
+            return _repos(args)
+        if args.command == "scan":
+            with Progress(sys.stderr) as progress:
+                document, renders = _scan(args.root, args, progress)
+                progress.stage("writing the results")
+                if args.json and args.json != "-":
+                    with open_to_write(args.json) as handle:
+                        handle.write(to_json(document))
+                shown = (
+                    to_json(document)
+                    if args.json == "-"
+                    else rendered.shown(summary(document), renders)
+                )
+            sys.stdout.write(shown)
+            return 0
+
+        if args.command == "suggest":
+            root, given = _inputs(args.root, args)
+            for path in [root] if isinstance(root, str) else [item.path for item in root]:
+                if not os.path.isdir(path):
+                    raise ValueError(f"{path} is not a directory")
+            with Progress(sys.stderr) as progress:
+                progress.stage("reading the files")
+                found = suggest.suggest(root, given["exclude"])
+            if args.json and args.json != "-":
+                with open_to_write(args.json) as handle:
+                    handle.write(suggest.to_json(found))
+            sys.stdout.write(suggest.to_json(found) if args.json == "-" else suggest.text(found))
+            return 0
+        if args.command == "tools":
+            with Progress(sys.stderr) as progress:
+                progress.stage("asking each tool", unit="calls")
+                text, able = tools.report(progress.counted(probe_module.run_tool), args.wanted)
+            sys.stdout.write(text)
+            return 0 if able or not args.wanted else 1
+        if args.command == "diff":
+            with Progress(sys.stderr) as progress:
+                progress.stage("comparing the graphs")
+                text = diff(_load_graph(args.old), _load_graph(args.new))
+            sys.stdout.write(text)
+            return 0
+        if args.command == "pr-check":
+            return _pr_check(args)
+        if args.command == "copies":
+            return _verify(args)
+        tree = os.path.isdir(args.source) or workspace.is_workspace(args.source)
+        if (
+            args.command in ("audit", "who-uses")
+            and not tree
+            and (
+                args.probe
+                or args.avp_backend
+                or args.deploys
+                or args.copies
+                or args.non_secret
+                or args.address
+                or args.same_key
+                or args.serves
+                or args.probe_for
+                or args.rendered
+                or args.var_file
+                or args.github_owner
+            )
+        ):
+            raise ValueError(ALREADY_MADE)
+        if args.command == "ui" and not tree and args.non_secret:
+            raise ValueError(ALREADY_MADE)
+        if not tree and args.exclude:
+            raise ValueError(NOT_LEFT_OUT)
+        with Progress(sys.stderr) as progress:
+            renders = []
+            if tree:
+                document, renders = _scan(args.source, args, progress)
+            else:
+                progress.stage("reading the graph")
+                document = _load_graph(args.source)
+            progress.stage(MAKING[args.command])
+            made = _view(args, document)
+            # What is printed for a person names a render by the file given on this run. A page or a chart is kept and
+            # passed on: it names no file of this run, and is the same bytes as one made from the saved graph.
+            if made is not None and args.command not in ("ui", "diagram"):
+                made = rendered.shown(made, renders)
+        if made is None:
+            sys.stderr.write(f"keylineage: no node id contains {args.name!r}\n")
+            return 1
+        if args.command in ("diagram", "ui") and args.out:
+            with open_to_write(args.out) as handle:
+                handle.write(made)
+        else:
+            sys.stdout.write(made)
+        return 0
+    except (OSError, ValueError, remote_api.RemoteError) as err:
+        sys.stderr.write(f"keylineage: {err}\n")
+        return 1

@@ -1,0 +1,3 @@
+podAnnotations:
+  vault.hashicorp.com/agent-inject: "true"
+  vault.hashicorp.com/agent-inject-secret-nist: "secret/data/ml/nist"

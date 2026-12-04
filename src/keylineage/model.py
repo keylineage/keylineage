@@ -1,0 +1,897 @@
+"""Nodes, edges and the evidence each one carries.
+
+A node is a place a secret lives (a store entry) or something that consumes one (a workload, a
+file). An edge is one written binding between two of them. Nothing here holds a secret value:
+evidence text is the reference as written, never the rest of its line.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+from dataclasses import dataclass, field
+from typing import IO
+
+SCHEMA = "1.7"  # 1.7: a Pinecone index a client opens is a node of its own, `pinecone-index:HOST` (1.6: `--serves` joins an endpoint to the route that serves it (`served-by`), and the keys on the two sides are compared (1.5: a Kustomize base's files are read in the unit of each overlay that takes them in, so their nodes are named by that unit (1.4: an organisation's GitHub Actions secret is one entry, `gh-org-secret:HOST/OWNER:NAME`, not one for each repository (1.3: shell scripts, a workflow's env, Compose files, Dockerfiles and .env files are read; 1.2: a Databricks key a probe listed is named by its workspace)))
+# A Pinecone index's host, as Pinecone gives one: `NAME-SUFFIX.svc[.private].REGION.pinecone.io`
+# ("Target an index", docs.pinecone.io, read 2026-12-01). What the suffix encodes is not said, so a
+# host is matched whole and never taken apart.
+PINECONE_HOST = re.compile(
+    r"(?:https://)?(?P<host>[a-z0-9](?:[a-z0-9-]{0,62})-[a-z0-9]{1,16}\.svc\.(?:private\.)?[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){0,3}\.pinecone\.io)/?"
+)
+# An index's name, as Pinecone takes one: lower-case letters, digits and hyphens, at most 45.
+PINECONE_INDEX = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,43}[a-z0-9])?")
+
+# Every document keylineage writes starts with this key (it sorts first), so a scan can pass over
+# its own output instead of finding each reference again inside the evidence of an earlier run.
+MARKER_KEY = "$keylineage"
+MARKER_PREFIX = '{\n  "$keylineage": '
+MAX_TEXT = 200
+VAULT_MAX_DEPTH = (
+    32  # folders deeper than this are not asked by the Vault probe, so nothing is known under them
+)
+# One part of a path that is not "." or "..": a part of a Vault path goes on a command line, where either would step out of it.
+NOT_DOTS = r"(?!\.\.?(?:/|\Z))"
+# A name a probe records as it is listed: a secret's key, a scope, one part of a Vault path. Anything else is set aside.
+PROBE_NAME = re.compile(NOT_DOTS + r"[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127}")
+
+Attrs = tuple[tuple[str, str], ...]
+
+
+# What text quoted from a file never carries: C0 and C1 controls, DEL, the line and paragraph separators, and the marks
+# that reorder text (bidi embeddings, overrides and isolates), which can make a line read as another (the second audit, S7).
+_NOT_SHOWN = re.compile(
+    "[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
+
+
+# What text quoted from a file never carries: a URL's user and password, a URL's query (a SAS
+# token's `sig=`), and what follows a word that names a secret (`token=...`, `password: ...`; not
+# `secret:name`, which is how an ARN names one).
+_USERINFO = re.compile(r"(?<=://)[^/?#@\s\"'<>]*@")
+# A URL's query and its fragment (`#access_token=...`), and what follows them up to white space or a quote.
+_QUERY = re.compile(r"(?<=[A-Za-z0-9/_.~-])\?[^\s\"'<>)#]+")
+_FRAGMENT = re.compile(r"(?<=://)([^\s\"'<>#]*)#[^\s\"'<>)]+")
+# A name that says it holds a key, however it is prefixed or joined (`db_password`, `auth-token`, `"SecretString"`),
+# then `=`, `: ` or, after a quote, `:`, then its value: quoted, or up to white space or punctuation that ends it.
+_KEYISH = r"[A-Za-z0-9_.-]*(?:token|sig|signature|password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth)[A-Za-z0-9_.-]*"
+_SECRET_PAIR = re.compile(
+    rf"(?i)(?<![A-Za-z0-9])(?P<name>[\"']?{_KEYISH}[\"']?)(?P<sep>\s*=\s*|(?<=[\"'])\s*:\s*|:\s+)"
+    r"(?!(?:bearer|basic|digest)\s)(?P<value>\\\"(?:(?!\\\").)*\\\"|\"[^\"]*\"|'[^']*'|[^\s;,&\"')}\]\\]+)"
+)
+# A name that holds where a secret is, not the secret: `SecretName`, `secret_id`, `SecretUri`, `secret_arn`.
+_NAMES_A_PLACE = re.compile(
+    r"(?i)(?:name|uri|url|id|arn|path|ref|version|scope|mount|kind|type|file)$"
+)
+# A credential after its scheme (an `Authorization` header's own, with no scheme, is a key's name's value), and a default a template or a placeholder gives.
+_SCHEME = re.compile(r"(?i)\b(bearer|basic|digest)\s+[A-Za-z0-9._~+/=-]+")
+_DEFAULT = re.compile(r"(?i)\b(default\s*[:(]?\s*)(\"[^\"]*\"|'[^']*'|[^\s|>}]+)")
+_KEY_WORDS = frozenset(
+    {
+        "TOKEN",
+        "KEY",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTH",
+        "APIKEY",
+        "PAT",
+    }
+)
+_SHAPES = (
+    ("number", re.compile(r"[-+]?[0-9]+(?:\.[0-9]+)?")),
+    ("boolean", re.compile(r"(?i)true|false|yes|no|on|off")),
+    ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")),
+    ("duration", re.compile(r"[0-9]+(?:ms|s|m|h|d)")),
+)
+# Pure non-secret identity/location suffixes commonly stored in GitHub Actions Secrets (`DOCKER_USERNAME`, `AWS_REGION`).
+# NEVER includes URL, URI, DSN, WEBHOOK, CONNECTION_STRING, ENDPOINT, or HOST because those frequently carry embedded keys.
+_NON_SECRET_SUFFIXES = frozenset(
+    {
+        "USERNAME",
+        "USER",
+        "EMAIL",
+        "REGION",
+        "ZONE",
+        "PORT",
+        "BUCKET",
+        "REGISTRY",
+        "PROJECT_ID",
+        "ACCOUNT_ID",
+        "ORG",
+        "ORGANIZATION",
+        "REPO",
+        "REPOSITORY",
+        "NAMESPACE",
+        "CLUSTER",
+    }
+)
+NOT_WRITTEN = "_"  # a namespace the manifest does not state; never a valid namespace name
+
+
+def bounded(text: str) -> str:
+    """Text from a scanned file, on one line, without control characters, at most MAX_TEXT long.
+
+    Args:
+        text: Text from a scanned file.
+
+    Returns:
+        The text on one line, without control characters, at most `MAX_TEXT` long.
+    """
+    text = _NOT_SHOWN.sub(" ", text)
+    return text if len(text) <= MAX_TEXT else text[: MAX_TEXT - 1] + "…"
+
+
+def open_regular(path: str) -> IO[bytes]:
+    """A file opened to read, refused unless it is a regular file: a FIFO or a device would block or never end.
+
+    Args:
+        path: The file to open.
+
+    Returns:
+        The file, opened for reading in binary mode.
+    """
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise ValueError(f"{bounded(os.path.basename(path))} is not a regular file")
+    return os.fdopen(descriptor, "rb")
+
+
+def open_to_write(path: str) -> IO[str]:
+    """A file keylineage writes, opened without following a link: a link planted where an output goes is refused, not written through.
+
+    Args:
+        path: The file to write.
+
+    Returns:
+        The file, opened for writing as UTF-8 text, emptied first.
+    """
+    # Not blocking: a FIFO with no reader is refused at once (ENXIO), not waited on. A device (`/dev/null`) is written, not cut.
+    descriptor = os.open(
+        path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), 0o644
+    )
+    if stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.ftruncate(descriptor, 0)
+    return os.fdopen(descriptor, "w", encoding="utf-8")
+
+
+def literal_shape(value: str) -> str:
+    """Classify a plain configuration literal without storing its value.
+
+    Args:
+        value: Raw literal text read from a configuration file.
+
+    Returns:
+        `'number'`, `'boolean'`, `'email'`, `'duration'`, or `''` otherwise.
+    """
+    text = value.strip().strip("'\"")
+    return next((word for word, pattern in _SHAPES if pattern.fullmatch(text)), "")
+
+
+def says_key(name: str) -> bool:
+    """Whether a name says it holds a key: a word of it, or how it ends (`apiKey`, `GITHUBTOKEN`).
+
+    Args:
+        name: A variable, field or header name.
+
+    Returns:
+        True when the name says it holds a key, token, secret or password.
+    """
+    upper = name.upper()
+    return any(word in _KEY_WORDS for word in re.split(r"[^A-Z0-9]+", upper)) or upper.endswith(
+        ("TOKEN", "KEY", "SECRET", "PASSWORD")
+    )
+
+
+def is_non_secret_name(name: str) -> bool:
+    """Whether a name is plainly non-secret identity/location metadata (never URL/URI/DSN/WEBHOOK/HOST, never says_key).
+
+    Args:
+        name: A name, such as a GitHub Actions secret's.
+
+    Returns:
+        True when the name plainly holds identity or location metadata, not a credential.
+    """
+    if not name or says_key(name):
+        return False
+    parts = [part for part in re.split(r"[^A-Z0-9]+", name.upper()) if part]
+    if not parts:
+        return False
+    return parts[-1] in _NON_SECRET_SUFFIXES or (
+        len(parts) >= 2 and f"{parts[-2]}_{parts[-1]}" in _NON_SECRET_SUFFIXES
+    )
+
+
+def _covered(value: str) -> str:
+    r"""Replace a value with `…`, keeping surrounding quotes (including `\"`)."""
+    if value.startswith('\\"'):
+        return '\\"…\\"'
+    return f"{value[0]}…{value[0]}" if value[:1] in ("'", '"') else "…"
+
+
+def scrubbed(text: str) -> str:
+    """Text quoted from a file, as `bounded`, with what may be a value in it replaced by `…`.
+
+    A URL's login, query and fragment; the value of a name that says it holds a key (`password="..."`,
+    `db_password=...`, `"SecretString": "..."`); a credential after `Bearer`, `Basic` or `Digest`, or
+    after `Authorization:`; and a `default` given in a template or a placeholder. The audit of 2026-11-29, SL2.
+
+    Args:
+        text: A line or other text quoted from a file.
+
+    Returns:
+        The text, bounded, with anything that may be a value replaced by `…`.
+    """
+    text = _USERINFO.sub("…@", text)
+    text = _FRAGMENT.sub(lambda m: f"{m[1]}#…", text)
+    text = _QUERY.sub("?…", text)
+    text = _SECRET_PAIR.sub(
+        lambda m: (
+            m[0]
+            if _NAMES_A_PLACE.search(m["name"].strip("\"'"))
+            else f"{m['name']}{m['sep']}{_covered(m['value'])}"
+        ),
+        text,
+    )
+    text = _SCHEME.sub(lambda m: f"{m[1]} …", text)
+    return bounded(_DEFAULT.sub(lambda m: f"{m[1]}{_covered(m[2])}", text))
+
+
+def read_json(path: str, limit: int, what: str) -> object:
+    """A JSON file read back from disk: bounded in size, and refused in one line when it nests too deeply to be parsed.
+
+    Args:
+        path: The file to read.
+        limit: The most bytes to read.
+        what: What the file is, for the error message, such as `probe`.
+
+    Returns:
+        The parsed JSON value.
+    """
+    with open_regular(path) as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"the {what} file is too large")
+    try:
+        return json.loads(data)
+    except RecursionError:
+        raise ValueError(f"the {what} file nests too deeply to be one keylineage wrote") from None
+
+
+def texts(item: dict, *keys: str) -> bool:
+    """Whether each key is in a record's item as text: what a join reads with `item[key]` (the second audit, contracts).
+
+    Args:
+        item: A record read from a file.
+        *keys: The keys that must hold text.
+
+    Returns:
+        True when every key is present in the record and holds a string.
+    """
+    return all(isinstance(item.get(key), str) for key in keys)
+
+
+def attrs(**pairs: str) -> Attrs:
+    """Sorted attribute pairs; empty values are left out.
+
+    Args:
+        **pairs: The attribute values; empty ones are left out.
+
+    Returns:
+        The attributes as sorted (name, value) pairs.
+    """
+    return tuple(sorted((k, v) for k, v in pairs.items() if v))
+
+
+@dataclass(frozen=True, order=True)
+class Evidence:
+    """Source location and scrubbed excerpt supporting a graph edge.
+
+    Attributes:
+        file: Repository-relative POSIX path where the reference was found.
+        line: 1-based line number within `file`.
+        reader: Identifier of the reader that extracted this evidence.
+        text: Bounded, secret-scrubbed excerpt from the source line.
+    """
+
+    file: str
+    line: int
+    reader: str
+    text: str
+
+
+@dataclass(frozen=True, order=True)
+class Node:
+    """Graph vertex representing a file, env variable, store entry, or sink.
+
+    Attributes:
+        id: Canonical, validated node identifier.
+        kind: Node category (e.g. `env`, `vault`, `aws-secretsmanager`, `file`).
+        attrs: Sorted key-value metadata pairs describing the node.
+    """
+
+    id: str
+    kind: str
+    attrs: Attrs = ()
+
+
+@dataclass(frozen=True, order=True)
+class Edge:
+    """Directed relationship between two nodes in the secrets graph.
+
+    Attributes:
+        src: Source node identifier.
+        dst: Destination node identifier.
+        kind: Relationship type (e.g. `reads`, `bound-to`, `sent-to`, `env`).
+        name: Optional binding name carried by the edge.
+        attrs: Sorted key-value metadata pairs describing the edge.
+    """
+
+    src: str
+    dst: str
+    kind: str
+    name: str = ""
+    attrs: Attrs = ()
+
+
+@dataclass(frozen=True, order=True)
+class Unresolved:
+    """Something that looks like a reference and could not be read as one written address."""
+
+    file: str
+    line: int
+    reader: str
+    reason: str
+    text: str
+    candidates: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, order=True)
+class Note:
+    """A file that was not read, or not read fully, and why."""
+
+    file: str
+    kind: str
+    detail: str = ""
+
+
+@dataclass(frozen=True, order=True)
+class Place:
+    """Non-store location that sets an environment variable without storing its value.
+
+    Records how the variable is set (`literal`, `empty`, `handed-in`, `build-arg`, or
+    `computed`); only added to the graph where code actually reads the variable.
+    """
+
+    repository: str
+    name: str
+    how: str
+    evidence: Evidence
+    shape: str = ""  # of a literal: `literal_shape`'s word for what it is, when it is plainly configuration; never the value
+
+
+@dataclass(frozen=True, order=True)
+class StoreDef:
+    """An External Secrets store: the provider a remote key is looked up in."""
+
+    repository: str
+    unit: str
+    namespace: str
+    kind: str
+    name: str
+    provider: str
+    params: Attrs
+    evidence: Evidence
+
+
+@dataclass(frozen=True, order=True)
+class RemoteRef:
+    """One remote key an ExternalSecret copies into a Kubernetes Secret."""
+
+    repository: str
+    unit: str
+    namespace: str
+    store_kind: str
+    store_name: str
+    target: str
+    key: str
+    property: str
+    version: str
+    evidence: Evidence
+
+
+@dataclass(frozen=True, order=True)
+class WorkflowEnv:
+    """One GitHub Actions `env:` entry binding `var_name` to a stored Actions secret in a workflow, job, or step."""
+
+    repository: str
+    file: str
+    line: int
+    var_name: str
+    secret_id: str
+    scope: str  # "workflow", "job:<job>", or "step:<job>:<index>"
+
+
+@dataclass
+class WorkflowUsage:
+    """What a workflow file's expressions, scripts, and `uses:` actions read per scope."""
+
+    env_refs: set[tuple[str, str]] = field(default_factory=set)  # (scope, var_name)
+    run_words: dict[str, set[str]] = field(
+        default_factory=dict
+    )  # scope -> lower-cased identifier words
+    unsafe_scopes: set[str] = field(
+        default_factory=set
+    )  # scopes with unknown/unparsed shell or dynamic env dump
+    uses_steps: set[str] = field(
+        default_factory=set
+    )  # step scopes with `uses:` (step-level env is handed to action)
+    opaque_action_scopes: set[str] = field(
+        default_factory=set
+    )  # job/workflow scopes containing non-trivial third-party `uses:`
+
+
+@dataclass(frozen=True, order=True)
+class DeadRead:
+    """A secret read in code whose value is proven unused within its file or repository."""
+
+    repository: str
+    file: str
+    line: int
+    env_name: str  # env var name, or "" for a direct store read
+    kind: str  # "local", "module-const", "settings-field", or "private-helper"
+    symbol: str  # local/const/field/helper identifier
+    detail: str
+    owner: str = ""  # enclosing BaseSettings class name, for settings-field
+    owner_used: bool = False  # True when owner is referenced in the same file
+
+
+@dataclass(frozen=True, order=True)
+class ClientMade:
+    """A known client a file makes at its top level, under a name another file may import.
+
+    Attributes:
+        repository: The repository the file is in.
+        file: The file that makes the client.
+        name: The name it is exported under (`default` for a default export).
+        provider: The provider the client calls.
+        keys: Each key the client was given that a read was traced to: the read's node id, how the
+            key is written (`through`), the reader that found it, and the read as it is written.
+    """
+
+    repository: str
+    file: str
+    name: str
+    provider: str
+    keys: tuple[tuple[str, str, str, str], ...] = ()
+
+
+@dataclass(frozen=True, order=True)
+class ClientUse:
+    """A call a file makes on a name it imports: joined, once every file is read, to the client another file makes.
+
+    Attributes:
+        repository: The repository the file is in.
+        file: The file that makes the call.
+        line: The line of the call.
+        language: `python` or `javascript`: whose rules the module is resolved by.
+        module: The module as written (`..clients`, `app.clients`, `./lib/clients`, `@/lib/clients`).
+        name: The name imported from it; empty when the name is the module itself (`import x as y`,
+            `import * as y`, a default import), and the first name of `call` may then be the export.
+        call: The names after it, up to the call (`chat`, `completions`, `create`).
+        routes: Each route of ours the call is made from, and how.
+    """
+
+    repository: str
+    file: str
+    line: int
+    language: str
+    module: str
+    name: str
+    call: tuple[str, ...]
+    routes: tuple[tuple[Node, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class TerraformRun:
+    """A workflow step that runs Terraform: where, and the organisation `GITHUB_OWNER` names there.
+
+    `owner` is the organisation as written, or "" when the step is given none or one that cannot be
+    told; `said` is which of those, for a person to read.
+    """
+
+    directory: str
+    owner: str
+    said: str
+    file: str
+    line: int
+
+
+@dataclass
+class Facts:
+    """What the readers found, before linking."""
+
+    nodes: dict[str, Node] = field(default_factory=dict)
+    edges: dict[Edge, set[Evidence]] = field(default_factory=dict)
+    unresolved: set[Unresolved] = field(default_factory=set)
+    notes: set[Note] = field(default_factory=set)
+    stores: list[StoreDef] = field(default_factory=list)
+    remote_refs: list[RemoteRef] = field(default_factory=list)
+    # repository -> every word its Python, JavaScript, TypeScript, Rust, Go, Java, C, C++ and shell scripts hold, lower-cased: enough to say that a name
+    # bound for code appears nowhere in that code. A repository with none of those read has no entry.
+    words: dict[str, set[str]] = field(default_factory=dict)
+    # (repository, rel) -> lower-cased words in that single code file (for cross-file dead module constant / helper checks)
+    file_words: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    # repository -> all lower-cased words in config/workflow/Docker files (guards against config-referenced entrypoints)
+    config_words: dict[str, set[str]] = field(default_factory=dict)
+    # file -> the names it uses as `$(NAME)`: a manifest handing one variable on inside another.
+    expansions: dict[str, set[str]] = field(default_factory=dict)
+    # (repository, workflow file) for each reusable workflow a workflow of the same repository calls with `secrets: inherit`.
+    inherits: set[tuple[str, str]] = field(default_factory=set)
+    # Where a file sets a name and names no store: a workflow's env, a Compose file, a Dockerfile, a .env file.
+    places: set[Place] = field(default_factory=set)
+    # GitHub Actions workflow env: secret bindings and scope usage (for workflow-env-unused detection).
+    workflow_envs: list[WorkflowEnv] = field(default_factory=list)
+    workflow_usage: dict[str, WorkflowUsage] = field(default_factory=dict)
+    # Candidate dead secret reads collected per file (resolved repo-wide at link time).
+    dead_reads: list[DeadRead] = field(default_factory=list)
+    # Python repositories where a BaseSettings class has dynamic model_dump/dict/getattr usage (fail closed on settings-field).
+    dynamic_settings_repos: set[str] = field(default_factory=set)
+    # Rust: each crate's name by its directory; each function of a repository that reads the environment for its
+    # caller (repository, crate directory, module path, name); and each call that may be one of them.
+    crates: dict[str, str] = field(default_factory=dict)
+    rust_wrappers: set[tuple[str, str, str, str]] = field(default_factory=set)
+    rust_calls: list[tuple[str, str, str, str | None, Evidence]] = field(default_factory=list)
+    # C and C++: every value each string constant (a `#define`, a `const` string) is given in a repository's files, by
+    # repository and name (None for one that is not one string); and each read whose name is a constant of no file of
+    # its own: (repository, the constant, the file, the line, what was called), settled once every file is read.
+    cpp_constants: dict[str, dict[str, set[str | None]]] = field(default_factory=dict)
+    cpp_reads: list[tuple[str, str, str, int, str]] = field(default_factory=list)
+    # Kustomize: uncertain units mapped to (kustomization relpath, sorted reasons, whether remote/patches may add store refs).
+    kustomize_uncertain: dict[str, tuple[str, tuple[str, ...], bool]] = field(default_factory=dict)
+    # Python, JavaScript and TypeScript: the clients each file makes for others to import, the calls each makes on a
+    # name it imports, and (by file, then name) what each file hands on from another module: the module as written,
+    # and the name there (`*` for all of them). Joined in `crossfile.py` once every file is read.
+    clients_made: list[ClientMade] = field(default_factory=list)
+    client_uses: list[ClientUse] = field(default_factory=list)
+    handed_on: dict[tuple[str, str], dict[str, list[tuple[str, str]]]] = field(default_factory=dict)
+    # TypeScript: by the directory of each tsconfig.json or jsconfig.json, the directory bare module names are
+    # resolved from (`baseUrl`, None when it states none) and its `paths`, each pattern with its targets as paths
+    # from the tree's top.
+    module_paths: dict[str, tuple[str | None, tuple[tuple[str, tuple[str, ...]], ...]]] = field(
+        default_factory=dict
+    )
+    # GitHub Actions steps that run Terraform: the directory each runs it in, in the tree's paths, and the
+    # `GITHUB_OWNER` it is given (`readers/actions.py`), for the owner of an organisation's secret it manages.
+    terraform_runs: list[TerraformRun] = field(default_factory=list)
+
+    def node(self, node: Node) -> str:
+        """Register `node` if absent and return its canonical identifier.
+
+        Args:
+            node: The node to register.
+
+        Returns:
+            The node's canonical identifier.
+        """
+        self.nodes.setdefault(node.id, node)
+        return node.id
+
+    def edge(self, edge: Edge, evidence: Evidence | None = None) -> None:
+        """Record `edge` and optionally attach a supporting `Evidence` entry.
+
+        Args:
+            edge: The edge to record.
+            evidence: Where the edge is written in the source, or None.
+        """
+        found = self.edges.setdefault(edge, set())
+        if evidence is not None:
+            found.add(evidence)
+
+
+# Node constructors. An id is built only from text that a reader has checked is plain.
+
+
+def file_node(rel: str) -> Node:
+    """Create a `file` node for repository-relative POSIX path `rel`.
+
+    Args:
+        rel: The file's repository-relative POSIX path.
+
+    Returns:
+        The `file` node for it.
+    """
+    return Node(f"file:{rel}", "file", attrs(path=rel))
+
+
+def vault_path(path: str, field_name: str = "") -> Node:
+    """A Vault path exactly as written (an API path such as secret/data/app).
+
+    Args:
+        path: The path as written, such as `secret/data/app`.
+        field_name: The field of the secret, when the text names one.
+
+    Returns:
+        The `vault` node for the path.
+    """
+    suffix = f"#{field_name}" if field_name else ""
+    return Node(f"vault:{path}{suffix}", "vault", attrs(form="path", path=path, field=field_name))
+
+
+def vault_mount(mount: str, key: str, field_name: str = "") -> Node:
+    """A Vault secret written as a mount and a key under it. Not joined to the path form.
+
+    Args:
+        mount: The KV mount, such as `secret`.
+        key: The secret's key under the mount.
+        field_name: The field of the secret, when the text names one.
+
+    Returns:
+        The `vault` node for the secret under the mount.
+    """
+    suffix = f"#{field_name}" if field_name else ""
+    return Node(
+        f"vault:[{mount}]{key}{suffix}",
+        "vault",
+        attrs(form="mount-key", mount=mount, key=key, field=field_name),
+    )
+
+
+def aws_secret(secret_id: str, json_key: str = "") -> Node:
+    """Create an AWS Secrets Manager node for `secret_id` and optional `json_key`.
+
+    Args:
+        secret_id: The secret's name or ARN.
+        json_key: The key in the secret's JSON value, when the text names one.
+
+    Returns:
+        The Secrets Manager node.
+    """
+    suffix = f"#{json_key}" if json_key else ""
+    return Node(
+        f"aws-sm:{secret_id}{suffix}",
+        "aws-secretsmanager",
+        attrs(secret_id=secret_id, json_key=json_key),
+    )
+
+
+def in_scope(node: Node, scope: str) -> Node:
+    """A store entry one of several probes of its kind listed, named by where: `aws-sm:[ACCOUNT/REGION]NAME`.
+
+    With two probes of a kind, the same name in each is two entries, as with Databricks; the
+    scope is the store's own identifier (an account and region, a Vault server's address and
+    namespace), never a file's name. With one probe of a kind, ids are left as they are.
+
+    Args:
+        node: The store node to name by its scope.
+        scope: The store's own identifier: an account and region, or a Vault server's address and namespace.
+
+    Returns:
+        The node, named with its scope.
+    """
+    head, _, rest = node.id.partition(":")
+    return Node(
+        f"{head}:[{scope}]{rest}", node.kind, tuple(sorted((*node.attrs, ("scope", scope))))
+    )
+
+
+def aws_parameter(name: str) -> Node:
+    """Create an AWS SSM Parameter Store node for parameter `name`.
+
+    Args:
+        name: The parameter's name or path.
+
+    Returns:
+        The Parameter Store node.
+    """
+    return Node(f"aws-ssm:{name}", "aws-ssm", attrs(name=name))
+
+
+def azure_secret(vault: str, name: str, object_type: str = "secret") -> Node:
+    """An Azure Key Vault object `name` in `vault` (lowercase); its vault is empty where the text computes it.
+
+    Args:
+        vault: The Key Vault's name, in lowercase; empty where the text computes it.
+        name: The object's name.
+        object_type: What the object is: `secret`, `key` or `certificate`.
+
+    Returns:
+        The Key Vault node.
+    """
+    vault = vault.lower()  # a vault name is a DNS label
+    shown = name if object_type == "secret" else f"{object_type}:{name}"
+    return Node(
+        f"azure-kv:{vault}/{shown}" if vault else f"azure-kv:{shown}",
+        "azure-keyvault",
+        attrs(vault=vault, name=name, object_type=object_type),
+    )
+
+
+def gcp_secret(project: str, name: str, location: str = "") -> Node:
+    """A Google Secret Manager secret. Its project is an id or a number, or empty where the text does not say it.
+
+    A regional secret (`projects/P/locations/L/secrets/S`) is another secret than a global one of its name.
+
+    Args:
+        project: The project's id or number; empty where the text does not say it.
+        name: The secret's name.
+        location: The region of a regional secret; empty for a global one.
+
+    Returns:
+        The Google Secret Manager node.
+    """
+    where = f"{project}@{location}" if location else project
+    return Node(
+        f"gcp-sm:{where}/{name}" if where else f"gcp-sm:{name}",
+        "gcp-secretmanager",
+        attrs(project=project, location=location, name=name),
+    )
+
+
+def databricks_secret(scope: str, key: str) -> Node:
+    """Create a Databricks secret node for `(scope, key)`.
+
+    Args:
+        scope: The secret scope's name.
+        key: The key within the scope.
+
+    Returns:
+        The Databricks secret node.
+    """
+    return Node(f"databricks:{scope}/{key}", "databricks", attrs(scope=scope, key=key))
+
+
+def vault_kv_mount(mount: str, **found: str) -> Node:
+    """A Vault KV mount as a probe found it: its version, and whether its top folder could be listed.
+
+    Args:
+        mount: The mount's path.
+        **found: What the probe found about the mount, such as its KV version and whether it could be listed.
+
+    Returns:
+        The mount's node.
+    """
+    return Node(f"vault-mount:{mount}", "vault-mount", attrs(mount=mount, **found))
+
+
+def pinecone_index(host: str = "", name: str = "") -> Node:
+    """A Pinecone index a client opens: by its host, or by its name where only a name is written.
+
+    Args:
+        host: The index's host, in Pinecone's shape, without a scheme.
+        name: The index's name, when no host is written.
+
+    Returns:
+        The index's node: `pinecone-index:HOST`, or `pinecone-index:name:NAME`.
+    """
+    return Node(
+        f"pinecone-index:{host}" if host else f"pinecone-index:name:{name}",
+        "pinecone-index",
+        attrs(host=host, name=name),
+    )
+
+
+def credential(label: str) -> Node:
+    """One credential, of which store entries hold copies under names of their own (`copies.py`).
+
+    Args:
+        label: The credential's label, from a statement of copies.
+
+    Returns:
+        The credential's node.
+    """
+    return Node(f"credential:{label}", "credential", attrs(label=label))
+
+
+def databricks_stored(workspace: str, scope: str, key: str) -> Node:
+    """A key a probe listed in a scope of one workspace, named by the workspace's host: the same name in two workspaces is two secrets.
+
+    Args:
+        workspace: The workspace's host.
+        scope: The secret scope's name.
+        key: The key within the scope.
+
+    Returns:
+        The node for the key in that workspace.
+    """
+    return Node(
+        f"databricks:[{workspace}]{scope}/{key}",
+        "databricks",
+        attrs(scope=scope, key=key, workspace=workspace),
+    )
+
+
+def databricks_scope(host: str, scope: str, **found: str) -> Node:
+    """A Databricks secret scope of one workspace as a probe found it: readable or not, and when it was asked.
+
+    Args:
+        host: The workspace's host.
+        scope: The secret scope's name.
+        **found: What the probe found about the scope: whether it could be read, and when it was asked.
+
+    Returns:
+        The scope's node.
+    """
+    return Node(
+        f"databricks-scope:[{host}]{scope}",
+        "databricks-scope",
+        attrs(scope=scope, host=host, **found),
+    )
+
+
+def avp(path: str, key: str) -> Node:
+    """An argocd-vault-plugin placeholder. The backend is configured elsewhere, so it is not named.
+
+    Args:
+        path: The path in the placeholder.
+        key: The field of the secret that the placeholder names.
+
+    Returns:
+        The placeholder's node.
+    """
+    return Node(f"avp:{path}#{key}", "avp", attrs(path=path, key=key))
+
+
+def k8s_secret(unit: str, namespace: str, name: str, key: str = "") -> Node:
+    """Create a Kubernetes `Secret` node scoped by deployment `unit`, `namespace`, and `name`.
+
+    Args:
+        unit: The deployment unit the Secret belongs to.
+        namespace: The Secret's namespace.
+        name: The Secret's name.
+        key: The key within the Secret, when the text names one.
+
+    Returns:
+        The Kubernetes Secret node.
+    """
+    suffix = f"#{key}" if key else ""
+    return Node(
+        f"k8s-secret:{unit}:{namespace}/{name}{suffix}",
+        "k8s-secret",
+        attrs(unit=unit, namespace=namespace, name=name, key=key),
+    )
+
+
+def external(unit: str, store_kind: str, store_name: str, key: str, prop: str = "") -> Node:
+    """A remote key whose store was not read, so its provider is not known.
+
+    Args:
+        unit: The deployment unit the reference belongs to.
+        store_kind: The kind of store resource: `SecretStore` or `ClusterSecretStore`.
+        store_name: The store resource's name.
+        key: The remote key.
+        prop: The property of the remote secret, when named.
+
+    Returns:
+        The node for the remote key.
+    """
+    suffix = f"#{prop}" if prop else ""
+    return Node(
+        f"external:{unit}:{store_kind}/{store_name}:{key}{suffix}",
+        "external",
+        attrs(unit=unit, store_kind=store_kind, store_name=store_name, key=key, property=prop),
+    )
+
+
+def workload(unit: str, kind: str, namespace: str, name: str) -> Node:
+    """Create a Kubernetes workload node for `(unit, kind, namespace, name)`.
+
+    Args:
+        unit: The deployment unit the workload belongs to.
+        kind: The workload's kind, such as `Deployment`.
+        namespace: The workload's namespace.
+        name: The workload's name.
+
+    Returns:
+        The Kubernetes workload node.
+    """
+    return Node(
+        f"workload:{unit}:{kind}/{namespace}/{name}",
+        "workload",
+        attrs(unit=unit, workload_kind=kind, namespace=namespace, name=name),
+    )

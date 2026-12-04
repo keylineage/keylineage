@@ -1,0 +1,371 @@
+"""Java code, and Spring's configuration files: where an environment variable is read, never by running anything.
+
+- **Reads.** `System.getenv("NAME")`, and `System.getenv().get("NAME")`; a name may be a
+  `static final String` of the file given a string written out. `System.getProperty` reads a JVM
+  property, not the environment, and is not a read of one.
+- **Spring.** A placeholder `${name}` or `${name:default}` in `@Value("...")`, and a name asked of
+  something declared as Spring's `Environment` (`getProperty`, `getRequiredProperty`), read the
+  environment by Spring's own rule (`SystemEnvironmentPropertySource.resolvePropertyName`,
+  spring-core 6.2.0 and 7.0.0-M6, read 2026-11-27): the name as written, then with `.` and `-`
+  made `_`, then the same in upper case. So `${app.api-key}` reads `APP_API_KEY` (the edge says
+  `spring: relaxed`), and `${OPENAI_API_KEY}` reads `OPENAI_API_KEY` as it is. Only the form a
+  variable can have in a shell is recorded: `app_api_key` is not.
+- **Spring's configuration files**, `application*.properties` and `application*.yml` (and
+  `bootstrap*`): a `${NAME}` placeholder in a value is a read of that name by the application.
+
+Not read yet: `@ConfigurationProperties` classes (Spring Boot binds those by a rule of its own),
+keys sent, store reads, routes, and other frameworks (Quarkus, Micronaut).
+
+The parser recurses on some inputs, so each file is parsed on a thread with a stack sized from
+the file, as the JavaScript reader does.
+"""
+
+from __future__ import annotations
+
+import re
+
+import tree_sitter_java
+from tree_sitter import Language, Parser
+from tree_sitter import Node as Syntax
+
+from ..lines import LineIndex
+from ..model import Edge, Evidence, Facts, Note, Unresolved, attrs, bounded, file_node
+from .javascript import MIN_STACK_BYTES, STACK_BYTES_PER_INPUT_BYTE, _on_own_stack
+from .python import _ENV_NAME, env
+
+READER = "java.env-read"
+READER_SPRING = "spring.placeholder"
+_JAVA = Language(tree_sitter_java.language())
+VALUE = "org.springframework.beans.factory.annotation.Value"
+# Spring's Environment and the interfaces and classes that extend it (spring-core's `org.springframework.core.env`)
+ENVIRONMENTS = frozenset(
+    f"org.springframework.core.env.{name}"
+    for name in (
+        "Environment",
+        "ConfigurableEnvironment",
+        "StandardEnvironment",
+        "AbstractEnvironment",
+    )
+) | {
+    "org.springframework.web.context.ConfigurableWebEnvironment",
+    "org.springframework.web.context.support.StandardServletEnvironment",
+}
+GETTERS = frozenset({"getProperty", "getRequiredProperty"})
+# `${name}` or `${name:default}`: the name, which a placeholder may not hold a brace or a colon in
+_PLACEHOLDER_NAME = re.compile(r"[^{}:\s$]{1,256}")
+_PROPERTY = re.compile(r"[A-Za-z0-9_.\[\]-]{1,256}")
+MAX_DEPTH = 256
+
+
+def placeholders(text: str, depth: int = 0) -> list[tuple[str, int]]:
+    """Extract `${name}` Spring placeholders and their start offsets from `text`.
+
+    Recurses into nested defaults (`${PRIMARY:${FALLBACK}}`) up to `MAX_DEPTH` and
+    ignores unclosed braces.
+
+    Args:
+        text: The text to search.
+        depth: How deeply this call is nested; 0 at the top.
+
+    Returns:
+        Each placeholder's name, with its start offset.
+    """
+    found: list[tuple[str, int]] = []
+    at = 0
+    while depth < MAX_DEPTH and (start := text.find("${", at)) != -1:
+        end, open_ = start + 2, 1
+        while end < len(text) and open_:
+            if text.startswith("${", end):
+                open_, end = open_ + 1, end + 2
+                continue
+            open_ -= text[end] == "}"
+            end += 1
+        if open_:
+            break
+        name, colon, default = text[start + 2 : end - 1].partition(":")
+        if _PLACEHOLDER_NAME.fullmatch(name):
+            found.append((name, start))
+            if colon:
+                offset = start + 2 + len(name) + 1
+                found += [
+                    (inner, offset + where) for inner, where in placeholders(default, depth + 1)
+                ]
+        at = end
+    return found
+
+
+def spring_name(name: str) -> tuple[str, bool] | None:
+    """Map a Spring property name to `(env_var_name, used_relaxed_binding)` or `None`.
+
+    Returns exact uppercase env names unchanged (`used_relaxed_binding=False`) and
+    otherwise normalizes `.` and `-` to `_` in uppercase per Spring relaxed binding.
+
+    Args:
+        name: A Spring property name.
+
+    Returns:
+        The environment variable name, and whether a relaxed binding was used; None when the name is not a property name.
+    """
+    if _ENV_NAME.fullmatch(name) and name == name.upper():
+        return name, False
+    relaxed = name.replace(".", "_").replace("-", "_").upper()
+    return (relaxed, True) if _PROPERTY.fullmatch(name) and _ENV_NAME.fullmatch(relaxed) else None
+
+
+def config(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -> None:
+    """Spring's configuration file: each `${NAME}` placeholder in a value, outside a comment, is a read by the application.
+
+    Args:
+        rel: The file's repository-relative POSIX path.
+        text: The file's text.
+        repository: The repository the file belongs to.
+        facts: The facts to record what is read in.
+        index: The line index of the text, to give each fact its line.
+    """
+    source = file_node(rel)
+    offset = 0
+    for line in text.split("\n"):
+        stripped = line.lstrip()
+        if not stripped.startswith(("#", "!")):
+            for name, start in placeholders(line):
+                at = index.line_of(offset + start)
+                named = spring_name(name)
+                if named is None:
+                    facts.unresolved.add(
+                        Unresolved(
+                            rel,
+                            at,
+                            READER_SPRING,
+                            "not a name an environment variable can have",
+                            bounded(f"${{{name}}}"),
+                        )
+                    )
+                    continue
+                facts.node(source)
+                facts.edge(
+                    Edge(
+                        source.id,
+                        facts.node(env(repository, named[0])),
+                        "reads",
+                        "",
+                        attrs(spring="relaxed" if named[1] else ""),
+                    ),
+                    Evidence(rel, at, READER_SPRING, bounded(f"${{{name}}}")),
+                )
+        offset += len(line) + 1
+
+
+def _text(node: Syntax | None) -> str:
+    return (node.text or b"").decode("utf-8", "replace") if node is not None else ""
+
+
+def _string(node: Syntax | None) -> str | None:
+    """A string written out in full, with no escape in it. None for anything else."""
+    if (
+        node is None
+        or node.type != "string_literal"
+        or any(child.type != "string_fragment" for child in node.named_children)
+    ):
+        return None
+    return "".join(_text(child) for child in node.named_children)
+
+
+def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
+    root = Parser(_JAVA).parse(data).root_node
+    if root.has_error:
+        facts.notes.add(
+            Note(
+                rel,
+                "java-partly-parsed",
+                "the parser did not accept all of it; read where it recovered",
+            )
+        )
+    imports: dict[str, str] = {}
+    wildcards: set[str] = set()
+    constants: dict[str, str | None] = {}
+    environments: set[str] = (
+        set()
+    )  # the names declared as Spring's Environment, anywhere in the file
+    static_getenv = False
+    nodes: list[Syntax] = []
+    work: list[tuple[Syntax, int]] = [(root, 0)]
+    while work:
+        node, depth = work.pop()
+        if depth > MAX_DEPTH:
+            continue
+        nodes.append(node)
+        work.extend((child, depth + 1) for child in node.named_children)
+        if node.type == "import_declaration":
+            path = _text(
+                next(
+                    (child for child in node.named_children if child.type == "scoped_identifier"),
+                    None,
+                )
+            )
+            if any(child.type == "static" for child in node.children):
+                # `import static java.lang.System.getenv` (or `.*`): a bare `getenv(...)` is System's.
+                if path == "java.lang.System.getenv" or (
+                    path == "java.lang.System"
+                    and any(child.type == "asterisk" for child in node.named_children)
+                ):
+                    static_getenv = True
+            elif any(child.type == "asterisk" for child in node.named_children):
+                wildcards.add(path)
+            else:
+                imports[path.rsplit(".", 1)[-1]] = path
+
+    def resolve_type(short: str) -> str:
+        if short in imports:
+            return imports[short]
+        for package in sorted(wildcards):
+            candidate = f"{package}.{short}"
+            if candidate in ENVIRONMENTS or candidate == VALUE:
+                return candidate
+        return short
+
+    for node in nodes:
+        if node.type in ("field_declaration", "local_variable_declaration", "formal_parameter"):
+            declared = _text(node.child_by_field_name("type"))
+            full = resolve_type(declared)
+            declarators = (
+                [node]
+                if node.type == "formal_parameter"
+                else [child for child in node.named_children if child.type == "variable_declarator"]
+            )
+            final = (
+                "final"
+                in _text(
+                    next(
+                        (child for child in node.named_children if child.type == "modifiers"), None
+                    )
+                ).split()
+            )
+            for declarator in declarators:
+                name = _text(declarator.child_by_field_name("name"))
+                if full in ENVIRONMENTS:
+                    environments.add(name)
+                if node.type == "field_declaration" and final:
+                    constants[name] = (
+                        None
+                        if name in constants
+                        else _string(declarator.child_by_field_name("value"))
+                    )
+    source = file_node(rel)
+
+    def read(
+        at: Syntax, name: str | None, how: str, reader: str = READER, spring: bool = False
+    ) -> None:
+        line = at.start_point[0] + 1
+        named = (
+            spring_name(name)
+            if name is not None and spring
+            else ((name, False) if name is not None and _ENV_NAME.fullmatch(name) else None)
+        )
+        if named is None:
+            facts.unresolved.add(
+                Unresolved(rel, line, reader, "the name is computed", bounded(f"{how}(...)"))
+            )
+            return
+        facts.node(source)
+        facts.edge(
+            Edge(
+                source.id,
+                facts.node(env(repository, named[0])),
+                "reads",
+                "",
+                attrs(spring="relaxed" if named[1] else ""),
+            ),
+            Evidence(rel, line, reader, bounded(f"{how}({name})")),
+        )
+
+    def argument(call: Syntax, max_args: int = 1, min_args: int = 1) -> tuple[bool, str | None]:
+        """Whether a call has between `min_args` and `max_args` arguments, and the first argument's name: a string, or a constant of the file holding one."""
+        listed = call.child_by_field_name("arguments")
+        given = listed.named_children if listed is not None else []
+        if not min_args <= len(given) <= max_args:
+            return False, None
+        first = given[0]
+        return True, constants.get(_text(first)) if first.type == "identifier" else _string(first)
+
+    for node in nodes:
+        if node.type == "method_invocation" and not node.has_error:
+            target, method = (
+                node.child_by_field_name("object"),
+                _text(node.child_by_field_name("name")),
+            )
+            one, env_name = argument(node)
+            if (
+                method == "getenv"
+                and (
+                    _text(target) in ("System", "java.lang.System")
+                    or (target is None and static_getenv)
+                )
+                and one
+            ):
+                read(node, env_name, "System.getenv")
+            elif (
+                method in ("get", "getOrDefault")
+                and target is not None
+                and target.type == "method_invocation"
+                and _text(target.child_by_field_name("name")) == "getenv"
+                and _text(target.child_by_field_name("object")) in ("System", "java.lang.System")
+            ):
+                arity = 2 if method == "getOrDefault" else 1
+                found, env_name = argument(node, max_args=arity, min_args=arity)
+                if found:
+                    read(node, env_name, f"System.getenv().{method}")
+            elif method in GETTERS and target is not None and _environment(target) in environments:
+                has_key, key_name = argument(node, max_args=3)
+                if has_key:
+                    read(node, key_name, f"Environment.{method}", spring=True)
+        elif (
+            node.type == "annotation"
+            and resolve_type(_text(node.child_by_field_name("name"))) == VALUE
+        ):
+            listed = node.child_by_field_name("arguments")
+            first = (
+                listed.named_children[0] if listed is not None and listed.named_children else None
+            )
+            if (
+                first is not None
+                and first.type == "element_value_pair"
+                and _text(first.child_by_field_name("key")) == "value"
+            ):
+                first = first.child_by_field_name("value")
+            written = _string(first)
+            if written is None:
+                facts.unresolved.add(
+                    Unresolved(
+                        rel, node.start_point[0] + 1, READER, "the name is computed", "@Value(...)"
+                    )
+                )
+                continue
+            for name, _ in placeholders(written):
+                read(node, name, "@Value", READER, spring=True)
+
+
+def _environment(target: Syntax) -> str:
+    """The name an Environment is held in, as a call is made on it: `env`, or `this.env`. Empty for anything else."""
+    if target.type == "identifier":
+        return _text(target)
+    if target.type == "field_access" and _text(target.child_by_field_name("object")) == "this":
+        return _text(target.child_by_field_name("field"))
+    return ""
+
+
+def read(rel: str, text: str, repository: str, facts: Facts) -> None:
+    """Parse a Java source file on a dedicated stack and record env/Spring reads into `facts`.
+
+    Args:
+        rel: The file's repository-relative POSIX path.
+        text: The file's text.
+        repository: The repository the file belongs to.
+        facts: The facts to record what is read in.
+    """
+    data = text.encode("utf-8")
+    megabyte = 1024 * 1024
+    stack = max(MIN_STACK_BYTES, -(-len(data) * STACK_BYTES_PER_INPUT_BYTE // megabyte) * megabyte)
+    if not _on_own_stack(stack, lambda: _read_tree(rel, repository, facts, data)):
+        facts.notes.add(
+            Note(rel, "java-not-parsed", "no thread with a large enough stack could be started")
+        )

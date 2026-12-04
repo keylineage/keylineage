@@ -1,0 +1,840 @@
+"""Evaluate every `env` node in a `keylineage` graph against a `naming.toml` policy.
+
+Nothing is guessed: `provider` comes only from proven `sent-to` edges (or explicit `naming.toml`
+overrides), `workspace`/`instance` comes only from a single proven host/probe binding listed in
+`[naming.instances.<provider>]`, and `project` defaults only from explicit `[naming.projects]`.
+Already-compliant names are recognized deterministically without requiring a `[naming.keys]` entry.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping, Sequence
+
+from ..model import MARKER_KEY, bounded, says_key
+from ..readers.python import KEY_HEADERS
+from ..readers.shell import SHELL_OWN
+from ..walk import (
+    is_go,
+    is_java,
+    is_javascript,
+    is_python,
+    is_rust,
+    is_shell,
+    read_text,
+    repository_of,
+    walk,
+)
+from .policy import (
+    Policy,
+    PolicyError,
+    Schema,
+    assemble,
+    normalize_segment,
+    provider_id_for_segment,
+    provider_segment,
+    schema_for,
+)
+
+_IN_WORKSPACE = re.compile(r"databricks:\[([^\]]+)\]")
+_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+STATUS_ORDER = (
+    "rename",
+    "wrong-provider",
+    "collision",
+    "blocked",
+    "needs-metadata",
+    "ambiguous-provider",
+    "missing-provider",
+    "not-proven",
+    "compliant",
+)
+
+# Where a name's value is kept, when a name is bound to one: a store, or a Kubernetes Secret. A binding proves a secret.
+SECRET_STORES = frozenset(
+    {
+        "vault",
+        "aws-secretsmanager",
+        "aws-ssm",
+        "azure-keyvault",
+        "databricks",
+        "avp",
+        "external",
+        "github-actions-secret",
+        "gcp-secretmanager",
+        "k8s-secret",
+    }
+)
+# What a literal written in a file can be shaped as and hold no key: a number, a yes or no, an email address, a duration.
+CONFIG_SHAPES = frozenset({"number", "boolean", "email", "duration"})
+
+
+def collect_repo_words(root: str, exclude: Sequence[str] = ()) -> dict[str, set[str]]:
+    """Collect casefolded identifier words from source files per repository (matching `scan.py`).
+
+    Args:
+        root: The tree to read.
+        exclude: Path globs to leave out.
+
+    Returns:
+        The casefolded identifier words of each repository's source files.
+    """
+    files, _, repositories = walk(root, exclude)
+    words: dict[str, set[str]] = {}
+    for rel in files:
+        if not (
+            is_python(rel)
+            or is_javascript(rel)
+            or is_rust(rel)
+            or is_go(rel)
+            or is_java(rel)
+            or is_shell(rel)
+        ):
+            continue
+        text = read_text(root, rel)
+        if not isinstance(text, str):
+            continue
+        repo = repository_of(rel, repositories)
+        words.setdefault(repo, set()).update(word.casefold() for word in _WORD.findall(text))
+    return words
+
+
+def _is_reserved(name: str) -> bool:
+    upper = name.upper()
+    return upper in SHELL_OWN or upper.startswith("GITHUB_")
+
+
+def _closures(document: dict) -> dict[str, frozenset[str]]:
+    """Connected components of repositories linked by `stated.deploys`."""
+    repos = {str(r) for r in document.get("repositories", [])}
+    for node in document.get("nodes", []):
+        repo = str((node.get("attrs") or {}).get("repository", ""))
+        if repo:
+            repos.add(repo)
+    neighbors: dict[str, set[str]] = {repo: {repo} for repo in repos}
+    ordered_repos = sorted(repos, key=len, reverse=True)
+
+    def _repo_of_dir(directory: str) -> str:
+        for repo in ordered_repos:
+            if repo != "." and (directory == repo or directory.startswith(f"{repo}/")):
+                return repo
+        return "." if "." in repos else ""
+
+    for pair in (document.get("stated") or {}).get("deploys", []):
+        if not isinstance(pair, dict):
+            continue
+        src_repo = _repo_of_dir(str(pair.get("directory", "")))
+        dst_repo = str(pair.get("code", ""))
+        if src_repo in neighbors and dst_repo in neighbors:
+            neighbors[src_repo].add(dst_repo)
+            neighbors[dst_repo].add(src_repo)
+
+    result: dict[str, frozenset[str]] = {}
+    for repo in sorted(repos):
+        if repo in result:
+            continue
+        seen = {repo}
+        stack = [repo]
+        while stack:
+            for nxt in neighbors[stack.pop()] - seen:
+                seen.add(nxt)
+                stack.append(nxt)
+        frozen = frozenset(seen)
+        for member in frozen:
+            result[member] = frozen
+    return result
+
+
+def _graph_index(
+    document: dict,
+) -> tuple[
+    dict[str, dict],
+    dict[str, set[str]],
+    dict[str, set[str]],
+    dict[str, set[str]],
+    dict[tuple[str, str], set[str]],
+]:
+    """Build lookups for nodes, proven `sent-to` providers per env node, proven hosts per env node, existing names per repo, and bound-only bindings."""
+    nodes = {
+        str(node["id"]): node
+        for node in document.get("nodes", [])
+        if isinstance(node, dict) and "id" in node
+    }
+    edges = [edge for edge in document.get("edges", []) if isinstance(edge, dict)]
+
+    on_provider = {
+        str(edge.get("src", "")): str(edge["dst"]).removeprefix("provider:")
+        for edge in edges
+        if edge.get("kind") == "on" and str(edge.get("dst", "")).startswith("provider:")
+    }
+
+    sent_providers: dict[str, set[str]] = {}
+    env_hosts: dict[str, set[str]] = {}
+    bound_targets: dict[str, set[str]] = {}
+    in_scope: dict[str, set[str]] = {}
+    binding_edges: dict[tuple[str, str], set[str]] = {}
+
+    repos = sorted({str(r) for r in document.get("repositories", [])}, key=len, reverse=True)
+
+    def _repo_of_node(node_id: str) -> str:
+        node = nodes.get(node_id) or {}
+        attrs = node.get("attrs") or {}
+        if attrs.get("repository"):
+            return str(attrs["repository"])
+        unit = str(attrs.get("unit") or attrs.get("path") or "")
+        for r in repos:
+            if r != "." and (unit == r or unit.startswith(f"{r}/")):
+                return r
+        return "." if "." in repos else (repos[0] if repos else ".")
+
+    for edge in edges:
+        kind = edge.get("kind")
+        src = str(edge.get("src", ""))
+        dst = str(edge.get("dst", ""))
+        if kind == "sent-to":
+            if dst.startswith("provider:"):
+                sent_providers.setdefault(src, set()).add(dst.removeprefix("provider:"))
+            elif dst in on_provider:
+                sent_providers.setdefault(src, set()).add(on_provider[dst])
+            host = str(((nodes.get(dst) or {}).get("attrs") or {}).get("host", ""))
+            if host:
+                env_hosts.setdefault(src, set()).add(host)
+        elif kind == "bound-to":
+            bound_targets.setdefault(src, set()).add(dst)
+        elif kind == "in-scope":
+            in_scope.setdefault(src, set()).add(dst)
+        elif kind in ("env", "mentions", "sets") and edge.get("name"):
+            binding_edges.setdefault((_repo_of_node(src), str(edge["name"])), set()).add(dst)
+
+    for env_id, targets in bound_targets.items():
+        for target in targets:
+            match = _IN_WORKSPACE.match(target)
+            if match:
+                env_hosts.setdefault(env_id, set()).add(match[1])
+            for scope_id in in_scope.get(target, ()):
+                scope_attrs = (nodes.get(scope_id) or {}).get("attrs") or {}
+                env_hosts.setdefault(env_id, set()).update(
+                    v for k in ("host", "workspace") if (v := str(scope_attrs.get(k, "")))
+                )
+
+    # Map each store/k8s-secret target to the proven providers of env nodes bound to it
+    providers_by_target: dict[str, set[str]] = {}
+    for env_id, targets in bound_targets.items():
+        for target in targets:
+            providers_by_target.setdefault(target, set()).update(sent_providers.get(env_id, set()))
+    for env_id, targets in bound_targets.items():
+        if env_id not in sent_providers:
+            inherited = {p for target in targets for p in providers_by_target.get(target, ())}
+            if inherited:
+                sent_providers[env_id] = inherited
+
+    existing_by_repo: dict[str, set[str]] = {}
+    for node in nodes.values():
+        attrs = node.get("attrs") or {}
+        if (
+            node.get("kind") in ("env", "shell-env", "github-actions-secret")
+            and attrs.get("repository")
+            and attrs.get("name")
+        ):
+            existing_by_repo.setdefault(str(attrs["repository"]), set()).add(str(attrs["name"]))
+    for repo, name in binding_edges:
+        existing_by_repo.setdefault(repo, set()).add(name)
+
+    # Also collect inherited providers/hosts for bound-only `(repo, name)` pairs via shared store/k8s-secret targets
+    for (repo, name), targets in binding_edges.items():
+        syn_id = f"env:{repo}:{name}"
+        inherited = {p for target in targets for p in providers_by_target.get(target, ())}
+        for target in targets:
+            if match := _IN_WORKSPACE.match(target):
+                env_hosts.setdefault(syn_id, set()).add(match[1])
+        if inherited:
+            sent_providers.setdefault(syn_id, set()).update(inherited)
+
+    return nodes, sent_providers, env_hosts, existing_by_repo, binding_edges
+
+
+def _credential(edge: dict) -> bool:
+    """Return whether a `sent-to` edge sends its value to a credential sink.
+
+    Code readers emit `sent-to` only for credential sinks; MCP server entries count
+    only when passing through a known auth header.
+    """
+    through = str((edge.get("attrs") or {}).get("through", ""))
+    if not through.startswith("mcp "):
+        return True
+    field, _, item = through[len("mcp ") :].partition(" ")
+    return field == "headers" and item.lower() in KEY_HEADERS
+
+
+def secret_proof(document: dict) -> tuple[dict[str, str], set[str]]:
+    """Classify each env node by secret proof and configuration-only literal shape.
+
+    Returns `(proof_by_node, config_shaped_nodes)` where proof is `'bound'` or
+    `'sent'` and literal shapes come from reader metadata rather than raw values.
+
+    Args:
+        document: A graph document.
+
+    Returns:
+        Each env node's proof, `bound` or `sent`, and the nodes whose literal values are configuration-shaped.
+    """
+    kinds = {
+        str(node.get("id", "")): node.get("kind")
+        for node in document.get("nodes", [])
+        if isinstance(node, dict) and (node.get("attrs") or {}).get("non_secret") != "yes"
+    }
+    proof: dict[str, str] = {}
+    shapes: dict[str, set[str]] = {}
+    for edge in document.get("edges", []):
+        if not isinstance(edge, dict):
+            continue
+        kind, src, dst = edge.get("kind"), str(edge.get("src", "")), str(edge.get("dst", ""))
+        if kind == "bound-to" and kinds.get(dst) in SECRET_STORES:
+            proof[src] = "bound"
+        elif kind == "sent-to" and _credential(edge) and proof.get(src) != "bound":
+            proof[src] = "sent"
+        elif kind == "set-in" and (edge.get("attrs") or {}).get("how") == "literal":
+            shapes.setdefault(src, set()).add(str((edge.get("attrs") or {}).get("shape", "")))
+    configuration = {node for node, found in shapes.items() if found <= CONFIG_SHAPES}
+    return proof, configuration
+
+
+def _parse_compliant(
+    policy: Policy, name: str, proven_provider: str
+) -> tuple[str, Schema, dict[str, str]] | None:
+    """Return `(claimed_provider, schema, segments)` if `name` is syntactically compliant with `policy`."""
+    parts = name.split(policy.separator)
+    if len(parts) < 2 or any(not part for part in parts):
+        return None
+    for part in parts:
+        try:
+            if normalize_segment(part) != part:
+                return None
+        except PolicyError:
+            return None
+    leading = parts[0]
+    claimed = provider_id_for_segment(policy, leading)
+    if claimed is None and proven_provider and provider_segment(policy, proven_provider) == leading:
+        claimed = proven_provider
+    if claimed is None:
+        return None
+    schema = schema_for(policy, claimed)
+    max_parts = len(schema.segments) + len(schema.optional)
+    if policy.separator == "__":
+        if not (len(schema.segments) <= len(parts) <= max_parts):
+            return None
+        fields = (*schema.segments, *schema.optional)
+        parsed = {fields[i]: parts[i] for i in range(len(parts))}
+        return claimed, schema, parsed
+    if len(parts) < len(schema.segments):
+        return None
+    parsed = {"provider": parts[0]}
+    return claimed, schema, parsed
+
+
+def _infer_instance(policy: Policy, provider: str, hosts: set[str]) -> str:
+    """Return a single canonical instance/workspace alias if proven hosts map unambiguously."""
+    mapping = policy.instance_map(provider)
+    if not mapping or not hosts:
+        return ""
+    matched = {mapping[host.casefold()] for host in hosts if host.casefold() in mapping}
+    return next(iter(matched)) if len(matched) == 1 else ""
+
+
+def evaluate(
+    document: dict,
+    policy: Policy,
+    repository: str = "",
+    extra_words: Mapping[str, set[str]] | None = None,
+    allow_existing_targets: bool = False,
+    include_bound_only: bool = False,
+    all_names: bool = False,
+) -> dict:
+    """Classify each `env` node that holds a secret against `policy`, and detect cross-closure collisions.
+
+    A name is checked when the graph proves it holds a secret (a store binds it, or it is sent where a credential goes),
+    or `naming.toml` lists it in `[naming.keys]`. A name that only says it holds a key is `not-proven`, and no rename is
+    planned for it. Any other name is not checked, and is counted; `all_names` checks every name, as before.
+
+    Args:
+        document: A graph document.
+        policy: The naming policy, from `naming.toml`.
+        repository: Only this repository; empty for all.
+        extra_words: Identifier words of each repository beyond the graph's own, for collision checks; None for none.
+        allow_existing_targets: Whether a target name that already exists is accepted, as in a retire, or a code-only introduce.
+        include_bound_only: Whether names that are bound to a store and never read are checked too.
+        all_names: Whether every name is checked, not only those proven to hold a secret.
+
+    Returns:
+        The report: each checked name with its status, the names not checked, and the collisions found.
+    """
+    nodes, sent_providers, env_hosts, existing_by_repo, binding_edges = _graph_index(document)
+    proof, configuration = secret_proof(document)
+    not_checked: list[dict] = []
+    closures = _closures(document)
+    projects = policy.project_map()
+    word_map = extra_words or {}
+
+    env_nodes = [node for node in nodes.values() if node.get("kind") == "env"]
+    if include_bound_only:
+        seen_pairs = {
+            (
+                str((n.get("attrs") or {}).get("repository", "")),
+                str((n.get("attrs") or {}).get("name", "")),
+            )
+            for n in env_nodes
+        }
+        # A name a repository of the closure reads is that variable already: one read in `app` and
+        # bound in `deploy` (`--deploys`) is one variable, not a second one bound only.
+        read_in = {
+            (closure, name)
+            for repo, name in seen_pairs
+            for closure in [closures.get(repo, frozenset({repo}))]
+        }
+        for repo, name in sorted(binding_edges):
+            if (repo, name) not in seen_pairs and (
+                closures.get(repo, frozenset({repo})),
+                name,
+            ) not in read_in:
+                env_nodes.append(
+                    {
+                        "id": f"env:{repo}:{name}",
+                        "kind": "env",
+                        "attrs": {"repository": repo, "name": name},
+                    }
+                )
+                proof.setdefault(
+                    f"env:{repo}:{name}", "bound"
+                )  # it is here only because a binding names it
+    env_nodes.sort(
+        key=lambda n: (
+            str((n.get("attrs") or {}).get("repository", "")),
+            str((n.get("attrs") or {}).get("name", "")),
+        )
+    )
+
+    items: list[dict] = []
+    for node in env_nodes:
+        node_id = str(node["id"])
+        attrs = node.get("attrs") or {}
+        repo = str(attrs.get("repository", ""))
+        name = str(attrs.get("name", ""))
+        rule = policy.key_rule(repo, name)
+        proven = sorted(sent_providers.get(node_id, ()))
+        unique_proven = proven[0] if len(proven) == 1 else ""
+        explicit_provider = rule.provider if rule and rule.provider else ""
+
+        # Step 0: only a secret is checked. A name that says it holds a key, with nothing to prove it, is said so.
+        if not all_names and rule is None and name.upper() in policy.non_secrets:
+            not_checked.append(
+                {
+                    "node": node_id,
+                    "repository": repo,
+                    "name": name,
+                    "why": "listed as non-secret configuration in naming.toml",
+                }
+            )
+            continue
+        if not all_names and node_id not in proof and rule is None:
+            if _parse_compliant(policy, name, "") is not None:
+                pass  # it already follows the policy: compliant, whatever it holds
+            elif says_key(name) and node_id not in configuration:
+                items.append(
+                    _item(
+                        node_id,
+                        repo,
+                        name,
+                        "not-proven",
+                        "",
+                        "",
+                        {},
+                        [],
+                        "the name says it holds a key, and nothing proves it: no store binds it, and it is sent where no credential goes; list it in [naming.keys] to name it",
+                    )
+                )
+                continue
+            else:
+                why = (
+                    "every value written for it is configuration (a number, a yes or no, an email address, a duration)"
+                    if node_id in configuration
+                    else "no store binds it, it is sent where no credential goes, and its name does not say it holds a key"
+                )
+                not_checked.append({"node": node_id, "repository": repo, "name": name, "why": why})
+                continue
+
+        parsed = _parse_compliant(policy, name, unique_proven)
+        if parsed is not None:
+            claimed_provider, _claimed_schema, claimed_segments = parsed
+            if (
+                not explicit_provider
+                and unique_proven
+                and provider_segment(policy, unique_proven)
+                != provider_segment(policy, claimed_provider)
+            ):
+                target, segments, missing = _compute_target(
+                    policy, unique_proven, repo, projects, env_hosts.get(node_id, set()), rule
+                )
+                items.append(
+                    _item(
+                        node_id,
+                        repo,
+                        name,
+                        "wrong-provider",
+                        unique_proven,
+                        target,
+                        segments,
+                        missing,
+                        f"name starts with {provider_segment(policy, claimed_provider)} but sent-to proves {unique_proven}",
+                    )
+                )
+                continue
+            # Without an explicit key rule overriding it, an already schema-valid name stays compliant.
+            if rule is None:
+                items.append(
+                    _item(
+                        node_id,
+                        repo,
+                        name,
+                        "compliant",
+                        unique_proven or claimed_provider,
+                        name,
+                        claimed_segments,
+                        [],
+                        "conforms to schema",
+                    )
+                )
+                continue
+
+        # Explicit policy rules take precedence over inferred `sent-to` providers.
+        if explicit_provider:
+            active_provider = explicit_provider
+        elif len(proven) > 1:
+            items.append(
+                _item(
+                    node_id,
+                    repo,
+                    name,
+                    "ambiguous-provider",
+                    "",
+                    "",
+                    {},
+                    [],
+                    f"sent-to proves multiple providers ({', '.join(proven)}); set provider in naming.toml",
+                )
+            )
+            continue
+        elif unique_proven:
+            active_provider = unique_proven
+        else:
+            items.append(
+                _item(
+                    node_id,
+                    repo,
+                    name,
+                    "missing-provider",
+                    "",
+                    "",
+                    {},
+                    [],
+                    "no sent-to provider proven and no provider in naming.toml",
+                )
+            )
+            continue
+
+        target, segments, missing = _compute_target(
+            policy, active_provider, repo, projects, env_hosts.get(node_id, set()), rule
+        )
+        if missing:
+            items.append(
+                _item(
+                    node_id,
+                    repo,
+                    name,
+                    "needs-metadata",
+                    active_provider,
+                    "",
+                    segments,
+                    missing,
+                    f"missing required segment(s): {', '.join(missing)}",
+                )
+            )
+        elif target == name:
+            items.append(
+                _item(
+                    node_id,
+                    repo,
+                    name,
+                    "compliant",
+                    active_provider,
+                    target,
+                    segments,
+                    [],
+                    "conforms to schema",
+                )
+            )
+        else:
+            items.append(
+                _item(
+                    node_id,
+                    repo,
+                    name,
+                    "rename",
+                    active_provider,
+                    target,
+                    segments,
+                    [],
+                    f"rename to {target}",
+                )
+            )
+
+    # Run collision checks across full deployment closures before filtering to a single repository.
+    _mark_collisions(items, closures, existing_by_repo, word_map, allow_existing_targets)
+    _mark_overlaps(document, items, closures)
+    if repository:
+        items = [item for item in items if item["repository"] == repository]
+        not_checked = [item for item in not_checked if item["repository"] == repository]
+
+    return _summarize(items, policy.policy_sha256) | {"not_checked": not_checked}
+
+
+def _compute_target(
+    policy: Policy,
+    provider: str,
+    repo: str,
+    projects: dict[str, str],
+    hosts: set[str],
+    rule,
+) -> tuple[str, dict[str, str], list[str]]:
+    schema = schema_for(policy, provider)
+    values: dict[str, str] = {"provider": provider}
+    if "project" in (*schema.segments, *schema.optional) and repo in projects:
+        values["project"] = projects[repo]
+    inferred_inst = _infer_instance(policy, provider, hosts)
+    if inferred_inst:
+        for field in ("workspace", "instance"):
+            if field in (*schema.segments, *schema.optional):
+                values[field] = inferred_inst
+    if rule is not None:
+        for field, val in rule.values:
+            values[field] = val
+    missing = [field for field in schema.segments if not values.get(field)]
+    if missing:
+        normalized_partial = {
+            k: (provider_segment(policy, v) if k == "provider" else normalize_segment(v))
+            for k, v in sorted(values.items())
+            if v
+        }
+        return "", normalized_partial, missing
+    target = assemble(policy, schema, values)
+    segments: dict[str, str] = {}
+    for field in schema.segments:
+        segments[field] = (
+            provider_segment(policy, values[field])
+            if field == "provider"
+            else normalize_segment(values[field])
+        )
+    for field in schema.optional:
+        if values.get(field):
+            segments[field] = normalize_segment(values[field])
+    return target, segments, []
+
+
+def _item(
+    node: str,
+    repository: str,
+    name: str,
+    status: str,
+    provider: str,
+    target: str,
+    segments: dict[str, str],
+    missing_fields: list[str],
+    detail: str,
+) -> dict:
+    return {
+        "node": node,
+        "repository": repository,
+        "name": name,
+        "status": status,
+        "compliant": status == "compliant",
+        "provider": provider,
+        "target": target,
+        "segments": segments,
+        "missing_fields": missing_fields,
+        "detail": bounded(detail),
+    }
+
+
+def _mark_collisions(
+    items: list[dict],
+    closures: dict[str, frozenset[str]],
+    existing_by_repo: dict[str, set[str]],
+    word_map: Mapping[str, set[str]],
+    allow_existing_targets: bool = False,
+) -> None:
+    """Fail closed on reserved names, existing names/words in the closure, or duplicate targets."""
+    by_closure_target: dict[tuple[frozenset[str], str], list[dict]] = {}
+    for item in items:
+        if item["status"] not in ("rename", "wrong-provider") or not item["target"]:
+            continue
+        closure = closures.get(item["repository"], frozenset({item["repository"]}))
+        by_closure_target.setdefault((closure, item["target"]), []).append(item)
+
+    for (closure, target), group in by_closure_target.items():
+        if len(group) > 1:
+            names = ", ".join(sorted(entry["name"] for entry in group))
+            for entry in group:
+                entry["status"] = "collision"
+                entry["compliant"] = False
+                entry["detail"] = bounded(
+                    f"target {target} collides with another rename ({names}); add a disambiguator in naming.toml"
+                )
+            continue
+        entry = group[0]
+        if _is_reserved(target):
+            entry["status"] = "collision"
+            entry["compliant"] = False
+            entry["detail"] = bounded(
+                f"target {target} collides with a reserved shell or runner variable"
+            )
+            continue
+        if allow_existing_targets:
+            continue
+        existing: set[str] = set()
+        words: set[str] = set()
+        for repo in closure:
+            existing |= existing_by_repo.get(repo, set())
+            words |= word_map.get(repo, set())
+        if target in existing and target != entry["name"]:
+            entry["status"] = "collision"
+            entry["compliant"] = False
+            entry["detail"] = bounded(f"target {target} already exists in the deployment closure")
+            continue
+        if target.casefold() in words and target.casefold() != entry["name"].casefold():
+            entry["status"] = "collision"
+            entry["compliant"] = False
+            entry["detail"] = bounded(f"target {target} already appears as an identifier in code")
+
+
+def _read_lines(document: dict) -> dict[tuple[str, str], set[tuple[str, int]]]:
+    """Where code reads each name: `(repository, name)` -> its `(file, line)`s."""
+    names = {
+        str(n.get("id", "")): (
+            str((n.get("attrs") or {}).get("repository", "")),
+            str((n.get("attrs") or {}).get("name", "")),
+        )
+        for n in document.get("nodes", [])
+        if n.get("kind") == "env"
+    }
+    found: dict[tuple[str, str], set[tuple[str, int]]] = {}
+    for edge in document.get("edges", []):
+        dst = str(edge.get("dst", ""))
+        if (
+            edge.get("kind") == "reads"
+            and dst in names
+            and str(edge.get("src", "")).startswith("file:")
+        ):
+            found.setdefault(names[dst], set()).update(
+                (str(ev.get("file", "")), int(ev.get("line", 0))) for ev in edge.get("evidence", [])
+            )
+    return found
+
+
+def _mark_overlaps(document: dict, items: list[dict], closures: dict[str, frozenset[str]]) -> None:
+    """Say so where a name collides with its target because the rename is under way.
+
+    After `naming plan --mode introduce`, code reads the new name and falls back to the old on the
+    same line, so the old name's target exists: that is the overlap, and `retire` is the next step.
+    """
+    reads = _read_lines(document)
+    for item in items:
+        target = item["target"]
+        if item["status"] != "collision" or not target or "already exists" not in item["detail"]:
+            continue
+        closure = closures.get(item["repository"], frozenset({item["repository"]}))
+        old = set().union(*(reads.get((repo, item["name"]), set()) for repo in closure))
+        new = set().union(*(reads.get((repo, target), set()) for repo in closure))
+        if old and old <= new:
+            # The names are in the message, so it is kept short: a long name would cut the advice off.
+            item["detail"] = bounded(
+                f"rename under way: code reads {target} first, falling back; retire {item['name']} once nothing sets it"
+            )
+
+
+def _summarize(items: list[dict], policy_sha256: str) -> dict:
+    by_status: dict[str, int] = {}
+    for item in items:
+        by_status[item["status"]] = by_status.get(item["status"], 0) + 1
+    compliant = by_status.get("compliant", 0)
+    total = len(items)
+    return {
+        MARKER_KEY: "naming-check",
+        "policy_sha256": policy_sha256,
+        "counts": {
+            "total": total,
+            "compliant": compliant,
+            "non_compliant": total - compliant,
+            "by_status": dict(sorted(by_status.items())),
+        },
+        "items": items,
+    }
+
+
+def check_text(report: dict) -> str:
+    """Render a `naming check` report as deterministic, human-readable text.
+
+    Args:
+        report: A `naming check` report, from `evaluate`.
+
+    Returns:
+        The report as deterministic text, as `keylineage naming check` prints it.
+    """
+    counts = report["counts"]
+    lines = [
+        f"keylineage naming check: {counts['compliant']} compliant, {counts['non_compliant']} non-compliant ({counts['total']} total)",
+    ]
+    by_status: dict[str, list[dict]] = {}
+    for item in report["items"]:
+        by_status.setdefault(item["status"], []).append(item)
+    for status in STATUS_ORDER:
+        group = by_status.get(status, [])
+        if not group:
+            continue
+        lines.append("")
+        lines.append(f"{status} ({len(group)}):")
+        for item in group:
+            prefix = (
+                f"{item['repository']}:{item['name']}"
+                if item["repository"] not in ("", ".")
+                else item["name"]
+            )
+            arrow = (
+                f" -> {item['target']}" if item["target"] and item["target"] != item["name"] else ""
+            )
+            lines.append(f"  {prefix}{arrow}  [{item['detail']}]")
+    skipped = report.get("not_checked", [])
+    if skipped:
+        lines += [
+            "",
+            f"not checked ({len(skipped)}): nothing shows they hold a secret; --all-names checks them too",
+        ]
+        lines += [
+            f"  {item['repository']}:{item['name']}"
+            if item["repository"] not in ("", ".")
+            else f"  {item['name']}"
+            for item in skipped
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def check_json(report: dict) -> str:
+    """Render a `naming check` report as deterministic canonical JSON.
+
+    Args:
+        report: A `naming check` report, from `evaluate`.
+
+    Returns:
+        The report as deterministic, canonical JSON text.
+    """
+    return json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n"

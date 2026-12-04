@@ -1,0 +1,535 @@
+"""Running a plan: one step at a time, stopping at the first that fails.
+
+This is the only place a rotation starts a program. A step that carries a secret is two programs
+joined by a pipe: the first one's output is the second one's input, the operating system moves
+the bytes, and this process holds neither end open. Everything either program prints about that
+step is discarded, because a tool's error text can quote what it was given.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import mmap
+import os
+import re
+import subprocess
+import sys
+import termios
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from ..model import bounded, scrubbed
+from ..progress import QUIET, Progress
+from ..vault_probe import asked as vault_asked
+from .plan import Plan, PlanError, Step, capturable, choose, fill
+
+STEP_TIMEOUT_SECONDS = 120
+MAX_OUTPUT_BYTES = 64 * 1024
+
+# What a check runs unapproved. A plan read back is a file like any other, and that a step is a "read"
+# is only what the file says: so a check runs a read step only when it is one keylineage writes. Each is
+# named by its tool's words, and may carry only the options keylineage gives it, each as `--option value`.
+READS: dict[str, set[tuple[str, ...]]] = {
+    "aws": {
+        ("sts", "get-caller-identity"),
+        ("iam", "list-access-keys"),
+        ("iam", "get-access-key-last-used"),
+        ("secretsmanager", "describe-secret"),
+    },
+    "az": {
+        ("account", "show"),
+        ("ad", "app", "credential", "list"),
+        ("keyvault", "secret", "list"),
+        ("storage", "account", "keys", "list"),
+        ("cognitiveservices", "account", "keys", "list"),
+    },
+    "databricks": {("current-user", "me"), ("tokens", "list"), ("auth", "profiles")},
+    # Admin API reads: none prints a key's value, and none makes a key for the tool's own use (`pinecone.py`;
+    # `project describe` was run against a live project, 2026-12-03, and its keys were the same after).
+    "pc": {
+        ("auth", "whoami"),
+        ("api-key", "describe"),
+        ("api-key", "list"),
+        ("project", "describe"),
+    },
+}
+# Options a read is given with no value (`databricks auth profiles --skip-validate`): the audit of 2026-11-29, R1.
+READ_FLAGS = {"databricks": {"--skip-validate"}, "pc": {"--json"}}
+READ_OPTIONS = {
+    "aws": {
+        "--profile",
+        "--region",
+        "--query",
+        "--output",
+        "--user-name",
+        "--access-key-id",
+        "--secret-id",
+    },
+    "az": {
+        "--query",
+        "--output",
+        "--subscription",
+        "--vault-name",
+        "--resource-group",
+        "--account-name",
+        "--name",
+        "--id",
+    },
+    "databricks": {"--output", "--profile"},
+    "pc": {"--id"},
+}
+LEADING = {"aws": {"--profile", "--region"}}  # options written before the tool's words
+# A list of keys prints the keys, unless its query keeps only their names or their number.
+KEY_QUERIES = {"join(',', sort([].keyName))", "length(@)"}
+_ID = r"'[A-Za-z0-9-]{1,128}'"
+# Every query a recipe or a cleanup gives a read, as a shape (the audit of 2026-11-29, S7): a query that would print
+# a description, a tag or a policy is none of these.
+QUERIES = re.compile(
+    r"Account|Arn|Name|AccessKeyLastUsed\.LastUsedDate"
+    rf"|AccessKeyMetadata\[\?AccessKeyId(?:!=|==){_ID}\]\.(?:AccessKeyId|Status) \| \[0\]"
+    r"|join\(',', (?:sort\()?AccessKeyMetadata\[\]\.AccessKeyId\)?\)"
+    rf"|\[\?displayName=={_ID}(?: \|\| displayName=={_ID})?\]\.keyId \| \[0\]"
+    rf"|length\(\[\?displayName=={_ID}(?: \|\| displayName=={_ID})?\]\)"
+    rf"|length\(\[\?keyId=={_ID}(?: \|\| keyId=={_ID})*\]\)"
+    r"|join\(' in ', \[user\.name, name\]\)|join\(',', sort\(\[\]\.keyName\)\)|length\(@\)"
+    rf"|\[\?name=={_ID}\]\.name \| \[0\]"
+)
+# Any other value a read is given: a name, an id, an ARN, a region. Never a URL or a file, which the aws tool would follow
+# and send (the audit of 2026-11-29, S1): `file://`, `fileb://`, `http://`, `https://`.
+PLAIN_VALUE = re.compile(r"(?!.*://)(?!fileb?:)[A-Za-z0-9_][A-Za-z0-9_.@:/+=,-]{0,511}")
+# A KV version 2 metadata path: a mount, one `metadata` segment, a key. No part is `.` or `..`, and no part before
+# `metadata` is `data` or `metadata`: `kv/data/metadata/x` would read a secret's data (the audit of 2026-11-29, S2).
+_PART = r"(?!\.\.?(?:/|$))(?!(?:data|metadata)(?:/|$))[^/]+"
+_VAULT_METADATA = re.compile(
+    rf"{_PART}(?:/{_PART})*/metadata/(?!\.\.?(?:/|$))[^/]+(?:/(?!\.\.?(?:/|$))[^/]+)*"
+)
+
+
+# A program whose output fills the pipe waits for a reader, and its reader starts only once it has ended.
+# The bytes waiting in the pipe are counted, never read: when at least a pipe's worth waits unchanged while the
+# program runs, it is stuck, and the step fails at once (the review of 2026-11-29). A pipe's worth is asked of the pipe
+# where the system says (Linux's F_GETPIPE_SZ, 64 KB by default), so a slow program holding less is not stopped (the
+# second audit, L8); elsewhere it is macOS's 16 KB. Linux keeps a pipe's bytes in page-sized slots, and a slot a
+# short write left part-used stays so: such a pipe is full one page short of its size (64,932 bytes of 65,536 after
+# a 100-byte write, Ubuntu 26.04), so within a page of its size counts as full there.
+TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when its value could not be carried
+FULL_PIPE_BYTES = 16 * 1024
+STUCK_SECONDS = 2.0
+PAGE_BYTES = mmap.PAGESIZE
+POLL_SECONDS = 0.1
+
+
+def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
+    """Why a read step's command is not one a check may run unapproved; empty when it is."""
+    tool, words = command[0], list(command[1:])
+    if tool == "vault":
+        # The one Vault read keylineage writes: a metadata field, on the server and namespace this shell already sends its token to.
+        address, namespace = here
+        if not address or namespace is None:
+            return "this shell's Vault address or namespace is not plain"
+        if words[:-1] != [
+            "read",
+            f"-address={address}",
+            f"-agent-address={address}",
+            f"-namespace={namespace}",
+            "-field=current_version",
+            "--",
+        ] or not _VAULT_METADATA.fullmatch(words[-1]):
+            return "it is not a read of a version number, on the Vault server and namespace this shell asks"
+        return ""
+    if tool not in READS:
+        return f"{bounded(tool)} runs no read keylineage writes"
+    options: dict[str, str] = {}
+    while len(words) >= 2 and words[0] in LEADING.get(tool, set()) and words[0] not in options:
+        options[words[0]] = words[1]
+        words = words[2:]
+    path = []
+    while words and not words[0].startswith("-"):
+        path.append(words.pop(0))
+    if tuple(path) not in READS[tool]:
+        return f"{bounded(' '.join((tool, *path)))} is not a read keylineage writes"
+    while words:
+        if words[0] in READ_FLAGS.get(tool, set()) and words[0] not in options:
+            options[words[0]] = ""
+            words = words[1:]
+            continue
+        if len(words) < 2 or words[0] not in READ_OPTIONS[tool] or words[0] in options:
+            return f"{bounded(words[0])} is not an option keylineage gives this read"
+        options[words[0]] = words[1]
+        words = words[2:]
+    if path[-2:] == ["keys", "list"] and options.get("--query") not in KEY_QUERIES:
+        return (
+            "a list of keys without the query that keeps only their names or number prints the keys"
+        )
+    for name, value in options.items():
+        if name == "--query" and not QUERIES.fullmatch(value):
+            return f"its query {bounded(value)!r} is not one a recipe writes"
+        if name != "--query" and value and not PLAIN_VALUE.fullmatch(value):
+            return f"its {bounded(name)} {bounded(value)!r} is not a plain value: a URL or a file would be followed"
+    return ""
+
+
+def checkable(plan: Plan, environ: dict[str, str] | None = None) -> None:
+    """Refuse a check of a plan with a read step keylineage does not write: a check runs its reads unapproved.
+
+    Args:
+        plan: The plan to check.
+        environ: The environment the checks run in; this process's when None.
+    """
+    here = vault_asked(environ)
+    for step in plan.steps:
+        if step.effect == "read":
+            why = _unwritten(step.pipeline[0], here)
+            if why:
+                raise PlanError(
+                    f"step {step.id}: a check runs reads unapproved, and this one is not as keylineage writes a read: {why}"
+                )
+
+
+# pipeline, carries_secret -> succeeded, what it printed (never for a secret step), what went wrong
+Runner = Callable[[tuple[tuple[str, ...], ...], bool], tuple[bool, str, str]]
+
+
+def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
+    """Build the subprocess environment for a rotation step command.
+
+    Strips `DATABRICKS_*` variables (except `DATABRICKS_CONFIG_FILE`) when a Databricks
+    command explicitly names `--profile` so ambient variables cannot redirect it.
+    """
+    environ = dict(os.environ)
+    if command[:1] == ("databricks",) and "--profile" in command:
+        environ = {
+            name: value
+            for name, value in environ.items()
+            if not name.startswith("DATABRICKS_") or name == "DATABRICKS_CONFIG_FILE"
+        }
+    return {**environ, "AWS_PAGER": "", "AWS_CLI_AUTO_PROMPT": "off", "NO_COLOR": "1"}
+
+
+def _read_step(command: tuple[str, ...]) -> tuple[bool, str, str]:
+    """One program whose output is not a secret: what it printed, or the first line of its complaint."""
+    try:
+        done = subprocess.run(
+            list(command),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=_environment(command),
+            timeout=STEP_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "", f"no answer in {STEP_TIMEOUT_SECONDS} seconds"
+    except OSError as err:
+        return False, "", f"{command[0]} could not be run: {err.strerror or err}"
+    if done.returncode != 0:
+        said = done.stderr.decode("utf-8", "replace").strip().splitlines()
+        return False, "", bounded(said[0]) if said else f"exit code {done.returncode}"
+    return True, done.stdout[:MAX_OUTPUT_BYTES].decode("utf-8", "replace").strip(), ""
+
+
+def _waiting(stream: object) -> int:
+    """How many bytes wait in a pipe, asked of the kernel; nothing is read. -1 where it cannot be asked."""
+    try:
+        found = fcntl.ioctl(stream.fileno(), termios.FIONREAD, b"\0\0\0\0")  # type: ignore[attr-defined]
+    except (OSError, ValueError):
+        return -1
+    return int.from_bytes(found, sys.byteorder, signed=True)
+
+
+def _capacity(stream: object) -> int:
+    """How many bytes a full pipe holds at least: within a page of its size where the system can say, else FULL_PIPE_BYTES."""
+    asked = getattr(fcntl, "F_GETPIPE_SZ", None)
+    if asked is None:
+        return FULL_PIPE_BYTES
+    try:
+        size = int(fcntl.fcntl(stream.fileno(), asked))  # type: ignore[attr-defined]
+    except (OSError, ValueError):
+        return FULL_PIPE_BYTES
+    return size - PAGE_BYTES
+
+
+def _wait(process: subprocess.Popen, output: object | None) -> int | None:
+    """The program's exit code once it ends; None when its output fills the pipe and it can go no further."""
+    deadline = time.monotonic() + STEP_TIMEOUT_SECONDS
+    held, since = -1, time.monotonic()
+    while True:
+        try:
+            return process.wait(timeout=POLL_SECONDS)
+        except subprocess.TimeoutExpired:
+            now = time.monotonic()
+            if now >= deadline:
+                raise
+        if output is not None:
+            waiting = _waiting(output)
+            # Asked each time: a program may make its pipe larger as it writes (uutils' `head`, Ubuntu 26.04's).
+            full = _capacity(output)
+            if waiting != held:
+                held, since = waiting, now
+            elif held >= full and now - since >= STUCK_SECONDS:
+                return None
+
+
+def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]:
+    """Programs joined so that each one's output is the next one's input, with none of it read here.
+
+    Each program runs to its end before the next one starts, and the next starts only if it
+    succeeded: a tool that failed must never hand an empty value on to be stored. Until then the
+    operating system holds the bytes in the pipe. Nothing any of them prints is kept.
+    """
+    upstream = None
+    try:
+        for position, command in enumerate(pipeline):
+            last = position == len(pipeline) - 1
+            try:
+                process = subprocess.Popen(
+                    list(command),
+                    stdin=upstream if upstream is not None else subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL if last else subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=_environment(command),
+                )
+            except OSError as err:
+                return False, "", f"{command[0]} could not be run: {err.strerror or err}"
+            if upstream is not None:
+                upstream.close()  # this process's copy of the pipe: the data is never read here
+            upstream = process.stdout
+            try:
+                code = _wait(process, None if last else upstream)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                return False, "", f"{command[0]} gave no answer in {STEP_TIMEOUT_SECONDS} seconds"
+            if code is None:
+                process.kill()
+                process.wait()
+                return (
+                    False,
+                    "",
+                    f"{command[0]} {TOO_LARGE}, which nothing reads until it has ended: a value this large is not carried; replace it by hand",
+                )
+            if code != 0:
+                return (
+                    False,
+                    "",
+                    f"{command[0]} {command[1] if len(command) > 1 else ''} failed (exit code {code})".replace(
+                        "  ", " "
+                    ),
+                )
+        return True, "", ""
+    finally:
+        if upstream is not None:
+            upstream.close()
+
+
+def run_pipeline(
+    pipeline: tuple[tuple[str, ...], ...], carries_secret: bool
+) -> tuple[bool, str, str]:
+    """Execute a step's command pipeline, keeping secret payloads inside kernel pipes.
+
+    Args:
+        pipeline: Sequence of argv tuples to execute.
+        carries_secret: When `True`, connects commands directly without capturing output.
+
+    Returns:
+        Tuple of `(ok, output, error_detail)`.
+    """
+    return _secret_step(pipeline) if carries_secret else _read_step(pipeline[0])
+
+
+@dataclass(frozen=True)
+class StepResult:
+    """Outcome of running or skipping one rotation `Step`.
+
+    Attributes:
+        id: Step identifier (prefixed with `<step>/undo/` for rollback steps).
+        effect: Step effect class (`read`, `create`, `write`, or `delete`).
+        status: One of `ok`, `failed`, or `not-run`.
+        output: Bounded non-secret stdout captured from a `read` step.
+        detail: Optional failure or skip explanation.
+    """
+
+    id: str
+    effect: str
+    status: str  # "ok", "failed" or "not-run"
+    output: str = ""
+    detail: str = ""
+
+
+def _one(
+    step: Step,
+    captured: dict[str, str],
+    run: Runner,
+    prefix: str = "",
+    here: tuple[str, str | None] | None = None,
+) -> StepResult:
+    """Execute one rotation step after substituting captured placeholders.
+
+    When `here` is supplied (check mode), re-validates the substituted read command
+    against the allow-list before executing it.
+    """
+    name = prefix + step.id
+    try:
+        pipeline = tuple(fill(command, captured) for command in step.pipeline)
+    except PlanError as err:
+        return StepResult(name, step.effect, "failed", detail=str(err))
+    why = _unwritten(pipeline[0], here) if here is not None and step.effect == "read" else ""
+    if why:
+        return StepResult(
+            name,
+            step.effect,
+            "failed",
+            detail=f"filled in, it is not a read keylineage writes: {why}",
+        )
+    ok, output, detail = run(pipeline, step.carries_secret)
+    if not ok:
+        return StepResult(name, step.effect, "failed", detail=detail)
+    if step.select:
+        try:
+            output = choose(output, step.select)
+        except PlanError as err:
+            return StepResult(name, step.effect, "failed", detail=str(err))
+    shown = bounded(output)
+    if step.expect is not None and output != step.expect:
+        return StepResult(name, step.effect, "failed", shown, f"expected {step.expect}")
+    if step.matches and not re.fullmatch(step.matches, output):
+        return StepResult(
+            name, step.effect, "failed", shown, "the output is not of the expected form"
+        )
+    if step.capture:
+        if not capturable(output):
+            return StepResult(
+                name,
+                step.effect,
+                "failed",
+                shown,
+                "the output is not plain enough to use in a later step",
+            )
+        captured[step.capture] = output
+    return StepResult(name, step.effect, "ok", shown)
+
+
+def execute(
+    plan: Plan, reads_only: bool, run: Runner = run_pipeline, progress: Progress = QUIET
+) -> list[StepResult]:
+    """Run the plan's steps in order. A check (`reads_only`) runs the read steps and changes nothing.
+
+    A real run stops at the first step that fails, after running that step's undo steps. A check
+    goes on past a failed read, so that every read before the first change is shown; a read that
+    comes after a change would only report the change not having been made, so it is not run.
+
+    Args:
+        plan: The plan whose steps are run.
+        reads_only: Whether this is a check: only the read steps run, and nothing changes.
+        run: Runs one step's pipeline and returns whether it succeeded, its output, and the detail of any failure.
+        progress: Reports progress as the work runs.
+
+    Returns:
+        The result of each step that ran, or was skipped.
+    """
+    here = vault_asked(None) if reads_only else None
+    if reads_only:
+        checkable(plan)
+    captured: dict[str, str] = {}
+    results: list[StepResult] = []
+    past_a_change = False
+    for step in progress.track("running steps", plan.steps, lambda step: step.id):
+        if reads_only and step.effect != "read":
+            past_a_change = True
+            results.append(
+                StepResult(step.id, step.effect, "not-run", detail="a check changes nothing")
+            )
+            continue
+        if reads_only and past_a_change:
+            results.append(
+                StepResult(
+                    step.id,
+                    step.effect,
+                    "not-run",
+                    detail="it follows a change, which a check does not make",
+                )
+            )
+            continue
+        result = _one(step, captured, run, here=here)
+        results.append(result)
+        if result.status == "failed" and not reads_only:
+            undo_captured = dict(captured)
+            for inner in step.undo:
+                undone = _one(inner, undo_captured, run, prefix=f"{step.id}/undo/")
+                results.append(undone)
+                if undone.status == "failed":
+                    break
+            done = {r.id for r in results}
+            results += [
+                StepResult(later.id, later.effect, "not-run", detail="an earlier step failed")
+                for later in plan.steps
+                if later.id not in done
+            ]
+            break
+    return results
+
+
+def succeeded(results: list[StepResult], reads_only: bool) -> bool:
+    """Return whether every executed step succeeded (allowing `not-run` in check mode).
+
+    Args:
+        results: The results of the steps.
+        reads_only: Whether this was a check.
+
+    Returns:
+        True when every step that ran succeeded; in a check, steps not run are allowed.
+    """
+    return all(r.status == "ok" or (reads_only and r.status == "not-run") for r in results)
+
+
+def log_lines(plan: Plan, results: list[StepResult], reads_only: bool, at: str) -> str:
+    """One JSON line for each step of a run: when, which plan, which step, and how it ended. Never a value.
+
+    What a step printed is in its line only as the run showed it: a value taken from a step is checked
+    plain before it is kept (an account, a key's id), and a step that carries a secret prints nothing.
+
+    Args:
+        plan: The plan that was run.
+        results: The results of the steps.
+        reads_only: Whether this was a check.
+        at: The time of the run, as UTC text.
+
+    Returns:
+        The log lines, one JSON object per step; empty when there are no steps.
+    """
+    lines = []
+    for result in results:
+        entry = {
+            "at": at,
+            "plan": plan.hash,
+            "recipe": plan.recipe,
+            "run": "check" if reads_only else "apply",
+            "step": result.id,
+            "effect": result.effect,
+            "status": result.status,
+            "output": scrubbed(bounded(result.output)),
+            "detail": scrubbed(bounded(result.detail)),
+        }
+        if TOO_LARGE in result.detail:
+            entry["reason"] = "too-large-for-a-pipe"
+        lines.append(json.dumps(entry, sort_keys=True))
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def render(results: list[StepResult]) -> str:
+    """Format a human-readable line-by-line report of `StepResult` entries.
+
+    Args:
+        results: The results of the steps.
+
+    Returns:
+        The report, one line per step.
+    """
+    lines = []
+    for result in results:
+        line = f"{result.status:8} {result.id} [{result.effect}]"
+        line += f": {result.output}" if result.output else ""
+        line += f" ({result.detail})" if result.detail else ""
+        lines.append(line)
+    return "\n".join(lines) + "\n"

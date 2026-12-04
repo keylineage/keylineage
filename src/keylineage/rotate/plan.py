@@ -1,0 +1,443 @@
+"""A rotation plan: steps, each a command line for a vendor tool, and the hash that approves it."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shlex
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from ..model import MARKER_KEY, bounded
+
+PLAN_SCHEMA = "1.0"
+EFFECTS = ("read", "create", "write", "disable", "delete")
+# The tools a step may run, and the only other commands it may join to them: the filters the recipes
+# write (`stores.py`, `databricks.py`, `pinecone.py`), each exactly so. `check` runs a plan's reads unapproved,
+# and `sed` with any script can write a file (its `w`), so a plan read back may hold nothing else.
+TOOLS = frozenset({"aws", "az", "databricks", "pc", "vault"})
+STRIP_NEWLINES = ("tr", "-d", "\\n")
+NOT_EMPTY = ("grep", ".")
+TOKEN_VALUE = (
+    "sed",
+    "-n",
+    's/.*"token_value": *"\\([^"]*\\)".*/\\1/p',
+)  # from `{"token_value": "..."}`, only the value
+# From Pinecone's new key, printed as indented JSON: only the line that starts with `"value"`, the key's own field
+# at the top of the object (`{"key": {...}, "value": "..."}`). The key's name, which keylineage gives it, is on another.
+KEY_VALUE = (
+    "sed",
+    "-n",
+    's/^ *"value": *"\\([^"]*\\)".*/\\1/p',
+)
+FILTERS = frozenset({STRIP_NEWLINES, NOT_EMPTY, TOKEN_VALUE, KEY_VALUE})
+MAX_STEPS = 64
+MAX_ARGUMENT = 4096
+
+
+_NAME = re.compile(r"[a-z][a-z0-9_-]{0,47}")
+_PLACEHOLDER = re.compile(r"<<([a-z][a-z0-9_]{0,31})>>")
+# What a captured value may be. It goes into a later command line, so it must be plain.
+_FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_CAPTURED = re.compile(r"[A-Za-z0-9_+=,.@/:][A-Za-z0-9_+=,.@/:-]{0,199}")
+
+
+def _no_controls(text: str) -> bool:
+    return all(ord(c) >= 32 and ord(c) != 127 for c in text)
+
+
+class PlanError(ValueError):
+    """A plan that cannot be made, read or run as written."""
+
+
+@dataclass(frozen=True)
+class Step:
+    """Single validated command or secret-carrying pipeline step inside a `Plan`.
+
+    Attributes:
+        id: Unique step identifier within the plan.
+        says: One-line operator-facing description of the step.
+        effect: Step effect class (`read`, `create`, `write`, or `delete`).
+        pipeline: Sequence of argv tuples; multiple commands pipe secrets directly.
+        carries_secret: Whether stdout/stdin between commands carries a secret value.
+        expect: Exact expected output for a `read` step, if checked.
+        matches: Regex pattern a `read` step's output must fully match.
+        capture: Variable name to capture a `read` step's validated output under.
+        select: Optional `(list_key, field, value, take)` JSON selector tuple.
+        undo: Rollback steps executed in order if this step fails.
+    """
+
+    id: str
+    says: str
+    effect: str
+    pipeline: tuple[tuple[str, ...], ...]
+    # The data between this step's commands is a secret. keylineage joins them and reads nothing.
+    carries_secret: bool = False
+    expect: str | None = None  # a read step's output must be exactly this
+    matches: str = ""  # a read step's output must fully match this pattern
+    capture: str = ""  # a read step's output is kept under this name for later steps
+    # For a tool that prints JSON and cannot pick a field itself: (list key, field, value, take).
+    # The output becomes `take` of the one item whose `field` is `value`, or of the whole object
+    # when `field` is empty. It is applied before expect, matches and capture.
+    select: tuple[str, ...] = ()
+    undo: tuple[Step, ...] = ()  # run in order if this step fails
+
+    def __post_init__(self) -> None:
+        if not _NAME.fullmatch(self.id):
+            raise PlanError(f"step id {bounded(self.id)!r} is not a plain name")
+        if self.effect not in EFFECTS:
+            raise PlanError(f"step {self.id}: effect must be one of {', '.join(EFFECTS)}")
+        if not self.says or self.says != bounded(self.says):
+            raise PlanError(f"step {self.id}: says must be one short line")
+        if not self.pipeline or not all(
+            command
+            and all(
+                isinstance(a, str) and a and len(a) <= MAX_ARGUMENT and _no_controls(a)
+                for a in command
+            )
+            for command in self.pipeline
+        ):
+            raise PlanError(f"step {self.id}: every command needs a program and plain arguments")
+        if (len(self.pipeline) > 1) != self.carries_secret:
+            raise PlanError(
+                f"step {self.id}: commands are joined only to carry a secret, and a secret only between two commands"
+            )
+        if self.carries_secret and self.effect not in ("create", "write"):
+            raise PlanError(f"step {self.id}: only a create or write step carries a secret")
+        if self.effect != "read" and (
+            self.expect is not None or self.matches or self.capture or self.select
+        ):
+            raise PlanError(f"step {self.id}: only a read step checks or keeps its output")
+        if (self.expect is not None and not _no_controls(self.expect)) or (
+            self.matches and not _no_controls(self.matches)
+        ):
+            raise PlanError(f"step {self.id}: expect and matches must be plain text")
+        if self.select and not (
+            len(self.select) == 4
+            and all(isinstance(part, str) and part == bounded(part) for part in self.select)
+            and all(_FIELD.fullmatch(part) or not part for part in self.select[:2])
+            and _FIELD.fullmatch(self.select[3])
+        ):
+            raise PlanError(
+                f"step {self.id}: select is a list key, a field, a value and the field to take"
+            )
+        if self.capture and not _PLACEHOLDER.fullmatch(f"<<{self.capture}>>"):
+            raise PlanError(f"step {self.id}: capture must be a plain name")
+        if self.matches:
+            try:
+                re.compile(self.matches)
+            except re.error:
+                raise PlanError(f"step {self.id}: matches is not a pattern") from None
+        if any(inner.undo for inner in self.undo):
+            raise PlanError(f"step {self.id}: an undo step has no undo of its own")
+
+
+def step_document(step: Step) -> dict:
+    """Serialize a `Step` (and any `undo` steps) into a JSON-compatible dictionary.
+
+    Args:
+        step: The step to serialize.
+
+    Returns:
+        The step as a JSON-compatible dictionary, with any undo steps.
+    """
+    document: dict[str, object] = {
+        "id": step.id,
+        "says": step.says,
+        "effect": step.effect,
+        "pipeline": [list(command) for command in step.pipeline],
+        "carries_secret": step.carries_secret,
+    }
+    if step.expect is not None:
+        document["expect"] = step.expect
+    if step.matches:
+        document["matches"] = step.matches
+    if step.capture:
+        document["capture"] = step.capture
+    if step.select:
+        document["select"] = list(step.select)
+    if step.undo:
+        document["undo"] = [step_document(inner) for inner in step.undo]
+    return document
+
+
+def _step_from(found: object) -> Step:
+    if not isinstance(found, dict):
+        raise PlanError("a step is not as keylineage writes it")
+    known = {
+        "id",
+        "says",
+        "effect",
+        "pipeline",
+        "carries_secret",
+        "expect",
+        "matches",
+        "capture",
+        "select",
+        "undo",
+    }
+    if set(found) - known:
+        raise PlanError(f"a step has an unknown field {sorted(set(found) - known)[0]!r}")
+    pipeline, undo, select = found.get("pipeline"), found.get("undo", []), found.get("select", [])
+    if (
+        not isinstance(pipeline, list)
+        or not all(isinstance(c, list) for c in pipeline)
+        or not isinstance(undo, list)
+        or not isinstance(select, list)
+    ):
+        raise PlanError("a step's commands are not as keylineage writes them")
+    text = {
+        key: found.get(key, default)
+        for key, default in (
+            ("id", ""),
+            ("says", ""),
+            ("effect", ""),
+            ("matches", ""),
+            ("capture", ""),
+        )
+    }
+    expect, secret = found.get("expect"), found.get("carries_secret", False)
+    if (
+        not all(isinstance(v, str) for v in text.values())
+        or not isinstance(secret, bool)
+        or not isinstance(expect, str | None)
+    ):
+        raise PlanError("a step's fields are not as keylineage writes them")
+    return Step(
+        id=text["id"],
+        says=text["says"],
+        effect=text["effect"],
+        pipeline=tuple(tuple(command) for command in pipeline),
+        carries_secret=secret,
+        expect=expect,
+        matches=text["matches"],
+        capture=text["capture"],
+        select=tuple(select),
+        undo=tuple(_step_from(inner) for inner in undo),
+    )
+
+
+@dataclass(frozen=True)
+class Plan:
+    """Hash-sealed secret rotation or cleanup plan composed of validated `Step` objects.
+
+    Attributes:
+        recipe: Recipe identifier (e.g. `aws-iam-key`, `clean`).
+        phase: Plan phase (e.g. `introduce`, `retire`, `delete`).
+        inputs: Sorted `(key, value)` plan input pairs.
+        steps: Ordered tuple of validated `Step` definitions.
+    """
+
+    recipe: str
+    phase: str
+    inputs: tuple[tuple[str, str], ...]
+    steps: tuple[Step, ...]
+
+    def __post_init__(self) -> None:
+        if not _NAME.fullmatch(self.recipe) or not _NAME.fullmatch(self.phase):
+            raise PlanError("a plan needs a plain recipe name and phase")
+        if not all(_no_controls(k) and _no_controls(v) for k, v in self.inputs):
+            raise PlanError("a plan's inputs must be plain text")
+        if not 1 <= len(self.steps) <= MAX_STEPS:
+            raise PlanError(f"a plan has between 1 and {MAX_STEPS} steps")
+        ids = [step.id for step in self.steps]
+        if len(set(ids)) != len(ids):
+            raise PlanError("two steps share an id")
+
+    def _body(self) -> dict:
+        return {
+            MARKER_KEY: "rotation-plan",
+            "schema": PLAN_SCHEMA,
+            "recipe": self.recipe,
+            "phase": self.phase,
+            "inputs": dict(self.inputs),
+            "steps": [step_document(step) for step in self.steps],
+        }
+
+    @property
+    def hash(self) -> str:
+        """SHA-256 over the plan's canonical text. Any change to any step changes it.
+
+        Returns:
+            The SHA-256 of the plan's canonical text, as hex. Any change to any step changes it.
+        """
+        text = json.dumps(self._body(), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+    def document(self) -> dict:
+        """Return the complete `rotation-plan` JSON document including `hash`.
+
+        Returns:
+            The complete rotation plan document, with its hash.
+        """
+        return self._body() | {"hash": self.hash}
+
+
+def _allowed_programs(step: Step) -> bool:
+    return all(
+        command[0] in TOOLS or tuple(command) in FILTERS for command in step.pipeline
+    ) and all(_allowed_programs(inner) for inner in step.undo)
+
+
+def from_document(document: object) -> Plan:
+    """A plan read back from its document. A document whose hash no longer fits its steps is refused.
+
+    Args:
+        document: A decoded JSON document.
+
+    Returns:
+        The plan, after its recorded hash has been checked against its steps.
+    """
+    if not isinstance(document, dict) or document.get(MARKER_KEY) != "rotation-plan":
+        raise PlanError("this is not a keylineage rotation plan")
+    if document.get("schema") != PLAN_SCHEMA:
+        raise PlanError(
+            f"the plan has schema {document.get('schema')!r}; this build reads {PLAN_SCHEMA}"
+        )
+    inputs, steps = document.get("inputs"), document.get("steps")
+    if (
+        not isinstance(inputs, dict)
+        or not all(isinstance(k, str) and isinstance(v, str) for k, v in inputs.items())
+        or not isinstance(steps, list)
+        or not isinstance(document.get("recipe"), str)
+        or not isinstance(document.get("phase"), str)
+    ):
+        raise PlanError("the plan is not as keylineage writes it")
+    plan = Plan(
+        recipe=document["recipe"],
+        phase=document["phase"],
+        inputs=tuple(sorted(inputs.items())),
+        steps=tuple(_step_from(step) for step in steps),
+    )
+    if not all(_allowed_programs(step) for step in plan.steps):
+        raise PlanError(
+            "a step runs a program keylineage does not run, or joins a command keylineage does not write"
+        )
+    if document.get("hash") != plan.hash:
+        raise PlanError("the plan's hash does not fit its steps: it was changed after it was made")
+    return plan
+
+
+def fill(command: tuple[str, ...], captured: dict[str, str]) -> tuple[str, ...]:
+    """A command with each `<<name>>` replaced by the value an earlier step captured. Never the program: that is written out.
+
+    Args:
+        command: A command, with `<<name>>` placeholders.
+        captured: The values earlier steps captured, by name.
+
+    Returns:
+        The command with each placeholder filled. The program is never filled in.
+    """
+    if _PLACEHOLDER.search(command[0]):
+        raise PlanError("a program is written out, never filled in from an earlier step")
+
+    def value(match: re.Match[str]) -> str:
+        if match.group(1) not in captured:
+            raise PlanError(f"needs <<{match.group(1)}>>, which no earlier step that ran has given")
+        return captured[match.group(1)]
+
+    return tuple(_PLACEHOLDER.sub(value, argument) for argument in command)
+
+
+def choose(output: str, select: tuple[str, ...]) -> str:
+    """One value out of a tool's JSON output, as a step's `select` says. Empty when no item matches.
+
+    Args:
+        output: A tool's JSON output.
+        select: The path of the item to take, as the step writes it.
+
+    Returns:
+        The chosen value, or an empty string when no item matches.
+    """
+    list_key, field, value, take = select
+    try:
+        found = json.loads(output)
+    except ValueError:
+        raise PlanError("the output is not JSON") from None
+    if field:
+        if isinstance(found, dict):
+            found = found.get(list_key, [])
+        if not isinstance(found, list):
+            raise PlanError("the output holds no list to choose from")
+        matching = [
+            item for item in found if isinstance(item, dict) and str(item.get(field, "")) == value
+        ]
+        if not matching:
+            return ""
+        if len(matching) > 1:
+            raise PlanError(f"more than one item has that {field}")
+        found = matching[0]
+    taken = found.get(take) if isinstance(found, dict) else None
+    # A list of plain words (a key's roles) is taken as one, in order, joined by commas: as a tool takes such a list back.
+    if (
+        isinstance(taken, list)
+        and taken
+        and all(isinstance(item, str) and _FIELD.fullmatch(item) for item in taken)
+    ):
+        return ",".join(sorted(taken))
+    if isinstance(taken, bool) or not isinstance(taken, str | int):
+        raise PlanError(f"the output has no {take}")
+    return str(taken)
+
+
+def capturable(output: str) -> bool:
+    """Return whether `output` is a plain identifier safe to capture for later plan steps.
+
+    Args:
+        output: A tool's output.
+
+    Returns:
+        True when the output is a plain identifier, safe to keep for later steps.
+    """
+    return _CAPTURED.fullmatch(output) is not None
+
+
+def _lines(step: Step, number: str, indent: str) -> list[str]:
+    lines = [f"{indent}{number} [{step.effect}] {step.says}"]
+    lines.append(
+        f"{indent}    "
+        + "\n".join(shlex.join(c) for c in step.pipeline).replace("\n", f" |\n{indent}      ")
+    )
+    if step.carries_secret:
+        lines.append(
+            f"{indent}    carries a secret: the programs are joined directly; keylineage reads and prints nothing of it"
+        )
+    if step.select:
+        which = f" of the item whose {step.select[1]} is {step.select[2]}" if step.select[1] else ""
+        lines.append(f"{indent}    from its JSON output, {step.select[3]}{which} is taken")
+    if step.expect is not None:
+        lines.append(
+            f"{indent}    must print exactly: {step.expect}"
+            if step.expect
+            else f"{indent}    must find nothing"
+        )
+    if step.matches:
+        lines.append(f"{indent}    must match the pattern: {step.matches}")
+    if step.capture:
+        lines.append(f"{indent}    its output is kept as <<{step.capture}>>")
+    for position, inner in enumerate(step.undo, 1):
+        lines += _lines(inner, f"if this fails, {position}:", indent + "    ")
+    return lines
+
+
+def render(plan: Plan, above: Sequence[str] = ()) -> str:
+    """The plan for a person to read before approving it.
+
+    `above` is printed over the hash, to be read before it is approved: what a graph says of who
+    uses the entries the plan touches. It is no part of the plan, and the hash does not cover it.
+
+    Args:
+        plan: The plan to show.
+        above: Lines printed above the hash, to read before approving.
+
+    Returns:
+        The plan as text for a person to read before approving it.
+    """
+    lines = [f"{plan.recipe}: {plan.phase}"]
+    lines += [f"  {name} = {value}" for name, value in plan.inputs]
+    lines.append("")
+    for number, step in enumerate(plan.steps, 1):
+        lines += _lines(step, f"{number}.", "")
+    lines += ["", *above, *([""] if above else []), f"plan hash: {plan.hash}"]
+    return "\n".join(lines) + "\n"

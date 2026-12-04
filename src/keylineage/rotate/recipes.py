@@ -1,0 +1,268 @@
+"""The recipes by name, and how each is made from command-line options."""
+
+from __future__ import annotations
+
+import dataclasses
+import re
+from collections.abc import Callable, Mapping
+
+from ..naming.policy import PolicyError, load_policy, load_policy_bytes
+from ..probe import PROFILE
+from ..vault_probe import asked as vault_asked
+from . import aws_iam, azure, databricks, pinecone
+from . import stores as store_module
+from .plan import Plan, PlanError, Step
+
+PHASES = ("introduce", "retire", "remove")
+
+
+def _text(options: Mapping[str, object], name: str) -> str:
+    value = options.get(name)
+    return value if isinstance(value, str) else ""
+
+
+def _stores(options: Mapping[str, object]) -> list[str]:
+    value = options.get("store")
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _aws_iam_key(phase: str, o: Mapping[str, object]) -> Plan:
+    return aws_iam.plan(
+        _text(o, "user"), _text(o, "old_key"), phase, _stores(o), _text(o, "new_key"),
+        _text(o, "id_field") or "access_key_id", _text(o, "secret_field") or "secret_access_key",
+    )  # fmt: skip
+
+
+def _azure_storage_key(phase: str, o: Mapping[str, object]) -> Plan:
+    return azure.storage_key(
+        _text(o, "resource_group"), _text(o, "account"), _text(o, "in_use"), phase, _stores(o)
+    )
+
+
+def _azure_ai_key(phase: str, o: Mapping[str, object]) -> Plan:
+    return azure.ai_key(
+        _text(o, "resource_group"), _text(o, "account"), _text(o, "in_use"), phase, _stores(o)
+    )
+
+
+def _azure_app_secret(phase: str, o: Mapping[str, object]) -> Plan:
+    years = o.get("years")
+    return azure.app_secret(
+        _text(o, "app_id"),
+        _text(o, "old_key"),
+        phase,
+        _stores(o),
+        _text(o, "new_key"),
+        years if isinstance(years, int) else 1,
+    )
+
+
+def _databricks_token(phase: str, o: Mapping[str, object]) -> Plan:
+    days = o.get("lifetime_days")
+    return databricks.plan(
+        _text(o, "old_key"), phase, _stores(o), _text(o, "new_key"),
+        days if isinstance(days, int) else databricks.DEFAULT_LIFETIME_DAYS,
+    )  # fmt: skip
+
+
+def _pinecone_api_key(phase: str, o: Mapping[str, object]) -> Plan:
+    # The new key's name follows the naming policy given, or the default one (`naming.toml` with an empty table).
+    path = _text(o, "policy")
+    try:
+        policy = load_policy(path) if path else load_policy_bytes(b"[naming]\n")
+    except PolicyError as err:
+        raise PlanError(str(err)) from None
+    return pinecone.plan(
+        _text(o, "project"),
+        _text(o, "old_key"),
+        phase,
+        _stores(o),
+        _text(o, "new_key"),
+        _text(o, "name"),
+        policy,
+        _text(o, "organization"),
+        o.get("link_names") is True,
+    )
+
+
+RECIPES: dict[str, Callable[[str, Mapping[str, object]], Plan]] = {
+    aws_iam.RECIPE: _aws_iam_key,
+    databricks.RECIPE: _databricks_token,
+    azure.STORAGE: _azure_storage_key,
+    azure.AI: _azure_ai_key,
+    azure.APP: _azure_app_secret,
+    pinecone.RECIPE: _pinecone_api_key,
+}
+
+
+def _profiled(step: Step, profile: str) -> Step:
+    """The step with every `databricks` command in it, and in its undo, asking the workspace a profile names."""
+    pipeline = tuple(
+        (*command, "--profile", profile) if command[0] == "databricks" else command
+        for command in step.pipeline
+    )
+    return dataclasses.replace(
+        step, pipeline=pipeline, undo=tuple(_profiled(undo, profile) for undo in step.undo)
+    )
+
+
+def _at_server(command: tuple[str, ...], where: tuple[str, ...]) -> tuple[str, ...]:
+    """A `vault` command with the server and namespace written in front of its own options; any other as it is."""
+    if command[0] != "vault":
+        return command
+    at = next(i for i, word in enumerate(command) if word.startswith("-"))
+    return (*command[:at], *where, *command[at:])
+
+
+def _pinned(step: Step, where: tuple[str, ...]) -> Step:
+    """The step with every `vault` command in it, and in its undo, asking the server and namespace named."""
+    pipeline = tuple(_at_server(command, where) for command in step.pipeline)
+    return dataclasses.replace(
+        step, pipeline=pipeline, undo=tuple(_pinned(undo, where) for undo in step.undo)
+    )
+
+
+def _namespace(namespace: str) -> str:
+    return f"namespace {namespace}" if namespace else "the root namespace"
+
+
+def build(
+    recipe: str,
+    phase: str,
+    options: Mapping[str, object],
+    environ: Mapping[str, str] | None = None,
+) -> Plan:
+    """The plan a recipe makes from these options. A missing or malformed option is a PlanError.
+
+    With `databricks_profile`, every `databricks` command asks the workspace that profile names. A
+    Databricks store named with its workspace (`databricks:[HOST]SCOPE/KEY`, as the graph names a
+    key a probe listed) needs one, and the plan first checks that the profile asks that host: a
+    workspace is told apart by its host, and a profile could name another.
+
+    A Vault secret (`vault:[MOUNT]KEY#FIELD`) is written on the server and in the namespace this shell
+    asks when the plan is made (`VAULT_ADDR` or `VAULT_AGENT_ADDR`, and `VAULT_NAMESPACE`), and every
+    `vault` command of the plan names both, so a shell pointed elsewhere when it runs changes
+    nothing. Before anything is made, the plan reads each such secret's version: that is there only
+    on a KV version 2 mount, the one kind whose field can be written alone, and only if the secret
+    is there already.
+
+    Args:
+        recipe: The recipe's name, such as `aws-iam-key`.
+        phase: The phase: `introduce`, `retire` or `remove`.
+        options: The options the recipe needs, by name.
+        environ: The environment the Vault server and namespace are taken from; this process's when None.
+
+    Returns:
+        The rotation plan.
+    """
+    profile = _text(options, "databricks_profile")
+    if profile and not PROFILE.fullmatch(profile):
+        raise PlanError(
+            "databricks-profile must be the plain name of a profile in ~/.databrickscfg"
+        )
+    hosts = sorted(
+        {
+            found[1]
+            for spec in _stores(options)
+            if (found := re.match(r"databricks:\[([^\]]*)\]", spec))
+        }
+    )
+    if len(hosts) > 1:
+        raise PlanError("a plan writes to one Databricks workspace: make one plan for each")
+    if hosts and not profile:
+        raise PlanError(
+            f"a store in the workspace {hosts[0]} needs --databricks-profile, the profile that asks that workspace"
+        )
+    # An AWS secret named with its account (`aws-sm:[ACCOUNT/REGION]NAME`, as several probes name it): the plan
+    # first checks that the run reaches that account, since the same name in another is another secret.
+    accounts = sorted(
+        {
+            found[1]
+            for spec in _stores(options)
+            if (found := re.match(r"aws-sm:\[([0-9]{12})/", spec))
+        }
+    )
+    if len(accounts) > 1:
+        raise PlanError("a plan writes to one AWS account: make one plan for each")
+    if options.get("link_names") is True and recipe != pinecone.RECIPE:
+        raise PlanError(
+            f"--link-names writes a key under its standardized name, which only {pinecone.RECIPE} is given (--name)"
+        )
+    made = RECIPES[recipe](phase, options)
+    if accounts:
+        made = Plan(
+            made.recipe,
+            made.phase,
+            made.inputs,
+            (
+                Step(
+                    id="account-is-the-one-named",
+                    says=f"Check that the run reaches AWS account {accounts[0]}",
+                    effect="read",
+                    pipeline=(
+                        (
+                            "aws",
+                            "sts",
+                            "get-caller-identity",
+                            "--query",
+                            "Account",
+                            "--output",
+                            "text",
+                        ),
+                    ),
+                    expect=accounts[0],
+                ),
+                *made.steps,
+            ),
+        )
+    # Of the stores the recipe took, its Vault secrets: a recipe that writes none (retire) took none.
+    secrets = [
+        store_module.parse(spec).secret
+        for spec in _stores(options)
+        if spec.startswith("vault:") and phase == "introduce"
+    ]
+    if secrets:
+        address, namespace = vault_asked(environ)
+        if not address or namespace is None:
+            raise PlanError(
+                "this shell's Vault address or namespace is not plain: set VAULT_ADDR (or VAULT_AGENT_ADDR) and VAULT_NAMESPACE to the server that holds the secret, then plan again"
+            )
+        where = (f"-address={address}", f"-agent-address={address}", f"-namespace={namespace}")
+        # `vault read -field` prints the one number; a KV version 1 mount has no metadata, and a secret not there none.
+        checks = tuple(
+            Step(
+                id=f"vault-secret-there-{number}",
+                says=f"Check that {mount}/{key} is a KV version 2 secret at {address} in {_namespace(namespace)}",
+                effect="read",
+                pipeline=(("vault", "read", "-field=current_version", "--", f"{mount}/metadata/{key}"),),
+                matches=r"[0-9]+",
+            )
+            for number, (mount, key, _) in enumerate(secrets, 1)
+        )  # fmt: skip
+        made = Plan(
+            made.recipe,
+            made.phase,
+            tuple(
+                sorted((*made.inputs, ("vault_address", address), ("vault_namespace", namespace)))
+            ),
+            tuple(_pinned(step, where) for step in (*checks, *made.steps)),
+        )
+    if not profile:
+        return made
+    steps = tuple(_profiled(step, profile) for step in made.steps)
+    if hosts:
+        check = Step(
+            id="workspace-is-the-one-named",
+            says=f"Check that the profile {profile} asks the workspace {hosts[0]}",
+            effect="read",
+            pipeline=(("databricks", "auth", "profiles", "--skip-validate", "--output", "json"),),
+            select=("profiles", "name", profile, "host"),
+            matches=rf"(?i)https://{re.escape(hosts[0])}(?::443)?/?",
+        )
+        steps = (check, *steps)
+    return Plan(
+        made.recipe,
+        made.phase,
+        tuple(sorted((*made.inputs, ("databricks_profile", profile)))),
+        steps,
+    )

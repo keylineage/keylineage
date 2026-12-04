@@ -1,0 +1,468 @@
+"""Item 35: A file keylineage cannot read never leaves a store entry or binding dead."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from conftest import write_tree
+
+from keylineage.audit import audit, findings
+from keylineage.clean import UNREAD_FILES, PlanError, plan
+from keylineage.cli import main
+from keylineage.model import MARKER_KEY
+from keylineage.readers import cpp
+from keylineage.scan import scan
+from keylineage.unbind import patch
+
+HELM_DEPLOYMENT = """{{- if .Values.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "app.fullname" . }}
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          envFrom:
+            - secretRef:
+                name: {{ .Values.secretName }}
+{{- end }}
+"""
+
+HELM_EXTERNAL_SECRET = """{{- if .Values.enabled }}
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: {{ include "app.fullname" . }}
+spec:
+  target:
+    name: {{ .Values.secretName }}
+  data:
+    - secretKey: OPENAI_API_KEY
+      remoteRef:
+        key: prod/openai
+{{- end }}
+"""
+
+RENDERED_CHART = """apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+spec:
+  containers:
+    - name: api
+      env:
+        - name: OPENAI_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: api-secrets
+              key: OPENAI_API_KEY
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: api-secrets
+spec:
+  secretStoreRef:
+    name: aws
+    kind: ClusterSecretStore
+  target:
+    name: api-secrets
+  data:
+    - secretKey: OPENAI_API_KEY
+      remoteRef:
+        key: prod/openai
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ClusterSecretStore
+metadata:
+  name: aws
+spec:
+  provider:
+    aws:
+      service: SecretsManager
+      region: us-east-1
+"""
+
+
+def _aws_probe(secret_name: str, accessed: str = "2026-11-28T00:00:00Z") -> dict:
+    return {
+        MARKER_KEY: "probe",
+        "schema": 1,
+        "kind": "aws-secrets",
+        "account": "123456789012",
+        "profile": "prod",
+        "as": "arn:aws:iam::123456789012:user/op",
+        "started_at": "2026-11-29T00:00:00Z",
+        "finished_at": "2026-11-29T00:00:01Z",
+        "complete": True,
+        "file": "aws.json",
+        "regions": [
+            {
+                "region": "us-east-1",
+                "secrets": {
+                    "outcome": "listed",
+                    "entries": [
+                        {
+                            "name": secret_name,
+                            "arn": f"arn:aws:secretsmanager:us-east-1:123456789012:secret:{secret_name}-AbCdEf",
+                            "accessed": accessed,
+                            "changed": "2026-11-01T00:00:00Z",
+                            "deleted": "",
+                        }
+                    ],
+                },
+                "parameters": {"outcome": "listed", "entries": []},
+            }
+        ],
+        "problems": [],
+    }
+
+
+def _gh_probe(repo_slug: str, secrets: list[str]) -> dict:
+    return {
+        MARKER_KEY: "probe",
+        "schema": 1,
+        "kind": "github-actions-secrets",
+        "host": "github.com",
+        "as": "octo",
+        "started_at": "2026-11-29T00:00:00Z",
+        "finished_at": "2026-11-29T00:00:01Z",
+        "complete": True,
+        "file": "gh.json",
+        "repositories": [
+            {
+                "repository": repo_slug,
+                "outcome": "listed",
+                "secrets": [{"name": n, "updated_at": "2026-11-01T00:00:00Z"} for n in secrets],
+                "environments": {"outcome": "listed", "names": []},
+                "environment_secrets": [],
+            }
+        ],
+        "organisations": [],
+        "problems": [],
+    }
+
+
+def test_unparsed_helm_chart_never_leaves_aws_secret_dead_and_blocks_clean_plan_until_overridden(
+    tmp_path: Path, capsys
+):
+    root = write_tree(
+        tmp_path,
+        {
+            "chart/Chart.yaml": "apiVersion: v2\nname: api\nversion: 0.1.0\n",
+            "chart/templates/deployment.yaml": HELM_DEPLOYMENT,
+            "chart/templates/external-secret.yaml": HELM_EXTERNAL_SECRET,
+            "app.py": 'import os\ndef call():\n    return os.environ["OPENAI_API_KEY"]\n',
+        },
+    )
+    document = scan(root, probes=[_aws_probe("prod/openai")])
+
+    # Not called dead — downgraded to file-not-read under Not known
+    assert [g for g in document["gaps"] if g["kind"] == "no-reference-read"] == []
+    fnr = [
+        g
+        for g in document["gaps"]
+        if g["kind"] == "file-not-read" and g["node"] == "aws-sm:prod/openai"
+    ]
+    assert len(fnr) == 1
+    assert fnr[0]["was"] == "no-reference-read"
+    assert fnr[0]["files"] == [
+        "chart/templates/deployment.yaml",
+        "chart/templates/external-secret.yaml",
+    ]
+    assert fnr[0]["retrieved"] == "2026-11-28T00:00:00Z"
+
+    text = audit(document)
+    assert "0 dead candidates" in text
+    assert (
+        "not read: 2 files could not be read in full (chart/templates/deployment.yaml, chart/templates/external-secret.yaml)"
+        in text
+    )
+    assert "Stored or bound, and a file that may reference it was not read" in text
+    assert "unread: chart/templates/deployment.yaml, chart/templates/external-secret.yaml" in text
+    assert "last retrieved 2026-11-28T00:00:00Z" in text
+
+    # clean plan refuses without --accept-unread
+    with pytest.raises(PlanError, match="could not be read in full"):
+        plan(document, ["aws-sm:prod/openai"])
+
+    # --accept-unread naming an entry not in --entry is refused
+    with pytest.raises(PlanError, match="--accept-unread names"):
+        plan(document, ["aws-sm:prod/openai"], accept_unread=["aws-sm:other"])
+
+    # --accept-unread still enforces --unread-since
+    with pytest.raises(PlanError, match="something still reads it"):
+        plan(
+            document,
+            ["aws-sm:prod/openai"],
+            unread_since="2026-11-20",
+            accept_unread=["aws-sm:prod/openai"],
+        )
+
+    # With --accept-unread, plan succeeds, records accept_unread in inputs (hashed), and notes UNREAD_FILES on delete step
+    built, _ = plan(document, ["aws-sm:prod/openai"], accept_unread=["aws-sm:prod/openai"])
+    assert ("accept_unread", "aws-sm:prod/openai") in built.inputs
+    assert UNREAD_FILES in built.steps[-1].says
+
+    # CLI end-to-end with saved graph + --accept-unread
+    graph_file = tmp_path / "graph.json"
+    graph_file.write_text(json.dumps(document), encoding="utf-8")
+    assert (
+        main(
+            [
+                "clean",
+                "plan",
+                str(graph_file),
+                "--entry",
+                "aws-sm:prod/openai",
+                "--accept-unread",
+                "aws-sm:prod/openai",
+            ]
+        )
+        == 0
+    )
+    assert "accept_unread = aws-sm:prod/openai" in capsys.readouterr().out
+
+    # Rendered copy (no template-not-parsed): secret is in use and reaches code
+    rendered_root = write_tree(
+        tmp_path / "rendered",
+        {
+            "rendered.yaml": RENDERED_CHART,
+            "app.py": 'import os\ndef call():\n    return os.environ["OPENAI_API_KEY"]\n',
+        },
+    )
+    rendered_doc = scan(rendered_root, probes=[_aws_probe("prod/openai")])
+    rendered_text = audit(rendered_doc)
+    assert (
+        "1 store entry in use, 0 dead candidates, 0 broken references, 0 not known" in rendered_text
+    )
+    assert "aws-sm:prod/openai" in rendered_text.split("In use")[1]
+
+
+def test_store_scoped_isolation_helm_does_not_silence_github_actions_and_repo_workflow_error_is_repo_scoped(
+    tmp_path: Path,
+):
+    # Repo A has an unparsed Helm template AND an unused GitHub Actions secret -> AWS is downgraded, GitHub Actions stays dead
+    root = write_tree(
+        tmp_path,
+        {
+            "github.com/acme/a/.git/HEAD": "ref: refs/heads/main\n",
+            "github.com/acme/a/chart/templates/deployment.yaml": HELM_DEPLOYMENT,
+            "github.com/acme/a/.github/workflows/ci.yml": "name: ci\non: push\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            "github.com/acme/b/.git/HEAD": "ref: refs/heads/main\n",
+            "github.com/acme/b/.github/workflows/broken.yml": "name: bad\non: [\n",
+        },
+    )
+    gh_probe = {
+        MARKER_KEY: "probe",
+        "schema": 1,
+        "kind": "github-actions-secrets",
+        "host": "github.com",
+        "as": "octo",
+        "started_at": "2026-11-29T00:00:00Z",
+        "finished_at": "2026-11-29T00:00:01Z",
+        "complete": True,
+        "file": "gh.json",
+        "repositories": [
+            {
+                "repository": "acme/a",
+                "outcome": "listed",
+                "secrets": [{"name": "UNUSED_A", "updated_at": "2026-11-01T00:00:00Z"}],
+                "environments": {"outcome": "listed", "names": []},
+                "environment_secrets": [],
+            },
+            {
+                "repository": "acme/b",
+                "outcome": "listed",
+                "secrets": [{"name": "UNUSED_B", "updated_at": "2026-11-01T00:00:00Z"}],
+                "environments": {"outcome": "listed", "names": []},
+                "environment_secrets": [],
+            },
+        ],
+        "organisations": [],
+        "problems": [],
+    }
+    doc = scan(root, probes=[_aws_probe("prod/orphan"), gh_probe])
+    by_node = {g["node"]: g for g in doc["gaps"]}
+    # AWS downgraded by Helm template & broken workflow
+    assert by_node["aws-sm:prod/orphan"]["kind"] == "file-not-read"
+    # Repo A GitHub secret is NOT silenced by Repo A's Helm chart or Repo B's broken workflow
+    assert by_node["gh-secret:github.com/acme/a:UNUSED_A"]["kind"] == "no-reference-read"
+    # Repo B GitHub secret IS downgraded by Repo B's broken workflow
+    assert by_node["gh-secret:github.com/acme/b:UNUSED_B"]["kind"] == "file-not-read"
+
+    # Repository-filtered audit only shows unread files of that repository
+    audit_a = findings(doc, repository="github.com/acme/a")
+    assert any("deployment.yaml" in line for line in audit_a["rests_on"])
+    assert not any("broken.yml" in line for line in audit_a["rests_on"])
+
+
+def test_unread_code_blocks_bound_not_named_and_unbind_while_non_store_language_does_not_silence_aws(
+    tmp_path: Path,
+):
+    cfg = "MY_KEY: '{{resolve:secretsmanager:prod/my}}'\n"
+    # Go parse error -> downgrades bound-not-named (and prevents unbind patch), does NOT silence AWS no-reference-read
+    go_root = write_tree(
+        tmp_path / "go",
+        {
+            "config.yaml": cfg,
+            "main.go": "package main\nfunc broken( {\n",
+        },
+    )
+    go_doc = scan(go_root, probes=[_aws_probe("prod/orphan")])
+    go_gaps = {(g["kind"], g["node"]) for g in go_doc["gaps"]}
+    assert ("file-not-read", "aws-sm:prod/my") in go_gaps
+    assert ("no-reference-read", "aws-sm:prod/orphan") in go_gaps
+    diff, _ = patch(go_root, go_doc)
+    assert diff == ""
+
+    # Python syntax error -> downgrades BOTH bound-not-named AND AWS no-reference-read
+    py_root = write_tree(
+        tmp_path / "py",
+        {
+            "config.yaml": cfg,
+            "app.py": "def broken(:\n",
+        },
+    )
+    py_doc = scan(py_root, probes=[_aws_probe("prod/orphan")])
+    py_gaps = {(g["kind"], g["node"]) for g in py_doc["gaps"]}
+    assert ("file-not-read", "aws-sm:prod/my") in py_gaps
+    assert ("file-not-read", "aws-sm:prod/orphan") in py_gaps
+
+
+def test_unparsed_k8s_template_downgrades_no_consumer_read_and_prevents_only_dead_cascade(
+    tmp_path: Path,
+):
+    es = (
+        "apiVersion: external-secrets.io/v1beta1\nkind: ExternalSecret\nmetadata:\n  name: s\n"
+        "spec:\n  secretStoreRef:\n    name: aws\n    kind: ClusterSecretStore\n"
+        "  target:\n    name: api-secrets\n  data:\n    - secretKey: K\n      remoteRef:\n        key: prod/k\n"
+        "---\napiVersion: external-secrets.io/v1beta1\nkind: ClusterSecretStore\nmetadata:\n  name: aws\n"
+        "spec:\n  provider:\n    aws:\n      service: SecretsManager\n      region: us-east-1\n"
+    )
+    root = write_tree(
+        tmp_path,
+        {
+            "chart/Chart.yaml": "apiVersion: v2\nname: api\nversion: 0.1.0\n",
+            "chart/templates/es.yaml": es,
+            "chart/templates/deployment.yaml": HELM_DEPLOYMENT,
+        },
+    )
+    doc = scan(root, probes=[_aws_probe("prod/k")])
+    # Secret key's no-consumer-read is downgraded to file-not-read, so aws-sm:prod/k is NOT called only-dead
+    assert [g for g in doc["gaps"] if g["kind"] == "no-consumer-read"] == []
+    assert any(g["kind"] == "file-not-read" and g["was"] == "no-consumer-read" for g in doc["gaps"])
+    assert "0 dead candidates" in audit(doc)
+
+
+def test_terraform_buildkite_run_not_read_and_walk_note_scopes(tmp_path: Path):
+    # 1. Broken Terraform in a separate infra repo downgrades BOTH cloud stores AND api's GitHub Actions secrets
+    tf_root = write_tree(
+        tmp_path / "tf",
+        {
+            "github.com/acme/api/.git/HEAD": "ref: refs/heads/main\n",
+            "github.com/acme/api/app.py": "x = 1\n",
+            "github.com/acme/infra/.git/HEAD": "ref: refs/heads/main\n",
+            "github.com/acme/infra/main.tf": 'resource "aws_secretsmanager_secret" "s" {\n  name = \n',
+        },
+    )
+    tf_doc = scan(tf_root, probes=[_aws_probe("prod/tf"), _gh_probe("acme/api", ["GH_TF"])])
+    tf_by_node = {g["node"]: g["kind"] for g in tf_doc["gaps"]}
+    assert tf_by_node["aws-sm:prod/tf"] == "file-not-read"
+    assert tf_by_node["gh-secret:github.com/acme/api:GH_TF"] == "file-not-read"
+
+    # 2. Broken Buildkite pipeline downgrades AWS, not GitHub Actions
+    bk_root = write_tree(
+        tmp_path / "bk",
+        {
+            "github.com/acme/api/.git/HEAD": "ref: refs/heads/main\n",
+            "github.com/acme/api/.buildkite/pipeline.yml": "steps: [\n",
+        },
+    )
+    bk_doc = scan(bk_root, probes=[_aws_probe("prod/bk"), _gh_probe("acme/api", ["GH_BK"])])
+    bk_by_node = {g["node"]: g["kind"] for g in bk_doc["gaps"]}
+    assert bk_by_node["aws-sm:prod/bk"] == "file-not-read"
+    assert bk_by_node["gh-secret:github.com/acme/api:GH_BK"] == "no-reference-read"
+
+    # 3. Workflow run-not-read (pwsh) downgrades repo GitHub Actions secret & bound-not-named, not AWS
+    pwsh_root = write_tree(
+        tmp_path / "pwsh",
+        {
+            "github.com/acme/api/.git/HEAD": "ref: refs/heads/main\n",
+            "github.com/acme/api/.github/workflows/win.yml": (
+                "name: win\non: push\njobs:\n  b:\n    runs-on: windows-latest\n    steps:\n      - run: echo hi\n"
+            ),
+        },
+    )
+    pwsh_doc = scan(pwsh_root, probes=[_aws_probe("prod/win"), _gh_probe("acme/api", ["GH_WIN"])])
+    pwsh_by_node = {g["node"]: g["kind"] for g in pwsh_doc["gaps"]}
+    assert pwsh_by_node["gh-secret:github.com/acme/api:GH_WIN"] == "file-not-read"
+    assert pwsh_by_node["aws-sm:prod/win"] == "no-reference-read"
+
+    # 4. Walk notes (`not-utf8`) by extension: workflow, python, go, tf, yaml, and unknown extension (+ >3 files truncation)
+    walk_root = write_tree(
+        tmp_path / "walk", {"github.com/acme/api/.git/HEAD": "ref: refs/heads/main\n"}
+    )
+    repo_dir = Path(walk_root) / "github.com/acme/api"
+    (repo_dir / ".github/workflows").mkdir(parents=True)
+    for rel in (
+        ".github/workflows/bin.yml",
+        "bin.py",
+        "bin.go",
+        "bin.tf",
+        "bin.yaml",
+        "bin.json",
+    ):
+        (repo_dir / rel).write_bytes(b"\xff\xfe\x00\n")
+    walk_doc = scan(walk_root, probes=[_aws_probe("prod/walk"), _gh_probe("acme/api", ["GH_WALK"])])
+    walk_text = audit(walk_doc)
+    assert "not read: 6 files could not be read in full" in walk_text
+    assert "(+1 more)" in walk_text
+    assert "0 dead candidates" in walk_text
+
+
+def test_c_and_cpp_notes_are_scoped_like_the_languages_they_read_as(tmp_path: Path, monkeypatch):
+    """A C++ file that lost an environment read silences only code; one never parsed, or never opened, also the clouds
+    its SDKs read, and never a GitHub Actions secret."""
+
+    cfg = "MY_KEY: '{{resolve:secretsmanager:prod/my}}'\n"
+    lost_read = 'static const char *const template = "X";\nconst char *k() { return getenv(template); }\n'  # `template`: C++'s keyword
+    files = {
+        "github.com/acme/a/.git/HEAD": "ref: refs/heads/main\n",
+        "github.com/acme/a/config.yaml": cfg,
+        "github.com/acme/a/main.cpp": lost_read,
+    }
+    probes = [_aws_probe("prod/orphan"), _gh_probe("acme/a", ["UNUSED_A"])]
+
+    partly = scan(write_tree(tmp_path / "partly", files), probes=probes)
+    assert [n["kind"] for n in partly["notes"]] == ["cpp-partly-parsed"]
+    gaps = {(g["kind"], g["node"]) for g in partly["gaps"]}
+    assert ("file-not-read", "aws-sm:prod/my") in gaps
+    assert ("no-reference-read", "aws-sm:prod/orphan") in gaps
+    assert ("no-reference-read", "gh-secret:github.com/acme/a:UNUSED_A") in gaps
+
+    monkeypatch.setattr(cpp, "_on_own_stack", lambda size, work: False)
+    never = scan(write_tree(tmp_path / "never", files), probes=probes)
+    assert [n["kind"] for n in never["notes"]] == ["cpp-not-parsed"]
+    gaps = {(g["kind"], g["node"]) for g in never["gaps"]}
+    assert ("file-not-read", "aws-sm:prod/orphan") in gaps
+    assert ("no-reference-read", "gh-secret:github.com/acme/a:UNUSED_A") in gaps
+    monkeypatch.undo()
+
+    root = write_tree(tmp_path / "locked", files)
+    locked = Path(root) / "github.com/acme/a/main.cpp"
+    locked.chmod(0)
+    try:
+        unopened = scan(root, probes=probes)
+    finally:
+        locked.chmod(0o644)
+    assert [(n["file"], n["kind"]) for n in unopened["notes"] if n["kind"] == "unreadable"] == [
+        ("github.com/acme/a/main.cpp", "unreadable")
+    ]
+    gaps = {(g["kind"], g["node"]) for g in unopened["gaps"]}
+    assert ("file-not-read", "aws-sm:prod/orphan") in gaps
+    assert ("no-reference-read", "gh-secret:github.com/acme/a:UNUSED_A") in gaps

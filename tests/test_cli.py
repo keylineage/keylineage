@@ -1,0 +1,117 @@
+"""The command line, run in process."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from conftest import write_tree
+
+from keylineage.cli import main
+from keylineage.model import SCHEMA
+from keylineage.scan import scan, to_json
+
+FILES = {
+    "chart/Chart.yaml": "name: api\n",
+    "chart/templates/pod.yaml": """
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: api
+    spec:
+      containers:
+        - name: api
+          env:
+            - name: PINECONE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: pinecone
+                  key: api-key
+    """,
+    "chart/templates/es.yaml": """
+    apiVersion: external-secrets.io/v1beta1
+    kind: ExternalSecret
+    metadata:
+      name: pinecone
+    spec:
+      secretStoreRef:
+        name: backend
+      data:
+        - secretKey: api-key
+          remoteRef:
+            key: pinecone-api-key
+    """,
+    "chart/templates/store.yaml": """
+    apiVersion: external-secrets.io/v1beta1
+    kind: SecretStore
+    metadata:
+      name: backend
+    spec:
+      provider:
+        azurekv:
+          vaultUrl: https://example-kv.vault.azure.net
+    """,
+}
+
+
+def test_scan_prints_the_chain_from_workload_to_store(tmp_path: Path, capsys):
+    root = write_tree(tmp_path, FILES)
+
+    assert main(["scan", root]) == 0
+    out = capsys.readouterr().out
+
+    assert "4 files read" in out
+    assert (
+        "env PINECONE_API_KEY  ->  k8s-secret:chart:_/pinecone#api-key  ->  azure-kv:example-kv/pinecone-api-key"
+        in out
+    )
+    assert "Gaps" not in out and "Unresolved" not in out
+
+
+def test_scan_json_to_stdout_is_the_graph_and_nothing_else(tmp_path: Path, capsys):
+    root = write_tree(tmp_path, FILES)
+
+    assert main(["scan", root, "--json", "-"]) == 0
+    out = capsys.readouterr().out
+
+    assert out == to_json(scan(root))
+    assert json.loads(out)["schema"] == SCHEMA
+
+
+def test_explain_reads_a_directory_or_a_saved_graph(tmp_path: Path, capsys):
+    root = write_tree(tmp_path / "repo", FILES)
+    graph = tmp_path / "graph.json"
+
+    assert main(["scan", root, "--json", str(graph)]) == 0
+    capsys.readouterr()
+
+    assert main(["explain", root, "pinecone#api-key"]) == 0
+    from_directory = capsys.readouterr().out
+    assert main(["explain", str(graph), "pinecone#api-key"]) == 0
+    from_graph = capsys.readouterr().out
+
+    assert from_directory == from_graph
+    assert (
+        "env PINECONE_API_KEY  <-  workload:chart:Pod/_/api   chart/templates/pod.yaml:12"
+        in from_directory
+    )
+
+
+def test_explain_says_when_nothing_matches(tmp_path: Path, capsys):
+    root = write_tree(tmp_path, FILES)
+
+    assert main(["explain", root, "no-such-secret"]) == 1
+    assert "no node id contains" in capsys.readouterr().err
+
+
+def test_a_root_that_is_not_a_directory_is_an_error(tmp_path: Path, capsys):
+    assert main(["scan", str(tmp_path / "missing")]) == 1
+    assert "is not a directory" in capsys.readouterr().err
+
+
+def test_a_graph_of_another_schema_is_refused(tmp_path: Path, capsys):
+    graph = tmp_path / "graph.json"
+    graph.write_text('{"$keylineage": "graph", "schema": "2.0", "nodes": []}', encoding="utf-8")
+
+    assert main(["explain", str(graph), "x"]) == 1
+    assert "schema" in capsys.readouterr().err

@@ -1,0 +1,185 @@
+[project]
+name = "keylineage"
+dynamic = ["version"]
+description = "Zero-custody secret lineage, dead-secret cleanup, naming compliance, and safe rotation from what one person can read."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Token Keep LLC" }]
+maintainers = [{ name = "Token Keep LLC" }]
+keywords = [
+    "secrets",
+    "security",
+    "devsecops",
+    "secret-management",
+    "vault",
+    "aws",
+    "azure",
+    "gcp",
+    "databricks",
+    "kubernetes",
+    "github-actions",
+    "terraform",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Security",
+    "Topic :: Software Development :: Quality Assurance",
+    "Typing :: Typed",
+]
+dependencies = [
+    "pyyaml>=6.0.2",
+    "tree-sitter>=0.27.0",
+    "tree-sitter-bash>=0.23",
+    "tree-sitter-c>=0.24.2",
+    "tree-sitter-cpp>=0.23.4",
+    "tree-sitter-go>=0.23",
+    "tree-sitter-hcl>=1.2",
+    "tree-sitter-java>=0.23",
+    "tree-sitter-javascript>=0.25.0",
+    "tree-sitter-rust>=0.23",
+    "tree-sitter-typescript>=0.23.2",
+]
+
+[project.urls]
+Homepage = "https://github.com/keylineage/keylineage"
+Repository = "https://github.com/keylineage/keylineage"
+Documentation = "https://github.com/keylineage/keylineage/blob/main/docs/README.md"
+Changelog = "https://github.com/keylineage/keylineage/blob/main/CHANGELOG.md"
+Issues = "https://github.com/keylineage/keylineage/issues"
+
+[project.scripts]
+keylineage = "keylineage.cli:main"
+
+[dependency-groups]
+dev = [
+    "coverage>=7.17.5",
+    "deptry>=0.23",
+    "hypothesis>=6",
+    "mypy>=1.15",
+    "pip-audit>=2.9",
+    "pre-commit>=4.2",
+    "pytest>=8",
+    "pytest-cov>=6",
+    "pytest-xdist>=3.6",
+    "ruff>=0.11",
+    "types-pyyaml>=6.0.12",
+]
+docs = [
+    "zensical>=0.1.4,<0.2",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/keylineage/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/keylineage"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "CHANGELOG.md",
+    "CLA.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "SECURITY.md",
+    "docs/README.md",
+    "docs/install.md",
+    "docs/quickstart.md",
+    "docs/probes.md",
+    "docs/ci.md",
+    "docs/configuration.md",
+    "docs/security.md",
+    "docs/troubleshooting.md",
+    "docs/releasing.md",
+    "examples",
+    "pyproject.toml",
+    "scripts/homebrew_formula.py",
+    "scripts/mutation_check.py",
+    "src/keylineage",
+    "tests",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+# Every core, by default: `-n 0` runs in one process (to use a debugger, or for `-x` to stop at once).
+addopts = ["-n", "auto"]
+
+[tool.coverage.run]
+branch = true
+source = ["keylineage"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 100
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = [
+    "scripts/mutation_check.py",
+    "examples",
+    ".worktrees",
+]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "S", "RUF", "PLC0415", "D"]
+ignore = [
+    "E501",  # handled by ruff format; avoids flagging unavoidable long regexes/URLs/messages
+    "S101",  # assert is used for internal invariants and tests
+    "S603",  # subprocess invocations are isolated to the 5 audited modules with arg lists (never shell=True)
+    "S607",  # vendor CLIs (gh, aws, az, vault, etc.) are intentionally resolved from PATH
+    "D105",  # magic methods (__post_init__, etc.) follow standard dataclass/Python protocols
+    "D107",  # __init__ parameters are documented on the class docstring (Google style)
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["D", "S105", "S106", "S108", "S110", "S112", "S311"]
+"scripts/**/*.py" = ["D", "S105", "S106", "S108"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src/keylineage"]
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+check_untyped_defs = true
+ignore_missing_imports = true
+
+[tool.deptry]
+exclude = [
+    "\\.worktrees",
+    "examples",
+    "scripts",
+    "tests",
+]
+
+[tool.deptry.package_module_name_map]
+pyyaml = "yaml"

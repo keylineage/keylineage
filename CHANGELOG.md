@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to `keylineage` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-03
+
+The first public release.
+
+### Added
+- **Readers** for application code (Python, JavaScript, TypeScript and TSX, Rust, Go, Java and Spring, C and C++, Bash and `sh`), Kubernetes manifests and operators (External Secrets, Vault Secrets Operator, Sealed Secrets, Secrets Store CSI Driver, Helm renders, Kustomize), infrastructure as code (Terraform and OpenTofu, Amazon ECS, Azure Bicep and ARM, Google Secret Manager references), CI and configuration (GitHub Actions, Buildkite, Dockerfiles, Docker Compose, `.env`, MCP server configs).
+- **Metadata-only probes** of AWS Secrets Manager and SSM Parameter Store, AWS CloudTrail, Azure Key Vault, Google Secret Manager, HashiCorp Vault KV and its audit log, Databricks secret scopes and GitHub Actions secrets.
+- **Analysis:** `scan`, `audit`, `explain`, `who-uses`, `diff`, `suggest`, and workspace files that join several roots and several probes.
+- **Views:** a self-contained HTML page (`ui`), including what repositories share, and a Mermaid chart (`diagram`).
+- **Pull request checks** (`pr-check`), with a GitHub Action and a GitLab CI template.
+- **Naming** (`naming check`, `plan`, `apply`): a naming policy, and two-step renames as exact edits that can keep reading the old name during the overlap.
+- **Cleanup** (`clean plan`, `check`, `apply`, `bindings`): recoverable removal of dead store entries and patches for unused bindings, each run only once its hash is approved.
+- **Rotation** (`rotate plan`, `check`, `apply`): recipes for AWS IAM access keys, Azure Storage keys, Azure AI and OpenAI keys, Microsoft Entra application secrets, Databricks tokens and Pinecone API keys, including one key kept in several stores, and written under its standardized name too (`--link-names`).
+- **Copies** (`copies verify`, `copies find`): whether stored values are the same key, by keyed digests. No value is read unless you ask with `--read-values`.
+- **Remote repositories** (`repos list`, `repos fetch`) and a check of the vendor tools a command needs (`tools`).
+- Runs on Python 3.11 or later (tested through 3.15). Install with Homebrew, uv, pipx or pip.

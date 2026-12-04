@@ -1,0 +1,130 @@
+"""What a graph says against rotating a store in place: Terraform writes it, or where it is kept is not pinned.
+
+Two rules of item 12 (decision ai, 2026-12-01), checked when a plan is given a graph (`rotate plan
+--graph`), each a refusal with why, before any plan is made:
+
+- **Rotated at its source.** An entry a Terraform resource writes the value of (a secret's
+  version, a parameter, a Key Vault secret: the resources whose value argument the Terraform
+  reader reads, `terraform.WRITES`) is put back by the next `terraform apply` to the value the
+  module gives it. A new value written into it in place lasts until then. So it is refused, with
+  the resource that writes it and the entries its value is `copied-from`, which are where to
+  rotate it; or the module is changed. A resource that only makes the entry (a secret with no
+  version resource) does not write its value, and is not refused.
+- **Its owner pinned.** A plan writes with the profile, account or workspace it is run under.
+  Where the graph says the entry is held under that name by more than one (several probes of
+  its kind, `aws-sm:[ACCOUNT/REGION]NAME`, `databricks:[HOST]SCOPE/KEY`), or which one a
+  reference reads is not stated (`account-not-stated`, `server-not-stated`,
+  `workspace-not-stated`), rotating it in the wrong one is worse than not rotating: refused.
+  A Vault secret a probe listed is written only from a shell that asks the server and namespace
+  that probe asked (`vault_probe.elsewhere`): the same path on another server is another secret.
+
+Without a graph neither can be told, and the plan says so over its hash.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+
+from ..model import bounded
+from ..readers.terraform import READER_RESOURCE, WRITES
+from ..vault_probe import elsewhere
+
+NOT_PINNED = frozenset({"account-not-stated", "server-not-stated", "workspace-not-stated"})
+_RESOURCE = re.compile(r"resource (?P<type>[a-z0-9_]+)\.")
+NOT_CHECKED = (
+    "Not checked, as no --graph was given: whether Terraform writes a store's value, "
+    "and whether which account or workspace holds it is pinned."
+)
+
+
+def _bare(node_id: str) -> str:
+    """An id with the scope a probe puts in it taken out: `aws-sm:[A/R]x` is `aws-sm:x`."""
+    head, _, rest = node_id.partition(":")
+    return f"{head}:{rest.split(']', 1)[-1]}" if rest.startswith("[") else node_id
+
+
+def _same(node_id: str) -> str:
+    """An id as its store tells entries apart: Key Vault tells no vault or secret names apart by case, so neither does this."""
+    return node_id.lower() if node_id.startswith("azure-kv:") else node_id
+
+
+def _place(evidence: dict) -> str:
+    """Where a piece of evidence is written, in brackets; nothing where a saved graph does not say: a graph is a file like any other."""
+    file, line = evidence.get("file"), evidence.get("line")
+    if not isinstance(file, str) or not file:
+        return ""
+    return f" ({file}:{line})" if isinstance(line, int) and line else f" ({file})"
+
+
+def refusals(
+    document: dict, stores: Sequence[str], environ: Mapping[str, str] | None = None
+) -> list[str]:
+    """Why each store a plan writes to may not be rotated in place, by what the graph says; empty if nothing.
+
+    Args:
+        document: A graph document.
+        stores: The stores the plan writes to, as their specs.
+        environ: The environment the plan's Vault commands take their server from; this process's when None.
+
+    Returns:
+        The reason each store may not be rotated in place; empty when none may not.
+    """
+    edges = document.get("edges", [])
+    gaps = document.get("gaps", [])
+    ids = [node["id"] for node in document.get("nodes", [])]
+    found: list[str] = []
+    for store in dict.fromkeys(stores):
+        # A Terraform module names a secret without the scope a probe puts in its id: what it writes is the bare name's.
+        named = {_same(store), _same(_bare(store))}
+        writers = sorted(
+            {
+                f"{text}{_place(evidence)}"
+                for edge in edges
+                if edge["kind"] == "manages" and _same(edge["dst"]) in named
+                for evidence in edge.get("evidence", [])
+                if evidence.get("reader") == READER_RESOURCE
+                and isinstance(text := evidence.get("text"), str)
+                and (written := _RESOURCE.match(text)) is not None
+                and written["type"] in WRITES
+            }
+        )
+        if writers:
+            sources = sorted(
+                {
+                    edge["dst"]
+                    for edge in edges
+                    if edge["kind"] == "copied-from" and _same(edge["src"]) in named
+                }
+            )
+            # Each part from the graph bounded on its own: the sentence is keylineage's, and is said whole.
+            found.append(
+                f"{bounded(store)} is written by Terraform, {bounded(writers[0])}"
+                + (f" and {len(writers) - 1} more" if len(writers) > 1 else "")
+                + ": the next `terraform apply` puts its value back. Rotate it at its source"
+                + (
+                    f", {', '.join(bounded(source) for source in sources)}"
+                    if sources
+                    else ", the module"
+                )
+            )
+        held = sorted({node_id for node_id in ids if node_id != store and _bare(node_id) == store})
+        unstated = sorted(
+            {gap["kind"] for gap in gaps if gap["node"] == store and gap["kind"] in NOT_PINNED}
+        )
+        if store.startswith("vault:"):
+            why = elsewhere(document, {store, store.split("#", 1)[0]}, environ)
+            if why:
+                found.append(f"{bounded(store)}: {why}")
+        if len(held) > 1 or unstated:
+            found.append(
+                f"{bounded(store)}: which account or workspace holds it is not pinned"
+                + (
+                    f" ({len(held)} hold it under that name: {', '.join(bounded(one) for one in held)})"
+                    if len(held) > 1
+                    else ""
+                )
+                + (f" ({', '.join(unstated)})" if unstated else "")
+                + "; a plan writes with the profile it is run under"
+            )
+    return found

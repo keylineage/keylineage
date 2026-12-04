@@ -1,0 +1,233 @@
+keylineage: 23 files read, 85 nodes, 111 edges, 13 gaps, 3 unresolved
+
+Stores
+  avp:secret/data/ml/batch#api_key
+      synced-from  <-  k8s-secret:argo:_/batch-providers#langsmith   argo/secret.yaml:9
+  avp:secret/data/ml/pinecone#api_key
+      synced-from  <-  k8s-secret:argo:_/batch-providers#pinecone   argo/secret.yaml:8
+  aws-sm:arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rag-api/admin-Ab12Cd#key
+      bound-to  <-  env:.:ADMIN_API_KEY   aws/task-definition.json:10
+      mentions ADMIN_API_KEY  <-  file:aws/task-definition.json   aws/task-definition.json:10
+  aws-sm:prod/rag-api/db#password
+      mentions DB_PASSWORD  <-  file:aws/template.yaml   aws/template.yaml:7
+  aws-ssm:/prod/nist/api-key
+      bound-to  <-  env:.:NIST_API_KEY [one of several: aws/template.yaml]   aws/template.yaml:8
+      mentions NIST_API_KEY  <-  file:aws/template.yaml   aws/template.yaml:8
+  azure-kv:example-kv/azure-openai-key
+      bound-to  <-  env:.:AZURE_OPENAI_KEY   azure/functionapp.bicep:14
+      mentions AZURE_OPENAI_KEY  <-  file:azure/functionapp.bicep   azure/functionapp.bicep:14
+  azure-kv:example-kv/pinecone-api-key
+      bound-to  <-  env:.:PINECONE_API_KEY [one of several: azure/functionapp.bicep]   azure/functionapp.bicep:10
+      mentions PINECONE_API_KEY  <-  file:azure/functionapp.bicep   azure/functionapp.bicep:10
+      csi-object  <-  file:chart/templates/keyvault-class.yaml   chart/templates/keyvault-class.yaml:13
+  azure-kv:langsmith-api-key
+      bound-to  <-  env:.:LANGSMITH_API_KEY [one of several: azure/functionapp.bicep]   azure/functionapp.bicep:18
+      mentions LANGSMITH_API_KEY  <-  file:azure/functionapp.bicep   azure/functionapp.bicep:18
+  databricks:ml-scope/anthropic-api-key
+      bound-to  <-  env:.:ANTHROPIC_API_KEY   databricks/job.json:8
+      mentions ANTHROPIC_API_KEY  <-  file:databricks/job.json   databricks/job.json:8
+  databricks:ml-scope/langsmith-api-key
+      bound-to  <-  env:.:LANGSMITH_API_KEY [one of several: databricks/job.json]   databricks/job.json:6
+      mentions LANGSMITH_API_KEY  <-  file:databricks/job.json   databricks/job.json:6
+  databricks:ml-scope/pinecone-api-key
+      bound-to  <-  env:.:PINECONE_API_KEY [one of several: databricks/job.json]   databricks/job.json:5
+      mentions PINECONE_API_KEY  <-  file:databricks/job.json   databricks/job.json:5
+  databricks:ml-scope/twilio-token
+      bound-to  <-  env:.:RAG_TWILIO_TOKEN   databricks/job.json:7
+      mentions RAG_TWILIO_TOKEN  <-  file:databricks/job.json   databricks/job.json:7
+  external:chart:ClusterSecretStore/platform-aws:prod/rag-api/db
+      synced-from  <-  k8s-secret:chart:_/rag-api-db   chart/templates/externalsecret.yaml:29
+  gh-secret:.:RESEND_API_KEY
+      bound-to  <-  env:.:RESEND_API_KEY   .github/workflows/deploy.yml:11
+      reads  <-  file:.github/workflows/deploy.yml   .github/workflows/deploy.yml:11
+      sets RESEND_API_KEY  <-  file:.github/workflows/deploy.yml   .github/workflows/deploy.yml:11
+  host:api.smith.langchain.com
+      on  <-  endpoint:DELETE:api.smith.langchain.com/runs/{}   app/api.py:43
+      on  <-  endpoint:GET:api.smith.langchain.com/sessions   app/api.py:44
+      on  <-  endpoint:POST:api.smith.langchain.com/runs   app/rag.py:17
+  host:rag-api.internal.example
+      on  <-  endpoint:GET:rag-api.internal.example/cves/{}   web/server.ts:18
+  host:services.nvd.nist.gov
+      on  <-  endpoint:GET:services.nvd.nist.gov/rest/json/cvehistory/2.0   app/api.py:36
+      on  <-  endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0   app/api.py:31, app/rag.py:16, web/server.ts:16
+  provider:anthropic
+      sent-to  <-  env:.:ANTHROPIC_API_KEY   app/settings.py:19
+  provider:azure-openai
+      on  <-  operation:azure-openai:chat.completions.create   app/api.py:37, app/rag.py:18
+  provider:openai
+      on  <-  operation:openai:chat.completions.create   web/server.ts:23
+  provider:pinecone
+      sent-to  <-  env:.:PINECONE_API_KEY   app/rag.py:9
+  provider:resend
+      sent-to  <-  env:.:RESEND_API_KEY   web/env.ts:12
+  provider:twilio
+      sent-to  <-  env:.:RAG_TWILIO_TOKEN   app/settings.py:18
+  vault:[secret]ml/langsmith#api_key
+      synced-from  <-  k8s-secret:chart:_/rag-api-providers#langsmith   chart/templates/externalsecret.yaml:16
+  vault:[secret]ml/nist
+      synced-from  <-  k8s-secret:chart:_/rag-api-nist   chart/templates/vault-nist.yaml:8
+  vault:[secret]ml/pinecone#api_key
+      synced-from  <-  k8s-secret:chart:_/rag-api-providers#pinecone   chart/templates/externalsecret.yaml:12
+  vault:secret/data/ml/nist
+      mentions nist  <-  file:chart/values.yaml   chart/values.yaml:3
+
+Our routes
+  route:.:DELETE:/admin/runs/{run_id}
+      calls  endpoint:DELETE:api.smith.langchain.com/runs/{}  with env:.:LANGSMITH_API_KEY   app/api.py:43
+      calls  endpoint:GET:api.smith.langchain.com/sessions  with env:.:LANGSMITH_API_KEY   app/api.py:44
+      reads  env:.:ADMIN_API_KEY (depends on require_admin)   app/api.py:25
+      reads  env:.:LANGSMITH_API_KEY   app/api.py:42
+  route:.:GET:/cves/{cve_id}
+      calls  endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0  with env:.:NIST_API_KEY   app/api.py:31
+      reads  env:.:SERVICE_API_KEY (depends on require_key)   app/api.py:20
+  route:.:GET:/v2/cves/:id
+      calls  endpoint:GET:rag-api.internal.example/cves/{}  with env:.:SERVICE_API_KEY   web/server.ts:18
+      calls  endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0  with env:.:NIST_API_KEY   web/server.ts:16
+      reads  env:.:NIST_API_KEY   web/server.ts:16
+      reads  env:.:SERVICE_API_KEY (depends on requireKey)   web/server.ts:11
+      reads  env:.:SERVICE_API_KEY   web/server.ts:18
+  route:.:POST:/ask
+      calls  endpoint:GET:services.nvd.nist.gov/rest/json/cvehistory/2.0  with env:.:NIST_API_KEY   app/api.py:36
+      reads  env:.:SERVICE_API_KEY (depends on require_key)   app/api.py:20
+      calls  operation:azure-openai:chat.completions.create  with env:.:AZURE_OPENAI_KEY   app/api.py:37
+  route:.:POST:/v2/summaries
+      reads  env:.:SERVICE_API_KEY (depends on requireKey)   web/server.ts:11
+      calls  operation:openai:chat.completions.create  with env:.:OPENAI_API_KEY   web/server.ts:23
+
+Endpoints and the keys sent to each
+  endpoint:DELETE:api.smith.langchain.com/runs/{}
+      sent-to       <-  env:.:LANGSMITH_API_KEY   app/api.py:43
+  endpoint:GET:api.resend.com/domains
+      sent-to       <-  env:.:RESEND_API_KEY   ci/smoke.sh:5
+  endpoint:GET:api.smith.langchain.com/sessions
+      sent-to       <-  env:.:LANGSMITH_API_KEY   app/api.py:44
+  endpoint:GET:rag-api.internal.example/cves/{}
+      sent-to       <-  env:.:SERVICE_API_KEY   web/server.ts:18
+  endpoint:GET:services.nvd.nist.gov/rest/json/cvehistory/2.0
+      sent-to       <-  env:.:NIST_API_KEY   app/api.py:36
+  endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0
+      sent-to       <-  env:.:NIST_API_KEY   web/server.ts:16
+      sent-to       <-  env:.:NIST_API_KEY   app/api.py:31
+      sent-to       <-  env:.:NIST_API_KEY   app/rag.py:16
+  endpoint:POST:api.smith.langchain.com/runs
+      sent-to       <-  env:.:LANGSMITH_API_KEY   app/rag.py:17
+  operation:azure-openai:chat.completions.create
+      sent-to       <-  env:.:AZURE_OPENAI_KEY   app/api.py:37, app/rag.py:18
+  operation:openai:chat.completions.create
+      sent-to       <-  env:.:OPENAI_API_KEY   web/server.ts:23
+
+Workloads
+  workload:chart:Deployment/_/rag-api
+      env-from  ->  k8s-secret:chart:_/rag-api-db  ->  external:chart:ClusterSecretStore/platform-aws:prod/rag-api/db   chart/templates/deployment.yaml:31
+      env NIST_API_KEY  ->  k8s-secret:chart:_/rag-api-nist#api_key  ->  vault:[secret]ml/nist   chart/templates/deployment.yaml:25
+      env LANGSMITH_API_KEY  ->  k8s-secret:chart:_/rag-api-providers#langsmith  ->  vault:[secret]ml/langsmith#api_key   chart/templates/deployment.yaml:20
+      env PINECONE_API_KEY  ->  k8s-secret:chart:_/rag-api-providers#pinecone  ->  vault:[secret]ml/pinecone#api_key   chart/templates/deployment.yaml:15
+      image-pull  ->  k8s-secret:chart:_/registry-credentials  ->  file:chart/templates/registry-credentials.yaml   chart/templates/deployment.yaml:33
+
+Keys read by code
+  env:.:ADMIN_API_KEY
+      read by   file:app/api.py   app/api.py:13
+      read by   route:.:DELETE:/admin/runs/{run_id}   app/api.py:25
+      bound to  aws-sm:arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rag-api/admin-Ab12Cd#key   aws/task-definition.json:10
+  env:.:ANTHROPIC_API_KEY
+      read by   file:app/settings.py   app/settings.py:19
+      bound to  databricks:ml-scope/anthropic-api-key   databricks/job.json:8
+      sent to   provider:anthropic   app/settings.py:19
+  env:.:AZURE_OPENAI_KEY
+      read by   file:app/api.py   app/api.py:14
+      read by   file:app/rag.py   app/rag.py:14
+      bound to  azure-kv:example-kv/azure-openai-key   azure/functionapp.bicep:14
+      sent to   operation:azure-openai:chat.completions.create   app/api.py:37, app/rag.py:18
+  env:.:LANGSMITH_API_KEY
+      read by   file:app/api.py   app/api.py:42
+      read by   file:app/rag.py   app/rag.py:10
+      read by   route:.:DELETE:/admin/runs/{run_id}   app/api.py:42
+      bound to  azure-kv:langsmith-api-key [one of several: azure/functionapp.bicep]   azure/functionapp.bicep:18
+      bound to  databricks:ml-scope/langsmith-api-key [one of several: databricks/job.json]   databricks/job.json:6
+      sent to   endpoint:DELETE:api.smith.langchain.com/runs/{}   app/api.py:43
+      sent to   endpoint:GET:api.smith.langchain.com/sessions   app/api.py:44
+      sent to   endpoint:POST:api.smith.langchain.com/runs   app/rag.py:17
+      bound to  k8s-secret:chart:_/rag-api-providers#langsmith [one of several: workload:chart:Deployment/_/rag-api]   chart/templates/deployment.yaml:20
+  env:.:NIST_API_KEY
+      read by   file:app/api.py   app/api.py:16
+      read by   file:app/rag.py   app/rag.py:15
+      read by   file:web/server.ts   web/server.ts:8
+      read by   route:.:GET:/v2/cves/:id   web/server.ts:16
+      bound to  aws-ssm:/prod/nist/api-key [one of several: aws/template.yaml]   aws/template.yaml:8
+      sent to   endpoint:GET:services.nvd.nist.gov/rest/json/cvehistory/2.0   app/api.py:36
+      sent to   endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0   web/server.ts:16
+      sent to   endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0   app/api.py:31
+      sent to   endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0   app/rag.py:16
+      bound to  k8s-secret:chart:_/rag-api-nist#api_key [one of several: workload:chart:Deployment/_/rag-api]   chart/templates/deployment.yaml:25
+  env:.:OPENAI_API_KEY
+      read by   file:web/server.ts   web/server.ts:7
+      sent to   operation:openai:chat.completions.create   web/server.ts:23
+  env:.:PINECONE_API_KEY
+      read by   file:app/rag.py   app/rag.py:9
+      bound to  azure-kv:example-kv/pinecone-api-key [one of several: azure/functionapp.bicep]   azure/functionapp.bicep:10
+      bound to  databricks:ml-scope/pinecone-api-key [one of several: databricks/job.json]   databricks/job.json:5
+      bound to  k8s-secret:chart:_/rag-api-providers#pinecone [one of several: workload:chart:Deployment/_/rag-api]   chart/templates/deployment.yaml:15
+      sent to   provider:pinecone   app/rag.py:9
+  env:.:RAG_PAGE_SIZE
+      read by   file:app/settings.py   app/settings.py:14
+      set in    file:app/Dockerfile   app/Dockerfile:2
+  env:.:RAG_TWILIO_SID
+      read by   file:app/settings.py   app/settings.py:12
+      set in    file:app/.env.example   app/.env.example:2
+  env:.:RAG_TWILIO_TOKEN
+      read by   file:app/settings.py   app/settings.py:13
+      bound to  databricks:ml-scope/twilio-token   databricks/job.json:7
+      sent to   provider:twilio   app/settings.py:18
+  env:.:RELEASE
+      read by   file:ci/smoke.sh   ci/smoke.sh:6
+      set in    file:.github/workflows/deploy.yml   .github/workflows/deploy.yml:9
+  env:.:RESEND_API_KEY
+      read by   file:ci/smoke.sh   ci/smoke.sh:5
+      read by   file:web/env.ts   web/env.ts:12
+      sent to   endpoint:GET:api.resend.com/domains   ci/smoke.sh:5
+      bound to  gh-secret:.:RESEND_API_KEY   .github/workflows/deploy.yml:11
+      sent to   provider:resend   web/env.ts:12
+  env:.:RESEND_FROM
+      read by   file:web/env.ts   web/env.ts:8
+      set in    file:web/compose.yaml   web/compose.yaml:7
+  env:.:SERVICE_API_KEY
+      read by   file:app/api.py   app/api.py:12
+      read by   file:web/env.ts   web/env.ts:7
+      read by   file:web/server.ts   web/server.ts:8
+      read by   route:.:GET:/cves/{cve_id}   app/api.py:20
+      read by   route:.:GET:/v2/cves/:id   web/server.ts:11
+      read by   route:.:GET:/v2/cves/:id   web/server.ts:18
+      read by   route:.:POST:/ask   app/api.py:20
+      read by   route:.:POST:/v2/summaries   web/server.ts:11
+      sent to   endpoint:GET:rag-api.internal.example/cves/{}   web/server.ts:18
+      set in    file:web/compose.yaml   web/compose.yaml:6
+  env:.:SMOKE_TIMEOUT
+      read by   file:ci/smoke.sh   ci/smoke.sh:4
+
+Gaps (13)
+  no-consumer-read  k8s-secret:argo:_/batch-providers#langsmith: filled here; no workload read in this unit reads it
+  no-consumer-read  k8s-secret:argo:_/batch-providers#pinecone: filled here; no workload read in this unit reads it
+  multiple-bindings  env:.:LANGSMITH_API_KEY: bound in 3 places in this repository: azure-kv:langsmith-api-key, databricks:ml-scope/langsmith-api-key, k8s-secret:chart:_/rag-api-providers#langsmith
+  multiple-bindings  env:.:NIST_API_KEY: bound in 2 places in this repository: aws-ssm:/prod/nist/api-key, k8s-secret:chart:_/rag-api-nist#api_key
+  no-binding-read  env:.:OPENAI_API_KEY: code reads it; nothing read in this repository binds that name
+  multiple-bindings  env:.:PINECONE_API_KEY: bound in 3 places in this repository: azure-kv:example-kv/pinecone-api-key, databricks:ml-scope/pinecone-api-key, k8s-secret:chart:_/rag-api-providers#pinecone
+  set-in-file  env:.:RAG_PAGE_SIZE: code reads it; nothing read in this repository binds it to a store, and it is set in app/Dockerfile (literal)
+  set-in-file  env:.:RAG_TWILIO_SID: code reads it; nothing read in this repository binds it to a store, and it is set in app/.env.example (empty)
+  set-in-file  env:.:RELEASE: code reads it; nothing read in this repository binds it to a store, and it is set in .github/workflows/deploy.yml (for-later-steps)
+  set-in-file  env:.:RESEND_FROM: code reads it; nothing read in this repository binds it to a store, and it is set in web/compose.yaml (literal)
+  set-in-file  env:.:SERVICE_API_KEY: code reads it; nothing read in this repository binds it to a store, and it is set in web/compose.yaml (handed-in)
+  no-binding-read  env:.:SMOKE_TIMEOUT: a script reads it with a default of its own; nothing read in this repository binds that name
+  bound-not-named  aws-sm:prod/rag-api/db#password: bound as DB_PASSWORD; no code read in this repository names it
+
+Unresolved (3)
+  app/api.py:16  link.env-binding: the name is bound to more than one place in this repository: NIST_API_KEY
+      candidate aws-ssm:/prod/nist/api-key
+      candidate k8s-secret:chart:_/rag-api-nist#api_key
+  app/api.py:42  link.env-binding: the name is bound to more than one place in this repository: LANGSMITH_API_KEY
+      candidate azure-kv:langsmith-api-key
+      candidate databricks:ml-scope/langsmith-api-key
+      candidate k8s-secret:chart:_/rag-api-providers#langsmith
+  app/rag.py:9  link.env-binding: the name is bound to more than one place in this repository: PINECONE_API_KEY
+      candidate azure-kv:example-kv/pinecone-api-key
+      candidate databricks:ml-scope/pinecone-api-key
+      candidate k8s-secret:chart:_/rag-api-providers#pinecone

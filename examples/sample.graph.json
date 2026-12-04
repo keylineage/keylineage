@@ -1,0 +1,2628 @@
+{
+  "$keylineage": "graph",
+  "edges": [
+    {
+      "attrs": {},
+      "dst": "host:api.smith.langchain.com",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 43,
+          "reader": "python.key-sent",
+          "text": "DELETE api.smith.langchain.com/runs/{}"
+        }
+      ],
+      "kind": "on",
+      "name": "",
+      "src": "endpoint:DELETE:api.smith.langchain.com/runs/{}"
+    },
+    {
+      "attrs": {},
+      "dst": "host:api.smith.langchain.com",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 44,
+          "reader": "python.key-sent",
+          "text": "GET api.smith.langchain.com/sessions"
+        }
+      ],
+      "kind": "on",
+      "name": "",
+      "src": "endpoint:GET:api.smith.langchain.com/sessions"
+    },
+    {
+      "attrs": {},
+      "dst": "host:rag-api.internal.example",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 18,
+          "reader": "javascript.key-sent",
+          "text": "GET rag-api.internal.example/cves/{}"
+        }
+      ],
+      "kind": "on",
+      "name": "",
+      "src": "endpoint:GET:rag-api.internal.example/cves/{}"
+    },
+    {
+      "attrs": {},
+      "dst": "host:services.nvd.nist.gov",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 36,
+          "reader": "python.key-sent",
+          "text": "GET services.nvd.nist.gov/rest/json/cvehistory/2.0"
+        }
+      ],
+      "kind": "on",
+      "name": "",
+      "src": "endpoint:GET:services.nvd.nist.gov/rest/json/cvehistory/2.0"
+    },
+    {
+      "attrs": {},
+      "dst": "host:services.nvd.nist.gov",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 31,
+          "reader": "python.key-sent",
+          "text": "GET services.nvd.nist.gov/rest/json/cves/2.0"
+        },
+        {
+          "file": "app/rag.py",
+          "line": 16,
+          "reader": "python.key-sent",
+          "text": "GET services.nvd.nist.gov/rest/json/cves/2.0"
+        },
+        {
+          "file": "web/server.ts",
+          "line": 16,
+          "reader": "javascript.key-sent",
+          "text": "GET services.nvd.nist.gov/rest/json/cves/2.0"
+        }
+      ],
+      "kind": "on",
+      "name": "",
+      "src": "endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0"
+    },
+    {
+      "attrs": {},
+      "dst": "host:api.smith.langchain.com",
+      "evidence": [
+        {
+          "file": "app/rag.py",
+          "line": 17,
+          "reader": "python.key-sent",
+          "text": "POST api.smith.langchain.com/runs"
+        }
+      ],
+      "kind": "on",
+      "name": "",
+      "src": "endpoint:POST:api.smith.langchain.com/runs"
+    },
+    {
+      "attrs": {},
+      "dst": "aws-sm:arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rag-api/admin-Ab12Cd#key",
+      "evidence": [
+        {
+          "file": "aws/task-definition.json",
+          "line": 10,
+          "reader": "ecs.task-definition",
+          "text": "ADMIN_API_KEY <- arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rag-api/admin-Ab12Cd:key::"
+        }
+      ],
+      "kind": "bound-to",
+      "name": "",
+      "src": "env:.:ADMIN_API_KEY"
+    },
+    {
+      "attrs": {},
+      "dst": "databricks:ml-scope/anthropic-api-key",
+      "evidence": [
+        {
+          "file": "databricks/job.json",
+          "line": 8,
+          "reader": "databricks.secret-reference",
+          "text": "{{secrets/ml-scope/anthropic-api-key}}"
+        }
+      ],
+      "kind": "bound-to",
+      "name": "",
+      "src": "env:.:ANTHROPIC_API_KEY"
+    },
+    {
+      "attrs": {
+        "through": "Anthropic() by its own default"
+      },
+      "dst": "provider:anthropic",
+      "evidence": [
+        {
+          "file": "app/settings.py",
+          "line": 19,
+          "reader": "python.default-read",
+          "text": "Anthropic() by its own default"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:ANTHROPIC_API_KEY"
+    },
+    {
+      "attrs": {},
+      "dst": "azure-kv:example-kv/azure-openai-key",
+      "evidence": [
+        {
+          "file": "azure/functionapp.bicep",
+          "line": 14,
+          "reader": "azure.app-setting",
+          "text": "AZURE_OPENAI_KEY <- @Microsoft.KeyVault(VaultName=example-kv;SecretName=azure-openai-key)"
+        }
+      ],
+      "kind": "bound-to",
+      "name": "",
+      "src": "env:.:AZURE_OPENAI_KEY"
+    },
+    {
+      "attrs": {
+        "through": "AzureOpenAI(api_key"
+      },
+      "dst": "operation:azure-openai:chat.completions.create",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 37,
+          "reader": "python.key-sent",
+          "text": "AzureOpenAI(api_key=<os.environ[AZURE_OPENAI_KEY]>).chat.completions.create"
+        },
+        {
+          "file": "app/rag.py",
+          "line": 18,
+          "reader": "python.key-sent",
+          "text": "AzureOpenAI(api_key=<os.environ.get(AZURE_OPENAI_KEY)>).chat.completions.create"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:AZURE_OPENAI_KEY"
+    },
+    {
+      "attrs": {
+        "binding": "one-of-several",
+        "where": "azure/functionapp.bicep"
+      },
+      "dst": "azure-kv:langsmith-api-key",
+      "evidence": [
+        {
+          "file": "azure/functionapp.bicep",
+          "line": 18,
+          "reader": "azure.app-setting",
+          "text": "LANGSMITH_API_KEY <- @Microsoft.KeyVault(VaultName=${keyVaultName};SecretName=langsmith-api-key)"
+        }
+      ],
+      "kind": "bound-to",
+      "name": "",
+      "src": "env:.:LANGSMITH_API_KEY"
+    },
+    {
+      "attrs": {
+        "binding": "one-of-several",
+        "where": "databricks/job.json"
+      },
+      "dst": "databricks:ml-scope/langsmith-api-key",
+      "evidence": [
+        {
+          "file": "databricks/job.json",
+          "line": 6,
+          "reader": "databricks.secret-reference",
+          "text": "{{secrets/ml-scope/langsmith-api-key}}"
+        }
+      ],
+      "kind": "bound-to",
+      "name": "",
+      "src": "env:.:LANGSMITH_API_KEY"
+    },
+    {
+      "attrs": {
+        "through": "httpx.Client().delete(headers[X-API-Key]"
+      },
+      "dst": "endpoint:DELETE:api.smith.langchain.com/runs/{}",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 43,
+          "reader": "python.key-sent",
+          "text": "httpx.Client().delete(headers[X-API-Key]=<os.environ[LANGSMITH_API_KEY]>)"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:LANGSMITH_API_KEY"
+    },
+    {
+      "attrs": {
+        "through": "httpx.Client().get(headers[X-API-Key]"
+      },
+      "dst": "endpoint:GET:api.smith.langchain.com/sessions",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 44,
+          "reader": "python.key-sent",
+          "text": "httpx.Client().get(headers[X-API-Key]=<os.environ[LANGSMITH_API_KEY]>)"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:LANGSMITH_API_KEY"
+    },
+    {
+      "attrs": {
+        "through": "requests.post(headers[X-API-Key]"
+      },
+      "dst": "endpoint:POST:api.smith.langchain.com/runs",
+      "evidence": [
+        {
+          "file": "app/rag.py",
+          "line": 17,
+          "reader": "python.key-sent",
+          "text": "requests.post(headers[X-API-Key]=<os.getenv(LANGSMITH_API_KEY)>)"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:LANGSMITH_API_KEY"
+    },
+    {
+      "attrs": {
+        "binding": "one-of-several",
+        "where": "workload:chart:Deployment/_/rag-api"
+      },
+      "dst": "k8s-secret:chart:_/rag-api-providers#langsmith",
+      "evidence": [
+        {
+          "file": "chart/templates/deployment.yaml",
+          "line": 20,
+          "reader": "k8s.env-secret-key-ref",
+          "text": "secretKeyRef rag-api-providers#langsmith"
+        }
+      ],
+      "kind": "bound-to",
+      "name": "",
+      "src": "env:.:LANGSMITH_API_KEY"
+    },
+    {
+      "attrs": {
+        "binding": "one-of-several",
+        "where": "aws/template.yaml"
+      },
+      "dst": "aws-ssm:/prod/nist/api-key",
+      "evidence": [
+        {
+          "file": "aws/template.yaml",
+          "line": 8,
+          "reader": "aws.cloudformation-dynamic-reference",
+          "text": "{{resolve:ssm-secure:/prod/nist/api-key}}"
+        }
+      ],
+      "kind": "bound-to",
+      "name": "",
+      "src": "env:.:NIST_API_KEY"
+    },
+    {
+      "attrs": {
+        "through": "requests.Session().get(headers[apiKey]"
+      },
+      "dst": "endpoint:GET:services.nvd.nist.gov/rest/json/cvehistory/2.0",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 36,
+          "reader": "python.key-sent",
+          "text": "requests.Session().get(headers[apiKey]=<os.environ[NIST_API_KEY]>)"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:NIST_API_KEY"
+    },
+    {
+      "attrs": {
+        "through": "fetch(headers[apiKey]"
+      },
+      "dst": "endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 16,
+          "reader": "javascript.key-sent",
+          "text": "fetch(headers[apiKey]=<process.env.NIST_API_KEY>)"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:NIST_API_KEY"
+    },
+    {
+      "attrs": {
+        "through": "requests.Session().get(headers[apiKey]"
+      },
+      "dst": "endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 31,
+          "reader": "python.key-sent",
+          "text": "requests.Session().get(headers[apiKey]=<os.environ[NIST_API_KEY]>)"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:NIST_API_KEY"
+    },
+    {
+      "attrs": {
+        "through": "requests.get(headers[apiKey]"
+      },
+      "dst": "endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0",
+      "evidence": [
+        {
+          "file": "app/rag.py",
+          "line": 16,
+          "reader": "python.key-sent",
+          "text": "requests.get(headers[apiKey]=<os.environ.get(NIST_API_KEY)>)"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:NIST_API_KEY"
+    },
+    {
+      "attrs": {
+        "binding": "one-of-several",
+        "where": "workload:chart:Deployment/_/rag-api"
+      },
+      "dst": "k8s-secret:chart:_/rag-api-nist#api_key",
+      "evidence": [
+        {
+          "file": "chart/templates/deployment.yaml",
+          "line": 25,
+          "reader": "k8s.env-secret-key-ref",
+          "text": "secretKeyRef rag-api-nist#api_key"
+        }
+      ],
+      "kind": "bound-to",
+      "name": "",
+      "src": "env:.:NIST_API_KEY"
+    },
+    {
+      "attrs": {
+        "through": "openai(apiKey"
+      },
+      "dst": "operation:openai:chat.completions.create",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 23,
+          "reader": "javascript.key-sent",
+          "text": "openai(apiKey=<process.env.OPENAI_API_KEY>).chat.completions.create"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:OPENAI_API_KEY"
+    },
+    {
+      "attrs": {
+        "binding": "one-of-several",
+        "where": "azure/functionapp.bicep"
+      },
+      "dst": "azure-kv:example-kv/pinecone-api-key",
+      "evidence": [
+        {
+          "file": "azure/functionapp.bicep",
+          "line": 10,
+          "reader": "azure.app-setting",
+          "text": "PINECONE_API_KEY <- @Microsoft.KeyVault(SecretUri=https://example-kv.vault.azure.net/secrets/pinecone-api-key/)"
+        }
+      ],
+      "kind": "bound-to",
+      "name": "",
+      "src": "env:.:PINECONE_API_KEY"
+    },
+    {
+      "attrs": {
+        "binding": "one-of-several",
+        "where": "databricks/job.json"
+      },
+      "dst": "databricks:ml-scope/pinecone-api-key",
+      "evidence": [
+        {
+          "file": "databricks/job.json",
+          "line": 5,
+          "reader": "databricks.secret-reference",
+          "text": "{{secrets/ml-scope/pinecone-api-key}}"
+        }
+      ],
+      "kind": "bound-to",
+      "name": "",
+      "src": "env:.:PINECONE_API_KEY"
+    },
+    {
+      "attrs": {
+        "binding": "one-of-several",
+        "where": "workload:chart:Deployment/_/rag-api"
+      },
+      "dst": "k8s-secret:chart:_/rag-api-providers#pinecone",
+      "evidence": [
+        {
+          "file": "chart/templates/deployment.yaml",
+          "line": 15,
+          "reader": "k8s.env-secret-key-ref",
+          "text": "secretKeyRef rag-api-providers#pinecone"
+        }
+      ],
+      "kind": "bound-to",
+      "name": "",
+      "src": "env:.:PINECONE_API_KEY"
+    },
+    {
+      "attrs": {
+        "through": "Pinecone(api_key"
+      },
+      "dst": "provider:pinecone",
+      "evidence": [
+        {
+          "file": "app/rag.py",
+          "line": 9,
+          "reader": "python.key-sent",
+          "text": "Pinecone(api_key=<os.environ[PINECONE_API_KEY]>)"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:PINECONE_API_KEY"
+    },
+    {
+      "attrs": {
+        "how": "literal",
+        "shape": "number"
+      },
+      "dst": "file:app/Dockerfile",
+      "evidence": [
+        {
+          "file": "app/Dockerfile",
+          "line": 2,
+          "reader": "dockerfile.env",
+          "text": "RAG_PAGE_SIZE=<literal>"
+        }
+      ],
+      "kind": "set-in",
+      "name": "",
+      "src": "env:.:RAG_PAGE_SIZE"
+    },
+    {
+      "attrs": {
+        "how": "empty"
+      },
+      "dst": "file:app/.env.example",
+      "evidence": [
+        {
+          "file": "app/.env.example",
+          "line": 2,
+          "reader": "dotenv.assignment",
+          "text": "RAG_TWILIO_SID=<empty>"
+        }
+      ],
+      "kind": "set-in",
+      "name": "",
+      "src": "env:.:RAG_TWILIO_SID"
+    },
+    {
+      "attrs": {},
+      "dst": "databricks:ml-scope/twilio-token",
+      "evidence": [
+        {
+          "file": "databricks/job.json",
+          "line": 7,
+          "reader": "databricks.secret-reference",
+          "text": "{{secrets/ml-scope/twilio-token}}"
+        }
+      ],
+      "kind": "bound-to",
+      "name": "",
+      "src": "env:.:RAG_TWILIO_TOKEN"
+    },
+    {
+      "attrs": {
+        "through": "Client(password"
+      },
+      "dst": "provider:twilio",
+      "evidence": [
+        {
+          "file": "app/settings.py",
+          "line": 18,
+          "reader": "python.key-sent",
+          "text": "Client(password=<Settings.twilio_token>)"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:RAG_TWILIO_TOKEN"
+    },
+    {
+      "attrs": {
+        "how": "for-later-steps"
+      },
+      "dst": "file:.github/workflows/deploy.yml",
+      "evidence": [
+        {
+          "file": ".github/workflows/deploy.yml",
+          "line": 9,
+          "reader": "shell.github-env",
+          "text": "RELEASE=<for later steps>"
+        }
+      ],
+      "kind": "set-in",
+      "name": "",
+      "src": "env:.:RELEASE"
+    },
+    {
+      "attrs": {
+        "through": "curl -H authorization"
+      },
+      "dst": "endpoint:GET:api.resend.com/domains",
+      "evidence": [
+        {
+          "file": "ci/smoke.sh",
+          "line": 5,
+          "reader": "shell.key-sent",
+          "text": "curl -H authorization <$RESEND_API_KEY> GET api.resend.com/domains"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:RESEND_API_KEY"
+    },
+    {
+      "attrs": {},
+      "dst": "gh-secret:.:RESEND_API_KEY",
+      "evidence": [
+        {
+          "file": ".github/workflows/deploy.yml",
+          "line": 11,
+          "reader": "github.actions-workflow",
+          "text": "RESEND_API_KEY: secrets.RESEND_API_KEY"
+        }
+      ],
+      "kind": "bound-to",
+      "name": "",
+      "src": "env:.:RESEND_API_KEY"
+    },
+    {
+      "attrs": {
+        "through": "Resend() by its own default"
+      },
+      "dst": "provider:resend",
+      "evidence": [
+        {
+          "file": "web/env.ts",
+          "line": 12,
+          "reader": "javascript.default-read",
+          "text": "Resend() by its own default"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:RESEND_API_KEY"
+    },
+    {
+      "attrs": {
+        "how": "literal",
+        "shape": "email"
+      },
+      "dst": "file:web/compose.yaml",
+      "evidence": [
+        {
+          "file": "web/compose.yaml",
+          "line": 7,
+          "reader": "compose.environment",
+          "text": "RESEND_FROM=<literal>"
+        }
+      ],
+      "kind": "set-in",
+      "name": "",
+      "src": "env:.:RESEND_FROM"
+    },
+    {
+      "attrs": {
+        "through": "fetch(headers[x-api-key]"
+      },
+      "dst": "endpoint:GET:rag-api.internal.example/cves/{}",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 18,
+          "reader": "javascript.key-sent",
+          "text": "fetch(headers[x-api-key]=<process.env.SERVICE_API_KEY>)"
+        }
+      ],
+      "kind": "sent-to",
+      "name": "",
+      "src": "env:.:SERVICE_API_KEY"
+    },
+    {
+      "attrs": {
+        "how": "handed-in"
+      },
+      "dst": "file:web/compose.yaml",
+      "evidence": [
+        {
+          "file": "web/compose.yaml",
+          "line": 6,
+          "reader": "compose.environment",
+          "text": "SERVICE_API_KEY=<handed-in>"
+        }
+      ],
+      "kind": "set-in",
+      "name": "",
+      "src": "env:.:SERVICE_API_KEY"
+    },
+    {
+      "attrs": {
+        "how": "env RESEND_API_KEY",
+        "job": "smoke"
+      },
+      "dst": "gh-secret:.:RESEND_API_KEY",
+      "evidence": [
+        {
+          "file": ".github/workflows/deploy.yml",
+          "line": 11,
+          "reader": "github.actions-workflow",
+          "text": "secrets.RESEND_API_KEY (env RESEND_API_KEY)"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:.github/workflows/deploy.yml"
+    },
+    {
+      "attrs": {
+        "job": "smoke"
+      },
+      "dst": "gh-secret:.:RESEND_API_KEY",
+      "evidence": [
+        {
+          "file": ".github/workflows/deploy.yml",
+          "line": 11,
+          "reader": "github.actions-workflow",
+          "text": "RESEND_API_KEY: secrets.RESEND_API_KEY"
+        }
+      ],
+      "kind": "sets",
+      "name": "RESEND_API_KEY",
+      "src": "file:.github/workflows/deploy.yml"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:ADMIN_API_KEY",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 13,
+          "reader": "python.env-read",
+          "text": "os.environ[ADMIN_API_KEY]"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:app/api.py"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:AZURE_OPENAI_KEY",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 14,
+          "reader": "python.env-read",
+          "text": "os.environ[AZURE_OPENAI_KEY]"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:app/api.py"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:LANGSMITH_API_KEY",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 42,
+          "reader": "python.env-read",
+          "text": "os.environ[LANGSMITH_API_KEY]"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:app/api.py"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:NIST_API_KEY",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 16,
+          "reader": "python.env-read",
+          "text": "os.environ[NIST_API_KEY]"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:app/api.py"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:SERVICE_API_KEY",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 12,
+          "reader": "python.env-read",
+          "text": "os.environ[SERVICE_API_KEY]"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:app/api.py"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:AZURE_OPENAI_KEY",
+      "evidence": [
+        {
+          "file": "app/rag.py",
+          "line": 14,
+          "reader": "python.env-read",
+          "text": "os.environ.get(AZURE_OPENAI_KEY)"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:app/rag.py"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:LANGSMITH_API_KEY",
+      "evidence": [
+        {
+          "file": "app/rag.py",
+          "line": 10,
+          "reader": "python.env-read",
+          "text": "os.getenv(LANGSMITH_API_KEY)"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:app/rag.py"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:NIST_API_KEY",
+      "evidence": [
+        {
+          "file": "app/rag.py",
+          "line": 15,
+          "reader": "python.env-read",
+          "text": "os.environ.get(NIST_API_KEY)"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:app/rag.py"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:PINECONE_API_KEY",
+      "evidence": [
+        {
+          "file": "app/rag.py",
+          "line": 9,
+          "reader": "python.env-read",
+          "text": "os.environ[PINECONE_API_KEY]"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:app/rag.py"
+    },
+    {
+      "attrs": {
+        "default": "first"
+      },
+      "dst": "env:.:ANTHROPIC_API_KEY",
+      "evidence": [
+        {
+          "file": "app/settings.py",
+          "line": 19,
+          "reader": "python.default-read",
+          "text": "Anthropic() reads ANTHROPIC_API_KEY"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:app/settings.py"
+    },
+    {
+      "attrs": {
+        "case": "any"
+      },
+      "dst": "env:.:RAG_PAGE_SIZE",
+      "evidence": [
+        {
+          "file": "app/settings.py",
+          "line": 14,
+          "reader": "python.settings-read",
+          "text": "Settings.page_size"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:app/settings.py"
+    },
+    {
+      "attrs": {
+        "case": "any"
+      },
+      "dst": "env:.:RAG_TWILIO_SID",
+      "evidence": [
+        {
+          "file": "app/settings.py",
+          "line": 12,
+          "reader": "python.settings-read",
+          "text": "Settings.twilio_sid"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:app/settings.py"
+    },
+    {
+      "attrs": {
+        "case": "any"
+      },
+      "dst": "env:.:RAG_TWILIO_TOKEN",
+      "evidence": [
+        {
+          "file": "app/settings.py",
+          "line": 13,
+          "reader": "python.settings-read",
+          "text": "Settings.twilio_token"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:app/settings.py"
+    },
+    {
+      "attrs": {
+        "container": "api",
+        "family": "rag-api",
+        "region": "us-east-1"
+      },
+      "dst": "aws-sm:arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rag-api/admin-Ab12Cd#key",
+      "evidence": [
+        {
+          "file": "aws/task-definition.json",
+          "line": 10,
+          "reader": "ecs.task-definition",
+          "text": "ADMIN_API_KEY <- arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rag-api/admin-Ab12Cd:key::"
+        }
+      ],
+      "kind": "mentions",
+      "name": "ADMIN_API_KEY",
+      "src": "file:aws/task-definition.json"
+    },
+    {
+      "attrs": {},
+      "dst": "aws-sm:prod/rag-api/db#password",
+      "evidence": [
+        {
+          "file": "aws/template.yaml",
+          "line": 7,
+          "reader": "aws.cloudformation-dynamic-reference",
+          "text": "{{resolve:secretsmanager:prod/rag-api/db:SecretString:password}}"
+        }
+      ],
+      "kind": "mentions",
+      "name": "DB_PASSWORD",
+      "src": "file:aws/template.yaml"
+    },
+    {
+      "attrs": {},
+      "dst": "aws-ssm:/prod/nist/api-key",
+      "evidence": [
+        {
+          "file": "aws/template.yaml",
+          "line": 8,
+          "reader": "aws.cloudformation-dynamic-reference",
+          "text": "{{resolve:ssm-secure:/prod/nist/api-key}}"
+        }
+      ],
+      "kind": "mentions",
+      "name": "NIST_API_KEY",
+      "src": "file:aws/template.yaml"
+    },
+    {
+      "attrs": {},
+      "dst": "azure-kv:example-kv/azure-openai-key",
+      "evidence": [
+        {
+          "file": "azure/functionapp.bicep",
+          "line": 14,
+          "reader": "azure.app-setting",
+          "text": "AZURE_OPENAI_KEY <- @Microsoft.KeyVault(VaultName=example-kv;SecretName=azure-openai-key)"
+        }
+      ],
+      "kind": "mentions",
+      "name": "AZURE_OPENAI_KEY",
+      "src": "file:azure/functionapp.bicep"
+    },
+    {
+      "attrs": {},
+      "dst": "azure-kv:example-kv/pinecone-api-key",
+      "evidence": [
+        {
+          "file": "azure/functionapp.bicep",
+          "line": 10,
+          "reader": "azure.app-setting",
+          "text": "PINECONE_API_KEY <- @Microsoft.KeyVault(SecretUri=https://example-kv.vault.azure.net/secrets/pinecone-api-key/)"
+        }
+      ],
+      "kind": "mentions",
+      "name": "PINECONE_API_KEY",
+      "src": "file:azure/functionapp.bicep"
+    },
+    {
+      "attrs": {},
+      "dst": "azure-kv:langsmith-api-key",
+      "evidence": [
+        {
+          "file": "azure/functionapp.bicep",
+          "line": 18,
+          "reader": "azure.app-setting",
+          "text": "LANGSMITH_API_KEY <- @Microsoft.KeyVault(VaultName=${keyVaultName};SecretName=langsmith-api-key)"
+        }
+      ],
+      "kind": "mentions",
+      "name": "LANGSMITH_API_KEY",
+      "src": "file:azure/functionapp.bicep"
+    },
+    {
+      "attrs": {
+        "class": "rag-api-keyvault",
+        "file": "pinecone"
+      },
+      "dst": "azure-kv:example-kv/pinecone-api-key",
+      "evidence": [
+        {
+          "file": "chart/templates/keyvault-class.yaml",
+          "line": 13,
+          "reader": "csi.secret-provider-class",
+          "text": "rag-api-keyvault: pinecone <- azure-kv:example-kv/pinecone-api-key"
+        }
+      ],
+      "kind": "csi-object",
+      "name": "",
+      "src": "file:chart/templates/keyvault-class.yaml"
+    },
+    {
+      "attrs": {},
+      "dst": "vault:secret/data/ml/nist",
+      "evidence": [
+        {
+          "file": "chart/values.yaml",
+          "line": 3,
+          "reader": "vault.agent-inject-annotation",
+          "text": "vault.hashicorp.com/agent-inject-secret-nist: \"secret/data/ml/nist"
+        }
+      ],
+      "kind": "mentions",
+      "name": "nist",
+      "src": "file:chart/values.yaml"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:RELEASE",
+      "evidence": [
+        {
+          "file": "ci/smoke.sh",
+          "line": 6,
+          "reader": "shell.env-read",
+          "text": "$RELEASE"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:ci/smoke.sh"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:RESEND_API_KEY",
+      "evidence": [
+        {
+          "file": "ci/smoke.sh",
+          "line": 5,
+          "reader": "shell.env-read",
+          "text": "$RESEND_API_KEY"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:ci/smoke.sh"
+    },
+    {
+      "attrs": {
+        "fallback": "yes"
+      },
+      "dst": "env:.:SMOKE_TIMEOUT",
+      "evidence": [
+        {
+          "file": "ci/smoke.sh",
+          "line": 4,
+          "reader": "shell.env-read",
+          "text": "$SMOKE_TIMEOUT"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:ci/smoke.sh"
+    },
+    {
+      "attrs": {},
+      "dst": "databricks:ml-scope/anthropic-api-key",
+      "evidence": [
+        {
+          "file": "databricks/job.json",
+          "line": 8,
+          "reader": "databricks.secret-reference",
+          "text": "{{secrets/ml-scope/anthropic-api-key}}"
+        }
+      ],
+      "kind": "mentions",
+      "name": "ANTHROPIC_API_KEY",
+      "src": "file:databricks/job.json"
+    },
+    {
+      "attrs": {},
+      "dst": "databricks:ml-scope/langsmith-api-key",
+      "evidence": [
+        {
+          "file": "databricks/job.json",
+          "line": 6,
+          "reader": "databricks.secret-reference",
+          "text": "{{secrets/ml-scope/langsmith-api-key}}"
+        }
+      ],
+      "kind": "mentions",
+      "name": "LANGSMITH_API_KEY",
+      "src": "file:databricks/job.json"
+    },
+    {
+      "attrs": {},
+      "dst": "databricks:ml-scope/pinecone-api-key",
+      "evidence": [
+        {
+          "file": "databricks/job.json",
+          "line": 5,
+          "reader": "databricks.secret-reference",
+          "text": "{{secrets/ml-scope/pinecone-api-key}}"
+        }
+      ],
+      "kind": "mentions",
+      "name": "PINECONE_API_KEY",
+      "src": "file:databricks/job.json"
+    },
+    {
+      "attrs": {},
+      "dst": "databricks:ml-scope/twilio-token",
+      "evidence": [
+        {
+          "file": "databricks/job.json",
+          "line": 7,
+          "reader": "databricks.secret-reference",
+          "text": "{{secrets/ml-scope/twilio-token}}"
+        }
+      ],
+      "kind": "mentions",
+      "name": "RAG_TWILIO_TOKEN",
+      "src": "file:databricks/job.json"
+    },
+    {
+      "attrs": {
+        "default": "first"
+      },
+      "dst": "env:.:RESEND_API_KEY",
+      "evidence": [
+        {
+          "file": "web/env.ts",
+          "line": 12,
+          "reader": "javascript.default-read",
+          "text": "Resend() reads RESEND_API_KEY"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:web/env.ts"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:RESEND_FROM",
+      "evidence": [
+        {
+          "file": "web/env.ts",
+          "line": 8,
+          "reader": "javascript.env-read",
+          "text": "parse(process.env).RESEND_FROM"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:web/env.ts"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:SERVICE_API_KEY",
+      "evidence": [
+        {
+          "file": "web/env.ts",
+          "line": 7,
+          "reader": "javascript.env-read",
+          "text": "parse(process.env).SERVICE_API_KEY"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:web/env.ts"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:NIST_API_KEY",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 8,
+          "reader": "javascript.env-read",
+          "text": "process.env.NIST_API_KEY"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:web/server.ts"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:OPENAI_API_KEY",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 7,
+          "reader": "javascript.env-read",
+          "text": "process.env.OPENAI_API_KEY"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:web/server.ts"
+    },
+    {
+      "attrs": {},
+      "dst": "env:.:SERVICE_API_KEY",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 8,
+          "reader": "javascript.env-read",
+          "text": "process.env.SERVICE_API_KEY"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "file:web/server.ts"
+    },
+    {
+      "attrs": {},
+      "dst": "avp:secret/data/ml/batch#api_key",
+      "evidence": [
+        {
+          "file": "argo/secret.yaml",
+          "line": 9,
+          "reader": "avp.secret-placeholder",
+          "text": "<api_key> under secret/data/ml/batch"
+        }
+      ],
+      "kind": "synced-from",
+      "name": "",
+      "src": "k8s-secret:argo:_/batch-providers#langsmith"
+    },
+    {
+      "attrs": {},
+      "dst": "k8s-secret:argo:_/batch-providers",
+      "evidence": [],
+      "kind": "part-of",
+      "name": "",
+      "src": "k8s-secret:argo:_/batch-providers#langsmith"
+    },
+    {
+      "attrs": {},
+      "dst": "avp:secret/data/ml/pinecone#api_key",
+      "evidence": [
+        {
+          "file": "argo/secret.yaml",
+          "line": 8,
+          "reader": "avp.secret-placeholder",
+          "text": "<path:secret/data/ml/pinecone#api_key>"
+        }
+      ],
+      "kind": "synced-from",
+      "name": "",
+      "src": "k8s-secret:argo:_/batch-providers#pinecone"
+    },
+    {
+      "attrs": {},
+      "dst": "k8s-secret:argo:_/batch-providers",
+      "evidence": [],
+      "kind": "part-of",
+      "name": "",
+      "src": "k8s-secret:argo:_/batch-providers#pinecone"
+    },
+    {
+      "attrs": {},
+      "dst": "external:chart:ClusterSecretStore/platform-aws:prod/rag-api/db",
+      "evidence": [
+        {
+          "file": "chart/templates/externalsecret.yaml",
+          "line": 29,
+          "reader": "eso.external-secret",
+          "text": "remoteRef prod/rag-api/db"
+        }
+      ],
+      "kind": "synced-from",
+      "name": "",
+      "src": "k8s-secret:chart:_/rag-api-db"
+    },
+    {
+      "attrs": {
+        "kv_version": "v2"
+      },
+      "dst": "vault:[secret]ml/nist",
+      "evidence": [
+        {
+          "file": "chart/templates/vault-nist.yaml",
+          "line": 8,
+          "reader": "vso.vault-secret",
+          "text": "VaultStaticSecret rag-api-nist: [secret]ml/nist"
+        }
+      ],
+      "kind": "synced-from",
+      "name": "",
+      "src": "k8s-secret:chart:_/rag-api-nist"
+    },
+    {
+      "attrs": {},
+      "dst": "k8s-secret:chart:_/rag-api-nist",
+      "evidence": [],
+      "kind": "part-of",
+      "name": "",
+      "src": "k8s-secret:chart:_/rag-api-nist#api_key"
+    },
+    {
+      "attrs": {},
+      "dst": "k8s-secret:chart:_/rag-api-providers",
+      "evidence": [],
+      "kind": "part-of",
+      "name": "",
+      "src": "k8s-secret:chart:_/rag-api-providers#langsmith"
+    },
+    {
+      "attrs": {
+        "kv_version": "v2",
+        "server": "https://vault.example.internal"
+      },
+      "dst": "vault:[secret]ml/langsmith#api_key",
+      "evidence": [
+        {
+          "file": "chart/templates/externalsecret.yaml",
+          "line": 16,
+          "reader": "eso.external-secret",
+          "text": "remoteRef ml/langsmith#api_key"
+        }
+      ],
+      "kind": "synced-from",
+      "name": "",
+      "src": "k8s-secret:chart:_/rag-api-providers#langsmith"
+    },
+    {
+      "attrs": {},
+      "dst": "k8s-secret:chart:_/rag-api-providers",
+      "evidence": [],
+      "kind": "part-of",
+      "name": "",
+      "src": "k8s-secret:chart:_/rag-api-providers#pinecone"
+    },
+    {
+      "attrs": {
+        "kv_version": "v2",
+        "server": "https://vault.example.internal"
+      },
+      "dst": "vault:[secret]ml/pinecone#api_key",
+      "evidence": [
+        {
+          "file": "chart/templates/externalsecret.yaml",
+          "line": 12,
+          "reader": "eso.external-secret",
+          "text": "remoteRef ml/pinecone#api_key"
+        }
+      ],
+      "kind": "synced-from",
+      "name": "",
+      "src": "k8s-secret:chart:_/rag-api-providers#pinecone"
+    },
+    {
+      "attrs": {},
+      "dst": "file:chart/templates/registry-credentials.yaml",
+      "evidence": [
+        {
+          "file": "chart/templates/registry-credentials.yaml",
+          "line": 8,
+          "reader": "sealed-secrets.sealed-secret",
+          "text": "encryptedData..dockerconfigjson"
+        }
+      ],
+      "kind": "sealed-in-file",
+      "name": "",
+      "src": "k8s-secret:chart:_/registry-credentials#.dockerconfigjson"
+    },
+    {
+      "attrs": {},
+      "dst": "k8s-secret:chart:_/registry-credentials",
+      "evidence": [],
+      "kind": "part-of",
+      "name": "",
+      "src": "k8s-secret:chart:_/registry-credentials#.dockerconfigjson"
+    },
+    {
+      "attrs": {},
+      "dst": "provider:azure-openai",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 37,
+          "reader": "python.key-sent",
+          "text": "azure-openai chat.completions.create"
+        },
+        {
+          "file": "app/rag.py",
+          "line": 18,
+          "reader": "python.key-sent",
+          "text": "azure-openai chat.completions.create"
+        }
+      ],
+      "kind": "on",
+      "name": "",
+      "src": "operation:azure-openai:chat.completions.create"
+    },
+    {
+      "attrs": {},
+      "dst": "provider:openai",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 23,
+          "reader": "javascript.key-sent",
+          "text": "openai chat.completions.create"
+        }
+      ],
+      "kind": "on",
+      "name": "",
+      "src": "operation:openai:chat.completions.create"
+    },
+    {
+      "attrs": {
+        "how": "handler",
+        "key": "env:.:LANGSMITH_API_KEY"
+      },
+      "dst": "endpoint:DELETE:api.smith.langchain.com/runs/{}",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 43,
+          "reader": "python.route",
+          "text": "DELETE api.smith.langchain.com/runs/{}"
+        }
+      ],
+      "kind": "calls",
+      "name": "",
+      "src": "route:.:DELETE:/admin/runs/{run_id}"
+    },
+    {
+      "attrs": {
+        "how": "handler",
+        "key": "env:.:LANGSMITH_API_KEY"
+      },
+      "dst": "endpoint:GET:api.smith.langchain.com/sessions",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 44,
+          "reader": "python.route",
+          "text": "GET api.smith.langchain.com/sessions"
+        }
+      ],
+      "kind": "calls",
+      "name": "",
+      "src": "route:.:DELETE:/admin/runs/{run_id}"
+    },
+    {
+      "attrs": {
+        "how": "depends on require_admin"
+      },
+      "dst": "env:.:ADMIN_API_KEY",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 25,
+          "reader": "python.route",
+          "text": "ADMIN_KEY = <os.environ[ADMIN_API_KEY]>"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "route:.:DELETE:/admin/runs/{run_id}"
+    },
+    {
+      "attrs": {
+        "how": "handler"
+      },
+      "dst": "env:.:LANGSMITH_API_KEY",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 42,
+          "reader": "python.route",
+          "text": "os.environ[LANGSMITH_API_KEY]"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "route:.:DELETE:/admin/runs/{run_id}"
+    },
+    {
+      "attrs": {
+        "how": "handler",
+        "key": "env:.:NIST_API_KEY"
+      },
+      "dst": "endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 31,
+          "reader": "python.route",
+          "text": "GET services.nvd.nist.gov/rest/json/cves/2.0"
+        }
+      ],
+      "kind": "calls",
+      "name": "",
+      "src": "route:.:GET:/cves/{cve_id}"
+    },
+    {
+      "attrs": {
+        "how": "depends on require_key"
+      },
+      "dst": "env:.:SERVICE_API_KEY",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 20,
+          "reader": "python.route",
+          "text": "SERVICE_KEY = <os.environ[SERVICE_API_KEY]>"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "route:.:GET:/cves/{cve_id}"
+    },
+    {
+      "attrs": {
+        "how": "handler",
+        "key": "env:.:SERVICE_API_KEY"
+      },
+      "dst": "endpoint:GET:rag-api.internal.example/cves/{}",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 18,
+          "reader": "javascript.route",
+          "text": "GET rag-api.internal.example/cves/{}"
+        }
+      ],
+      "kind": "calls",
+      "name": "",
+      "src": "route:.:GET:/v2/cves/:id"
+    },
+    {
+      "attrs": {
+        "how": "handler",
+        "key": "env:.:NIST_API_KEY"
+      },
+      "dst": "endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 16,
+          "reader": "javascript.route",
+          "text": "GET services.nvd.nist.gov/rest/json/cves/2.0"
+        }
+      ],
+      "kind": "calls",
+      "name": "",
+      "src": "route:.:GET:/v2/cves/:id"
+    },
+    {
+      "attrs": {
+        "how": "handler"
+      },
+      "dst": "env:.:NIST_API_KEY",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 16,
+          "reader": "javascript.route",
+          "text": "NIST_API_KEY = <process.env.NIST_API_KEY>"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "route:.:GET:/v2/cves/:id"
+    },
+    {
+      "attrs": {
+        "how": "depends on requireKey"
+      },
+      "dst": "env:.:SERVICE_API_KEY",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 11,
+          "reader": "javascript.route",
+          "text": "serviceKey = <process.env.SERVICE_API_KEY>"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "route:.:GET:/v2/cves/:id"
+    },
+    {
+      "attrs": {
+        "how": "handler"
+      },
+      "dst": "env:.:SERVICE_API_KEY",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 18,
+          "reader": "javascript.route",
+          "text": "serviceKey = <process.env.SERVICE_API_KEY>"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "route:.:GET:/v2/cves/:id"
+    },
+    {
+      "attrs": {
+        "how": "handler",
+        "key": "env:.:NIST_API_KEY"
+      },
+      "dst": "endpoint:GET:services.nvd.nist.gov/rest/json/cvehistory/2.0",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 36,
+          "reader": "python.route",
+          "text": "GET services.nvd.nist.gov/rest/json/cvehistory/2.0"
+        }
+      ],
+      "kind": "calls",
+      "name": "",
+      "src": "route:.:POST:/ask"
+    },
+    {
+      "attrs": {
+        "how": "depends on require_key"
+      },
+      "dst": "env:.:SERVICE_API_KEY",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 20,
+          "reader": "python.route",
+          "text": "SERVICE_KEY = <os.environ[SERVICE_API_KEY]>"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "route:.:POST:/ask"
+    },
+    {
+      "attrs": {
+        "how": "handler",
+        "key": "env:.:AZURE_OPENAI_KEY"
+      },
+      "dst": "operation:azure-openai:chat.completions.create",
+      "evidence": [
+        {
+          "file": "app/api.py",
+          "line": 37,
+          "reader": "python.route",
+          "text": "azure-openai chat.completions.create"
+        }
+      ],
+      "kind": "calls",
+      "name": "",
+      "src": "route:.:POST:/ask"
+    },
+    {
+      "attrs": {
+        "how": "depends on requireKey"
+      },
+      "dst": "env:.:SERVICE_API_KEY",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 11,
+          "reader": "javascript.route",
+          "text": "serviceKey = <process.env.SERVICE_API_KEY>"
+        }
+      ],
+      "kind": "reads",
+      "name": "",
+      "src": "route:.:POST:/v2/summaries"
+    },
+    {
+      "attrs": {
+        "how": "handler",
+        "key": "env:.:OPENAI_API_KEY"
+      },
+      "dst": "operation:openai:chat.completions.create",
+      "evidence": [
+        {
+          "file": "web/server.ts",
+          "line": 23,
+          "reader": "javascript.route",
+          "text": "openai chat.completions.create"
+        }
+      ],
+      "kind": "calls",
+      "name": "",
+      "src": "route:.:POST:/v2/summaries"
+    },
+    {
+      "attrs": {
+        "container": "api"
+      },
+      "dst": "k8s-secret:chart:_/rag-api-db",
+      "evidence": [
+        {
+          "file": "chart/templates/deployment.yaml",
+          "line": 31,
+          "reader": "k8s.env-from-secret",
+          "text": "secretRef rag-api-db"
+        }
+      ],
+      "kind": "env-from",
+      "name": "",
+      "src": "workload:chart:Deployment/_/rag-api"
+    },
+    {
+      "attrs": {
+        "container": "api"
+      },
+      "dst": "k8s-secret:chart:_/rag-api-nist#api_key",
+      "evidence": [
+        {
+          "file": "chart/templates/deployment.yaml",
+          "line": 25,
+          "reader": "k8s.env-secret-key-ref",
+          "text": "secretKeyRef rag-api-nist#api_key"
+        }
+      ],
+      "kind": "env",
+      "name": "NIST_API_KEY",
+      "src": "workload:chart:Deployment/_/rag-api"
+    },
+    {
+      "attrs": {
+        "container": "api"
+      },
+      "dst": "k8s-secret:chart:_/rag-api-providers#langsmith",
+      "evidence": [
+        {
+          "file": "chart/templates/deployment.yaml",
+          "line": 20,
+          "reader": "k8s.env-secret-key-ref",
+          "text": "secretKeyRef rag-api-providers#langsmith"
+        }
+      ],
+      "kind": "env",
+      "name": "LANGSMITH_API_KEY",
+      "src": "workload:chart:Deployment/_/rag-api"
+    },
+    {
+      "attrs": {
+        "container": "api"
+      },
+      "dst": "k8s-secret:chart:_/rag-api-providers#pinecone",
+      "evidence": [
+        {
+          "file": "chart/templates/deployment.yaml",
+          "line": 15,
+          "reader": "k8s.env-secret-key-ref",
+          "text": "secretKeyRef rag-api-providers#pinecone"
+        }
+      ],
+      "kind": "env",
+      "name": "PINECONE_API_KEY",
+      "src": "workload:chart:Deployment/_/rag-api"
+    },
+    {
+      "attrs": {},
+      "dst": "k8s-secret:chart:_/registry-credentials",
+      "evidence": [
+        {
+          "file": "chart/templates/deployment.yaml",
+          "line": 33,
+          "reader": "k8s.image-pull-secret",
+          "text": "imagePullSecrets registry-credentials"
+        }
+      ],
+      "kind": "image-pull",
+      "name": "",
+      "src": "workload:chart:Deployment/_/rag-api"
+    }
+  ],
+  "files": {
+    "read": 23
+  },
+  "gaps": [
+    {
+      "detail": "filled here; no workload read in this unit reads it",
+      "kind": "no-consumer-read",
+      "node": "k8s-secret:argo:_/batch-providers#langsmith"
+    },
+    {
+      "detail": "filled here; no workload read in this unit reads it",
+      "kind": "no-consumer-read",
+      "node": "k8s-secret:argo:_/batch-providers#pinecone"
+    },
+    {
+      "detail": "bound in 3 places in this repository: azure-kv:langsmith-api-key, databricks:ml-scope/langsmith-api-key, k8s-secret:chart:_/rag-api-providers#langsmith",
+      "kind": "multiple-bindings",
+      "node": "env:.:LANGSMITH_API_KEY",
+      "targets": [
+        "azure-kv:langsmith-api-key",
+        "databricks:ml-scope/langsmith-api-key",
+        "k8s-secret:chart:_/rag-api-providers#langsmith"
+      ]
+    },
+    {
+      "detail": "bound in 2 places in this repository: aws-ssm:/prod/nist/api-key, k8s-secret:chart:_/rag-api-nist#api_key",
+      "kind": "multiple-bindings",
+      "node": "env:.:NIST_API_KEY",
+      "targets": [
+        "aws-ssm:/prod/nist/api-key",
+        "k8s-secret:chart:_/rag-api-nist#api_key"
+      ]
+    },
+    {
+      "detail": "code reads it; nothing read in this repository binds that name",
+      "kind": "no-binding-read",
+      "node": "env:.:OPENAI_API_KEY"
+    },
+    {
+      "detail": "bound in 3 places in this repository: azure-kv:example-kv/pinecone-api-key, databricks:ml-scope/pinecone-api-key, k8s-secret:chart:_/rag-api-providers#pinecone",
+      "kind": "multiple-bindings",
+      "node": "env:.:PINECONE_API_KEY",
+      "targets": [
+        "azure-kv:example-kv/pinecone-api-key",
+        "databricks:ml-scope/pinecone-api-key",
+        "k8s-secret:chart:_/rag-api-providers#pinecone"
+      ]
+    },
+    {
+      "detail": "code reads it; nothing read in this repository binds it to a store, and it is set in app/Dockerfile (literal)",
+      "kind": "set-in-file",
+      "node": "env:.:RAG_PAGE_SIZE"
+    },
+    {
+      "detail": "code reads it; nothing read in this repository binds it to a store, and it is set in app/.env.example (empty)",
+      "kind": "set-in-file",
+      "node": "env:.:RAG_TWILIO_SID"
+    },
+    {
+      "detail": "code reads it; nothing read in this repository binds it to a store, and it is set in .github/workflows/deploy.yml (for-later-steps)",
+      "kind": "set-in-file",
+      "node": "env:.:RELEASE"
+    },
+    {
+      "detail": "code reads it; nothing read in this repository binds it to a store, and it is set in web/compose.yaml (literal)",
+      "kind": "set-in-file",
+      "node": "env:.:RESEND_FROM"
+    },
+    {
+      "detail": "code reads it; nothing read in this repository binds it to a store, and it is set in web/compose.yaml (handed-in)",
+      "kind": "set-in-file",
+      "node": "env:.:SERVICE_API_KEY"
+    },
+    {
+      "detail": "a script reads it with a default of its own; nothing read in this repository binds that name",
+      "kind": "no-binding-read",
+      "node": "env:.:SMOKE_TIMEOUT"
+    },
+    {
+      "code": [
+        "."
+      ],
+      "detail": "bound as DB_PASSWORD; no code read in this repository names it",
+      "kind": "bound-not-named",
+      "name": "DB_PASSWORD",
+      "node": "aws-sm:prod/rag-api/db#password",
+      "repository": "."
+    }
+  ],
+  "nodes": [
+    {
+      "attrs": {
+        "key": "api_key",
+        "path": "secret/data/ml/batch"
+      },
+      "id": "avp:secret/data/ml/batch#api_key",
+      "kind": "avp"
+    },
+    {
+      "attrs": {
+        "key": "api_key",
+        "path": "secret/data/ml/pinecone"
+      },
+      "id": "avp:secret/data/ml/pinecone#api_key",
+      "kind": "avp"
+    },
+    {
+      "attrs": {
+        "json_key": "key",
+        "secret_id": "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rag-api/admin-Ab12Cd"
+      },
+      "id": "aws-sm:arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rag-api/admin-Ab12Cd#key",
+      "kind": "aws-secretsmanager"
+    },
+    {
+      "attrs": {
+        "json_key": "password",
+        "secret_id": "prod/rag-api/db"
+      },
+      "id": "aws-sm:prod/rag-api/db#password",
+      "kind": "aws-secretsmanager"
+    },
+    {
+      "attrs": {
+        "name": "/prod/nist/api-key"
+      },
+      "id": "aws-ssm:/prod/nist/api-key",
+      "kind": "aws-ssm"
+    },
+    {
+      "attrs": {
+        "name": "azure-openai-key",
+        "object_type": "secret",
+        "vault": "example-kv"
+      },
+      "id": "azure-kv:example-kv/azure-openai-key",
+      "kind": "azure-keyvault"
+    },
+    {
+      "attrs": {
+        "name": "pinecone-api-key",
+        "object_type": "secret",
+        "vault": "example-kv"
+      },
+      "id": "azure-kv:example-kv/pinecone-api-key",
+      "kind": "azure-keyvault"
+    },
+    {
+      "attrs": {
+        "name": "langsmith-api-key",
+        "object_type": "secret"
+      },
+      "id": "azure-kv:langsmith-api-key",
+      "kind": "azure-keyvault"
+    },
+    {
+      "attrs": {
+        "key": "anthropic-api-key",
+        "scope": "ml-scope"
+      },
+      "id": "databricks:ml-scope/anthropic-api-key",
+      "kind": "databricks"
+    },
+    {
+      "attrs": {
+        "key": "langsmith-api-key",
+        "scope": "ml-scope"
+      },
+      "id": "databricks:ml-scope/langsmith-api-key",
+      "kind": "databricks"
+    },
+    {
+      "attrs": {
+        "key": "pinecone-api-key",
+        "scope": "ml-scope"
+      },
+      "id": "databricks:ml-scope/pinecone-api-key",
+      "kind": "databricks"
+    },
+    {
+      "attrs": {
+        "key": "twilio-token",
+        "scope": "ml-scope"
+      },
+      "id": "databricks:ml-scope/twilio-token",
+      "kind": "databricks"
+    },
+    {
+      "attrs": {
+        "host": "api.smith.langchain.com",
+        "method": "DELETE",
+        "path": "/runs/{}"
+      },
+      "id": "endpoint:DELETE:api.smith.langchain.com/runs/{}",
+      "kind": "endpoint"
+    },
+    {
+      "attrs": {
+        "host": "api.resend.com",
+        "method": "GET",
+        "path": "/domains"
+      },
+      "id": "endpoint:GET:api.resend.com/domains",
+      "kind": "endpoint"
+    },
+    {
+      "attrs": {
+        "host": "api.smith.langchain.com",
+        "method": "GET",
+        "path": "/sessions"
+      },
+      "id": "endpoint:GET:api.smith.langchain.com/sessions",
+      "kind": "endpoint"
+    },
+    {
+      "attrs": {
+        "host": "rag-api.internal.example",
+        "method": "GET",
+        "path": "/cves/{}"
+      },
+      "id": "endpoint:GET:rag-api.internal.example/cves/{}",
+      "kind": "endpoint"
+    },
+    {
+      "attrs": {
+        "host": "services.nvd.nist.gov",
+        "method": "GET",
+        "path": "/rest/json/cvehistory/2.0"
+      },
+      "id": "endpoint:GET:services.nvd.nist.gov/rest/json/cvehistory/2.0",
+      "kind": "endpoint"
+    },
+    {
+      "attrs": {
+        "host": "services.nvd.nist.gov",
+        "method": "GET",
+        "path": "/rest/json/cves/2.0"
+      },
+      "id": "endpoint:GET:services.nvd.nist.gov/rest/json/cves/2.0",
+      "kind": "endpoint"
+    },
+    {
+      "attrs": {
+        "host": "api.smith.langchain.com",
+        "method": "POST",
+        "path": "/runs"
+      },
+      "id": "endpoint:POST:api.smith.langchain.com/runs",
+      "kind": "endpoint"
+    },
+    {
+      "attrs": {
+        "name": "ADMIN_API_KEY",
+        "repository": "."
+      },
+      "id": "env:.:ADMIN_API_KEY",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "ANTHROPIC_API_KEY",
+        "repository": "."
+      },
+      "id": "env:.:ANTHROPIC_API_KEY",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "AZURE_OPENAI_KEY",
+        "repository": "."
+      },
+      "id": "env:.:AZURE_OPENAI_KEY",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "LANGSMITH_API_KEY",
+        "repository": "."
+      },
+      "id": "env:.:LANGSMITH_API_KEY",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "NIST_API_KEY",
+        "repository": "."
+      },
+      "id": "env:.:NIST_API_KEY",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "OPENAI_API_KEY",
+        "repository": "."
+      },
+      "id": "env:.:OPENAI_API_KEY",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "PINECONE_API_KEY",
+        "repository": "."
+      },
+      "id": "env:.:PINECONE_API_KEY",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "RAG_PAGE_SIZE",
+        "repository": "."
+      },
+      "id": "env:.:RAG_PAGE_SIZE",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "RAG_TWILIO_SID",
+        "repository": "."
+      },
+      "id": "env:.:RAG_TWILIO_SID",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "RAG_TWILIO_TOKEN",
+        "repository": "."
+      },
+      "id": "env:.:RAG_TWILIO_TOKEN",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "RELEASE",
+        "repository": "."
+      },
+      "id": "env:.:RELEASE",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "RESEND_API_KEY",
+        "repository": "."
+      },
+      "id": "env:.:RESEND_API_KEY",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "RESEND_FROM",
+        "repository": "."
+      },
+      "id": "env:.:RESEND_FROM",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "SERVICE_API_KEY",
+        "repository": "."
+      },
+      "id": "env:.:SERVICE_API_KEY",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "name": "SMOKE_TIMEOUT",
+        "repository": "."
+      },
+      "id": "env:.:SMOKE_TIMEOUT",
+      "kind": "env"
+    },
+    {
+      "attrs": {
+        "key": "prod/rag-api/db",
+        "store_kind": "ClusterSecretStore",
+        "store_name": "platform-aws",
+        "unit": "chart"
+      },
+      "id": "external:chart:ClusterSecretStore/platform-aws:prod/rag-api/db",
+      "kind": "external"
+    },
+    {
+      "attrs": {
+        "path": ".github/workflows/deploy.yml"
+      },
+      "id": "file:.github/workflows/deploy.yml",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "app/.env.example"
+      },
+      "id": "file:app/.env.example",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "app/Dockerfile"
+      },
+      "id": "file:app/Dockerfile",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "app/api.py"
+      },
+      "id": "file:app/api.py",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "app/rag.py"
+      },
+      "id": "file:app/rag.py",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "app/settings.py"
+      },
+      "id": "file:app/settings.py",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "aws/task-definition.json"
+      },
+      "id": "file:aws/task-definition.json",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "aws/template.yaml"
+      },
+      "id": "file:aws/template.yaml",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "azure/functionapp.bicep"
+      },
+      "id": "file:azure/functionapp.bicep",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "chart/templates/keyvault-class.yaml"
+      },
+      "id": "file:chart/templates/keyvault-class.yaml",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "chart/templates/registry-credentials.yaml"
+      },
+      "id": "file:chart/templates/registry-credentials.yaml",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "chart/values.yaml"
+      },
+      "id": "file:chart/values.yaml",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "ci/smoke.sh"
+      },
+      "id": "file:ci/smoke.sh",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "databricks/job.json"
+      },
+      "id": "file:databricks/job.json",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "web/compose.yaml"
+      },
+      "id": "file:web/compose.yaml",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "web/env.ts"
+      },
+      "id": "file:web/env.ts",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "path": "web/server.ts"
+      },
+      "id": "file:web/server.ts",
+      "kind": "file"
+    },
+    {
+      "attrs": {
+        "name": "RESEND_API_KEY",
+        "repository": "."
+      },
+      "id": "gh-secret:.:RESEND_API_KEY",
+      "kind": "github-actions-secret"
+    },
+    {
+      "attrs": {
+        "name": "api.smith.langchain.com"
+      },
+      "id": "host:api.smith.langchain.com",
+      "kind": "host"
+    },
+    {
+      "attrs": {
+        "name": "rag-api.internal.example"
+      },
+      "id": "host:rag-api.internal.example",
+      "kind": "host"
+    },
+    {
+      "attrs": {
+        "name": "services.nvd.nist.gov"
+      },
+      "id": "host:services.nvd.nist.gov",
+      "kind": "host"
+    },
+    {
+      "attrs": {
+        "name": "batch-providers",
+        "namespace": "_",
+        "unit": "argo"
+      },
+      "id": "k8s-secret:argo:_/batch-providers",
+      "kind": "k8s-secret"
+    },
+    {
+      "attrs": {
+        "key": "langsmith",
+        "name": "batch-providers",
+        "namespace": "_",
+        "unit": "argo"
+      },
+      "id": "k8s-secret:argo:_/batch-providers#langsmith",
+      "kind": "k8s-secret"
+    },
+    {
+      "attrs": {
+        "key": "pinecone",
+        "name": "batch-providers",
+        "namespace": "_",
+        "unit": "argo"
+      },
+      "id": "k8s-secret:argo:_/batch-providers#pinecone",
+      "kind": "k8s-secret"
+    },
+    {
+      "attrs": {
+        "name": "rag-api-db",
+        "namespace": "_",
+        "unit": "chart"
+      },
+      "id": "k8s-secret:chart:_/rag-api-db",
+      "kind": "k8s-secret"
+    },
+    {
+      "attrs": {
+        "name": "rag-api-nist",
+        "namespace": "_",
+        "unit": "chart"
+      },
+      "id": "k8s-secret:chart:_/rag-api-nist",
+      "kind": "k8s-secret"
+    },
+    {
+      "attrs": {
+        "key": "api_key",
+        "name": "rag-api-nist",
+        "namespace": "_",
+        "unit": "chart"
+      },
+      "id": "k8s-secret:chart:_/rag-api-nist#api_key",
+      "kind": "k8s-secret"
+    },
+    {
+      "attrs": {
+        "name": "rag-api-providers",
+        "namespace": "_",
+        "unit": "chart"
+      },
+      "id": "k8s-secret:chart:_/rag-api-providers",
+      "kind": "k8s-secret"
+    },
+    {
+      "attrs": {
+        "key": "langsmith",
+        "name": "rag-api-providers",
+        "namespace": "_",
+        "unit": "chart"
+      },
+      "id": "k8s-secret:chart:_/rag-api-providers#langsmith",
+      "kind": "k8s-secret"
+    },
+    {
+      "attrs": {
+        "key": "pinecone",
+        "name": "rag-api-providers",
+        "namespace": "_",
+        "unit": "chart"
+      },
+      "id": "k8s-secret:chart:_/rag-api-providers#pinecone",
+      "kind": "k8s-secret"
+    },
+    {
+      "attrs": {
+        "name": "registry-credentials",
+        "namespace": "_",
+        "unit": "chart"
+      },
+      "id": "k8s-secret:chart:_/registry-credentials",
+      "kind": "k8s-secret"
+    },
+    {
+      "attrs": {
+        "key": ".dockerconfigjson",
+        "name": "registry-credentials",
+        "namespace": "_",
+        "unit": "chart"
+      },
+      "id": "k8s-secret:chart:_/registry-credentials#.dockerconfigjson",
+      "kind": "k8s-secret"
+    },
+    {
+      "attrs": {
+        "call": "chat.completions.create",
+        "provider": "azure-openai"
+      },
+      "id": "operation:azure-openai:chat.completions.create",
+      "kind": "operation"
+    },
+    {
+      "attrs": {
+        "call": "chat.completions.create",
+        "provider": "openai"
+      },
+      "id": "operation:openai:chat.completions.create",
+      "kind": "operation"
+    },
+    {
+      "attrs": {
+        "name": "anthropic"
+      },
+      "id": "provider:anthropic",
+      "kind": "provider"
+    },
+    {
+      "attrs": {
+        "name": "azure-openai"
+      },
+      "id": "provider:azure-openai",
+      "kind": "provider"
+    },
+    {
+      "attrs": {
+        "name": "openai"
+      },
+      "id": "provider:openai",
+      "kind": "provider"
+    },
+    {
+      "attrs": {
+        "name": "pinecone"
+      },
+      "id": "provider:pinecone",
+      "kind": "provider"
+    },
+    {
+      "attrs": {
+        "name": "resend"
+      },
+      "id": "provider:resend",
+      "kind": "provider"
+    },
+    {
+      "attrs": {
+        "name": "twilio"
+      },
+      "id": "provider:twilio",
+      "kind": "provider"
+    },
+    {
+      "attrs": {
+        "method": "DELETE",
+        "path": "/admin/runs/{run_id}",
+        "repository": "."
+      },
+      "id": "route:.:DELETE:/admin/runs/{run_id}",
+      "kind": "route"
+    },
+    {
+      "attrs": {
+        "method": "GET",
+        "path": "/cves/{cve_id}",
+        "repository": "."
+      },
+      "id": "route:.:GET:/cves/{cve_id}",
+      "kind": "route"
+    },
+    {
+      "attrs": {
+        "method": "GET",
+        "path": "/v2/cves/:id",
+        "repository": "."
+      },
+      "id": "route:.:GET:/v2/cves/:id",
+      "kind": "route"
+    },
+    {
+      "attrs": {
+        "method": "POST",
+        "path": "/ask",
+        "repository": "."
+      },
+      "id": "route:.:POST:/ask",
+      "kind": "route"
+    },
+    {
+      "attrs": {
+        "method": "POST",
+        "path": "/v2/summaries",
+        "repository": "."
+      },
+      "id": "route:.:POST:/v2/summaries",
+      "kind": "route"
+    },
+    {
+      "attrs": {
+        "field": "api_key",
+        "form": "mount-key",
+        "key": "ml/langsmith",
+        "mount": "secret"
+      },
+      "id": "vault:[secret]ml/langsmith#api_key",
+      "kind": "vault"
+    },
+    {
+      "attrs": {
+        "form": "mount-key",
+        "key": "ml/nist",
+        "mount": "secret"
+      },
+      "id": "vault:[secret]ml/nist",
+      "kind": "vault"
+    },
+    {
+      "attrs": {
+        "field": "api_key",
+        "form": "mount-key",
+        "key": "ml/pinecone",
+        "mount": "secret"
+      },
+      "id": "vault:[secret]ml/pinecone#api_key",
+      "kind": "vault"
+    },
+    {
+      "attrs": {
+        "form": "path",
+        "path": "secret/data/ml/nist"
+      },
+      "id": "vault:secret/data/ml/nist",
+      "kind": "vault"
+    },
+    {
+      "attrs": {
+        "name": "rag-api",
+        "namespace": "_",
+        "unit": "chart",
+        "workload_kind": "Deployment"
+      },
+      "id": "workload:chart:Deployment/_/rag-api",
+      "kind": "workload"
+    }
+  ],
+  "notes": [],
+  "probes": [],
+  "repositories": [],
+  "schema": "1.7",
+  "stated": {
+    "avp_backend": "",
+    "deploys": []
+  },
+  "unresolved": [
+    {
+      "candidates": [
+        "aws-ssm:/prod/nist/api-key",
+        "k8s-secret:chart:_/rag-api-nist#api_key"
+      ],
+      "file": "app/api.py",
+      "line": 16,
+      "reader": "link.env-binding",
+      "reason": "the name is bound to more than one place in this repository",
+      "text": "NIST_API_KEY"
+    },
+    {
+      "candidates": [
+        "azure-kv:langsmith-api-key",
+        "databricks:ml-scope/langsmith-api-key",
+        "k8s-secret:chart:_/rag-api-providers#langsmith"
+      ],
+      "file": "app/api.py",
+      "line": 42,
+      "reader": "link.env-binding",
+      "reason": "the name is bound to more than one place in this repository",
+      "text": "LANGSMITH_API_KEY"
+    },
+    {
+      "candidates": [
+        "azure-kv:example-kv/pinecone-api-key",
+        "databricks:ml-scope/pinecone-api-key",
+        "k8s-secret:chart:_/rag-api-providers#pinecone"
+      ],
+      "file": "app/rag.py",
+      "line": 9,
+      "reader": "link.env-binding",
+      "reason": "the name is bound to more than one place in this repository",
+      "text": "PINECONE_API_KEY"
+    }
+  ],
+  "view": "operator"
+}

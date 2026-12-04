@@ -1,0 +1,244 @@
+# Configuration
+
+keylineage needs no configuration to run. Three kinds of input make its answer complete. Each is
+optional, and each says something the files alone cannot:
+
+1. **Where things are**: which repository a directory is, which repository a deployment serves, which
+   Helm render or Terraform variables file to use. A **workspace file** can hold all of them.
+2. **Statements a person makes**: that two store entries hold the same credential, or that a read
+   holds a key another repository's entry names.
+3. **Policy**: the naming rules that secrets must follow, and which repositories to read.
+
+`keylineage suggest DIR` lists the deployment statements that the files themselves imply (an image one
+directory builds and another runs, an OpenAPI document's servers, an Ingress's host). It applies none.
+Copy the ones you agree with into your workspace file.
+
+## The workspace file
+
+Every input of a scan can be named in one TOML file, so the same answer can be reproduced by anyone
+from one place. Commands that read a tree take the file in the tree's place: `scan`, `audit`,
+`who-uses`, `explain`, `diagram`, `ui` and `suggest`.
+
+```toml
+keylineage = "workspace"
+version = 1
+root = "."                                  # the directory to read
+exclude = ["vendor/**"]
+address = [".=github.com/acme/api"]
+probe = ["probes/vault.json"]               # records written by `keylineage probe`
+avp_backend = "vault"
+deploys = ["deploy/prod=github.com/acme/api"]
+serves = ["api.acme.com/v1=github.com/acme/api"]
+copies = "statements/copies.toml"
+same_key = "statements/same-key.toml"
+non_secret = ["NODE_ENV"]
+rendered = ["charts/api=renders/prod.yaml"]
+```
+
+```sh
+keylineage audit keylineage.toml
+```
+
+Rules:
+
+- **Each key is a flag, by its name**, and takes what the flag takes, in the same form. A key keylineage
+  does not know is refused, as a misspelt flag is.
+- **A path is from the workspace file's folder.** So the file means the same wherever it is checked
+  out, and wherever keylineage is run from.
+- **Flags given beside it add to its lists.** A single-value key (`avp_backend`, `copies`,
+  `same_key`) given both ways is refused: which was meant is not known.
+- **The same answer.** A workspace gives the same bytes as its inputs given as flags. The graph keeps
+  no path of either.
+
+### Several roots
+
+A `[[roots]]` table reads several directories as one tree. Use it when a local checkout should sit
+beside repositories that `keylineage repos fetch` wrote:
+
+```toml
+[[roots]]
+path = "../work"                       # what `keylineage repos fetch` wrote
+as = ""
+exclude = ["github.com/acme/api"]      # read the local checkout instead
+repositories = ["github.com/acme/api", "github.com/acme/web", "github.com/acme/deploy"]
+
+[[roots]]
+path = "../api"                        # a local checkout, with your changes
+as = "github.com/acme/api"
+```
+
+- `as` is always stated. A root without it is refused, because a checkout's `origin` may be a fork.
+- A root's `exclude` is from its own top; the workspace's `exclude` is from the whole tree.
+- `repositories`, when given, names the only repositories of that root that are read. One the root
+  does not hold is refused, so a typo never narrows what is read.
+- Refused: a repository or file that two roots provide, and a root whose `as` lies inside another's.
+  The error names both roots.
+
+`suggest` reads every root too, naming repositories as the graph does.
+
+### Several probes of a kind
+
+When you have several AWS accounts or Vault servers, list each probe record in `probe` and say which
+one a directory reads with `probe_for`:
+
+```toml
+probe = ["probes/aws-prod.json", "probes/aws-staging.json"]
+probe_for = ["deploy/prod=probes/aws-prod.json", "deploy/staging=probes/aws-staging.json"]
+```
+
+A probe named in `probe_for` must also be listed in `probe`. See [probing secret stores](probes.md).
+
+## The inputs, one by one
+
+| Flag (workspace key) | Use it when |
+|---|---|
+| `--exclude GLOB` (`exclude`) | Leave a path unread. `**` crosses directories. Use it for vendored code. |
+| `--address DIR=HOST/OWNER/NAME` (`address`) | A directory's path does not say which repository it is. A CI checkout is `.=github.com/OWNER/REPO`. |
+| `--deploys DIR=REPOSITORY` (`deploys`) | A directory of deployment files deploys another repository's code. Its code and its environment names are then joined. |
+| `--serves HOST[/BASE]=REPOSITORY` (`serves`) | A repository serves an API that others call. Each call is joined to its routes, and the keys compared. |
+| `--var-file DIR=FILE` (`var_file`) | A Terraform root module reads a variables file that is not auto-loaded, as `terraform -var-file` does. The file's path is not kept, only its hash. |
+| `--rendered CHART=FILE` (`rendered`) | A Helm chart's templates are read through what `helm template` wrote. Render with the values the environment deploys with. |
+| `--probe FILE` (`probe`) | A store's record from `keylineage probe`. |
+| `--probe-for DIR=FILE` (`probe_for`) | Several probes of one kind, and which one a directory reads. |
+| `--avp-backend vault` (`avp_backend`) | argocd-vault-plugin placeholders read from this Vault. Without it, a placeholder's secret is "backend not stated". |
+| `--copies FILE` (`copies`) | Statements that store entries hold the same credential. |
+| `--same-key FILE` (`same_key`) | Statements that a read holds an entry's key, or another. |
+| `--github-owner DIR=ORG` (`github_owner`) | A Terraform root module at DIR manages a GitHub organisation's secrets (`github_actions_organization_secret`). States which organisation, over what the provider block or the workflows say. |
+| `--non-secret NAME` (`non_secret`) | A GitHub Actions secret that is configuration, not a credential. Such names are kept out of the key lists. |
+
+Example, for a Helm chart and a Terraform root module:
+
+```sh
+keylineage audit deploy \
+  --rendered chart=renders/prod.yaml \
+  --var-file terraform/prod=terraform/prod.tfvars
+```
+
+Render a chart as the environment deploys it, not with its defaults. A chart's defaults often leave a
+Secret empty or a template switched off, and the result then says nothing about production.
+
+## Statements a person makes
+
+A statement records a fact the files cannot show. It is a question that is then not put twice.
+
+### Copies of one credential (`--copies`)
+
+Two store entries can hold one credential under two names. Keylineage reads no value, so it cannot see
+that, and says so only if told:
+
+```toml
+[copies]
+openai-prod = [
+  "aws-sm:app/openai-api-key",
+  "azure-kv:kv-prod/openai-api-key",
+  "databricks:[dbc-1.cloud.databricks.com]ml/OPENAI_API_KEY",
+  "vault:[secret]app/openai",
+]
+```
+
+Each label is one credential, with two or more entries, named as the audit names them. An entry must
+name its kind (`aws-sm:` alone is refused). Its copies are listed together in the audit, and rotated
+together.
+
+A store can also say so itself: tag a secret `keylineage-credential=LABEL` (Azure Key Vault, Secrets
+Manager, or a Vault KV version 2 secret's custom metadata). Databricks scopes have no tags, so a copy
+there must be stated in this file.
+
+To check that copies still hold the same value, use `keylineage copies verify`. To find copies
+nobody has stated yet, by what they hold, use `keylineage copies find`: it prints a `[copies]` table
+to put in this file. Both read a value only with `--read-values`, into a keyed digest.
+
+### Same key (`--same-key`)
+
+A read that names no store (`env:.:OPENAI_API_KEY` in one service) may hold an entry's key, or another
+key. Keylineage lists such a read as "possibly also" when `who-uses` is asked. A statement says which:
+
+```toml
+[same]
+"aws-sm:prod/shared/stripe" = ["env:worker:STRIPE_SECRET_KEY"]
+
+[other]
+"aws-sm:prod/shared/stripe" = ["env:web:STRIPE_SECRET_KEY"]
+```
+
+`[same]` lists reads that hold the entry's key; `[other]` lists reads that hold another key, so the
+question is closed for those. A statement is not a join: it creates no edge and changes no audit
+group.
+
+## The repository sources (`repos`)
+
+`keylineage repos list` and `keylineage repos fetch` read a file of hosts, with no place for a token. They
+use the login of each host's own tool (`gh`, `glab`, `git`):
+
+```toml
+[[source]]
+kind = "github"                 # github.com or a GitHub Enterprise Server
+host = "github.com"
+owners = ["acme-corp"]          # optional: only these organisations
+
+[[source]]
+kind = "github"
+host = "git.corp.example.com"
+
+[[source]]
+kind = "gitlab"                 # gitlab.com or self-managed
+host = "gitlab.com"
+owners = ["acme/platform"]      # optional: only these groups
+select = "accessible"           # default is "contributed"
+```
+
+```sh
+keylineage repos list sources.toml                  # which repositories would be read; fetches nothing
+keylineage repos fetch sources.toml --into WORK     # clone or update each one under WORK/HOST/PATH
+keylineage scan WORK                                # read them all, each clone as its own repository
+```
+
+## Naming policy (`naming.toml`)
+
+`keylineage naming` checks that a secret's name says what it is for. A name follows a schema of
+`UPPER_SNAKE_CASE` segments, by default `[provider, instance, role]`, joined by `__` (or `_`):
+
+```toml
+[naming]
+separator = "__"
+segments = ["provider", "instance", "role"]
+
+[naming.providers]
+databricks = "DATABRICKS"
+
+[naming.schemas.databricks]
+segments = ["provider", "workspace", "project", "role"]
+
+[naming.instances.databricks]
+"adb-111.1.azuredatabricks.net" = "A"
+
+[naming.projects]
+"github.com/acme/search" = "semantic-search"
+
+[naming.keys."app:DBX_TOKEN"]
+role = "admin"
+```
+
+- **Only secrets are checked.** A name is checked when the graph proves it holds a secret: a store or
+  a Kubernetes Secret binds it, or a credential is sent with it. A name that only says it holds a key
+  (`ADMIN_API_KEY`) is `not-proven` and is not renamed. `[naming.keys]` can state the rest.
+- **Nothing is guessed.** The provider comes from where the graph proves the name is sent, or from
+  this file. The rest comes from `[naming.keys]`.
+- **Plans are exact and checked.** `naming plan` writes the edits and their hash; `naming apply`
+  checks the hash and the scan of the edited tree before writing anything.
+
+```sh
+keylineage naming check DIR --policy naming.toml
+keylineage naming plan DIR --policy naming.toml --out names.json
+keylineage naming apply names.json --approve HASH --root DIR
+```
+
+`naming check` always exits 0; it reports and does not fail.
+
+## The known-key catalog
+
+keylineage ships a catalog of the environment variables that vendors' own SDKs read as a key: names such
+as `OPENAI_API_KEY` or `GITHUB_TOKEN`, reviewed by hand. The audit uses it to say a read is "in use as
+a key". A name the review cleared (a public key, a count, an identifier, a path) is not listed as
+spelled like a key. The catalog ships inside the package. If you find a name it judges wrongly, open an
+issue.

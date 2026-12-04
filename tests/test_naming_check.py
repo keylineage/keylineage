@@ -1,0 +1,615 @@
+"""Tests for `keylineage.naming.check`: evaluation, auto-inference, idempotency, wrong-provider, and collisions."""
+
+from __future__ import annotations
+
+import json
+
+from conftest import write_tree
+
+from keylineage.cli import main
+from keylineage.naming.check import (
+    _credential,
+    check_json,
+    check_text,
+    collect_repo_words,
+    evaluate,
+    secret_proof,
+)
+from keylineage.naming.policy import load_policy_bytes
+from keylineage.scan import scan
+
+POLICY_TOML = """\
+[naming]
+separator = "__"
+segments = ["provider", "instance", "role"]
+optional = ["sub_category"]
+
+[naming.providers]
+pinecone = "PINECONE"
+databricks = "DATABRICKS"
+openai = "OPENAI"
+
+[naming.schemas.databricks]
+segments = ["provider", "workspace", "project", "role"]
+optional = ["sub_category"]
+
+[naming.schemas.pinecone]
+segments = ["provider", "project", "role"]
+
+[naming.instances.databricks]
+"adb-111.1.azuredatabricks.net" = "A"
+"adb-222.2.azuredatabricks.net" = "B"
+
+[naming.projects]
+"app" = "etl"
+
+[naming.keys."VECTOR_STORE_PC"]
+project = "semantic_search"
+role = "ProjectEditor"
+
+[naming.keys."DBX_A"]
+role = "admin"
+
+[naming.keys."DBX_B"]
+workspace = "B"
+role = "reader"
+"""
+
+
+def _policy(toml: str = POLICY_TOML):
+    return load_policy_bytes(toml.encode("utf-8"))
+
+
+def test_evaluate_infers_provider_workspace_project_and_recognizes_compliant_idempotently():
+    doc = {
+        "repositories": ["app"],
+        "nodes": [
+            {
+                "id": "env:app:VECTOR_STORE_PC",
+                "kind": "env",
+                "attrs": {"repository": "app", "name": "VECTOR_STORE_PC"},
+            },
+            {"id": "env:app:DBX_A", "kind": "env", "attrs": {"repository": "app", "name": "DBX_A"}},
+            {
+                "id": "env:app:PINECONE__ALREADY__OK",
+                "kind": "env",
+                "attrs": {"repository": "app", "name": "PINECONE__ALREADY__OK"},
+            },
+            {
+                "id": "env:app:OPENAI__WRONG__KEY",
+                "kind": "env",
+                "attrs": {"repository": "app", "name": "OPENAI__WRONG__KEY"},
+            },
+            {
+                "id": "env:app:NO_META_PC",
+                "kind": "env",
+                "attrs": {"repository": "app", "name": "NO_META_PC"},
+            },
+            {
+                "id": "env:app:MYSTERY_KEY",
+                "kind": "env",
+                "attrs": {"repository": "app", "name": "MYSTERY_KEY"},
+            },
+            {
+                "id": "env:app:MULTI_PROV",
+                "kind": "env",
+                "attrs": {"repository": "app", "name": "MULTI_PROV"},
+            },
+            {"id": "provider:pinecone", "kind": "provider", "attrs": {}},
+            {"id": "provider:databricks", "kind": "provider", "attrs": {}},
+            {"id": "provider:openai", "kind": "provider", "attrs": {}},
+            {
+                "id": "operation:dbx:jobs",
+                "kind": "operation",
+                "attrs": {"host": "adb-111.1.azuredatabricks.net"},
+            },
+            {
+                "id": "databricks:[adb-111.1.azuredatabricks.net]ml/tok",
+                "kind": "databricks",
+                "attrs": {},
+            },
+            {
+                "id": "databricks-scope:adb-111.1.azuredatabricks.net/ml",
+                "kind": "databricks-scope",
+                "attrs": {
+                    "host": "adb-111.1.azuredatabricks.net",
+                    "workspace": "adb-111.1.azuredatabricks.net",
+                },
+            },
+        ],
+        "edges": [
+            {"src": "env:app:VECTOR_STORE_PC", "dst": "provider:pinecone", "kind": "sent-to"},
+            {"src": "env:app:DBX_A", "dst": "operation:dbx:jobs", "kind": "sent-to"},
+            {"src": "operation:dbx:jobs", "dst": "provider:databricks", "kind": "on"},
+            {
+                "src": "env:app:DBX_A",
+                "dst": "databricks:[adb-111.1.azuredatabricks.net]ml/tok",
+                "kind": "bound-to",
+            },
+            {
+                "src": "databricks:[adb-111.1.azuredatabricks.net]ml/tok",
+                "dst": "databricks-scope:adb-111.1.azuredatabricks.net/ml",
+                "kind": "in-scope",
+            },
+            {"src": "env:app:PINECONE__ALREADY__OK", "dst": "provider:pinecone", "kind": "sent-to"},
+            {"src": "env:app:OPENAI__WRONG__KEY", "dst": "provider:pinecone", "kind": "sent-to"},
+            {"src": "env:app:NO_META_PC", "dst": "provider:pinecone", "kind": "sent-to"},
+            {"src": "env:app:MULTI_PROV", "dst": "provider:pinecone", "kind": "sent-to"},
+            {"src": "env:app:MULTI_PROV", "dst": "provider:openai", "kind": "sent-to"},
+        ],
+    }
+    report = evaluate(doc, _policy())
+    by_name = {item["name"]: item for item in report["items"]}
+
+    assert by_name["VECTOR_STORE_PC"]["status"] == "rename"
+    assert by_name["VECTOR_STORE_PC"]["target"] == "PINECONE__SEMANTIC_SEARCH__PROJECT_EDITOR"
+
+    # Databricks workspace "A" inferred from proven host, project "ETL" from [naming.projects], role "ADMIN" from [naming.keys]
+    assert by_name["DBX_A"]["status"] == "rename"
+    assert by_name["DBX_A"]["target"] == "DATABRICKS__A__ETL__ADMIN"
+
+    # Already-compliant name recognized with zero [naming.keys] entry
+    assert by_name["PINECONE__ALREADY__OK"]["status"] == "compliant"
+    assert by_name["PINECONE__ALREADY__OK"]["compliant"] is True
+
+    # Syntactically compliant name whose sent-to proves a different provider
+    assert by_name["OPENAI__WRONG__KEY"]["status"] == "wrong-provider"
+    assert by_name["OPENAI__WRONG__KEY"]["provider"] == "pinecone"
+
+    # Provider proven, project defaulted from repo, role still missing -> never guessed!
+    assert by_name["NO_META_PC"]["status"] == "needs-metadata"
+    assert by_name["NO_META_PC"]["missing_fields"] == ["role"]
+
+    # The name says it holds a key, and nothing proves it: no rename is planned for it
+    assert by_name["MYSTERY_KEY"]["status"] == "not-proven"
+    # Checked as every name was before, neither sent-to nor policy names a provider
+    assert {i["name"]: i["status"] for i in evaluate(doc, _policy(), all_names=True)["items"]}[
+        "MYSTERY_KEY"
+    ] == "missing-provider"
+
+    # Conflicting sent-to providers
+    assert by_name["MULTI_PROV"]["status"] == "ambiguous-provider"
+
+    text = check_text(report)
+    assert "keylineage naming check: 1 compliant, 6 non-compliant (7 total)" in text
+    assert "PINECONE__SEMANTIC_SEARCH__PROJECT_EDITOR" in text
+    assert json.loads(check_json(report)) == report
+
+
+def test_evaluate_idempotency_for_unregistered_provider_and_single_underscore_escape_hatch():
+    policy_single = _policy(
+        '[naming]\nseparator = "_"\nsegments = ["provider", "project", "role"]\n[naming.providers]\npinecone = "PINECONE"\n'
+    )
+    doc = {
+        "repositories": ["."],
+        "nodes": [
+            {
+                "id": "env:PINECONE_SEMANTIC_SEARCH_EDITOR",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "PINECONE_SEMANTIC_SEARCH_EDITOR"},
+            },
+            {
+                "id": "env:PINECONE_BAD",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "PINECONE_BAD"},
+            },
+            {
+                "id": "env:PINECONE__DOUBLE",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "PINECONE__DOUBLE"},
+            },
+            {"id": "env:1BAD_KEY", "kind": "env", "attrs": {"repository": ".", "name": "1BAD_KEY"}},
+            {
+                "id": "env:PINECONE_a_b",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "PINECONE_a_b"},
+            },
+        ],
+        "edges": [],
+    }
+    report = evaluate(
+        doc, policy_single, all_names=True
+    )  # these show no sign of a secret: checked as every name was
+    by_name = {i["name"]: i["status"] for i in report["items"]}
+    assert by_name["PINECONE_SEMANTIC_SEARCH_EDITOR"] == "compliant"
+    assert by_name["PINECONE_BAD"] == "missing-provider"
+    assert by_name["PINECONE__DOUBLE"] == "missing-provider"
+    assert by_name["1BAD_KEY"] == "missing-provider"
+    assert by_name["PINECONE_a_b"] == "missing-provider"
+
+    # Unregistered provider proven via sent-to with default schema
+    policy_default = _policy("[naming]\n")
+    doc2 = {
+        "repositories": ["."],
+        "nodes": [
+            {
+                "id": "env:STRIPE__PROD__BILLING",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "STRIPE__PROD__BILLING"},
+            },
+            {
+                "id": "env:STRIPE__TOO__MANY__PARTS__HERE",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "STRIPE__TOO__MANY__PARTS__HERE"},
+            },
+            {
+                "id": "env:EXPLICIT_SAME",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "EXPLICIT_SAME"},
+            },
+            {"id": "provider:stripe", "kind": "provider", "attrs": {}},
+        ],
+        "edges": [
+            {"src": "env:STRIPE__PROD__BILLING", "dst": "provider:stripe", "kind": "sent-to"},
+            {
+                "src": "env:STRIPE__TOO__MANY__PARTS__HERE",
+                "dst": "provider:stripe",
+                "kind": "sent-to",
+            },
+        ],
+    }
+    rep2 = evaluate(doc2, policy_default)
+    b2 = {i["name"]: i["status"] for i in rep2["items"]}
+    assert b2["STRIPE__PROD__BILLING"] == "compliant"
+    assert b2["STRIPE__TOO__MANY__PARTS__HERE"] == "needs-metadata"
+
+    # Explicit rule whose computed target equals the current name -> compliant
+    policy_exact = _policy(
+        '[naming]\n[naming.keys."STRIPE__PROD__BILLING"]\nprovider = "stripe"\ninstance = "prod"\nrole = "billing"\n'
+    )
+    rep3 = evaluate(doc2, policy_exact)
+    assert {i["name"]: i["status"] for i in rep3["items"]}["STRIPE__PROD__BILLING"] == "compliant"
+
+
+def test_collisions_fail_closed_across_deploys_closure_reserved_words_and_duplicates():
+    policy = _policy(
+        """\
+[naming]
+[naming.keys."K1"]
+provider = "pinecone"
+instance = "prod"
+role = "editor"
+
+[naming.keys."K2"]
+provider = "pinecone"
+instance = "prod"
+role = "editor"
+
+[naming.keys."K_RESERVED"]
+provider = "github"
+instance = "prod"
+role = "token"
+
+[naming.keys."K_EXISTS_IN_DEPLOY"]
+provider = "openai"
+instance = "prod"
+role = "chat"
+
+[naming.keys."K_WORD_IN_CODE"]
+provider = "anthropic"
+instance = "prod"
+role = "agent"
+
+[naming.keys."K_SELF"]
+provider = "stripe"
+instance = "prod"
+role = "billing"
+"""
+    )
+    doc = {
+        "repositories": ["deploy", "app"],
+        "stated": {"deploys": [{"directory": "deploy/k8s", "code": "app"}, "ignored"]},
+        "nodes": [
+            {"id": "env:app:K1", "kind": "env", "attrs": {"repository": "app", "name": "K1"}},
+            {"id": "env:app:K2", "kind": "env", "attrs": {"repository": "app", "name": "K2"}},
+            {
+                "id": "env:app:K_RESERVED",
+                "kind": "env",
+                "attrs": {"repository": "app", "name": "K_RESERVED"},
+            },
+            {
+                "id": "env:app:K_EXISTS_IN_DEPLOY",
+                "kind": "env",
+                "attrs": {"repository": "app", "name": "K_EXISTS_IN_DEPLOY"},
+            },
+            {
+                "id": "env:app:K_WORD_IN_CODE",
+                "kind": "env",
+                "attrs": {"repository": "app", "name": "K_WORD_IN_CODE"},
+            },
+            {
+                "id": "env:deploy:OPENAI__PROD__CHAT",
+                "kind": "env",
+                "attrs": {"repository": "deploy", "name": "OPENAI__PROD__CHAT"},
+            },
+            {"id": "file:deploy/x.yaml", "kind": "file", "attrs": {"repository": "deploy"}},
+        ],
+        "edges": [
+            {
+                "src": "file:deploy/x.yaml",
+                "dst": "aws-sm:x",
+                "kind": "mentions",
+                "name": "EXTRA_BOUND",
+            },
+        ],
+    }
+    report = evaluate(doc, policy, extra_words={"app": {"anthropic__prod__agent"}})
+    by_name = {item["name"]: item for item in report["items"]}
+
+    assert by_name["K1"]["status"] == "collision" and "another rename" in by_name["K1"]["detail"]
+    assert by_name["K2"]["status"] == "collision" and "another rename" in by_name["K2"]["detail"]
+    assert (
+        by_name["K_RESERVED"]["status"] == "collision"
+        and "reserved" in by_name["K_RESERVED"]["detail"]
+    )
+    assert (
+        by_name["K_EXISTS_IN_DEPLOY"]["status"] == "collision"
+        and "already exists" in by_name["K_EXISTS_IN_DEPLOY"]["detail"]
+    )
+    assert (
+        by_name["K_WORD_IN_CODE"]["status"] == "collision"
+        and "identifier in code" in by_name["K_WORD_IN_CODE"]["detail"]
+    )
+
+    # Filtering by --repository MUST preserve cross-closure collision verdicts
+    app_only = evaluate(
+        doc, policy, repository="app", extra_words={"app": {"anthropic__prod__agent"}}
+    )
+    assert all(i["repository"] == "app" for i in app_only["items"])
+    assert {i["name"]: i["status"] for i in app_only["items"]}["K1"] == "collision"
+
+    # allow_existing_targets=True (retire mode) skips existing-name collision while still rejecting reserved & duplicates
+    report_retire = evaluate(
+        doc, policy, extra_words={"app": {"anthropic__prod__agent"}}, allow_existing_targets=True
+    )
+    by_retire = {item["name"]: item for item in report_retire["items"]}
+    assert by_retire["K_EXISTS_IN_DEPLOY"]["status"] == "rename"
+    assert by_retire["K_RESERVED"]["status"] == "collision"
+    assert by_retire["K1"]["status"] == "collision"
+
+
+def test_sibling_bound_to_provider_inheritance_for_retire_and_collect_repo_words(tmp_path):
+    root = write_tree(
+        tmp_path,
+        {
+            "app.py": "import os\nfrom openai import OpenAI\nOpenAI(api_key=os.environ['OPENAI__PROD__CHAT'])\n",
+            "README.md": "ignored by collect_repo_words\n",
+            "k8s.yaml": (
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n      - name: c\n        env:\n"
+                "        - name: OLD_OPENAI\n          valueFrom:\n            secretKeyRef:\n              name: s\n              key: k\n"
+                "        - name: OPENAI__PROD__CHAT\n          valueFrom:\n            secretKeyRef:\n              name: s\n              key: k\n"
+            ),
+        },
+    )
+    (tmp_path / "bin.py").write_bytes(b"\x00\x01\x02")
+    doc = scan(root)
+    words = collect_repo_words(root)
+    assert "openai__prod__chat" in words["."]
+    policy = _policy('[naming]\n[naming.keys."OLD_OPENAI"]\ninstance = "prod"\nrole = "chat"\n')
+    # OLD_OPENAI has zero code reads, yet inherits `openai` from sibling OPENAI__PROD__CHAT bound to the same K8s Secret key!
+    rep = evaluate(doc, policy, allow_existing_targets=True, include_bound_only=True)
+    by_name = {i["name"]: i for i in rep["items"]}
+    assert by_name["OLD_OPENAI"]["provider"] == "openai"
+    assert by_name["OLD_OPENAI"]["target"] == "OPENAI__PROD__CHAT"
+    assert by_name["OPENAI__PROD__CHAT"]["status"] == "compliant"
+
+
+def test_closure_for_single_dot_repo_deploy_and_ambiguous_hosts(tmp_path):
+    doc = {
+        "repositories": ["."],
+        "stated": {
+            "deploys": [
+                {"directory": "k8s", "code": "."},
+                {"directory": "ghost", "code": "missing"},
+            ]
+        },
+        "nodes": [
+            {
+                "id": "env:DBX_MULTI",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "DBX_MULTI"},
+            },
+            {
+                "id": "env:SIBLING_NO_SENT",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "SIBLING_NO_SENT"},
+            },
+            {
+                "id": "env:SIBLING_WITH_SENT",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "SIBLING_WITH_SENT"},
+            },
+            {
+                "id": "env:SIBLING_UNSENT_ONLY",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "SIBLING_UNSENT_ONLY"},
+            },
+            {"id": "env:WITH_OPT", "kind": "env", "attrs": {"repository": ".", "name": "WITH_OPT"}},
+            {"id": "provider:databricks", "kind": "provider", "attrs": {}},
+            {"id": "endpoint:unknown", "kind": "endpoint", "attrs": {}},
+            {"id": "workload:k8s", "kind": "workload", "attrs": {"unit": "."}},
+            {"id": "aws-sm:shared", "kind": "aws-secretsmanager", "attrs": {}},
+            {"id": "aws-sm:orphan", "kind": "aws-secretsmanager", "attrs": {}},
+        ],
+        "edges": [
+            {"src": "env:DBX_MULTI", "dst": "provider:databricks", "kind": "sent-to"},
+            {"src": "env:DBX_MULTI", "dst": "endpoint:unknown", "kind": "sent-to"},
+            {
+                "src": "env:DBX_MULTI",
+                "dst": "databricks:[adb-111.1.azuredatabricks.net]s/k",
+                "kind": "bound-to",
+            },
+            {
+                "src": "env:DBX_MULTI",
+                "dst": "databricks:[adb-222.2.azuredatabricks.net]s/k",
+                "kind": "bound-to",
+            },
+            {"src": "env:SIBLING_WITH_SENT", "dst": "provider:databricks", "kind": "sent-to"},
+            {"src": "env:SIBLING_WITH_SENT", "dst": "aws-sm:shared", "kind": "bound-to"},
+            {"src": "env:SIBLING_NO_SENT", "dst": "aws-sm:shared", "kind": "bound-to"},
+            {"src": "env:SIBLING_UNSENT_ONLY", "dst": "aws-sm:orphan", "kind": "bound-to"},
+            {
+                "src": "workload:k8s",
+                "dst": "databricks:[adb-111.1.azuredatabricks.net]s/k",
+                "kind": "env",
+                "name": "BOUND_DBX",
+            },
+        ],
+    }
+    policy = _policy(
+        "[naming]\n"
+        '[naming.schemas.databricks]\nsegments = ["provider", "workspace", "role"]\noptional = ["sub_category"]\n'
+        '[naming.instances.databricks]\n"adb-111.1.azuredatabricks.net" = "A"\n"adb-222.2.azuredatabricks.net" = "B"\n'
+        '[naming.keys."DBX_MULTI"]\nrole = "admin"\n'
+        '[naming.keys."WITH_OPT"]\nprovider = "databricks"\nworkspace = "A"\nrole = "admin"\nsub_category = "nightly"\n'
+        '[naming.keys."BOUND_DBX"]\nprovider = "databricks"\nrole = "reader"\n'
+    )
+    rep = evaluate(doc, policy, include_bound_only=True)
+    by_name = {i["name"]: i for i in rep["items"]}
+    # Two different workspaces linked -> never guess which workspace!
+    assert by_name["DBX_MULTI"]["status"] == "needs-metadata"
+    assert by_name["DBX_MULTI"]["missing_fields"] == ["workspace"]
+    # Sibling env node inherits provider from shared bound-to target
+    assert by_name["SIBLING_NO_SENT"]["provider"] == "databricks"
+    assert by_name["SIBLING_UNSENT_ONLY"]["status"] == "missing-provider"
+    # Optional sub_category normalized into segments
+    assert by_name["WITH_OPT"]["target"] == "DATABRICKS__A__ADMIN__NIGHTLY"
+    assert by_name["WITH_OPT"]["segments"]["sub_category"] == "NIGHTLY"
+    # Bound-only Databricks edge infers workspace A from databricks:[host] target
+    assert by_name["BOUND_DBX"]["target"] == "DATABRICKS__A__READER"
+
+    # Large/unreadable file skipped cleanly by collect_repo_words
+    (tmp_path / "huge.py").write_bytes(b"a" * (3 * 1024 * 1024))
+    assert collect_repo_words(str(tmp_path)) == {}
+
+
+def test_only_a_name_that_holds_a_secret_is_checked_and_a_name_alone_proves_nothing(
+    tmp_path, capsys
+):
+    """A store binding or a credential's place proves a secret; a name that only says key is `not-proven`; the rest are
+    not checked, and a literal shaped as configuration (a number, an email address, ...) rules a key-named name out."""
+
+    tree = {
+        "app.py": (
+            "import os\nfrom pinecone import Pinecone\n"
+            "Pinecone(api_key=os.environ['VECTOR_STORE_PC'])\n"  # sent where a credential goes
+            "os.environ['ADMIN_API_KEY']\n"  # says key, nothing proves it
+            "os.environ['CACHE_KEY']\n"  # says key, and its only value is a number: configuration
+            "os.environ['PAGE_SIZE']\n"  # nothing at all
+            "os.environ['DB_URL']\n"  # bound to a store below
+        ),
+        "Dockerfile": "FROM x\nENV CACHE_KEY=3600\n",
+        "pod.yaml": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\nspec:\n  containers:\n    - name: c\n      env:\n        - name: DB_URL\n          valueFrom:\n            secretKeyRef:\n              name: db\n              key: url\n",
+    }
+    root = write_tree(tmp_path / "t", tree)
+    document = __import__("keylineage.scan", fromlist=["scan"]).scan(root)
+    report = evaluate(document, _policy())
+    by_name = {i["name"]: i["status"] for i in report["items"]}
+    assert (
+        set(by_name) == {"VECTOR_STORE_PC", "ADMIN_API_KEY", "DB_URL"}
+        and by_name["ADMIN_API_KEY"] == "not-proven"
+    )
+    assert {i["name"]: i["why"].split(" ", 1)[0] for i in report["not_checked"]} == {
+        "CACHE_KEY": "every",
+        "PAGE_SIZE": "no",
+    }
+    assert {i["name"] for i in evaluate(document, _policy(), all_names=True)["items"]} == {
+        "VECTOR_STORE_PC",
+        "ADMIN_API_KEY",
+        "CACHE_KEY",
+        "PAGE_SIZE",
+        "DB_URL",
+    }
+    policy = tmp_path / "naming.toml"
+    policy.write_text('[naming]\n[naming.keys."ADMIN_API_KEY"]\nprovider = "pinecone"\n')
+    assert main(["naming", "check", root, "--policy", str(policy)]) == 0
+    text = capsys.readouterr().out
+    assert (
+        "not checked (2): nothing shows they hold a secret; --all-names checks them too\n  CACHE_KEY\n  PAGE_SIZE\n"
+        in text
+    )
+    assert "not-proven" not in text  # listed in [naming.keys]: you say it holds a secret
+    assert main(["naming", "check", root, "--policy", str(policy), "--all-names"]) == 0
+    assert "not checked" not in capsys.readouterr().out
+
+
+def test_an_mcp_server_s_env_or_url_proves_no_secret_and_its_key_header_does():
+
+    assert not _credential({"attrs": {"through": "mcp env LOG_LEVEL"}}) and not _credential(
+        {"attrs": {"through": "mcp url"}}
+    )
+    assert _credential({"attrs": {"through": "mcp headers Authorization"}}) and _credential(
+        {"attrs": {"through": "Pinecone(api_key"}}
+    )
+    assert not _credential({"attrs": {"through": "mcp headers X-Trace"}})
+    document = {
+        "nodes": [
+            {"id": "env:A", "kind": "env"},
+            {"id": "env:B", "kind": "env"},
+            {"id": "k8s-secret:x", "kind": "k8s-secret"},
+            {"id": "provider:p", "kind": "provider"},
+            {"id": "cm:x", "kind": "config"},
+        ],
+        "edges": [
+            {
+                "src": "env:A",
+                "dst": "provider:p",
+                "kind": "sent-to",
+                "attrs": {"through": "x(api_key"},
+            },
+            {"src": "env:A", "dst": "k8s-secret:x", "kind": "bound-to"},
+            {
+                "src": "env:A",
+                "dst": "provider:p",
+                "kind": "sent-to",
+                "attrs": {"through": "y(api_key"},
+            },
+            {"src": "env:B", "dst": "cm:x", "kind": "bound-to"},
+            {
+                "src": "env:B",
+                "dst": "provider:p",
+                "kind": "sent-to",
+                "attrs": {"through": "mcp env LOG_LEVEL"},
+            },
+            # A literal shaped as configuration in one place and not in another rules nothing out.
+            {
+                "src": "env:B",
+                "dst": "file:a",
+                "kind": "set-in",
+                "attrs": {"how": "literal", "shape": "number"},
+            },
+            {"src": "env:B", "dst": "file:b", "kind": "set-in", "attrs": {"how": "literal"}},
+            {
+                "src": "env:C",
+                "dst": "file:a",
+                "kind": "set-in",
+                "attrs": {"how": "literal", "shape": "number"},
+            },
+            {"src": "env:C", "dst": "file:b", "kind": "set-in", "attrs": {"how": "handed-in"}},
+            "not an edge",
+        ],
+    }
+    assert secret_proof(document) == ({"env:A": "bound"}, {"env:C"})
+
+
+def test_a_name_only_a_binding_names_is_proven_and_not_checked_names_are_of_the_repository_asked():
+    document = {
+        "repositories": ["a", "b"],
+        "nodes": [
+            {"id": "workload:w", "kind": "workload", "attrs": {"unit": "a"}},
+            {"id": "k8s-secret:a:db", "kind": "k8s-secret", "attrs": {"unit": "a"}},
+            {
+                "id": "env:a:PAGE_SIZE",
+                "kind": "env",
+                "attrs": {"repository": "a", "name": "PAGE_SIZE"},
+            },
+            {"id": "env:b:RELEASE", "kind": "env", "attrs": {"repository": "b", "name": "RELEASE"}},
+        ],
+        "edges": [{"src": "workload:w", "dst": "k8s-secret:a:db", "kind": "env", "name": "DB_URL"}],
+    }
+    report = evaluate(document, _policy(), include_bound_only=True)
+    # Bound to a Secret, and named by nothing else: proven, and checked as any secret is.
+    assert [(i["name"], i["status"]) for i in report["items"]] == [
+        ("DB_URL", "missing-provider")
+    ] and report["not_checked"][0]["name"] == "PAGE_SIZE"
+    assert [i["name"] for i in evaluate(document, _policy(), "a")["not_checked"]] == ["PAGE_SIZE"]

@@ -1,0 +1,76 @@
+# keylineage's merge request check, for GitLab CI. Copy this file into the project and include it:
+#
+#   include:
+#     - local: ci/keylineage.gitlab-ci.yml
+#
+# It scans the merge request's base and its head, and comments on what the change adds: a name code
+# reads that nothing binds (no-binding-read), a broken reference (not-in-store) or a binding nothing
+# names (bound-not-named). One note,
+# updated on each push; none until there is something to say. Nothing in the repository is run, and
+# no secret value is read: names and places only.
+#
+# Variables:
+#   KEYLINEAGE_REF           the release of keylineage to install: pinned. keylineage is installed and run without the token.
+#   KEYLINEAGE_SOURCE        what pip installs: that release, from the package index
+#   KEYLINEAGE_GITLAB_TOKEN  a project access token with the api scope, masked: the note is posted with it.
+#                         Without it there is no note, and the comment is the job's artifact.
+#   KEYLINEAGE_KINDS         the kinds of finding to report, separated by spaces
+#   KEYLINEAGE_FAIL          "true" fails the job when the change makes a finding
+keylineage-pr-check:
+  image: python:3.12-slim
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  variables:
+    GIT_DEPTH: "0"
+    KEYLINEAGE_REF: "0.1.0"
+    KEYLINEAGE_SOURCE: "keylineage==${KEYLINEAGE_REF}"
+    KEYLINEAGE_KINDS: "no-binding-read not-in-store bound-not-named"
+    KEYLINEAGE_FAIL: "true"
+  script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends git > /dev/null
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    # keylineage, and what it installs, never see the token: only the posting below does (the second audit, S7).
+    - env -u KEYLINEAGE_GITLAB_TOKEN python -m pip install --quiet --disable-pip-version-check "$KEYLINEAGE_SOURCE"
+    - |
+      set -- --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --out keylineage-comment.md
+      for kind in $KEYLINEAGE_KINDS; do set -- "$@" --kind "$kind"; done
+      status=0
+      env -u KEYLINEAGE_GITLAB_TOKEN keylineage pr-check "$@" || status=$?
+      if [ "$status" -gt 1 ]; then exit "$status"; fi
+      export KEYLINEAGE_FOUND="$status"
+    - |
+      python3 - <<'PYTHON'
+      import json, os, urllib.request
+
+      token = os.environ.get("KEYLINEAGE_GITLAB_TOKEN", "")
+      if not token:
+          print("KEYLINEAGE_GITLAB_TOKEN is not set: no note is posted; the comment is the job's artifact")
+          raise SystemExit(0)
+      notes = f"{os.environ['CI_API_V4_URL']}/projects/{os.environ['CI_PROJECT_ID']}/merge_requests/{os.environ['CI_MERGE_REQUEST_IID']}/notes"
+      body = open("keylineage-comment.md", encoding="utf-8").read()
+
+      def call(method, url, data=None):
+          request = urllib.request.Request(url, method=method, headers={"PRIVATE-TOKEN": token, "Content-Type": "application/json"}, data=None if data is None else json.dumps(data).encode())
+          with urllib.request.urlopen(request, timeout=30) as reply:
+              return json.load(reply)
+
+      # The note this check wrote before: by its first line and by its author, the token's own user, over every page of
+      # notes. Anyone may write the first line (the second audit, S4).
+      me = call("GET", f"{os.environ['CI_API_V4_URL']}/user")["id"]
+      mine, page = [], 1
+      while True:
+          found = call("GET", f"{notes}?per_page=100&sort=asc&page={page}")
+          mine += [note for note in found if note.get("author", {}).get("id") == me and str(note.get("body", "")).startswith("<!-- keylineage pr-check -->")]
+          if len(found) < 100:
+              break
+          page += 1
+      if mine:
+          call("PUT", f"{notes}/{mine[0]['id']}", {"body": body})
+      elif os.environ.get("KEYLINEAGE_FOUND") == "1":
+          call("POST", notes, {"body": body})
+      PYTHON
+    - if [ "$KEYLINEAGE_FAIL" = "true" ] && [ "$KEYLINEAGE_FOUND" = "1" ]; then echo "this change makes a finding about secrets; see the note or the artifact"; exit 1; fi
+  artifacts:
+    when: always
+    paths:
+      - keylineage-comment.md

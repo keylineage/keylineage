@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint, format, types & supply chain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Mypy type check
+        run: uv run mypy
+
+      - name: Deptry dependency hygiene
+        run: uv run deptry src
+
+      - name: Pip-audit vulnerability scan
+        run: uv run pip-audit --skip-editable
+
+      - name: Documentation site builds with no warning
+        run: sh scripts/build_docs.sh
+
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run test suite with 100% line and branch coverage
+        run: uv run pytest --cov --cov-report=term-missing
+
+      - name: Verify mutation targets match uniquely
+        run: |
+          uv run python -c '
+          import pathlib, sys
+          import scripts.mutation_check as m
+          bad = [(lbl, rel, pathlib.Path(rel).read_text(encoding="utf-8").count(old)) for lbl, rel, old, _ in m.MUTATIONS if pathlib.Path(rel).read_text(encoding="utf-8").count(old) != 1]
+          print(f"Checked {len(m.MUTATIONS)} mutation targets")
+          if bad:
+              for item in bad:
+                  print("BAD:", item)
+              sys.exit(1)
+          '
+
+  package:
+    name: Build & smoke-test package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Verify sdist and wheel contents
+        run: |
+          python3 -c '
+          import glob, tarfile, zipfile
+          wheels = glob.glob("dist/*.whl")
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(wheels) == 1 and len(sdists) == 1, (wheels, sdists)
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+              assert "keylineage/py.typed" in names
+              assert "keylineage/__init__.py" in names
+          with tarfile.open(sdists[0]) as tf:
+              members = tf.getnames()
+              assert not any(".worktrees" in m or ".coverage" in m or "keylineage-work" in m for m in members), members
+          print("Package contents verified:", wheels[0], sdists[0])
+          '
+
+      - name: Smoke-test installed wheel in isolated venv
+        run: |
+          uv venv /tmp/smoke-venv
+          uv pip install --python /tmp/smoke-venv/bin/python dist/*.whl
+          /tmp/smoke-venv/bin/keylineage --version
+          /tmp/smoke-venv/bin/keylineage scan --help >/dev/null

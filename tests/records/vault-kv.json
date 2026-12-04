@@ -1,0 +1,158 @@
+{
+ "$keylineage": "probe",
+ "address": "https://127.0.0.1:8200",
+ "as": "ldap-operator",
+ "complete": true,
+ "finished_at": "2026-11-29T22:45:46Z",
+ "kind": "vault-kv",
+ "metadata": true,
+ "mounts": [
+  {
+   "folders": [
+    {
+     "asked_at": "2026-11-29T22:45:45Z",
+     "command": [
+      "vault",
+      "kv",
+      "list",
+      "-format=json",
+      "-mount=legacy",
+      "/"
+     ],
+     "exit_code": 0,
+     "outcome": "listed",
+     "path": "",
+     "said": ""
+    }
+   ],
+   "mount": "legacy",
+   "names_not_plain": 0,
+   "secrets": [
+    {
+     "created_at": "",
+     "current_version": null,
+     "path": "batch",
+     "said": "",
+     "state": "",
+     "updated_at": "",
+     "versions": null
+    }
+   ],
+   "version": "1"
+  },
+  {
+   "folders": [
+    {
+     "asked_at": "2026-11-29T22:45:45Z",
+     "command": [
+      "vault",
+      "kv",
+      "list",
+      "-format=json",
+      "-mount=secret",
+      "/"
+     ],
+     "exit_code": 0,
+     "outcome": "listed",
+     "path": "",
+     "said": ""
+    },
+    {
+     "asked_at": "2026-11-29T22:45:45Z",
+     "command": [
+      "vault",
+      "kv",
+      "list",
+      "-format=json",
+      "-mount=secret",
+      "app/"
+     ],
+     "exit_code": 0,
+     "outcome": "listed",
+     "path": "app/",
+     "said": ""
+    },
+    {
+     "asked_at": "2026-11-29T22:45:45Z",
+     "command": [
+      "vault",
+      "kv",
+      "list",
+      "-format=json",
+      "-mount=secret",
+      "app/team/"
+     ],
+     "exit_code": 0,
+     "outcome": "listed",
+     "path": "app/team/",
+     "said": ""
+    },
+    {
+     "asked_at": "2026-11-29T22:45:45Z",
+     "command": [
+      "vault",
+      "kv",
+      "list",
+      "-format=json",
+      "-mount=secret",
+      "locked/"
+     ],
+     "exit_code": 2,
+     "outcome": "not-listed",
+     "path": "locked/",
+     "said": "Error listing secret/metadata/locked: Error making API request. URL: GET https://vault.example.com/v1/secret/metadata/locked?list=true Code: 403. Errors: * 1 error occurred: * permission denied"
+    }
+   ],
+   "mount": "secret",
+   "names_not_plain": 0,
+   "secrets": [
+    {
+     "created_at": "2024-01-02T03:04:05.123456Z",
+     "credential": "",
+     "current_version": 3,
+     "path": "app/db",
+     "said": "",
+     "state": "",
+     "updated_at": "2026-10-01T00:00:00Z",
+     "versions": 3
+    },
+    {
+     "created_at": "2021-03-04T05:06:07Z",
+     "credential": "",
+     "current_version": 1,
+     "path": "app/old-db",
+     "said": "",
+     "state": "",
+     "updated_at": "2021-03-04T05:06:07Z",
+     "versions": 1
+    },
+    {
+     "created_at": "",
+     "current_version": null,
+     "path": "app/team/token",
+     "said": "Error reading secret/metadata/app/team/token: Error making API request. URL: GET https://vault.example.com/v1/secret/metadata/app/team/token Code: 403. Errors: * 1 error occurred: * permission denied",
+     "state": "",
+     "updated_at": "",
+     "versions": null
+    },
+    {
+     "created_at": "",
+     "current_version": null,
+     "path": "top",
+     "said": "Error reading secret/metadata/top: Error making API request. URL: GET https://vault.example.com/v1/secret/metadata/top Code: 403. Errors: * 1 error occurred: * permission denied",
+     "state": "",
+     "updated_at": "",
+     "versions": null
+    }
+   ],
+   "version": "2"
+  }
+ ],
+ "namespace": "",
+ "pause_seconds": 0.0,
+ "problems": [],
+ "requests": 9,
+ "schema": "1.0",
+ "server": "prod",
+ "started_at": "2026-11-29T22:45:45Z"
+}

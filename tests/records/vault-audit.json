@@ -1,0 +1,30 @@
+{
+ "$keylineage": "probe",
+ "complete": true,
+ "finished_at": "2026-11-29T20:00:00Z",
+ "kind": "vault-audit",
+ "lines": 1,
+ "lines_not_read": 0,
+ "log": "audit.log",
+ "problems": [],
+ "read_at": "2026-11-29T20:00:00Z",
+ "schema": "1.0",
+ "secrets": [
+  {
+   "first": "2026-11-29T19:29:24Z",
+   "last": "2026-11-29T19:29:24Z",
+   "mount": "secret",
+   "namespace": "",
+   "path": "data/a",
+   "readers": [
+    {
+     "address": "10.0.0.5",
+     "last": "2026-11-29T19:29:24Z",
+     "name": "app-token",
+     "reads": 1
+    }
+   ],
+   "reads": 1
+  }
+ ]
+}

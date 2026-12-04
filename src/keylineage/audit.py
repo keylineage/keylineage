@@ -1,0 +1,1015 @@
+"""An audit of the graph: what nothing uses, what is broken, what could not be seen, what is in use.
+
+Works from the graph document, so a saved one reads the same. Every group says what its claim
+rests on, because "dead" here is never more than "nothing that was read uses it": keylineage sees
+the repositories it was given and what a probe listed, and a store does not tell a login like
+this one who reads from it.
+
+- **Dead candidates.** A name bound for code that never holds it; a Kubernetes
+  Secret filled and read by no workload; a store entry a probe listed that nothing read references;
+  and a store entry whose every reference is one of the first two, so that nothing reads it in
+  the end.
+- **Broken references.** Something names an entry that the store, asked, does not have.
+- **Not known.** What could not be settled either way, and why.
+- **In use.** Each store entry with the repositories that reference it.
+
+Nothing is hidden, and nothing is called a secret. Where a group lists the names code reads, it
+lists first those the graph shows in use as a key, then those only spelled like one, then the
+rest: an order, so that a key is not lost among `PATH` and the test settings.
+"""
+
+from __future__ import annotations
+
+import posixpath
+
+from .copies import TAG
+from .link import CONSUMES, FILLS, NON_UNREAD_NOTES, RECORD_READERS, serves
+from .model import SCHEMA, says_key
+from .naming.check import secret_proof
+from .providers import vendor_key, vendor_not_key
+from .report import MAX_PLACES, _Index, _show
+from .walk import repository_of
+
+ENTRY_KINDS = frozenset(
+    {
+        "vault",
+        "aws-secretsmanager",
+        "aws-ssm",
+        "azure-keyvault",
+        "databricks",
+        "avp",
+        "external",
+        "github-actions-secret",
+        "gcp-secretmanager",
+    }
+)
+PROBED = {
+    "vault-kv": ("vault",),
+    "databricks-secret-scopes": ("databricks",),
+    "github-actions-secrets": ("github-actions-secret",),
+    "aws-secrets": ("aws-secretsmanager", "aws-ssm"),
+    "azure-keyvault": ("azure-keyvault",),
+    "gcp-secrets": ("gcp-secretmanager",),
+}
+PROBEABLE = (
+    "vault",
+    "aws-secretsmanager",
+    "aws-ssm",
+    "azure-keyvault",
+    "databricks",
+    "github-actions-secret",
+    "gcp-secretmanager",
+)
+
+# edges that say where a store keeps an entry, not who references it
+
+DEAD = (
+    (
+        "bound-not-named",
+        "Bound to a name that the code it is bound for never names",
+        "code in a language that is not read, a name put together in a way that was not seen, or an image built elsewhere, may still read it",
+    ),
+    (
+        "workflow-env-unused",
+        "Set in a workflow's env, and referenced by no step or code read",
+        "an action or runtime process outside the scanned scripts may still read it; remove the workflow line first, then re-scan",
+    ),
+    (
+        "read-not-used",
+        "Read by code, and never used",
+        "dynamic dispatch, reflection, or an external caller may still reach it; remove the dead code first, then re-scan before deleting any store secret",
+    ),
+    (
+        "no-consumer-read",
+        "Filled, and read by no workload in its unit",
+        "a workload defined outside the files read may still read it",
+    ),
+    (
+        "no-reference-read",
+        "Stored, and referenced by nothing read",
+        "only the repositories read were looked at, and the store does not say here who reads from it",
+    ),
+)
+ONLY_DEAD = (
+    "Referenced only by one of the above, so nothing read uses it in the end",
+    "the same limits as what references it",
+)
+BROKEN = (
+    ("not-in-store", "Referenced, and the store has no such entry"),
+    ("scope-not-listed", "Referenced, and the workspace has no such scope"),
+    ("version-gone", "Referenced, and the latest version of the secret is deleted or destroyed"),
+    ("retired-credential", "Sent to an endpoint of a credential kind its provider has retired"),
+    ("scheduled-deletion", "Referenced, and the secret is deleted or scheduled for deletion"),
+    ("not-usable", "Referenced, and the store holds it disabled or past its expiry"),
+    (
+        "copies-disagree",
+        "Stated as a copy of one credential, and tagged in its store as a copy of another",
+    ),
+    (
+        "key-in-file",
+        "A key written out in a file, where whoever reads the file has it, not taken from a store",
+    ),
+    (
+        "key-mismatch",
+        "Called with one key, and served by a route that reads another (`--serves`)",
+    ),
+)
+NOT_KNOWN = (
+    ("bound-not-read", "Bound to a name that code holds, in no form read as a read"),
+    ("backend-not-stated", "Stored, and named by a placeholder whose backend was not stated"),
+    (
+        "mount-not-written",
+        "Stored, and possibly meant by a reference that does not write its mount",
+    ),
+    (
+        "vault-not-written",
+        "Stored, and possibly meant by a reference that does not write its Key Vault",
+    ),
+    (
+        "version-not-known",
+        "Stored, and possibly meant by a path under a mount whose KV version is not known",
+    ),
+    ("not-visible", "Referenced, and not visible to this login"),
+    ("not-probed", "Referenced, and not asked by the probe"),
+    (
+        "workspace-not-stated",
+        "Referenced, held in some of the workspaces probed and not in others, and nothing says which it runs in",
+    ),
+    (
+        "account-not-stated",
+        "Referenced, held in some of the AWS accounts probed and not in others, and nothing says which it reads",
+    ),
+    (
+        "server-not-stated",
+        "Referenced, held in some of the Vault servers probed and not in others, and nothing says which it reads",
+    ),
+    ("no-source-read", "Read by a workload, and filled by nothing read"),
+    ("no-binding-read", "Read by code, and bound by nothing read"),
+    (
+        "kustomization-not-applied",
+        "Read or filled under a kustomization with unfollowed resources or unapplied transforms",
+    ),
+    ("multiple-bindings", "Read by code, and bound in more than one place"),
+    (
+        "key-not-traced",
+        "Called with a key, served by a route that reads one, and one side is bound to no entry read (`--serves`)",
+    ),
+    (
+        "served-unchecked",
+        "Called with a key, and served by a route that reads none here: a check in middleware is not read (`--serves`)",
+    ),
+    ("set-in-file", "Read by code, and set in a file that names no store"),
+    ("file-not-read", "Stored or bound, and a file that may reference it was not read"),
+    (
+        "organisation-not-named",
+        "Stored for an organisation, and named by no workflow read: repositories that were not read may use it",
+    ),
+)
+# The groups that list names code reads, most of which hold no key: these are put in order.
+RANKED = frozenset({"no-binding-read", "set-in-file"})
+# The order: what the graph shows in use as a key, what is only spelled like one, and the rest.
+RANKS = (
+    (
+        "key",
+        "In use as a key",
+        "sent where a credential goes, bound to a store entry, or named as its key by a vendor's own package",
+    ),
+    (
+        "spelled",
+        "Spelled like a key",
+        "placed here by its spelling alone, and nothing read shows what it holds",
+    ),
+    ("rest", "The rest", ""),
+)
+# How a file sets a name, as the scan words it, in the order said: a value written out first.
+SET_HOW = (
+    ("literal", "a literal in"),
+    ("computed", "computed in"),
+    ("for-later-steps", "written for later steps by"),
+    ("build-arg", "a build argument of"),
+    ("handed-in", "handed in by"),
+    ("empty", "empty in"),
+)
+# An organisation's secret that only a dead candidate references is no dead candidate itself.
+ORGANISATION_ONLY_DEAD = "Stored for an organisation, and referenced only by a dead candidate above: repositories that were not read may use it"
+# Which of its repositories an organisation gives a secret to, as GitHub's listing says it.
+GIVEN = {
+    "all": "given to all its repositories",
+    "private": "given to its private repositories",
+    "selected": "given to selected repositories",
+}
+# What the audit says beside an organisation's secret in use, by which repositories its listing says are given it.
+GIVEN_TO = {
+    "all": "",
+    "private": "given to the organisation's private repositories: whether each of these is one was not asked",
+    "selected": "given to selected repositories: which ones was not asked",
+    "": "which of the organisation's repositories are given it is not known",
+}
+
+
+def _repository(index: _Index, gap: dict, repositories: frozenset[str]) -> str:
+    """The repository a gap is about; empty for a store entry, which belongs to none."""
+    if gap.get("repository"):
+        return str(gap["repository"])
+    found = index.nodes.get(str(gap.get("node", "")), {}).get("attrs")
+    found = found if isinstance(found, dict) else {}
+    if "repository" in found:
+        return str(found["repository"])
+    if "unit" in found:
+        return repository_of(posixpath.join(str(found["unit"]), "_"), repositories)
+    return ""
+
+
+def _about(index: _Index, gap: dict, repositories: frozenset[str]) -> set[str]:
+    """The repositories a gap is about: its own, or for a store entry those whose files reference it."""
+    own = _repository(index, gap, repositories)
+    if own:
+        return {own}
+    node = str(gap.get("node", ""))
+    related = [
+        node,
+        *(e.get("src", "") for e in index.into.get(node, []) if e.get("kind") == "in-secret"),
+    ]
+    return {
+        repository_of(_at(place)[0], repositories)
+        for related_id in related
+        for edge in [*index.into.get(related_id, []), *index.out.get(related_id, [])]
+        # A worked-out edge (in-secret, part-of, ...) carries no evidence, and a store's own (in-store, in-mount) cites
+        # its probe's record: neither says which repository references an entry.
+        for place in edge.get("evidence", [])
+        if not _from_a_record(place)
+    }
+
+
+def _earlier(schema: object) -> bool:
+    """Whether a graph's schema is of the same major version as this build's and an earlier minor one."""
+    mine, theirs = SCHEMA.split("."), str(schema or "").split(".")
+    return (
+        len(theirs) == 2
+        and theirs[0] == mine[0]
+        and theirs[1].isdigit()
+        and int(theirs[1]) < int(mine[1])
+    )
+
+
+def _from_a_record(place: dict) -> bool:
+    """Whether evidence cites a record (a probe's, a statement of copies), not a file of the tree: it is no repository's."""
+    return place.get("reader") in RECORD_READERS
+
+
+def _owner(place: tuple[str, int, str, bool], repositories: frozenset[str]) -> str:
+    """The repository a place of use is in; empty for a read a record shows (the second audit, R3)."""
+    return "" if place[3] else repository_of(place[0], repositories)
+
+
+def _owners(
+    place: tuple[str, int, str, bool],
+    repositories: frozenset[str],
+    deploys: tuple[tuple[str, str], ...],
+) -> set[str]:
+    """Return the repositories a place of use applies to.
+
+    Includes the place's own repository plus any repository whose code is deployed by
+    a stated `--deploys` directory containing the place.
+    """
+    own = _owner(place, repositories)
+    return (
+        {own, *serves(place[0], deploys)} if own else set()
+    )  # a record's place is no repository's
+
+
+def _at(place: dict) -> tuple[str, int]:
+    """The file and line of one piece of evidence, whatever a saved graph put there."""
+    line = place.get("line")
+    return str(place.get("file", "")), line if isinstance(line, int) else 0
+
+
+def _for(file: str, own: str, deploys: tuple[tuple[str, str], ...]) -> tuple[str, ...]:
+    """The repositories whose code a binding written in `file` is for: what was stated, else its own."""
+    return serves(file, deploys) or (own,)
+
+
+def _stated(document: dict) -> tuple[tuple[str, str], ...]:
+    stated = document.get("stated") or {}
+    return tuple(
+        (str(pair.get("directory", "")), str(pair.get("code", "")))
+        for pair in stated.get("deploys") or []
+    )
+
+
+def _places(
+    index: _Index,
+    gap: dict,
+    repositories: frozenset[str],
+    deploys: tuple[tuple[str, str], ...] = (),
+) -> str:
+    """Where the thing a gap is about is written: the edges at its node, and for a binding only the places that bind it for that code."""
+    name, repository, node = (
+        str(gap.get("name", "")),
+        str(gap.get("repository", "")),
+        str(gap.get("node", "")),
+    )
+    code = tuple(str(one) for one in gap.get("code") or ())
+    # How a file sets a name is said apart, with each file (`_set_how`): the same places are not listed twice.
+    apart = "set-in" if gap.get("kind") == "set-in-file" else None
+    found = sorted(
+        {
+            _at(e)
+            for edge in [*index.into.get(node, []), *index.out.get(node, [])]
+            if (not name or edge.get("name") == name) and edge.get("kind") != apart
+            for e in edge.get("evidence", [])
+            if not repository
+            or (
+                repository_of(_at(e)[0], repositories) == repository
+                and (not code or _for(_at(e)[0], repository, deploys) == code)
+            )
+        }
+    )
+    shown = [f"{_show(file)}:{line}" for file, line in found[:MAX_PLACES]]
+    if len(found) > MAX_PLACES:
+        shown.append(f"+{len(found) - MAX_PLACES} more")
+    return ", ".join(shown)
+
+
+def _set_how(index: _Index, node: str) -> str:
+    """How each file sets a name that nothing binds: with a literal, computed, a build argument, handed in, or empty."""
+    by_how: dict[str, set[tuple[str, int]]] = {}
+    for edge in index.out.get(node, []):
+        if edge.get("kind") == "set-in":
+            how = str((edge.get("attrs") or {}).get("how", ""))
+            by_how.setdefault(how, set()).update(_at(e) for e in edge.get("evidence", []))
+    known = dict(SET_HOW)
+    said = []
+    for how in [*(how for how in known if how in by_how), *sorted(set(by_how) - set(known))]:
+        found = sorted(by_how[how])
+        shown = [f"{_show(file)}:{line}" for file, line in found[:MAX_PLACES]]
+        if len(found) > MAX_PLACES:
+            shown.append(f"+{len(found) - MAX_PLACES} more")
+        said.append(f"{known.get(how, _show(how) + ' in')} {', '.join(shown)}")
+    return f"set: {'; '.join(said)}" if said else ""
+
+
+def _rank(index: _Index, gap: dict, proof: dict[str, str], configuration: set[str]) -> str:
+    """Where a name code reads comes in its group: in use as a key, spelled like one, or the rest.
+
+    The first is what the graph shows (`naming.check.secret_proof`: a store binds it, or it is sent
+    where a credential goes), or a name a vendor's own package reads as its key (`providers.toml`, reviewed).
+    The second is the name alone, unless every value a file gives it is shaped like configuration (a number,
+    a yes or no), or the catalog's review settled that it holds no credential (a public key, an identifier).
+    Neither the name nor a value says the name holds a secret.
+    """
+    node = str(gap.get("node", ""))
+    if node in proof:
+        return "key"
+    name = str((index.nodes.get(node, {}).get("attrs") or {}).get("name", ""))
+    if vendor_key(name):
+        return "key"
+    if vendor_not_key(name):
+        return "rest"
+    return "spelled" if says_key(name) and node not in configuration else "rest"
+
+
+def _line(
+    index: _Index,
+    gap: dict,
+    repositories: frozenset[str],
+    several: bool,
+    deploys: tuple[tuple[str, str], ...] = (),
+) -> str:
+    parts = [f"    {_show(gap.get('node', ''))}"]
+    if gap.get("name"):
+        parts.append(
+            f"as {_show(gap['name'])}"
+            + (f" in {_show(gap.get('repository', ''))}" if several else "")
+        )
+    if gap.get("kind") in ("read-not-used", "workflow-env-unused") and gap.get("detail"):
+        parts.append(_show(gap["detail"]))
+        return "   ".join(parts)
+    if gap.get("written"):
+        parts.append(f"last written {_show(gap['written'])}")
+    if gap.get("retrieved"):
+        parts.append(
+            "never retrieved"
+            if gap["retrieved"] == "never"
+            else f"last retrieved {_show(gap['retrieved'])}"
+        )
+    if gap.get("state"):
+        parts.append(f"latest version {_show(gap['state'])}")
+    if gap.get("visibility") in GIVEN:
+        parts.append(GIVEN[gap["visibility"]])
+    if gap.get("kind") == "file-not-read" and isinstance(gap.get("files"), list) and gap["files"]:
+        shown = ", ".join(_show(f) for f in gap["files"][:MAX_PLACES])
+        more = (
+            f" (+{len(gap['files']) - MAX_PLACES} more)" if len(gap["files"]) > MAX_PLACES else ""
+        )
+        parts.append(f"unread: {shown}{more}")
+    if (
+        gap.get("kind") == "multiple-bindings"
+        and isinstance(gap.get("targets"), list)
+        and gap["targets"]
+    ):
+        shown = ", ".join(_show(t) for t in gap["targets"][:MAX_PLACES])
+        more = (
+            f" (+{len(gap['targets']) - MAX_PLACES} more)"
+            if len(gap["targets"]) > MAX_PLACES
+            else ""
+        )
+        parts.append(f"targets: {shown}{more}")
+    if gap.get("kind") == "kustomization-not-applied" and gap.get("kustomization"):
+        reasons = gap.get("reasons")
+        why = (
+            f" ({', '.join(_show(r) for r in reasons[:MAX_PLACES])})"
+            if isinstance(reasons, list) and reasons
+            else ""
+        )
+        parts.append(f"kustomization: {_show(gap['kustomization'])}{why}")
+    how_set = _set_how(index, str(gap.get("node", ""))) if gap.get("kind") == "set-in-file" else ""
+    if how_set:
+        parts.append(how_set)
+    places = _places(index, gap, repositories, deploys)
+    if places:
+        parts.append(places)
+    return "   ".join(parts)
+
+
+def _count(number: int, one: str, many: str) -> str:
+    return f"{number} {one if number == 1 else many}"
+
+
+class _Uses:
+    """Who references each store entry, with the references that are themselves unused told apart."""
+
+    def __init__(self, document: dict, index: _Index, repositories: frozenset[str]) -> None:
+        self.index, self.repositories, self.deploys = index, repositories, _stated(document)
+        gaps = document.get("gaps", [])
+        # A Kubernetes Secret nothing reads, and a name nothing in its repository holds: a
+        # reference made through either one uses nothing.
+        self.unread = {
+            str(gap.get("node", "")) for gap in gaps if gap.get("kind") == "no-consumer-read"
+        }
+        # A binding is one name, bound to one thing, in one repository, for the code of certain repositories.
+        self.unnamed = {
+            (
+                str(gap.get("node", "")),
+                str(gap.get("name", "")),
+                str(gap.get("repository", "")),
+                tuple(str(one) for one in gap.get("code") or (gap.get("repository", ""),)),
+            )
+            for gap in gaps
+            if gap.get("kind") == "bound-not-named"
+        }
+        # A key of a Secret is unused as well when every workload that reads it binds it to a
+        # name nothing holds. A workload that takes the whole Secret reads every key of it.
+        # A Secret taken whole stands for every key of it: it is unused when all that read it, or any key of it, are.
+        for node_id, node in index.nodes.items():
+            if node.get("kind") != "k8s-secret":
+                continue
+            whole = next(
+                (
+                    e.get("dst", "")
+                    for e in index.out.get(node_id, [])
+                    if e.get("kind") == "part-of"
+                ),
+                node_id,
+            )
+            keys = (
+                {
+                    e.get("src", "")
+                    for e in index.into.get(node_id, [])
+                    if e.get("kind") == "part-of"
+                }
+                if whole == node_id
+                else set()
+            )
+            readers = [
+                e
+                for found in {node_id, whole, *keys}
+                for e in index.into.get(found, [])
+                if e.get("kind") in CONSUMES
+            ]
+            if readers and all(self._unnamed(edge) for edge in readers):
+                self.unread.add(node_id)
+        # What a store, asked, said it does not have is not an entry at all.
+        self.absent = {
+            str(gap.get("node", ""))
+            for gap in gaps
+            if gap.get("kind") in ("not-in-store", "scope-not-listed")
+        }
+
+    def _unnamed(self, edge: dict) -> bool:
+        """Whether every place an edge was written is a binding to a name nothing holds."""
+        places = edge.get("evidence", [])
+        return bool(places) and all(
+            (
+                edge.get("dst", ""),
+                str(edge.get("name", "")),
+                own,
+                _for(_at(e)[0], own, self.deploys),
+            )
+            in self.unnamed
+            for e in places
+            for own in [repository_of(_at(e)[0], self.repositories)]
+        )
+
+    def of(
+        self, node_id: str
+    ) -> tuple[set[tuple[str, int, str, bool]], set[tuple[str, int, str, bool]]]:
+        """The places that reference an entry or a field of it: those something uses, and those nothing does."""
+        related = [
+            node_id,
+            *(
+                e.get("src", "")
+                for e in self.index.into.get(node_id, [])
+                if e.get("kind") == "in-secret"
+            ),
+        ]
+        live: set[tuple[str, int, str, bool]] = set()
+        dead: set[tuple[str, int, str, bool]] = set()
+        for related_id in related:
+            for edge in self.index.into.get(related_id, []):
+                unused = edge.get("src", "") in self.unread or self._unnamed(edge)
+                for e in edge.get("evidence", []):
+                    (dead if unused else live).add(
+                        (*_at(e), str(edge.get("src", "")), _from_a_record(e))
+                    )
+        return live, dead
+
+    def multi_bound(self, node_id: str, repository: str = "") -> bool:
+        """Whether a store entry reaches code through a name bound in more than one place."""
+        related = [
+            node_id,
+            *(
+                e.get("src", "")
+                for e in self.index.into.get(node_id, [])
+                if e.get("kind") == "in-secret"
+            ),
+        ]
+        targets: set[str] = set(related)
+        for related_id in related:
+            for edge in self.index.into.get(related_id, []):
+                if edge.get("kind") in FILLS:
+                    secret_id = str(edge.get("src", ""))
+                    targets.add(secret_id)
+                    targets.update(
+                        str(e.get("src", ""))
+                        for e in self.index.into.get(secret_id, [])
+                        if e.get("kind") == "part-of"
+                    )
+                    targets.update(
+                        str(e.get("dst", ""))
+                        for e in self.index.out.get(secret_id, [])
+                        if e.get("kind") == "part-of"
+                    )
+        for target in targets:
+            for edge in self.index.into.get(target, []):
+                if (
+                    edge.get("kind") == "bound-to"
+                    and (edge.get("attrs") or {}).get("binding") == "one-of-several"
+                    and (
+                        not repository
+                        or any(
+                            repository
+                            in _owners((*_at(ev), "", False), self.repositories, self.deploys)
+                            for ev in edge.get("evidence", [])
+                        )
+                    )
+                ):
+                    return True
+        return False
+
+
+def findings(document: dict, repository: str = "", include_non_secrets: bool = False) -> dict:
+    """The audit as data: its summary line, what it rests on, its groups with a line for each finding, and what is in use.
+
+    Each finding keeps the id of the node it is about, so a page can link to it. `audit` prints this.
+
+    Args:
+        document: A graph document, as `scan` writes it.
+        repository: Only the findings about this repository, as the graph names it; empty for all.
+        include_non_secrets: Whether non-secret configuration in GitHub Actions secrets is listed in the usual groups.
+
+    Returns:
+        The audit as a plain document: the summary, what it rests on, its groups, and what is in use.
+    """
+    index = _Index(document)
+    repositories = frozenset(str(name) for name in document.get("repositories", []))
+    if repository and repository not in (repositories or {"."}):
+        raise ValueError(
+            f"{_show(repository)!r} is not a repository of this graph; they are: {', '.join(sorted(repositories)) or '.'}"
+        )
+    several = len(repositories) > 1 and not repository
+    deploys = _stated(document)
+    non_secret_ids = (
+        set()
+        if include_non_secrets
+        else {
+            str(n["id"])
+            for n in document.get("nodes", [])
+            if n.get("kind") == "github-actions-secret"
+            and (n.get("attrs") or {}).get("non_secret") == "yes"
+        }
+    )
+    config_in_secrets: list[dict[str, str]] = []
+    for n in sorted(document.get("nodes", []), key=lambda x: str(x.get("id", ""))):
+        if str(n.get("id", "")) not in non_secret_ids:
+            continue
+        repo = str((n.get("attrs") or {}).get("repository", ""))
+        if repository and repo != repository:
+            continue
+        config_in_secrets.append(
+            {
+                "node": str(n["id"]),
+                "line": f"  {_show(n['id'])}   stored in GitHub Actions Secrets, looks like non-secret config",
+            }
+        )
+    gaps = [
+        gap
+        for gap in document.get("gaps", [])
+        if str(gap.get("node", "")) not in non_secret_ids
+        and (not repository or repository in _about(index, gap, repositories))
+    ]
+
+    # GitHub's own token for each run is no stored entry: nothing keeps it, and nothing can leave it unused.
+    entries = [
+        n
+        for n in document.get("nodes", [])
+        if n.get("kind") in ENTRY_KINDS
+        and (n.get("attrs") or {}).get("automatic") != "yes"
+        and str(n.get("id", "")) not in non_secret_ids
+    ]
+    uses = _Uses(document, index, repositories)
+    in_use: list[dict[str, str]] = []
+    only_dead: list[dict[str, str]] = []
+    shared_only_dead: list[dict[str, str]] = []  # an organisation's: never a dead candidate
+    elsewhere: set[str] = set()  # in use, by a repository other than the one asked about
+    for node in entries:
+        # A field of a listed secret is counted with that secret, and what a store does not have is not counted.
+        if node["id"] in uses.absent or any(
+            e.get("kind") == "in-secret" for e in index.out.get(node["id"], [])
+        ):
+            continue
+        live, dead = uses.of(node["id"])
+        used_anywhere = bool(live)
+        told = node.get("attrs") or {}
+        # An organisation's secret, one entry for all its repositories: those not read may use it.
+        shared = told.get("level") == "organisation"
+        if repository:
+            live = {place for place in live if repository in _owners(place, repositories, deploys)}
+            dead = {place for place in dead if repository in _owners(place, repositories, deploys)}
+        written = max(
+            (
+                (e.get("attrs") or {}).get("updated_at", "")
+                for e in index.out.get(node["id"], [])
+                if e.get("kind") in ("in-mount", "in-store")
+            ),
+            default="",
+        )
+        accessed = max(
+            (
+                (e.get("attrs") or {}).get("accessed_at", "")
+                for e in index.out.get(node["id"], [])
+                if e.get("kind") in ("in-mount", "in-store")
+            ),
+            default="",
+        )
+        aws_listed = node.get("kind") == "aws-secretsmanager" and any(
+            e.get("kind") == "in-store" for e in index.out.get(node["id"], [])
+        )
+        when = f"   last written {_show(written)}" if written else ""
+        retrieved_note = (
+            f"   last retrieved {_show(accessed)}"
+            if accessed
+            else ("   never retrieved" if aws_listed else "")
+        )
+        if live:
+            users = sorted(set().union(*(_owners(place, repositories, deploys) for place in live)))
+            runtime = any(place[3] for place in live)
+            names = ", ".join(
+                [*(_show(user) for user in users), *(["read at runtime"] if runtime else [])]
+            )
+            used_by = (
+                f"{_count(len(users), 'repository', 'repositories')} ({names})" if users else names
+            )
+            several_bindings = (
+                "   one of several bindings" if uses.multi_bound(node["id"], repository) else ""
+            )
+            given = GIVEN_TO.get(str(told.get("visibility", "")), "") if shared else ""
+            in_use.append(
+                {
+                    "node": node["id"],
+                    "line": f"  {_show(node['id'])}   {used_by}, {_count(len(live), 'place', 'places')}{several_bindings}{'   ' + given if given else ''}{when}",
+                }
+            )
+        elif used_anywhere:
+            elsewhere.add(node["id"])
+        if not live and dead and not used_anywhere:
+            # Unused by this repository and in use by another is not unused.
+            through = ", ".join(sorted({_show(place[2]) for place in dead}))
+            (shared_only_dead if shared else only_dead).append(
+                {
+                    "node": node["id"],
+                    "line": f"    {_show(node['id'])}   through {through}{when}{retrieved_note}",
+                }
+            )
+
+    def count(kinds: tuple[tuple[str, ...], ...]) -> int:
+        wanted = {kind[0] for kind in kinds}
+        return sum(1 for gap in gaps if gap.get("kind") in wanted)
+
+    scope = (
+        f"repository {_show(repository)}"
+        if repository
+        else _count(len(repositories) or 1, "repository", "repositories")
+    )
+    summary = (
+        f"keylineage audit: {scope}; {_count(len(in_use), 'store entry', 'store entries')} in use, {_count(count(DEAD) + len(only_dead), 'dead candidate', 'dead candidates')}, "
+        f"{_count(count(BROKEN), 'broken reference', 'broken references')}, {count(NOT_KNOWN) + len(shared_only_dead)} not known"
+    )
+    rests_on: list[str] = []
+    if _earlier(document.get("schema")):
+        rests_on.append(
+            f"  this graph was written by an earlier keylineage (schema {_show(document.get('schema', ''))}, now {SCHEMA}): what it could not tell then is not in it. Scan again for a full audit."
+        )
+    stated = document.get("stated") or {}
+    if stated.get("avp_backend"):
+        rests_on.append(
+            f"  stated: argocd-vault-plugin placeholders read from {_show(stated['avp_backend'])}"
+        )
+    for pair in stated.get("deploys") or []:
+        rests_on.append(
+            f"  stated: {_show(pair.get('directory', ''))} deploys the code of {_show(pair.get('code', ''))}"
+        )
+    if stated.get("copies"):
+        rests_on.append(
+            f"  stated: which entries hold copies of one credential, in {_show(stated['copies'])}"
+        )
+    if isinstance(stated.get("same_key"), dict):
+        rests_on.append(
+            f"  stated: which reads hold an entry's key, or another, in {_show(stated['same_key'].get('file', ''))}: who-uses shows them, and nothing here counts them"
+        )
+    probed: set[str] = set()
+    for probe in document.get("probes", []):
+        probed.update(PROBED.get(str(probe.get("kind", "")), ()))
+        state = "complete" if probe.get("complete") is True else "NOT complete"
+        who = f" as {_show(probe.get('as', ''))}" if probe.get("as") else ""
+        rests_on.append(
+            f"  probed: {_show(probe.get('kind', ''))} {_show(probe.get('of', ''))}{who}, {_show(probe.get('finished_at', ''))}, {state}"
+        )
+    unprobed = [
+        kind
+        for kind in PROBEABLE
+        if kind not in probed and any(n.get("kind") == kind for n in entries)
+    ]
+    if unprobed:
+        rests_on.append(
+            f"  not probed: {', '.join(unprobed)}. What is stored there and referenced by nothing cannot be seen from files."
+        )
+    for note in document.get("notes", []):
+        if note.get("kind") == "bindings-not-compared" and (
+            not repository or note.get("file") == repository
+        ):
+            rests_on.append(
+                f"  not compared: {_show(note.get('file', ''))}: {_show(note.get('detail', ''))}"
+            )
+    unread = sorted(
+        {
+            str(note.get("file", ""))
+            for note in document.get("notes", [])
+            if note.get("kind") not in NON_UNREAD_NOTES
+            and note.get("file")
+            and (not repository or repository_of(str(note["file"]), repositories) == repository)
+        }
+    )
+    if unread:
+        shown = ", ".join(_show(f) for f in unread[:MAX_PLACES])
+        more = f" (+{len(unread) - MAX_PLACES} more)" if len(unread) > MAX_PLACES else ""
+        rests_on.append(
+            f"  not read: {_count(len(unread), 'file', 'files')} could not be read in full ({shown}{more})"
+        )
+
+    proof, configuration = secret_proof(document)
+    groups: list[dict] = []
+    for title, kinds in (
+        ("Dead candidates", DEAD),
+        ("Broken references", BROKEN),
+        ("Not known", NOT_KNOWN),
+    ):
+        total = (
+            count(kinds)
+            + (len(only_dead) if kinds is DEAD else 0)
+            + (len(shared_only_dead) if kinds is NOT_KNOWN else 0)
+        )
+        if not total:
+            continue
+        sections: list[dict] = []
+        for kind, heading, *caveat in kinds:
+            found = [gap for gap in gaps if gap.get("kind") == kind]
+            if found:
+                said = f": {caveat[0]}" if caveat else ""
+                items = [
+                    {
+                        "node": str(gap.get("node", "")),
+                        "line": _line(index, gap, repositories, several, deploys),
+                    }
+                    for gap in found
+                ]
+                section: dict = {"kind": kind, "line": f"  {heading} ({len(found)}){said}"}
+                ranks = (
+                    [_rank(index, gap, proof, configuration) for gap in found]
+                    if kind in RANKED
+                    else []
+                )
+                if set(ranks) - {"rest"}:
+                    # In order, and every one still listed: a group of the rest alone is as it was.
+                    by_rank = [
+                        (
+                            rank,
+                            title_of,
+                            why,
+                            [
+                                item | {"line": f"  {item['line']}"}
+                                for item, own in zip(items, ranks, strict=True)
+                                if own == rank
+                            ],
+                        )
+                        for rank, title_of, why in RANKS
+                    ]
+                    items = [item for _, _, _, held in by_rank for item in held]
+                    section["ranks"] = [
+                        {
+                            "rank": rank,
+                            "line": f"    {title_of} ({len(held)}){': ' + why if why else ''}",
+                            "items": held,
+                        }
+                        for rank, title_of, why, held in by_rank
+                        if held
+                    ]
+                sections.append(section | {"items": items})
+        if kinds is DEAD and only_dead:
+            sections.append(
+                {
+                    "kind": "only-dead",
+                    "line": f"  {ONLY_DEAD[0]} ({len(only_dead)}): {ONLY_DEAD[1]}",
+                    "items": only_dead,
+                }
+            )
+        if kinds is NOT_KNOWN and shared_only_dead:
+            sections.append(
+                {
+                    "kind": "organisation-only-dead",
+                    "line": f"  {ORGANISATION_ONLY_DEAD} ({len(shared_only_dead)})",
+                    "items": shared_only_dead,
+                }
+            )
+        groups.append({"title": title, "total": total, "sections": sections})
+    return {
+        "summary": summary,
+        "rests_on": rests_on,
+        "groups": groups,
+        "in_use": in_use,
+        "copies": _copies(index, gaps, in_use, only_dead, repository, elsewhere),
+        "config_in_secrets": config_in_secrets,
+    }
+
+
+def _copies(
+    index: _Index,
+    gaps: list[dict],
+    in_use: list[dict[str, str]],
+    only_dead: list[dict[str, str]],
+    repository: str,
+    elsewhere: set[str],
+) -> list[dict]:
+    """Each credential held in more than one entry: its copies, and of each whether it is in use, dead, or seen by no probe.
+
+    A rotation replaces every copy, so the copies are listed together even when only one is in use.
+    With `repository`, only the credentials one of whose copies that repository uses.
+    """
+    used = {item["node"] for item in in_use}
+    dead = {
+        str(gap.get("node", "")) for gap in gaps if gap.get("kind") in {kind[0] for kind in DEAD}
+    } | {item["node"] for item in only_dead}
+    found: list[dict] = []
+    for credential_id in sorted(
+        node_id for node_id, node in index.nodes.items() if node.get("kind") == "credential"
+    ):
+        edges = sorted(index.into.get(credential_id, []), key=lambda edge: str(edge.get("src", "")))
+        if repository and not any(edge.get("src") in used for edge in edges):
+            continue
+        items = []
+        for edge in edges:
+            entry = str(edge.get("src", ""))
+            readers = {str(e.get("reader", "")) for e in edge.get("evidence", [])}
+            how = " and ".join(
+                word
+                for word, yes in (
+                    ("stated", "copies.statement" in readers),
+                    ("tagged", any(r.startswith("probe.") for r in readers)),
+                )
+                if yes
+            )
+            # A field (`#key`) is of a secret a probe lists by its name alone: listed when that secret is.
+            held_in = [
+                out
+                for held in dict.fromkeys((entry, entry.split("#", 1)[0]))
+                for out in index.out.get(held, [])
+                if out.get("kind") in ("in-store", "in-scope", "in-mount")
+            ]
+            listed = any(
+                str(e.get("reader", "")).startswith("probe.")
+                for out in held_in
+                for e in out.get("evidence", [])
+            )
+            # Where the copy is: the store, scope or mount a probe listed it in, which a copy's own id may not say (an AWS region).
+            where = sorted({str(out.get("dst", "")) for out in held_in})
+            # A copy written as a field (`#key`), an ARN, or another case is in use when the secret it names is
+            # (the second audit of 2026-11-29, L1): else `clean` could remove its sibling.
+            named = {
+                entry,
+                entry.split("#", 1)[0],
+                *(
+                    str(e.get("dst", ""))
+                    for e in index.out.get(entry, [])
+                    if e.get("kind") == "in-secret"
+                ),
+            }
+            state = (
+                "in use" if named & used else "in use elsewhere" if named & elsewhere
+                else "dead candidate" if entry in dead else "listed, not referenced" if listed else "seen by no probe"
+            )  # fmt: skip
+            place = f"   in {', '.join(map(_show, where))}" if where else ""
+            items.append(
+                {
+                    "node": entry,
+                    "state": state,
+                    "where": where,
+                    "line": f"    {_show(entry)}   {state}   {how}{place}",
+                }
+            )
+        label = _show(credential_id.removeprefix("credential:"))
+        tally = {
+            state: sum(1 for item in items if item["state"] == state)
+            for state in (
+                "in use",
+                "in use elsewhere",
+                "dead candidate",
+                "listed, not referenced",
+                "seen by no probe",
+            )
+        }
+        counts = ", ".join(
+            _count(n, state, "dead candidates") if state == "dead candidate" else f"{n} {state}"
+            for state, n in tally.items()
+            if n
+        )
+        found.append(
+            {
+                "node": credential_id,
+                "line": f"  {label}: {_count(len(items), 'copy', 'copies')} ({counts})",
+                "items": items,
+            }
+        )
+    return found
+
+
+def audit(document: dict, repository: str = "", include_non_secrets: bool = False) -> str:
+    """The audit as text. With `repository`, only what is about that one repository.
+
+    Args:
+        document: A graph document, as `scan` writes it.
+        repository: Only what is about this repository, as the graph names it; empty for all.
+        include_non_secrets: Whether non-secret configuration in GitHub Actions secrets is listed in the usual groups.
+
+    Returns:
+        The audit as text, as `keylineage audit` prints it.
+    """
+    found = findings(document, repository, include_non_secrets)
+    lines = [found["summary"], *found["rests_on"]]
+    for group in found["groups"]:
+        lines += ["", f"{group['title']} ({group['total']})"]
+        for section in group["sections"]:
+            lines.append(section["line"])
+            for rank in section.get("ranks", []):
+                lines += [rank["line"], *(item["line"] for item in rank["items"])]
+            if not section.get("ranks"):
+                lines += [item["line"] for item in section["items"]]
+    if found["in_use"]:
+        lines += [
+            "",
+            f"In use ({len(found['in_use'])}): something that was read references it",
+            *(item["line"] for item in found["in_use"]),
+        ]
+    if found["copies"]:
+        lines += [
+            "",
+            f"Copies of one credential ({len(found['copies'])}): stated, or tagged {TAG} in their store; a rotation replaces every copy",
+        ]
+        for credential in found["copies"]:
+            lines += [credential["line"], *(item["line"] for item in credential["items"])]
+    if found["config_in_secrets"]:
+        lines += [
+            "",
+            f"Config in secrets ({len(found['config_in_secrets'])}): stored in GitHub Actions Secrets, looks like non-secret configuration; consider moving to Actions vars.*",
+            *(item["line"] for item in found["config_in_secrets"]),
+        ]
+    return "\n".join(lines) + "\n"

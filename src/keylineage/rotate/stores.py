@@ -1,0 +1,275 @@
+r"""Where a rotation writes a new secret: one command that reads the value from its input, per kind of store.
+
+A store is named as the graph names it: `aws-sm:SECRET_ID`, `azure-kv:VAULT/NAME`,
+`databricks:SCOPE/KEY` or `vault:[MOUNT]KEY#FIELD`; a key a probe listed is
+`databricks:[HOST]SCOPE/KEY`, of the workspace at that host, and the plan then names the profile
+that asks it (`recipes.build`). A Vault secret is written one field at a time, so its field is named,
+and the plan pins every `vault` command to the server and namespace this shell asks (`recipes.build`).
+Every writer takes the value on standard input, so it is never an argument. Between the program
+that makes a value and the one that stores it sit two filters:
+
+- `grep .` stops the step when nothing came through, so an empty value is never stored;
+- `tr -d '\n'` removes the newline the tools end their output with. `az keyvault secret set
+  --file` keeps whatever it reads, and a key with a newline on the end does not work.
+
+Commands and options are as the tools' own help gives them (AWS CLI 2.42, Azure CLI 2.93, Vault
+2.2.2, Databricks CLI 1.28.0, whose `put-secret` help says it takes a value "via standard input").
+A Databricks scope gives a value back only encoded, so it can be written to and not copied from.
+Vault's `kv patch FIELD=-` reads the one field from standard input and leaves the secret's other
+fields as they are; it is KV version 2's alone, and the plan checks the mount is one before
+anything is made. `kv get -field` prints the one field with no newline of its own.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from ..vault_probe import MOUNT
+from .plan import NOT_EMPTY, STRIP_NEWLINES, PlanError
+
+_AWS_ID = re.compile(r"[A-Za-z0-9/_+=.@:][A-Za-z0-9/_+=.@:-]{0,2047}")
+# A secret one of several AWS probes listed, named by its account and region (`aws-sm:[ACCOUNT/REGION]NAME`).
+_AWS_SCOPED = re.compile(
+    r"\[(?P<account>[0-9]{12})/(?P<region>[a-z]{2}(?:-[a-z]{1,12}){1,3}-[0-9])\](?P<name>[A-Za-z0-9/_+=.@-]{1,512})"
+)
+_KV = re.compile(
+    r"(?P<vault>[A-Za-z0-9][A-Za-z0-9-]{2,23})/(?P<name>[0-9A-Za-z][0-9A-Za-z-]{0,126})"
+)
+_DATABRICKS = re.compile(
+    r"(?:\[(?P<host>[a-z0-9.-]{1,253})\])?(?P<scope>[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127})/(?P<key>[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127})"
+)
+# A field of a Vault secret, as the graph names it: the mount, the secret's path, and the field. No part of the path is
+# `.` or `..`, and a field is not a file (`@`) or an option (`-`) to the tool.
+_VAULT = re.compile(
+    r"\[(?P<mount>" + MOUNT.pattern + r")\]"
+    r"(?P<key>(?:(?!\.\.?/)[A-Za-z0-9_.@][A-Za-z0-9_.@-]*/)*(?!\.\.?(?:#|\Z))[A-Za-z0-9_@][A-Za-z0-9_.@-]*)"
+    r"#(?P<field>[A-Za-z0-9_.][A-Za-z0-9_.-]{0,127})"
+)
+KINDS = ("aws-sm", "azure-kv", "databricks", "vault")
+
+
+@dataclass(frozen=True)
+class Store:
+    """Validated target secret store descriptor (`aws-sm`, `azure-kv`, or `databricks`).
+
+    Attributes:
+        kind: Store kind identifier.
+        address: Store-specific secret path or identifier.
+    """
+
+    kind: str
+    address: str
+
+    @property
+    def scope(self) -> tuple[str, str]:
+        """An AWS secret's account and region where its name says them; empty for any other.
+
+        Returns:
+            The account and region, or ("", "").
+        """
+        found = _AWS_SCOPED.fullmatch(self.address) if self.kind == "aws-sm" else None
+        return (found["account"], found["region"]) if found else ("", "")
+
+    @property
+    def secret(self) -> tuple[str, str, str]:
+        """A Vault secret's mount, path and field; empty for any other store.
+
+        Returns:
+            The mount, the secret's path and its field, or three empty strings.
+        """
+        found = _VAULT.fullmatch(self.address) if self.kind == "vault" else None
+        return (found["mount"], found["key"], found["field"]) if found else ("", "", "")
+
+    def _aws(self) -> tuple[str, ...]:
+        """The secret's id and, where its name says it, the region it is asked in."""
+        found = _AWS_SCOPED.fullmatch(self.address)
+        return (
+            ("--region", found["region"], "--secret-id", found["name"])
+            if found
+            else ("--secret-id", self.address)
+        )
+
+    @property
+    def spec(self) -> str:
+        """Return canonical `kind:address` store specification string.
+
+        Returns:
+            The store's canonical `kind:address` text.
+        """
+        return f"{self.kind}:{self.address}"
+
+    def put(self) -> tuple[str, ...]:
+        """The command that stores what it reads from standard input, and prints nothing of it.
+
+        Returns:
+            The command that stores a value read from standard input, and prints none of it.
+        """
+        if self.kind == "aws-sm":
+            return (
+                "aws",
+                "secretsmanager",
+                "put-secret-value",
+                *self._aws(),
+                "--secret-string",
+                "file:///dev/stdin",
+            )
+        if self.kind == "databricks":
+            scope, key = self.address.split("]")[-1].split("/")
+            return ("databricks", "secrets", "put-secret", scope, key)
+        if self.kind == "vault":
+            # `--` ends the options: what follows is the secret's path and `FIELD=-`, the one field, from standard input.
+            mount, key, field = self.secret
+            return ("vault", "kv", "patch", f"-mount={mount}", "--", key, f"{field}=-")
+        vault, name = self.address.split("/")
+        return (
+            "az", "keyvault", "secret", "set", "--vault-name", vault, "--name", name,
+            "--file", "/dev/stdin", "--encoding", "utf-8", "--output", "none",
+        )  # fmt: skip
+
+    def get(self) -> tuple[str, ...]:
+        """The command that prints the stored value. Only ever run with its output joined to a writer.
+
+        Returns:
+            The command that prints the stored value. It is only run with its output going to a writer.
+        """
+        if self.kind == "aws-sm":
+            # A binary secret has no SecretString, which `--output text` prints as `None`: the four letters would be copied as
+            # its value. `|| ''` prints nothing for it, and the step's `grep .` stops the copy (L3's kin, the second audit).
+            return (
+                "aws",
+                "secretsmanager",
+                "get-secret-value",
+                *self._aws(),
+                "--query",
+                "SecretString || ''",
+                "--output",
+                "text",
+            )
+        if self.kind == "databricks":
+            raise PlanError("a Databricks scope cannot be copied from: name another store first")
+        if self.kind == "vault":
+            mount, key, field = self.secret
+            return ("vault", "kv", "get", f"-mount={mount}", f"-field={field}", "--", key)
+        vault, name = self.address.split("/")
+        return (
+            "az",
+            "keyvault",
+            "secret",
+            "show",
+            "--vault-name",
+            vault,
+            "--name",
+            name,
+            "--query",
+            "value",
+            "--output",
+            "tsv",
+        )
+
+
+def parse(spec: str, default_kind: str = "") -> Store:
+    """A store from its name. A name with no kind in front takes `default_kind`, if the recipe has one.
+
+    Args:
+        spec: The store's name, such as `aws-sm:prod/app`.
+        default_kind: The kind to assume when the name has none; empty for none.
+
+    Returns:
+        The store.
+    """
+    kind, separator, address = spec.partition(":")
+    if not separator or kind not in KINDS:
+        kind, address = default_kind, spec
+    # A colon in a secret id is an ARN's: `file://...` is a file the aws tool would read and send as the id, and
+    # `vault:x` names a kind no recipe writes, and is no secret id.
+    if kind == "aws-sm" and (
+        _AWS_SCOPED.fullmatch(address)
+        or (_AWS_ID.fullmatch(address) and (":" not in address or address.startswith("arn:aws")))
+    ):
+        return Store(kind, address)
+    if kind == "azure-kv" and _KV.fullmatch(address):
+        return Store(kind, address)
+    if kind == "databricks" and _DATABRICKS.fullmatch(address):
+        return Store(kind, address)
+    if kind == "vault" and _VAULT.fullmatch(address):
+        return Store(kind, address)
+    raise PlanError(
+        "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly; an AWS secret may name its account and region, aws-sm:[ACCOUNT/REGION]NAME, and a Databricks key its workspace's host, databricks:[HOST]SCOPE/KEY"
+        + (
+            "; a Vault secret is written one field at a time, vault:[MOUNT]KEY#FIELD"
+            if kind == "vault"
+            else ""
+        )
+    )
+
+
+def parse_all(specs: Sequence[str], default_kind: str = "") -> tuple[Store, ...]:
+    """Parse one or more store specs and reject empty or duplicate targets.
+
+    Args:
+        specs: The stores' names.
+        default_kind: The kind to assume when a name has none; empty for none.
+
+    Returns:
+        The stores, in the order given.
+    """
+    stores = tuple(parse(spec, default_kind) for spec in specs)
+    # Key Vault tells no names apart by case: `kv/Api-Key` and `KV/api-key` are one secret, written once (contracts).
+    if not stores or len(
+        {store.spec.lower() if store.kind == "azure-kv" else store.spec for store in stores}
+    ) != len(stores):
+        raise PlanError("give one or more distinct stores")
+    return stores
+
+
+def standardized(store: Store, name: str) -> Store | None:
+    """Where the entry's standardized twin is: the same Vault secret's field `name`, or the same scope's key `name`.
+
+    The twin holds the same key under the naming policy's name for it, so one name is written in every
+    place the key is kept (`rotate plan --link-names`). Other stores have no twin here.
+
+    Args:
+        store: A store a plan writes to.
+        name: The key's standardized name, as the naming policy gives it.
+
+    Returns:
+        The twin, which is the store itself when it already has the name; None for a store with no twin here.
+    """
+    if store.kind == "vault":
+        mount, key, _ = store.secret
+        return parse(f"vault:[{mount}]{key}#{name}")
+    if store.kind == "databricks":
+        place, _, _ = store.address.rpartition("/")
+        return parse(f"databricks:{place}/{name}")
+    return None
+
+
+def write_from(
+    producer: tuple[str, ...], store: Store, *filters: tuple[str, ...]
+) -> tuple[tuple[str, ...], ...]:
+    """Build a secret-carrying pipeline from `producer` through `filters` into `store`.
+
+    Args:
+        producer: The command that produces the value.
+        store: The store that receives it.
+        *filters: Commands the value passes through on its way.
+
+    Returns:
+        The pipeline: each command, as a tuple.
+    """
+    return (producer, *filters, NOT_EMPTY, STRIP_NEWLINES, store.put())
+
+
+def copy(source: Store, destination: Store) -> tuple[tuple[str, ...], ...]:
+    """Build a secret-carrying pipeline that copies a secret from `source` to `destination`.
+
+    Args:
+        source: The store the secret is read from.
+        destination: The store the secret is written to.
+
+    Returns:
+        The pipeline, as a tuple of commands.
+    """
+    return (source.get(), NOT_EMPTY, STRIP_NEWLINES, destination.put())

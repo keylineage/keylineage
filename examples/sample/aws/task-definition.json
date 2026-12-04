@@ -1,0 +1,15 @@
+{
+  "family": "rag-api",
+  "containerDefinitions": [
+    {
+      "name": "api",
+      "image": "registry.example.internal/rag-api:1.4.2",
+      "secrets": [
+        {
+          "name": "ADMIN_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rag-api/admin-Ab12Cd:key::"
+        }
+      ]
+    }
+  ]
+}

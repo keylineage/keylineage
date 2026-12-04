@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-api
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          image: registry.example.internal/rag-api:1.4.2
+          env:
+            - name: PINECONE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: rag-api-providers
+                  key: pinecone
+            - name: LANGSMITH_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: rag-api-providers
+                  key: langsmith
+            - name: NIST_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: rag-api-nist
+                  key: api_key
+            - name: LOG_LEVEL
+              value: info
+          envFrom:
+            - secretRef:
+                name: rag-api-db
+      imagePullSecrets:
+        - name: registry-credentials

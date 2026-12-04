@@ -1,0 +1,167 @@
+{
+ "$keylineage": "probe",
+ "as": "operator@example.com",
+ "complete": true,
+ "finished_at": "2026-11-29T22:44:16Z",
+ "kind": "azure-keyvault",
+ "pause_seconds": 0.0,
+ "problems": [],
+ "schema": "1.0",
+ "started_at": "2026-11-29T22:44:15Z",
+ "subscription": "00000000-0000-0000-0000-000000000000",
+ "vaults": [
+  {
+   "deleted": {
+    "asked_at": "2026-11-29T22:44:16Z",
+    "command": [
+     "az",
+     "keyvault",
+     "secret",
+     "list-deleted",
+     "--vault-name",
+     "Prod-KV",
+     "--query",
+     "[].{name:name,deleted:deletedDate,purge:scheduledPurgeDate}",
+     "--subscription",
+     "00000000-0000-0000-0000-000000000000",
+     "--output",
+     "json"
+    ],
+    "entries": [
+     {
+      "deleted": "2026-11-20T00:00:00Z",
+      "name": "gone",
+      "purge": "2027-02-18T00:00:00Z"
+     }
+    ],
+    "exit_code": 0,
+    "names_not_plain": 1,
+    "outcome": "listed",
+    "said": ""
+   },
+   "secrets": {
+    "asked_at": "2026-11-29T22:44:16Z",
+    "command": [
+     "az",
+     "keyvault",
+     "secret",
+     "list",
+     "--vault-name",
+     "Prod-KV",
+     "--query",
+     "[].{name:name,enabled:attributes.enabled,created:attributes.created,updated:attributes.updated,expires:attributes.expires,credential:tags.\"keylineage-credential\"}",
+     "--subscription",
+     "00000000-0000-0000-0000-000000000000",
+     "--output",
+     "json"
+    ],
+    "entries": [
+     {
+      "created": "2025-01-01T00:00:00Z",
+      "credential": "",
+      "enabled": true,
+      "expires": "",
+      "name": "api-key",
+      "updated": "2026-10-01T00:00:00Z"
+     },
+     {
+      "created": "",
+      "credential": "",
+      "enabled": true,
+      "expires": "",
+      "name": "forgotten",
+      "updated": "2022-02-02T00:00:00Z"
+     },
+     {
+      "created": "",
+      "credential": "",
+      "enabled": false,
+      "expires": "",
+      "name": "off",
+      "updated": ""
+     },
+     {
+      "created": "",
+      "credential": "",
+      "enabled": true,
+      "expires": "2026-01-01T00:00:00Z",
+      "name": "old",
+      "updated": "2025-06-01T00:00:00Z"
+     }
+    ],
+    "exit_code": 0,
+    "names_not_plain": 1,
+    "outcome": "listed",
+    "said": ""
+   },
+   "vault": "prod-kv"
+  },
+  {
+   "deleted": {
+    "asked_at": "2026-11-29T22:44:16Z",
+    "command": [
+     "az",
+     "keyvault",
+     "secret",
+     "list-deleted",
+     "--vault-name",
+     "locked-kv",
+     "--query",
+     "[].{name:name,deleted:deletedDate,purge:scheduledPurgeDate}",
+     "--subscription",
+     "00000000-0000-0000-0000-000000000000",
+     "--output",
+     "json"
+    ],
+    "entries": [],
+    "exit_code": 0,
+    "names_not_plain": 0,
+    "outcome": "listed",
+    "said": ""
+   },
+   "secrets": {
+    "asked_at": "2026-11-29T22:44:16Z",
+    "command": [
+     "az",
+     "keyvault",
+     "secret",
+     "list",
+     "--vault-name",
+     "locked-kv",
+     "--query",
+     "[].{name:name,enabled:attributes.enabled,created:attributes.created,updated:attributes.updated,expires:attributes.expires,credential:tags.\"keylineage-credential\"}",
+     "--subscription",
+     "00000000-0000-0000-0000-000000000000",
+     "--output",
+     "json"
+    ],
+    "entries": [],
+    "exit_code": 1,
+    "names_not_plain": 0,
+    "outcome": "not-listed",
+    "said": "ERROR: (Forbidden) The user does not have secrets list permission on key vault."
+   },
+   "vault": "locked-kv"
+  }
+ ],
+ "vaults_listing": {
+  "asked_at": "2026-11-29T22:44:16Z",
+  "command": [
+   "az",
+   "keyvault",
+   "list",
+   "--resource-type",
+   "vault",
+   "--query",
+   "[?type=='Microsoft.KeyVault/vaults'].{name:name}",
+   "--subscription",
+   "00000000-0000-0000-0000-000000000000",
+   "--output",
+   "json"
+  ],
+  "exit_code": 0,
+  "names_not_plain": 1,
+  "outcome": "listed",
+  "said": ""
+ }
+}

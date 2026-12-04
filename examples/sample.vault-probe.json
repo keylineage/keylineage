@@ -1,0 +1,126 @@
+{
+  "$keylineage": "probe",
+  "address": "https://vault.example.com:8200",
+  "namespace": "",
+  "as": "ldap-operator",
+  "complete": true,
+  "finished_at": "2026-11-27T15:00:19Z",
+  "kind": "vault-kv",
+  "metadata": true,
+  "mounts": [
+    {
+      "folders": [
+        {
+          "asked_at": "2026-11-27T15:00:02Z",
+          "command": [
+            "vault",
+            "kv",
+            "list",
+            "-format=json",
+            "-mount=secret",
+            "/"
+          ],
+          "exit_code": 0,
+          "outcome": "listed",
+          "path": "",
+          "said": ""
+        },
+        {
+          "asked_at": "2026-11-27T15:00:04Z",
+          "command": [
+            "vault",
+            "kv",
+            "list",
+            "-format=json",
+            "-mount=secret",
+            "ml/"
+          ],
+          "exit_code": 0,
+          "outcome": "listed",
+          "path": "ml/",
+          "said": ""
+        },
+        {
+          "asked_at": "2026-11-27T15:00:06Z",
+          "command": [
+            "vault",
+            "kv",
+            "list",
+            "-format=json",
+            "-mount=secret",
+            "platform/"
+          ],
+          "exit_code": 2,
+          "outcome": "not-listed",
+          "path": "platform/",
+          "said": "Error listing secret/metadata/platform: Error making API request. URL: GET https://vault.example.com/v1/secret/metadata/platform?list=true Code: 403. Errors: * 1 error occurred: * permission denied"
+        }
+      ],
+      "mount": "secret",
+      "names_not_plain": 0,
+      "secrets": [
+        {
+          "created_at": "2025-02-03T09:00:00Z",
+          "current_version": 4,
+          "path": "ml/batch",
+          "said": "",
+          "state": "",
+          "updated_at": "2026-08-11T14:20:00Z",
+          "versions": 4
+        },
+        {
+          "created_at": "2025-06-01T10:00:00Z",
+          "current_version": 3,
+          "path": "ml/langsmith",
+          "said": "",
+          "state": "",
+          "updated_at": "2026-09-30T08:00:00Z",
+          "versions": 3
+        },
+        {
+          "created_at": "2024-11-20T16:45:00Z",
+          "current_version": 2,
+          "path": "ml/nist",
+          "said": "",
+          "state": "",
+          "updated_at": "2026-01-15T12:00:00Z",
+          "versions": 2
+        },
+        {
+          "created_at": "2023-03-14T11:30:00Z",
+          "current_version": 1,
+          "path": "ml/old-openai",
+          "said": "",
+          "state": "",
+          "updated_at": "2023-03-14T11:30:00Z",
+          "versions": 1
+        },
+        {
+          "created_at": "2025-01-10T09:15:00Z",
+          "current_version": 5,
+          "path": "ml/pinecone",
+          "said": "",
+          "state": "",
+          "updated_at": "2026-10-02T17:05:00Z",
+          "versions": 5
+        },
+        {
+          "created_at": "2022-07-01T08:00:00Z",
+          "current_version": 2,
+          "path": "ml/retired-serpapi",
+          "said": "",
+          "state": "",
+          "updated_at": "2022-12-19T10:10:00Z",
+          "versions": 2
+        }
+      ],
+      "version": "2"
+    }
+  ],
+  "pause_seconds": 1.0,
+  "problems": [],
+  "requests": 9,
+  "schema": "1.0",
+  "server": "prod-vault",
+  "started_at": "2026-11-27T15:00:01Z"
+}

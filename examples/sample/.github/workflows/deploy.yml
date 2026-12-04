@@ -1,0 +1,12 @@
+# The deploy workflow: one secret handed to a step as a variable, read by the script that step runs.
+on:
+  push:
+    branches: [main]
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "RELEASE=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+      - env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+        run: ./ci/smoke.sh

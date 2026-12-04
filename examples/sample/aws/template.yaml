@@ -1,0 +1,8 @@
+Resources:
+  Ingest:
+    Type: AWS::Lambda::Function
+    Properties:
+      Environment:
+        Variables:
+          DB_PASSWORD: '{{resolve:secretsmanager:prod/rag-api/db:SecretString:password}}'
+          NIST_API_KEY: '{{resolve:ssm-secure:/prod/nist/api-key}}'
