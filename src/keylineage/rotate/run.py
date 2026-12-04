@@ -13,16 +13,18 @@ import json
 import mmap
 import os
 import re
+import shlex
 import subprocess
 import sys
 import termios
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..model import bounded, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
+from ..verify import _TRACES
 from . import gcp_iam, http
 from .plan import Plan, PlanError, Step, capturable, choose, fill
 
@@ -116,6 +118,17 @@ _VAULT_METADATA = re.compile(
 # short write left part-used stays so: such a pipe is full one page short of its size (64,932 bytes of 65,536 after
 # a 100-byte write, Ubuntu 26.04), so within a page of its size counts as full there.
 TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when its value could not be carried
+# What a step's detail says when the first program of a secret step, the one that makes the value, failed. It is taken
+# to have made nothing, so the step's undo is not run: an undo finds what was made by a name or a time, and run after
+# nothing was made it could find a value another run made (the review of PR #11). A program the run stopped, for giving
+# no answer in time or printing too much, may have made its value, and its undo runs; so does curl when it sent its
+# request and no answer came back: its own time limit (28), or the connection lost (52, 56).
+NOTHING_MADE = "the first program failed, so nothing was passed on and nothing is undone"
+NO_ANSWER = {"curl": (28, 52, 56)}
+# An undo's read that fails is asked again until this many seconds have passed: a listing can lag the change it should
+# show (Google says a new key may need 60 seconds or more before another operation with it).
+UNDO_WAIT_SECONDS = 90.0
+UNDO_POLL_SECONDS = 10.0
 FULL_PIPE_BYTES = 16 * 1024
 STUCK_SECONDS = 2.0
 PAGE_BYTES = mmap.PAGESIZE
@@ -205,14 +218,16 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     Strips `DATABRICKS_*` variables (except `DATABRICKS_CONFIG_FILE`) when a Databricks
     command explicitly names `--profile` so ambient variables cannot redirect it.
     """
-    environ = dict(os.environ)
+    # No trace of a tool's HTTP traffic, which would hold the value it carries, as `copies verify` runs its tools.
+    environ = {name: value for name, value in os.environ.items() if not _TRACES.search(name)}
     if command[:1] == ("databricks",) and "--profile" in command:
         environ = {
             name: value
             for name, value in environ.items()
             if not name.startswith("DATABRICKS_") or name == "DATABRICKS_CONFIG_FILE"
         }
-    # gcloud with `core/log_http` set writes every answer to its log files: a new key's, made by `keys create`, too.
+    # gcloud with `core/log_http` set in its configuration writes every HTTP answer to its log files: a new key's, made
+    # by `keys create`, too. The variable comes before the configuration.
     return {
         **environ,
         "AWS_PAGER": "",
@@ -324,12 +339,14 @@ def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]
                     f"{command[0]} {TOO_LARGE}, which nothing reads until it has ended: a value this large is not carried; replace it by hand",
                 )
             if code != 0:
+                failed = f"{command[0]} {command[1] if len(command) > 1 else ''} failed (exit code {code})".replace(
+                    "  ", " "
+                )
+                unanswered = code in NO_ANSWER.get(os.path.basename(command[0]), ())
                 return (
                     False,
                     "",
-                    f"{command[0]} {command[1] if len(command) > 1 else ''} failed (exit code {code})".replace(
-                        "  ", " "
-                    ),
+                    f"{failed}: {NOTHING_MADE}" if position == 0 and not unanswered else failed,
                 )
         return True, "", ""
     finally:
@@ -424,6 +441,24 @@ def _one(
     return StepResult(name, step.effect, "ok", shown)
 
 
+def _undo(step: Step, inner: Step, captured: dict[str, str], run: Runner) -> StepResult:
+    """One of a failed step's undo steps. A read is asked again for a while; one that fails at last says where to look."""
+    deadline = time.monotonic() + UNDO_WAIT_SECONDS
+    undone = _one(inner, captured, run, prefix=f"{step.id}/undo/")
+    while undone.status == "failed" and inner.effect == "read" and time.monotonic() < deadline:
+        time.sleep(UNDO_POLL_SECONDS)
+        undone = _one(inner, captured, run, prefix=f"{step.id}/undo/")
+    if undone.status == "ok":
+        return undone
+    # The first read of the undo finds what was made: the command to run by hand, as this run filled it in.
+    look = next((u.pipeline[0] for u in step.undo if u.effect == "read"), None)
+    try:
+        shown = f": look with {shlex.join(fill(look, captured))}" if look else ""
+    except PlanError:
+        shown = ""
+    return replace(undone, detail=f"{undone.detail}; what was made may still be there{shown}")
+
+
 def execute(
     plan: Plan, reads_only: bool, run: Runner = run_pipeline, progress: Progress = QUIET
 ) -> list[StepResult]:
@@ -469,8 +504,8 @@ def execute(
         results.append(result)
         if result.status == "failed" and not reads_only:
             undo_captured = dict(captured)
-            for inner in step.undo:
-                undone = _one(inner, undo_captured, run, prefix=f"{step.id}/undo/")
+            for inner in () if NOTHING_MADE in result.detail else step.undo:
+                undone = _undo(step, inner, undo_captured, run)
                 results.append(undone)
                 if undone.status == "failed":
                     break

@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 PROJECT = "pppppppp-0000-0000-0000-000000000001"
@@ -49,13 +49,28 @@ def gcp_key_file(key: str) -> str:
 
 
 def gcp_state(*others: str) -> dict:
-    """The service account's keys: the old one, any others, and the time a key made now is stamped with."""
-    keys = [{"id": GCP_OLD, "made": "2026-06-01T09:00:00Z", "disabled": False}]
+    """The service account's keys: the old one, others made before it, and the time the next key made is stamped with.
+
+    Each key made moves that time a minute on, as Google's clock would. `impersonate` is what gcloud acts as, if set.
+    """
+    keys = [
+        {
+            "id": GCP_OLD,
+            "made": "2020-06-01T09:00:00Z",
+            "disabled": False,
+            "origin": "GOOGLE_PROVIDED",
+        }
+    ]
     keys += [
-        {"id": key, "made": f"2026-0{position}-02T10:00:00.250Z", "disabled": False}
+        {
+            "id": key,
+            "made": f"2019-{position:02d}-02T10:00:00Z",
+            "disabled": False,
+            "origin": "GOOGLE_PROVIDED",
+        }
         for position, key in enumerate(others, 1)
     ]
-    return {"keys": keys, "now": "2026-12-04T12:00:00.123456Z"}  # fmt: skip
+    return {"keys": keys, "now": "2021-01-04T12:00:00Z"}  # fmt: skip
 
 
 def _state(root: Path) -> dict:
@@ -218,6 +233,12 @@ def _gcloud(args: list[str], state: dict, save) -> int:
     if args == ["config", "get-value", "account"]:
         print("op@example.com")
         return 0
+    if args == ["config", "get-value", "auth/impersonate_service_account"]:
+        if not gcp.get("impersonate"):
+            sys.stderr.write("(unset)\n")
+            return 0
+        print(gcp["impersonate"])
+        return 0
     if words[:3] == ["iam", "service-accounts", "describe"]:
         if words[3] != GCP_ACCOUNT or options.get("--format") != "value(projectId)":
             sys.stderr.write("ERROR: (gcloud.iam.service-accounts.describe) PERMISSION_DENIED\n")
@@ -232,20 +253,17 @@ def _gcloud(args: list[str], state: dict, save) -> int:
     keys = gcp["keys"]
     if words[3] == "list":
         found = sorted(keys, key=lambda k: k["made"])
-        shown = options.get("--filter", "")
-        if shown.startswith("name~/keys/"):
-            found = [
-                k for k in found if k["id"] == shown.removeprefix("name~/keys/").removesuffix("$")
-            ]
-        elif shown.startswith("validAfterTime>"):
-            # gcloud compares two times as times, not as text (`resource_expr`).
-            after = datetime.fromisoformat(shown.removeprefix("validAfterTime>"))
-            found = [k for k in found if datetime.fromisoformat(k["made"]) > after]
-        elif shown:
-            return 2
-        if options.get("--sort-by") == "~validAfterTime":
-            found.reverse()
-        found = found[: int(options.get("--limit", len(found)))]
+        for term in options["--filter"].split(" AND ") if "--filter" in options else []:
+            # gcloud compares two times as times, not as text (`resource_expr`); `-PT0S` is now.
+            if term.startswith("name~/keys/") and term.endswith("$"):
+                found = [k for k in found if k["id"] == term[len("name~/keys/") : -1]]
+            elif term == "validAfterTime<-PT0S":
+                found = [k for k in found if datetime.fromisoformat(k["made"]) < datetime.now(UTC)]
+            elif term.startswith("validAfterTime>"):
+                after = datetime.fromisoformat(term.removeprefix("validAfterTime>"))
+                found = [k for k in found if datetime.fromisoformat(k["made"]) > after]
+            else:
+                return 2
         field = {
             "value(name.scope(keys))": "id",
             "value(validAfterTime)": "made",
@@ -265,8 +283,15 @@ def _gcloud(args: list[str], state: dict, save) -> int:
                 "ERROR: (gcloud.iam.service-accounts.keys.create) FAILED_PRECONDITION\n"
             )
             return 1
-        key = {"id": f"{len(keys) + 1:040x}", "made": gcp["now"], "disabled": False}
+        key = {
+            "id": f"{len(keys) + 1:040x}",
+            "made": gcp["now"],
+            "disabled": False,
+            "origin": "GOOGLE_PROVIDED",
+        }
         keys.append(key)
+        made = datetime.fromisoformat(gcp["now"]) + timedelta(minutes=1)
+        gcp["now"] = made.strftime("%Y-%m-%dT%H:%M:%SZ")
         save()
         sys.stdout.write(gcp_key_file(key["id"]))
         sys.stderr.write(f"created key [{key['id']}] of type [json] as [-] for [{GCP_ACCOUNT}]\n")

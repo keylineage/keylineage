@@ -10,37 +10,47 @@ fails and nothing is made; counting them could refuse an account that has room.
 
 The first store receives the new key file straight from `gcloud iam service-accounts keys create -`,
 and the key file is never written to disk. Google's reference documents OUTPUT-FILE only as a path,
-and does not mention `-`; it is what Cloud SDK 594.0.1 does. Its `keys create` (lib/surface/iam/
-service_accounts/keys/create.py:85) calls `log.WriteToFileOrStdout`, which writes the bytes to
-standard output for `-` (lib/googlecloudsdk/core/log.py:902-919). The line "created key [ID] of type
-[json] as [-] for [ACCOUNT]" goes to `log.status`, standard error (log.py:880), which a step that
-carries a secret discards, so standard output is the key file alone. Each further store is copied
-from the first.
+and does not mention `-`; it is what Cloud SDK 594.0.1 does. Its output-file check takes `-` as
+standard output, writable (lib/googlecloudsdk/command_lib/iam/iam_util.py:1476-1478); `keys create`
+(lib/surface/iam/service_accounts/keys/create.py:85) calls `log.WriteToFileOrStdout`, which writes the
+bytes to standard output for `-` (lib/googlecloudsdk/core/log.py:902-919). The line "created key [ID]
+of type [json] as [-] for [ACCOUNT]" goes to `log.status`, standard error (log.py:880), which a step
+that carries a secret discards, so standard output is the key file alone. A gcloud that did not take
+`-` so would write the key to a file named `-`. Each further store is copied from the first.
 
 The value is the whole JSON key file, as `GOOGLE_APPLICATION_CREDENTIALS` and the client libraries
 read it. On its way it loses its newlines (`tr -d '\n'`, as every value does) and is the same JSON
 after: the line breaks in `private_key` are written in the file as `\n`, two characters, and `grep .`
 passes every line of it, since none is empty.
 
-A key has no name to find it by. Before the key is made, the plan reads when the newest of the
-account's keys was made (`validAfterTime`, which gcloud's own `--created-before` compares); after, the
-new key is the one key made later than that. gcloud compares two such values as times. A key someone
-else makes in between gives two, and a key dated in the future gives none: either way the step fails
-and nothing is deleted. Google says a new key may need 60 seconds or more before another operation
-with it; if the list does not show it yet, the step fails after the key is stored, and
-`gcloud iam service-accounts keys list` gives its id.
+A key has no name to find it by, so the plan goes by when keys were made (`validAfterTime`, which
+gcloud's own `--created-before` compares, and which gcloud's `--filter` compares as times). It keeps
+when the old key was made, refusing an old key dated in the future (an uploaded key's certificate may
+be), and checks that no key was made after it: so a plan already run, or any newer key, stops
+introduce before anything is made. After the create, the new key is the one key made after the old
+one. A key someone else makes in between gives two, and the step fails with nothing deleted. Retire
+and remove take `--new-key` only for a key made after the old one.
 
-Every command names the project (`--project`): `keys disable` and `keys enable` take the key as a
-resource of a project and fail without one, and the others do not use it. gcloud runs with
-`CLOUDSDK_CORE_LOG_HTTP=false` (`run.py`): with `core/log_http` set, it writes every answer, the new
-key's included, to its log files.
+That `validAfterTime` is when Google made the key is not documented: gcloud's `--created-before`
+reads it so, and nothing says Google dates it back. The first real run should confirm it, against
+the time of its `CreateServiceAccountKey` entry in the audit log.
+
+Google says a new key may need 60 seconds or more before another operation with it. If the list does
+not show it yet, the new key's id is not found after the key is stored, and `gcloud iam
+service-accounts keys list` gives it; the undo's search is asked again for a while (`run.py`).
+
+Every command that asks the IAM API names the project (`--project`): `keys disable` and `keys enable`
+take the key as a resource of a project and fail without one, and the others do not use it. gcloud
+runs with `CLOUDSDK_CORE_LOG_HTTP=false` (`run.py`): with `core/log_http` set, it writes every HTTP
+answer, the new key's included, to its log files.
 
 Commands and what they print are as Google's reference gives them (read 2026-12-04) and as the
 source of Cloud SDK 594.0.1 has them (`keys create`'s output file, `--filter`'s comparison of times);
 no key has yet been made through this recipe. Not checked before anything is made: an organisation
 policy that forbids new keys (`iam.disableServiceAccountKeyCreation`, enforced by default in an
 organisation made on or after 3 May 2024). The create step then fails (FAILED_PRECONDITION), the
-plan stops there, and nothing was made, so the undo finds no key and deletes none.
+plan stops there with nothing made, and its undo is not run (`run.py`): nothing of this run is there
+to find, and a search by time could find another's key.
 """
 
 from __future__ import annotations
@@ -72,33 +82,49 @@ MADE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z
 _KEY_ID = re.compile(KEY_ID)
 _PROJECT = re.compile(PROJECT)
 _EMAIL = re.compile(EMAIL)
+_IN_PROJECT = re.compile(rf"[^@]+@(?P<project>{PROJECT})\.iam\.gserviceaccount\.com")
 
 # What a read prints of each key: its id, when it was made, or whether it is disabled. Never more of it.
 _IDS = "--format=value(name.scope(keys))"
 _MADE_AT = "--format=value(validAfterTime)"
 _STATUS = "--format=value(disabled.yesno(yes=disabled,no=enabled))"
-_NEWER = "--filter=validAfterTime><<made_after>>"
+# The keys made after the old one. gcloud compares the two as times, not as text.
+_NEWER = "--filter=validAfterTime><<old_made>>"
+# One key, by its id; `-PT0S` is now, so a key dated in the future is not found.
+_BEFORE_NOW = " AND validAfterTime<-PT0S"
+_MADE_LATER = " AND validAfterTime><<old_made>>"
+_ACCOUNT = ("gcloud", "config", "get-value", "account")
+_IMPERSONATED = ("gcloud", "config", "get-value", "auth/impersonate_service_account")
 
-_WHO = Step(
-    id="who",
-    says="Show which Google account gcloud will make these changes as",
-    effect="read",
-    pipeline=(("gcloud", "config", "get-value", "account"),),
+_WHO = (
+    Step(
+        id="who",
+        says="Show which Google account gcloud is logged in as",
+        effect="read",
+        pipeline=(_ACCOUNT,),
+    ),
+    # gcloud acts as this service account instead, if one is set (in the configuration or the environment), and
+    # says so only on standard error: the account above is then not who makes the changes.
+    Step(
+        id="acting-as",
+        says="Show the service account gcloud acts as instead, if it impersonates one: empty when it does not",
+        effect="read",
+        pipeline=(_IMPERSONATED,),
+    ),
 )
 
 # What `rotate check` may run of gcloud unapproved: the reads this recipe writes, each in its one shape. gcloud has
 # options that read or write files or act as someone else (`--flags-file`, `--configuration`, `--log-http`,
 # `--impersonate-service-account`), and projections that print any field: each option is taken only as written here.
+_TIME = rf"(?:{MADE}|<<old_made>>)"
 _LIST_OPTION = re.compile(
     "|".join(
         (
             rf"--iam-account={EMAIL}",
             "--managed-by=user",
             rf"--project={PROJECT}",
-            rf"--filter=name~/keys/{KEY_ID}\$",
-            rf"--filter=validAfterTime>(?:{MADE}|<<made_after>>)",
-            "--sort-by=~validAfterTime",
-            "--limit=1",
+            rf"--filter=name~/keys/{KEY_ID}\$(?:{re.escape(_BEFORE_NOW)}| AND validAfterTime>{_TIME})?",
+            rf"--filter=validAfterTime>{_TIME}",
             re.escape(_IDS),
             re.escape(_MADE_AT),
             re.escape(_STATUS),
@@ -118,7 +144,7 @@ def read_refusal(command: tuple[str, ...]) -> str:
         Why a check may not run it unapproved, or an empty string.
     """
     words = list(command[1:])
-    if words == ["config", "get-value", "account"]:
+    if tuple(command) in (_ACCOUNT, _IMPERSONATED):
         return ""
     if words[:3] == ["iam", "service-accounts", "describe"]:
         if (
@@ -156,19 +182,35 @@ def _keys(account: str, project: str, *shape: str) -> tuple[str, ...]:
     )
 
 
-def _status(step_id: str, says: str, account: str, project: str, key: str, expect: str) -> Step:
+def _old_made(account: str, project: str, old_key: str) -> Step:
+    """When the old key was made, kept as `<<old_made>>`: it must be one of the account's user-managed keys, made before now."""
+    return Step(
+        id="old-key-made",
+        says=f"Show when {old_key}, one of the account's user-managed keys, was made: before now",
+        effect="read",
+        pipeline=(
+            _keys(account, project, f"--filter=name~/keys/{old_key}${_BEFORE_NOW}", _MADE_AT),
+        ),
+        matches=MADE,
+        capture="old_made",
+    )
+
+
+def _status(
+    step_id: str, says: str, account: str, project: str, key: str, expect: str, later: str = ""
+) -> Step:
     """A check that the key is one of the account's user-managed keys, and enabled or disabled: empty when it is none."""
     return Step(
         id=step_id,
         says=says,
         effect="read",
-        pipeline=(_keys(account, project, f"--filter=name~/keys/{key}$", _STATUS),),
+        pipeline=(_keys(account, project, f"--filter=name~/keys/{key}${later}", _STATUS),),
         expect=expect,
     )
 
 
 def _made(step_id: str, says: str, account: str, project: str, capture: str) -> Step:
-    """The id of the one key made after the newest key there was before: it fails if there is none, or more than one."""
+    """The id of the one key made after the old one: it fails if there is none, or more than one."""
     return Step(
         id=step_id,
         says=says,
@@ -222,13 +264,18 @@ def plan(
         )
     if not _PROJECT.fullmatch(project):
         raise PlanError("project must be the id of the project the service account is in")
+    named = _IN_PROJECT.fullmatch(account)
+    if named and named["project"] != project:
+        raise PlanError(
+            f"service-account {account} is in the project {named['project']}, not {project}"
+        )
     if not _KEY_ID.fullmatch(old_key):
         raise PlanError(
             "old-key must be the id of the key being replaced (hexadecimal digits), not the key file"
         )
     inputs = {"service_account": account, "project": project, "old_key": old_key}
     steps = [
-        _WHO,
+        *_WHO,
         Step(
             id="service-account",
             says=f"Check that the service account {account} is in the project {project}",
@@ -246,19 +293,13 @@ def plan(
             ),
             expect=project,
         ),
+        _old_made(account, project, old_key),
     ]
 
     if phase == "introduce":
         targets = store_module.parse_all(stores)
         inputs["stores"] = ", ".join(t.spec for t in targets)
         steps += [
-            Step(
-                id="old-key",
-                says=f"Check that {old_key} is one of the account's user-managed keys",
-                effect="read",
-                pipeline=(_keys(account, project, f"--filter=name~/keys/{old_key}$", _IDS),),
-                expect=old_key,
-            ),
             # User-managed keys only, and 10 or more stop the plan: whether Google's own keys count is not documented.
             Step(
                 id="room-for-a-key",
@@ -267,15 +308,14 @@ def plan(
                 pipeline=(_keys(account, project, _IDS),),
                 matches=rf"(?:{KEY_ID}\s+){{0,8}}{KEY_ID}",
             ),
+            # The new key is found as the one key made after the old one, so there must be none yet. This also stops a
+            # plan run again: the key its first run made is there.
             Step(
-                id="newest-key-made",
-                says="Show when the account's newest key was made: the new key is the one made after it",
+                id="not-already-made",
+                says="Check that no key was made after the old one: this plan has not already been run",
                 effect="read",
-                pipeline=(
-                    _keys(account, project, "--sort-by=~validAfterTime", "--limit=1", _MADE_AT),
-                ),
-                matches=MADE,
-                capture="made_after",
+                pipeline=(_keys(account, project, _NEWER, _IDS),),
+                expect="",
             ),
             Step(
                 id="create-and-store",
@@ -333,11 +373,12 @@ def plan(
     steps.append(
         _status(
             "new-key-is-enabled",
-            f"Check that the new key {new_key} is one of the account's keys, and enabled",
+            f"Check that the new key {new_key} was made after the old one, and is enabled",
             account,
             project,
             new_key,
             "enabled",
+            _MADE_LATER,
         )
     )
     if phase == "retire":

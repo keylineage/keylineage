@@ -19,6 +19,7 @@ from fake_az import NEW_KEY_ID, SECRET
 
 from keylineage.cli import main
 from keylineage.rotate import aws_iam, azure, recipes
+from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import PlanError, from_document
 from keylineage.rotate.stores import STRIP_NEWLINES, Store, copy, parse, parse_all, write_from
 
@@ -206,7 +207,8 @@ def test_a_key_that_could_not_be_regenerated_is_never_stored_as_nothing(clouds, 
 
     assert (
         code == 1
-        and "failed   regenerate-and-store [create] (az storage failed (exit code 1))\n" in out
+        and f"failed   regenerate-and-store [create] (az storage failed (exit code 1): {rotate_run.NOTHING_MADE})\n"
+        in out
     )
     assert not any("keyvault" in call for call in clouds.calls())
 
@@ -275,10 +277,9 @@ def test_a_secret_that_was_never_added_leaves_nothing_to_delete(clouds, tmp_path
     )
 
     assert code == 1
-    assert (
-        "failed   add-and-store/undo/find-the-new-secret [read] (the output is not of the expected form)\n"
-        in out
-    )
+    # The program that adds the secret failed, so it added none: the undo is not run.
+    assert f"(az ad failed (exit code 1): {rotate_run.NOTHING_MADE})\n" in out
+    assert "add-and-store/undo/" not in out
     assert not any("delete" in call for call in clouds.calls())
     assert clouds.app() == [{"keyId": OLD_SECRET, "displayName": "made by hand"}]
 

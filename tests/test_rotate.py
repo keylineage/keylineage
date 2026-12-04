@@ -234,15 +234,16 @@ def test_a_key_that_could_not_be_made_is_never_stored_as_an_empty_value(aws, tmp
     assert main(["rotate", "apply", path, "--approve", plan_hash]) == 1
     captured = capfd.readouterr()
 
-    assert "failed   create-and-store [create] (aws iam failed (exit code 254))\n" in captured.out
+    assert (
+        f"failed   create-and-store [create] (aws iam failed (exit code 254): {rotate_run.NOTHING_MADE})\n"
+        in captured.out
+    )
     # The storing program was never started, so the old value is still there.
     assert "secretsmanager put-secret-value" not in aws.commands()
     assert aws.store("prod/rag/aws").startswith('{"access_key_id": "old"')
-    # With no new key, the undo finds nothing to delete and stops.
-    assert (
-        "failed   create-and-store/undo/find-the-new-key [read]: None (the output is not of the expected form)\n"
-        in captured.out
-    )
+    # The program that makes the key failed, so it made none: the undo is not run, and finds nothing to delete.
+    assert "create-and-store/undo/" not in captured.out
+    assert aws.commands()[-1] == "iam create-access-key"
     assert "iam delete-access-key" not in aws.commands()
     assert SECRET not in captured.out + captured.err
 
@@ -255,7 +256,10 @@ def test_a_copy_that_fails_leaves_the_first_store_and_both_keys_as_they_are(aws,
     out = capfd.readouterr().out
 
     assert "ok       create-and-store [create]\n" in out
-    assert "failed   copy-to-store-2 [write] (aws secretsmanager failed (exit code 254))\n" in out
+    assert (
+        f"failed   copy-to-store-2 [write] (aws secretsmanager failed (exit code 254): {rotate_run.NOTHING_MADE})\n"
+        in out
+    )
     # The new key's id was shown before the copy failed: the retire phase needs it (the review of 2026-11-29).
     assert out.index(f"ok       new-key-id [read]: {NEW_KEY}\n") < out.index(
         "failed   copy-to-store-2"
@@ -778,10 +782,29 @@ def test_undo_steps_run_in_order_see_earlier_captures_and_stop_at_their_first_fa
 
     results = execute(plan, False, scripted(answers | {"look": (False, "", "cannot look")}))
     assert statuses(results)[2:] == [
-        ("break/undo/look", "failed", "cannot look"),
+        (
+            "break/undo/look",
+            "failed",
+            "cannot look; what was made may still be there: look with tool look",
+        ),
         ("after", "not-run", "an earlier step failed"),
     ]
     assert not succeeded(results, False)
+
+
+def test_an_undo_that_fails_says_what_may_still_be_there_and_where_to_look_when_it_can():
+    # No read in the undo: nothing to look with. A read needing what no step gave: it cannot be filled in to show.
+    for undo, said in (
+        ((change("clean"),), "boom; what was made may still be there"),
+        ((Step("look", "read look", "read", (("tool", "<<never>>", "look"),)),), "needs <<never>>, which no earlier step that ran has given; what was made may still be there"),
+    ):  # fmt: skip
+        plan = Plan("r", "p", (), (change("break", undo=undo),))
+        answers = {"break": (False, "", "boom"), "clean": (False, "", "boom")}
+        assert statuses(execute(plan, False, scripted(answers)))[1] == (
+            f"break/undo/{undo[0].id}",
+            "failed",
+            said,
+        )
 
 
 def listed(step_id: str, **fields) -> Step:
@@ -911,18 +934,33 @@ def test_the_next_program_starts_only_if_the_one_before_succeeded(tmp_path):
     marker = tmp_path / "started"
     consumer = ("sh", "-c", f"touch {marker}; cat > /dev/null")
 
+    # The first program makes the value: when it fails, nothing was made (`execute` then runs no undo).
     assert run_pipeline((("sh", "-c", "printf partial; exit 9"), consumer), True) == (
         False,
         "",
-        "sh -c failed (exit code 9)",
+        f"sh -c failed (exit code 9): {rotate_run.NOTHING_MADE}",
     )
     assert not marker.exists()
+    # curl that sent its request and had no answer may have made the value: the undo runs, to find it.
+    curl = tmp_path / "curl"
+    curl.write_text('#!/bin/sh\nexit "$1"\n')
+    curl.chmod(0o755)
+    for code, said in ((28, ""), (52, ""), (56, ""), (22, f": {rotate_run.NOTHING_MADE}")):
+        assert run_pipeline(((str(curl), str(code)), consumer), True) == (
+            False,
+            "",
+            f"{curl} {code} failed (exit code {code}){said}",
+        )
     assert run_pipeline((("true",), ("sh", "-c", "exit 2")), True) == (
         False,
         "",
         "sh -c failed (exit code 2)",
     )
-    assert run_pipeline((("false",), consumer), True) == (False, "", "false failed (exit code 1)")
+    assert run_pipeline((("false",), consumer), True) == (
+        False,
+        "",
+        f"false failed (exit code 1): {rotate_run.NOTHING_MADE}",
+    )
     ok, _, detail = run_pipeline((("true",), ("keylineage-no-such-program",)), True)
     assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
     assert not marker.exists()

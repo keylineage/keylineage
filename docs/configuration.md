@@ -264,28 +264,66 @@ exists is read from the project's first 100 keys.
 The recipe asks through `gcloud`, with the login it holds, in three phases, as `aws-iam-key` does:
 `introduce` makes a new key and stores it, `retire` disables the old key (`gcloud iam service-accounts
 keys enable` switches it back on), and `remove` deletes it once it is disabled. A service account may
-have 10 keys, so the plan first checks there is room for one more.
+have up to 10 keys, so the plan first checks the account has 9 user-managed keys or fewer.
 
-The value stored is the whole JSON key file, what `GOOGLE_APPLICATION_CREDENTIALS` names. gcloud writes
-it to standard output (`keys create -`), and from there it goes through a pipe into the first store,
-with the newlines between its lines taken out: it is the same JSON. A key has no name, so the plan
-finds the new one as the key made after the newest one there was before.
+`rotate check` and `rotate apply` run gcloud as it is set up: its active configuration, with its
+account, any service account it impersonates, its proxy and any API endpoint it overrides. The plan
+shows the account (`who`) and the service account gcloud acts as instead, if it impersonates one
+(`acting-as`, empty when it does not): read both before you approve.
+
+The value stored is the whole JSON key file, what `GOOGLE_APPLICATION_CREDENTIALS` names. It goes from
+gcloud through a pipe into the first store, with the newlines between its lines taken out: it is the
+same JSON.
+
+A key has no name, so the plan goes by when keys were made. It reads when the old key was made, and
+checks that no key was made after it: so `introduce` refuses while any key is newer than the old one,
+a plan run once already among them. After the create, the new key is the one key made after the old
+one. If another key was made in between, the step that shows the new key's id fails; see below.
 
 ```sh
 keylineage rotate plan gcp-service-account-key --service-account deploy@my-project.iam.gserviceaccount.com \
   --project my-project --old-key KEY_ID --store 'vault:[secret]ml/gcp#key_file' --out gcp.json
 keylineage rotate apply gcp.json --approve HASH
 # later, once every consumer is confirmed to use the new key:
-keylineage rotate plan gcp-service-account-key --phase retire --service-account ... --project my-project \
-  --old-key KEY_ID --new-key NEW_KEY_ID --out retire.json
+keylineage rotate plan gcp-service-account-key --phase retire --service-account deploy@my-project.iam.gserviceaccount.com \
+  --project my-project --old-key KEY_ID --new-key NEW_KEY_ID --out retire.json
+# later still, once nothing has broken with the old key disabled:
+keylineage rotate plan gcp-service-account-key --phase remove --service-account deploy@my-project.iam.gserviceaccount.com \
+  --project my-project --old-key KEY_ID --new-key NEW_KEY_ID --out remove.json
 ```
 
-`keys create -` writes the key file to standard output. Google's reference does not document `-`
-(only a file path); it is what gcloud 594.0.1's source does, and its "created key" line goes to
-standard error, so the store holds the key file alone. The key file is never written to disk.
+`retire` and `remove` check that `--new-key` is enabled and was made after the old key.
+
+**How the key leaves gcloud.** The plan runs `gcloud iam service-accounts keys create -`. Google's
+reference documents the output file only as a path, and does not mention `-`; the plan relies on what
+the source of Cloud SDK 594.0.1 does. Its check of the output file takes `-` as standard output
+(`lib/googlecloudsdk/command_lib/iam/iam_util.py`, lines 1476-1478); `keys create`
+(`lib/surface/iam/service_accounts/keys/create.py`, line 85) writes the key file there
+(`lib/googlecloudsdk/core/log.py`, lines 902-919); and its "created key" line goes to standard error
+(`log.py`, line 880), so the store holds the key file alone. A gcloud that did not take `-` so would
+write the key to a file named `-` in the directory keylineage runs in.
+
+**If the new key's id is not shown.** When `new-key-id` fails, the key file is in the first store
+and the copies were not made. Google says a new key may need 60 seconds or more to show; or someone
+made another key meanwhile. List the keys:
+
+```sh
+gcloud iam service-accounts keys list --iam-account=deploy@my-project.iam.gserviceaccount.com \
+  --managed-by=user --project=my-project --format='table(name.scope(keys),validAfterTime)'
+```
+
+The new key is the newest one made after the old key, made when the plan ran. Copy the key file to
+the other stores by hand, or delete the new key (`gcloud iam service-accounts keys delete NEW_KEY_ID
+--iam-account=... --project=...`), and plan again.
+
+**If the key could not be stored.** The plan deletes the key it made, which it finds the same way. If
+it cannot find exactly one, it asks again for 90 seconds, then fails, saying the key may still be
+there and giving the `keys list` command that looks. If the create itself failed, nothing was made
+and nothing is deleted.
 
 A key id is what follows `keys/` in `gcloud iam service-accounts keys list`, and a key file's
-`private_key_id`. Google documents no form for it, so the plan takes 16 to 64 hexadecimal digits.
+`private_key_id`. Google documents no form for it; its examples have 40 and 21 hexadecimal digits,
+and the plan takes 16 to 64.
 
 Only user-managed keys are counted against the limit of 10, since Google does not say whether its own
 keys count. If they do, the create step fails and nothing is made.
@@ -294,9 +332,12 @@ An organisation policy may forbid new keys: `iam.disableServiceAccountKeyCreatio
 default in an organisation made on or after 3 May 2024. The create step then fails with
 FAILED_PRECONDITION, the plan stops there, and nothing was made.
 
-Google says a new key may take 60 seconds or more before it can be used. Never run `retire` straight
-after `introduce`: wait until every consumer is confirmed to use the new key, since retire disables
-the old one.
+Every command that asks the IAM API names the project. gcloud runs with `CLOUDSDK_CORE_LOG_HTTP=false`,
+which overrides `core/log_http` in its configuration: with that set, gcloud writes each HTTP answer,
+the new key's included, to its log files.
+
+Never run `retire` straight after `introduce`: wait until every consumer is confirmed to use the new
+key, since retire disables the old one.
 
 ### A Pinecone key's first generation (`rotate plan --phase create`)
 
