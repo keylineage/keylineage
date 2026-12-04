@@ -242,7 +242,7 @@ def test_a_policy_file_is_read_for_the_name_and_one_that_cannot_be_is_refused(tm
 @pytest.mark.parametrize(
     ("options", "said"),
     [
-        ({"phase": "rotate"}, "phase must be one of introduce, retire"),
+        ({"phase": "rotate"}, "phase must be one of create, introduce, retire"),
         ({"project": "p"}, "project must be the id of the project"),
         ({"project": "--json-x"}, "project must be the id of the project"),
         ({"old_key": "pcsk_x_y"}, "old-key must be the id of the key being replaced"),
@@ -839,3 +839,79 @@ def test_a_twin_is_guarded_as_every_store_is(tmp_path, capfd):
         f"{twin} is written by Terraform, resource databricks_secret.p (main.tf:3)"
         in capfd.readouterr().err
     )
+
+
+# --- A name's first key, which replaces none (`create`) -----------------------------------------------
+
+
+def test_create_makes_a_first_key_and_stores_it_reading_no_old_key():
+    plan = plan_for(VAULT, SCOPE, phase="create", old_key="")
+    assert [step.id for step in plan.steps] == [
+        "vault-secret-there-1",
+        "who",
+        "login-organization",
+        "project-organization",
+        "not-already-made",
+        "create-and-store",
+        "new-key-id",
+        "copy-to-store-2",
+    ]
+    inputs = dict(plan.inputs)
+    assert "old_key" not in inputs and inputs["name"] == NAME
+    steps = {step.id: step for step in plan.steps}
+    # The role is the name's: with no old key, nothing else could give it.
+    assert steps["create-and-store"].pipeline[0][-3:] == ("--roles", "ProjectEditor", "--json")
+    assert [undo.id for undo in steps["create-and-store"].undo] == ["find-the-new-key", "delete-the-new-key"]  # fmt: skip
+    assert steps["create-and-store"].says == f"Make the key {NAME}, with the role ProjectEditor, and store it in the first store"  # fmt: skip
+    assert from_document(json.loads(json.dumps(plan.document()))) == plan
+    # Twins are written as introduce writes them.
+    linked = plan_for(VAULT, SCOPE, phase="create", old_key="", link_names=True)
+    assert [step.id for step in linked.steps][-2:] == ["link-1", "link-2"]
+    rotate_run.checkable(plan, HERE)
+
+
+@pytest.mark.parametrize(
+    ("options", "said"),
+    [
+        ({"old_key": OLD}, "create makes a first key, which replaces none: give no old-key"),
+        ({"name": "PINECONE__PROD__PROJECT_EDITOR__V2"}, "create makes a name's first key, PINECONE__PROD__PROJECT_EDITOR__V1: a later generation replaces the one before (introduce)"),
+        ({"store": []}, "give one or more distinct stores"),
+    ],
+)  # fmt: skip
+def test_create_is_refused_an_old_key_a_later_generation_and_no_store(options, said):
+    with pytest.raises(PlanError, match=re.escape(said)):
+        plan_for(*options.pop("store", [VAULT]), phase="create", **({"old_key": ""} | options))
+    with pytest.raises(PlanError, match="create needs the naming policy"):
+        pinecone.plan(PROJECT, "", "create", [VAULT], name=NAME, organization=ORGANIZATION)
+
+
+def test_only_pinecone_s_recipe_creates_a_first_key():
+    with pytest.raises(PlanError, match=r"phase must be one of introduce, retire$"):
+        recipes.build("databricks-token", "create", {"store": ["databricks:ml/key"]})
+
+
+def test_create_stores_the_first_key_and_its_twins_and_will_not_make_it_twice(
+    tools, tmp_path, capfd
+):
+    (tools / "state.json").write_text(json.dumps({"keys": [], "vault": {"secret/ml/pinecone": {"host": "h1"}}, "kv1": [], "databricks": {}}))  # fmt: skip
+    plan = tmp_path / "plan.json"
+    assert main(["rotate", "plan", "pinecone-api-key", "--phase", "create", f"--organization={ORGANIZATION}", "--project", PROJECT, "--name", NAME, "--store", VAULT, "--store", SCOPE, "--link-names", "--out", str(plan)]) == 0  # fmt: skip
+    printed = capfd.readouterr().out
+    assert "pinecone-api-key: create\n" in printed and "old_key" not in printed
+    approved = printed.strip().splitlines()[-1].removeprefix("plan hash: ")
+    assert main(["rotate", "check", str(plan)]) == 0
+    assert "ok       not-already-made [read]\n" in capfd.readouterr().out
+    assert held(tools)["keys"] == []  # a check makes nothing
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 0
+    out, err = capfd.readouterr()
+    stored = held(tools)
+    assert [(key["name"], key["roles"]) for key in stored["keys"]] == [(NAME, ["ProjectEditor"])]
+    assert stored["vault"]["secret/ml/pinecone"] == {"host": "h1", "api_key": NEW_VALUE, TWIN: NEW_VALUE}  # fmt: skip
+    assert stored["databricks"] == {"ml-scope/pinecone-api-key": NEW_VALUE, f"ml-scope/{TWIN}": NEW_VALUE}  # fmt: skip
+    for written in (plan, Path(f"{plan}.log")):
+        assert NEW_VALUE not in written.read_text()
+    assert NEW_VALUE not in printed + out + err
+    # Run again, it stops before anything is made: a key of its name is there.
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
+    assert "failed   not-already-made [read]" in capfd.readouterr().out
+    assert len(held(tools)["keys"]) == 1

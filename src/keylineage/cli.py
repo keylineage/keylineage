@@ -1667,7 +1667,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="introduce",
         choices=recipes.PHASES,
         help="which part of the rotation to plan: introduce the new credential beside the old (the default); "
-        "retire the old one once consumers have picked the new one up; remove, for aws-iam-key alone, deletes the key retired",
+        "retire the old one once consumers have picked the new one up; remove, for aws-iam-key alone, deletes the key retired; "
+        "create, for pinecone-api-key alone, makes a name's first key (__V1), which replaces none, and stores it",
     )
     plan_parser.add_argument(
         "--store",
@@ -1722,7 +1723,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--link-names",
         action="store_true",
-        help="pinecone-api-key, introduce: also write the new key under its standardized name (--name without __V<n>) beside each Vault or Databricks store: the same secret's field, the same scope's key",
+        help="pinecone-api-key, create or introduce: also write the new key under its standardized name (--name without __V<n>) beside each Vault or Databricks store: the same secret's field, the same scope's key",
     )
     plan_parser.add_argument(
         "--organization",

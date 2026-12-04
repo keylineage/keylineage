@@ -2,7 +2,8 @@
 
 `introduce` makes a second key in the same project, with the same role as the old one, and stores
 it; `retire` deletes the old one. A key cannot be switched off, only deleted. Both work during the
-change, which gives the overlap.
+change, which gives the overlap. `create` makes a name's first key, `__V1`, which replaces none, and
+stores it as `introduce` does: what a key kept so far by hand, or not at all, starts from.
 
 The new key is named by the naming policy (`naming.toml`, decision h): its schema for `pinecone`,
 then the key's generation, `__V<n>` (`PINECONE__DEFAULT__PROJECT_EDITOR__V1`). Only the key's name in
@@ -54,7 +55,7 @@ from .aws_iam import copies
 from .plan import KEY_VALUE, Plan, PlanError, Step
 
 RECIPE = "pinecone-api-key"
-PHASES = ("introduce", "retire")
+PHASES = ("create", "introduce", "retire")
 # A key's or a project's id, as the Admin API gives one (a UUID, in its documentation's examples).
 ID = r"[0-9A-Za-z][0-9A-Za-z-]{7,63}"
 
@@ -200,6 +201,17 @@ def _key(
     )
 
 
+def _in_project(old_key: str, project: str) -> Step:
+    """A check that the old key is in the project: a key of another would be no key of this one."""
+    return _key(
+        "old-key-is-in-the-project",
+        f"Check that the key {old_key} is in the project {project}",
+        old_key,
+        "project_id",
+        expect=project,
+    )
+
+
 def _named(
     step_id: str,
     says: str,
@@ -257,18 +269,18 @@ def plan(
     organization: str = "",
     link: bool = False,
 ) -> Plan:
-    """Build a Pinecone API key rotation plan (`introduce` or `retire`).
+    """Build a Pinecone API key rotation plan (`create`, `introduce` or `retire`).
 
     Args:
         project: The id of the project the key is in.
-        old_key: The id of the key being replaced (an id, never the key itself).
-        phase: Rotation phase (`introduce` or `retire`).
-        stores: The stores the new key is written to during `introduce`; the first is written from the tool.
+        old_key: The id of the key being replaced (an id, never the key itself); none for `create`.
+        phase: Rotation phase (`create`, `introduce` or `retire`).
+        stores: The stores the new key is written to by `create` or `introduce`; the first is written from the tool.
         new_key: The id of the key made in `introduce`, for `retire`.
-        name: The new key's name, for `introduce`: the naming policy's name, then `__V<n>`.
-        policy: The naming policy the name follows; for `introduce`.
+        name: The new key's name, for `create` or `introduce`: the naming policy's name, then `__V<n>`.
+        policy: The naming policy the name follows; for `create` or `introduce`.
         organization: The id of the organisation the project is in.
-        link: For `introduce`: also write the new key under its standardized name, beside each Vault or Databricks store.
+        link: For `create` or `introduce`: also write the new key under its standardized name, beside each Vault or Databricks store.
 
     Returns:
         The plan, ready to print, check or run.
@@ -277,7 +289,10 @@ def plan(
         raise PlanError(f"phase must be one of {', '.join(PHASES)}")
     if not _ID.fullmatch(project):
         raise PlanError("project must be the id of the project the key is in")
-    if not _ID.fullmatch(old_key):
+    if phase == "create":
+        if old_key:
+            raise PlanError("create makes a first key, which replaces none: give no old-key")
+    elif not _ID.fullmatch(old_key):
         raise PlanError(
             "old-key must be the id of the key being replaced (an id, not the key itself)"
         )
@@ -286,7 +301,9 @@ def plan(
             "organization must be the id of the organisation the project is in (pc auth whoami --json gives the one "
             "the login acts in); an id may start with -, so write it --organization=ID"
         )
-    inputs = {"organization": organization, "project": project, "old_key": old_key}
+    inputs = {"organization": organization, "project": project}
+    if phase != "create":
+        inputs["old_key"] = old_key
     where = (
         _organization(organization),
         _project(
@@ -297,18 +314,15 @@ def plan(
             expect=organization,
         ),
     )
-    in_project = _key(
-        "old-key-is-in-the-project",
-        f"Check that the key {old_key} is in the project {project}",
-        old_key,
-        "project_id",
-        expect=project,
-    )
 
-    if phase == "introduce":
+    if phase != "retire":
         if policy is None:
-            raise PlanError("introduce needs the naming policy the new key's name follows")
+            raise PlanError(f"{phase} needs the naming policy the new key's name follows")
         base, generation, role = named(name, policy)
+        if phase == "create" and generation != 1:
+            raise PlanError(
+                f"create makes a name's first key, {base}__V1: a later generation replaces the one before (introduce)"
+            )
         targets = store_module.parse_all(stores)
         inputs |= {"stores": ", ".join(t.spec for t in targets), "name": name}
         links, unlinked = _links(targets, base) if link else ([], [])
@@ -349,22 +363,29 @@ def plan(
                 if segment
                 else []
             ),
-            in_project,
-            _key(
-                "old-key-roles",
-                f"Check that the old key's one role is {role}, the role the new key's name gives it",
-                old_key,
-                "roles",
-                expect=role,
-            ),
-            _key(
-                "old-key-generation",
-                f"Check that the old key is generation {generation - 1} of {base}"
-                if generation > 1
-                else f"Check that the old key is no generation of {base}: the new key is its first",
-                old_key,
-                "name",
-                **before,
+            # A first key replaces none: there is no old key to read.
+            *(
+                [
+                    _in_project(old_key, project),
+                    _key(
+                        "old-key-roles",
+                        f"Check that the old key's one role is {role}, the role the new key's name gives it",
+                        old_key,
+                        "roles",
+                        expect=role,
+                    ),
+                    _key(
+                        "old-key-generation",
+                        f"Check that the old key is generation {generation - 1} of {base}"
+                        if generation > 1
+                        else f"Check that the old key is no generation of {base}: the new key is its first",
+                        old_key,
+                        "name",
+                        **before,
+                    ),
+                ]
+                if phase == "introduce"
+                else []
             ),
             _named(
                 "not-already-made",
@@ -438,7 +459,7 @@ def plan(
 
     if link:
         raise PlanError(
-            "--link-names writes the new key's twins in introduce; retire writes nothing"
+            "--link-names writes the new key's twins in create or introduce; retire writes nothing"
         )
     if not _ID.fullmatch(new_key) or new_key == old_key:
         raise PlanError("retire needs new-key, the id of the key made in the introduce phase")
@@ -446,7 +467,7 @@ def plan(
     steps = [
         _WHO,
         *where,
-        in_project,
+        _in_project(old_key, project),
         _key(
             "new-key-is-in-the-project",
             f"Check that the new key {new_key} is in the project {project}",
