@@ -381,6 +381,32 @@ the new key's included, to its log files.
 Never run `retire` straight after `introduce`: wait until every consumer is confirmed to use the new
 key, since retire disables the old one.
 
+### A LangSmith service key (`rotate plan langsmith-api-key`)
+
+The recipe rotates a service key of the whole organization through LangSmith's API, asked with `curl` as
+OpenAI's is. The admin key (a service key or token with the Organization Admin role) stays in the
+environment as `LANGSMITH_ADMIN_KEY`, and every request names the organization in `X-Organization-Id`, so
+an admin key that reaches several organizations acts on the one named. `--region` names the region whose
+API is asked: `us` (the default, `api.smith.langchain.com`), `eu`, `apac`, `aws-us` or `azure-us`.
+
+The new key gets the old key's roles. Name them as the key listing gives them
+(`GET /api/v1/orgs/current/service-keys`: `role_id`, `org_role_id`), and the plan checks that the old key
+has exactly those, and is the whole organization's, before anything is made. A key of some workspaces is
+not rotated by this recipe. The new key's description is its name, by the policy then its generation:
+
+```sh
+export LANGSMITH_ADMIN_KEY=...   # never on the command line
+keylineage rotate plan langsmith-api-key --organization ORG_ID --old-key KEY_ID \
+  --role-id ROLE_ID --org-role-id ORG_ROLE_ID \
+  --name LANGSMITH__PROD__TRACING__V2 --store 'vault:[secret]ml/langsmith#api_key' --out langsmith.json
+keylineage rotate apply langsmith.json --approve HASH
+keylineage rotate plan langsmith-api-key --phase retire --organization ORG_ID --old-key KEY_ID --new-key KEY_ID --out retire.json
+```
+
+The listing of keys has no pages, so every key is read. LangSmith caches authentication: it says a
+deleted personal token stops working within a minute, and says nothing of service keys, so allow for a
+deleted key working a little longer. The new key has no expiry date, whatever the old one had.
+
 ### A Pinecone key's first generation (`rotate plan --phase create`)
 
 A key that has never been rotated by keylineage, or that does not exist yet, starts with `create`.

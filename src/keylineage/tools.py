@@ -42,6 +42,7 @@ NEEDS = {
     "rotate pinecone-api-key": ("pc",),
     "rotate openai-api-key": ("curl",),
     "rotate gcp-service-account-key": ("gcloud",),
+    "rotate langsmith-api-key": ("curl",),
     "naming apply --pr": ("git", "gh", "glab"),
     "pr-check": ("git",),
 }

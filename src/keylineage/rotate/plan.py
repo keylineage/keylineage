@@ -39,7 +39,15 @@ JSON_VALUE = (
     "-n",
     's/.*"value": *"\\([^"]*\\)".*/\\1/p',
 )
-FILTERS = frozenset({STRIP_NEWLINES, NOT_EMPTY, TOKEN_VALUE, KEY_VALUE, JSON_VALUE})
+# From LangSmith's new key, indented or on one line: the one field named `key`. Its `short_key`, the key's few
+# characters a listing shows, is not taken: the quote must come straight before `key`, and inside a JSON string
+# a quote is escaped, so no other text of the answer can look like that field.
+JSON_KEY = (
+    "sed",
+    "-n",
+    's/.*"key": *"\\([^"]*\\)".*/\\1/p',
+)
+FILTERS = frozenset({STRIP_NEWLINES, NOT_EMPTY, TOKEN_VALUE, KEY_VALUE, JSON_VALUE, JSON_KEY})
 MAX_STEPS = 64
 MAX_ARGUMENT = 4096
 

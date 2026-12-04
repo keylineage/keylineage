@@ -1318,10 +1318,18 @@ def test_a_program_is_never_filled_in():
 
 KEYS = {"aws-iam-key": ("AKIAOLD1234567890123", "AKIANEW1234567890123"), "azure-app-secret": ("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"),
         "databricks-token": ("1" * 32, "2" * 32), "pinecone-api-key": ("aaaaaaaa-0000-0000-0000-000000000001", "aaaaaaaa-0000-0000-0000-000000000002"),
-        "openai-api-key": ("key_old0001", "key_new0001"), "gcp-service-account-key": ("1" * 40, "2" * 40)}  # fmt: skip
-NAMES = {"openai-api-key": "OPENAI__PROD__ADMIN__V1"}
-# A Google Cloud project's id and a service account's email are of their own forms.
+        "openai-api-key": ("key_old0001", "key_new0001"), "gcp-service-account-key": ("1" * 40, "2" * 40),
+        "langsmith-api-key": ("0a0a0a0a-0000-4000-8000-000000000001", "0a0a0a0a-0000-4000-8000-000000000002")}  # fmt: skip
+NAMES = {
+    "openai-api-key": "OPENAI__PROD__ADMIN__V1",
+    "langsmith-api-key": "LANGSMITH__PROD__TRACING__V1",
+}
+# What a recipe needs that no other does, or needs in another shape: a Google Cloud project's id and a service
+# account's email are of their own forms, and LangSmith's organization is a UUID.
 GCP = {"project": "ml-prod-1", "service_account": "deploy@ml-prod-1.iam.gserviceaccount.com"}
+MORE = {"gcp-service-account-key": GCP,
+        "langsmith-api-key": {"organization": "0e0e0e0e-0000-4000-8000-000000000001", "role_id": "0b0b0b0b-0000-4000-8000-000000000001",
+                              "org_role_id": "0c0c0c0c-0000-4000-8000-000000000001"}}  # fmt: skip
 PLANNED = [
     (r, p)
     for r, p in [
@@ -1335,6 +1343,7 @@ PLANNED = [
             "pinecone-api-key",
             "openai-api-key",
             "gcp-service-account-key",
+            "langsmith-api-key",
         )
         for p in ("introduce", "retire", "remove")
     ]
@@ -1352,7 +1361,7 @@ def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
         "store": ["aws-sm:app/key", "azure-kv:kv-prod/key", "vault:[secret]app/key#api_key", "databricks:ml/key"] if recipe != "databricks-token" else ["databricks:ml/key"],
         "app_id": "00000000-0000-0000-0000-000000000000", "years": 1, "lifetime_days": 90, "project": "pppppppp-0000-0000-0000-000000000000", "organization": "-Org_00000000000001", "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
         "service_account": "svc_acct_0001",
-    } | (GCP if recipe == "gcp-service-account-key" else {})  # fmt: skip
+    } | MORE.get(recipe, {})  # fmt: skip
     environ = {"VAULT_ADDR": "https://vault.example.com:8200"}
     plan = recipes.build(recipe, phase, options, environ)
     assert any(step.effect == "read" for step in plan.steps)
@@ -1368,6 +1377,7 @@ def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
         "pinecone-api-key",
         "openai-api-key",
         "gcp-service-account-key",
+        "langsmith-api-key",
     ],
 )
 def test_the_new_id_is_shown_before_any_copy_is_made(recipe):
@@ -1395,7 +1405,7 @@ def test_the_new_id_is_shown_before_any_copy_is_made(recipe):
             "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
             "service_account": "svc_acct_0001",
         }
-        | (GCP if recipe == "gcp-service-account-key" else {}),
+        | MORE.get(recipe, {}),
     )
     ids = [step.id for step in plan.steps]
     shown = next(i for i, step in enumerate(plan.steps) if step.capture in ("new_key", "new_token"))

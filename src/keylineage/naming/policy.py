@@ -19,7 +19,7 @@ from ..model import bounded, open_regular
 MAX_POLICY_BYTES = 1 * 1024 * 1024
 # The providers a rotation recipe names its new keys after (`rotate plan --name`, `--link-names`):
 # a name it gives is the policy's, so its leading segment is a provider even where none is declared.
-RECIPE_PROVIDERS = ("openai", "pinecone")
+RECIPE_PROVIDERS = ("langsmith", "openai", "pinecone")
 MAX_NAME_LENGTH = 128
 VALID_SEPARATORS = ("__", "_")
 VALID_CASES = ("upper",)
