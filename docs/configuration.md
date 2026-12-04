@@ -266,6 +266,26 @@ keylineage naming apply entries.json --approve HASH --root DIR --probe databrick
   left in place. `naming apply` checks, in a scan of the edited tree, that nothing refers to an old
   entry, that its twin gained exactly the references moved, and that nothing else in the graph changed.
 
+### What may be purged (`naming purgeable`)
+
+Once references have moved, `naming purgeable` lists each old entry that has a standardized twin,
+as **eligible** (nothing in the files scanned refers to it) or **held**, with the file and line of
+each thing that holds it. Nothing is deleted. For an eligible entry it shows the command a person
+would run to remove it, as text to read before running:
+
+```sh
+keylineage naming purgeable DIR --policy naming.toml --copies copies.toml --probe databricks.json
+keylineage naming purgeable DIR ... --format json --out purgeable.json   # a log to keep
+```
+
+- **What it cannot see.** Only the files scanned and the probes given are read: a reader in another
+  repository, or one that computes the entry's name, is not seen.
+- **No read log names an entry.** Vault's audit log records a read of a secret, never of one field,
+  so a runtime read of the secret it shows is listed as a note to check, not a hold. No read log of
+  Databricks is read.
+- **Vault keeps versions.** The command removes the field from the latest version of the secret;
+  earlier versions keep it until they are destroyed.
+
 ## The known-key catalog
 
 keylineage ships a catalog of the environment variables that vendors' own SDKs read as a key: names such
