@@ -17,7 +17,7 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
-from keylineage.rotate import recipes
+from keylineage.rotate import http, recipes
 from keylineage.rotate.plan import FILTERS, TOOLS, Plan, PlanError, Step, from_document
 
 EXAMPLES = int(os.environ.get("KEYLINEAGE_ROTATE_EXAMPLES", "300"))
@@ -36,6 +36,7 @@ STORES_BY_RECIPE = {
     "azure-app-secret": AZURE_STORES,
     "databricks-token": ["databricks:ml/key"],  # one scope: a second one cannot be copied from it
     "pinecone-api-key": ["vault:[secret]app/key#api_key", "azure-kv:kv-prod/key"],
+    "openai-api-key": ["vault:[secret]app/key#api_key", "aws-sm:app/key"],
 }
 ALL_STORES = [*AWS_STORES, *AZURE_STORES, "databricks:ml/key", "vault:[secret]app/key#api_key"]
 PHASES_BY_RECIPE = {
@@ -45,6 +46,7 @@ PHASES_BY_RECIPE = {
     "azure-app-secret": ("introduce", "retire"),
     "databricks-token": ("introduce", "retire"),
     "pinecone-api-key": ("introduce", "retire"),
+    "openai-api-key": ("introduce", "retire"),
 }
 
 
@@ -105,6 +107,16 @@ def valid_case(draw) -> tuple[str, str, dict]:
             "old_key": old,
             "new_key": draw(key.filter(lambda k: k != old)),
             "name": f"PINECONE__{draw(st.sampled_from(['PROD', 'SEMANTIC_SEARCH']))}__{draw(st.sampled_from(['PROJECT_EDITOR', 'DATA_PLANE_VIEWER']))}__V{draw(st.integers(1, 9))}",
+        }
+    elif recipe == "openai-api-key":
+        key = st.from_regex(r"key_[A-Za-z0-9]{8,24}", fullmatch=True)
+        old = draw(key)
+        options |= {
+            "project": draw(st.from_regex(r"proj_[A-Za-z0-9]{8,24}", fullmatch=True)),
+            "service_account": draw(st.from_regex(r"svc_acct_[A-Za-z0-9]{8,24}", fullmatch=True)),
+            "old_key": old,
+            "new_key": draw(key.filter(lambda k: k != old)),
+            "name": f"OPENAI__{draw(st.sampled_from(['PROD', 'SEARCH']))}__{draw(st.sampled_from(['ADMIN', 'READER']))}__V{draw(st.integers(1, 9))}",
         }
     else:  # databricks-token
         old = draw(st.from_regex(r"[0-9a-f]{32}", fullmatch=True))
@@ -170,11 +182,10 @@ def test_every_command_in_a_built_plan_is_one_keylineage_runs(case):
     recipe, phase, options = case
     plan = recipes.build(recipe, phase, options)
     for step in plan.steps:
-        for command in step.pipeline:
-            assert command[0] in TOOLS or command in FILTERS, command
-        for inner in step.undo:
-            for command in inner.pipeline:
-                assert command[0] in TOOLS or command in FILTERS, command
+        for command in (*step.pipeline, *(c for inner in step.undo for c in inner.pipeline)):
+            # `curl` only as `http.request` writes it, to a vendor's own host.
+            allowed = command[0] == "curl" and http.refusal(command) == ""
+            assert command[0] in TOOLS or command in FILTERS or allowed, command
 
 
 @SETTINGS

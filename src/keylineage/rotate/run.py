@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from ..model import bounded, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
+from . import http
 from .plan import Plan, PlanError, Step, capturable, choose, fill
 
 STEP_TIMEOUT_SECONDS = 120
@@ -139,6 +140,8 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
         ] or not _VAULT_METADATA.fullmatch(words[-1]):
             return "it is not a read of a version number, on the Vault server and namespace this shell asks"
         return ""
+    if tool == http.PROGRAM:
+        return http.read_refusal(command)
     if tool not in READS:
         return f"{bounded(tool)} runs no read keylineage writes"
     options: dict[str, str] = {}

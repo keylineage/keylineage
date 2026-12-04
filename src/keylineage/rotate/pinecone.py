@@ -49,9 +49,10 @@ import re
 from collections.abc import Sequence
 
 from ..model import bounded
-from ..naming.policy import Policy, PolicyError, normalize_segment, provider_segment, schema_for
+from ..naming.policy import Policy, normalize_segment, schema_for
 from . import stores as store_module
 from .aws_iam import copies
+from .names import generation
 from .plan import KEY_VALUE, Plan, PlanError, Step
 
 RECIPE = "pinecone-api-key"
@@ -78,7 +79,6 @@ ROLES = {
         "DataPlaneViewer",
     )
 }
-_GENERATION = re.compile(r"(?P<base>.+)__V(?P<n>[1-9][0-9]{0,5})")
 
 
 _WHO = Step(
@@ -155,35 +155,15 @@ def named(name: str, policy: Policy) -> tuple[str, int, str]:
     Returns:
         The name without its generation, the generation, and the Pinecone role it names.
     """
-    if policy.separator != "__":
-        raise PlanError(
-            "a key's role and generation are read from its name, whose separator must be __"
-        )
-    schema = schema_for(policy, "pinecone")
+    base, number, parts, schema = generation(name, policy, "pinecone")
     if "role" not in schema.segments:
         raise PlanError("the naming policy's schema for pinecone has no role segment")
-    found = _GENERATION.fullmatch(name)
-    parts = found["base"].split("__") if found else []
-    try:
-        valid = bool(parts) and all(normalize_segment(part) == part for part in parts)
-    except PolicyError:
-        valid = False
-    if not (
-        found
-        and valid
-        and len(schema.segments) <= len(parts) <= len(schema.segments) + len(schema.optional)
-        and parts[0] == provider_segment(policy, "pinecone")
-    ):
-        raise PlanError(
-            f"name must follow the naming policy's schema for pinecone, {'__'.join(s.upper() for s in schema.segments)}, "
-            f"then the key's generation, __V1, __V2, ...: {bounded(name)!r} does not"
-        )
     role = parts[schema.segments.index("role")]
     if role not in ROLES:
         raise PlanError(
             f"the name's role, {bounded(role)}, is not a role a Pinecone key holds: {', '.join(sorted(ROLES))}"
         )
-    return found["base"], int(found["n"]), ROLES[role]
+    return base, number, ROLES[role]
 
 
 def _key(

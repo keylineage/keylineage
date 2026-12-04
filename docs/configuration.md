@@ -237,6 +237,28 @@ keylineage naming apply names.json --approve HASH --root DIR
 
 `naming check` always exits 0; it reports and does not fail.
 
+### An OpenAI API key (`rotate plan openai-api-key`)
+
+OpenAI has no command-line tool for its Administration API, so the recipe asks it with `curl`. The admin
+key (made in the dashboard's admin keys) stays in the environment as `OPENAI_ADMIN_KEY`: `curl` reads it
+there itself, so it is on no command line and in no plan, and keylineage never reads it. A plan holds a
+`curl` command only in the one shape keylineage writes, to `api.openai.com` over HTTPS, and a check runs
+only its `GET`s.
+
+The new key is made for one of the project's service accounts, the only kind of key the API can make,
+and named by the policy then its generation, as Pinecone's is:
+
+```sh
+export OPENAI_ADMIN_KEY=...   # never on the command line
+keylineage rotate plan openai-api-key --project proj_... --service-account svc_acct_... \
+  --old-key key_... --name OPENAI__PROD__SEARCH__V2 --store 'vault:[secret]ml/openai#api_key' --out openai.json
+keylineage rotate apply openai.json --approve HASH
+keylineage rotate plan openai-api-key --phase retire --project proj_... --old-key key_... --new-key key_... --out retire.json
+```
+
+A key a person made is replaced by one of the service account. Whether a key of the new name already
+exists is read from the project's first 100 keys.
+
 ### A Pinecone key's first generation (`rotate plan --phase create`)
 
 A key that has never been rotated by keylineage, or that does not exist yet, starts with `create`.

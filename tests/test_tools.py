@@ -51,7 +51,7 @@ def test_each_tool_is_installed_or_not_and_logged_in_or_not_and_no_token_is_aske
     )
     text, able = report(run)
 
-    assert text.splitlines()[0] == "keylineage tools: 4 of 9 ready"
+    assert text.splitlines()[0] == "keylineage tools: 4 of 10 ready"
     assert "  git        2.50.1     ready\n" in text
     assert "  gh         2.105.0    logged in as octo\n" in text
     assert "  aws        2.42.1     logged in as arn:aws:iam::123456789012:user/op\n" in text
@@ -120,6 +120,7 @@ def test_a_version_that_cannot_be_asked_and_json_that_is_not_json():
         "logged_in": True,
         "as": "",
         "said": "the version could not be asked (exit code 3)",
+        "too_old": False,
     }
     assert check(next(t for t in TOOLS if t.name == "databricks"), run)["logged_in"] is False
     assert (
@@ -140,3 +141,14 @@ def test_the_tools_command_exits_one_only_when_a_command_it_was_asked_about_cann
     assert "NOT ready" in capsys.readouterr().out
     assert main(["tools", "--for", "nothing"]) == 1
     assert "is not a command that asks through a tool" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("version", "ready"), [("curl 8.7.1 (x86_64-apple-darwin25.0)", True), ("curl 8.3.0 (x86_64-pc-linux-gnu)", True), ("curl 7.81.0 (x86_64-pc-linux-gnu)", False), ("curl 8.2 (x)", False)])  # fmt: skip
+def test_a_tool_older_than_keylineage_can_use_is_not_ready_and_says_so(version, ready):
+    # curl reads a vendor's admin key from the environment only from 8.3 (`--variable`): an older one fails at its first request.
+    run, _ = machine({"curl": version}, {})
+    text, able = report(run, "rotate openai-api-key")
+    assert able is ready
+    if not ready:
+        shown = version.split()[1]
+        assert f"  curl       {shown:10} too old: 8.3 or later is needed\n" in text
