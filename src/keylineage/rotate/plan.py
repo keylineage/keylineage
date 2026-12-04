@@ -17,7 +17,7 @@ EFFECTS = ("read", "create", "write", "disable", "delete")
 # The tools a step may run, and the only other commands it may join to them: the filters the recipes
 # write (`stores.py`, `databricks.py`, `pinecone.py`), each exactly so. `check` runs a plan's reads unapproved,
 # and `sed` with any script can write a file (its `w`), so a plan read back may hold nothing else.
-TOOLS = frozenset({"aws", "az", "databricks", "pc", "vault"})
+TOOLS = frozenset({"aws", "az", "databricks", "gcloud", "pc", "vault"})
 STRIP_NEWLINES = ("tr", "-d", "\\n")
 NOT_EMPTY = ("grep", ".")
 TOKEN_VALUE = (

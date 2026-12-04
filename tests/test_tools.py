@@ -63,7 +63,7 @@ def test_each_tool_is_installed_or_not_and_logged_in_or_not_and_no_token_is_aske
     assert "  az         2.93.0     not logged in: not logged in (exit code 0)\n" in text
     assert "  glab       not installed: brew install glab\n" in text
     assert (
-        "  gcloud     not installed: brew install --cask google-cloud-sdk\n             for: probe gcp-secrets\n"
+        "  gcloud     not installed: brew install --cask google-cloud-sdk\n             for: probe gcp-secrets, rotate gcp-service-account-key\n"
         in text
     )
     assert TOKEN not in text and able is False  # not every tool is ready

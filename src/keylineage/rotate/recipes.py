@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from ..naming.policy import Policy, PolicyError, load_policy, load_policy_bytes
 from ..probe import PROFILE
 from ..vault_probe import asked as vault_asked
-from . import aws_iam, azure, databricks, openai, pinecone
+from . import aws_iam, azure, databricks, gcp_iam, openai, pinecone
 from . import stores as store_module
 from .plan import Plan, PlanError, Step
 
@@ -102,6 +102,17 @@ def _pinecone_api_key(phase: str, o: Mapping[str, object]) -> Plan:
     )
 
 
+def _gcp_service_account_key(phase: str, o: Mapping[str, object]) -> Plan:
+    return gcp_iam.plan(
+        _text(o, "service_account"),
+        _text(o, "project"),
+        _text(o, "old_key"),
+        phase,
+        _stores(o),
+        _text(o, "new_key"),
+    )
+
+
 RECIPES: dict[str, Callable[[str, Mapping[str, object]], Plan]] = {
     aws_iam.RECIPE: _aws_iam_key,
     databricks.RECIPE: _databricks_token,
@@ -110,6 +121,7 @@ RECIPES: dict[str, Callable[[str, Mapping[str, object]], Plan]] = {
     azure.APP: _azure_app_secret,
     pinecone.RECIPE: _pinecone_api_key,
     openai.RECIPE: _openai_api_key,
+    gcp_iam.RECIPE: _gcp_service_account_key,
 }
 
 

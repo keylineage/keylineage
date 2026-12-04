@@ -259,6 +259,31 @@ keylineage rotate plan openai-api-key --phase retire --project proj_... --old-ke
 A key a person made is replaced by one of the service account. Whether a key of the new name already
 exists is read from the project's first 100 keys.
 
+### A Google Cloud service account key (`rotate plan gcp-service-account-key`)
+
+The recipe asks through `gcloud`, with the login it holds, in three phases, as `aws-iam-key` does:
+`introduce` makes a new key and stores it, `retire` disables the old key (`gcloud iam service-accounts
+keys enable` switches it back on), and `remove` deletes it once it is disabled. A service account may
+have 10 keys, so the plan first checks there is room for one more.
+
+The value stored is the whole JSON key file, what `GOOGLE_APPLICATION_CREDENTIALS` names. gcloud writes
+it to standard output (`keys create -`), and from there it goes through a pipe into the first store,
+with the newlines between its lines taken out: it is the same JSON. A key has no name, so the plan
+finds the new one as the key made after the newest one there was before.
+
+```sh
+keylineage rotate plan gcp-service-account-key --service-account deploy@my-project.iam.gserviceaccount.com \
+  --project my-project --old-key KEY_ID --store 'vault:[secret]ml/gcp#key_file' --out gcp.json
+keylineage rotate apply gcp.json --approve HASH
+keylineage rotate plan gcp-service-account-key --phase retire --service-account ... --project my-project \
+  --old-key KEY_ID --new-key NEW_KEY_ID --out retire.json
+```
+
+A key id is the 40 hexadecimal digits after `keys/` in `gcloud iam service-accounts keys list`, and a key
+file's `private_key_id`. An organisation policy may forbid new keys (`iam.disableServiceAccountKeyCreation`,
+on by default in an organisation made on or after 3 May 2024): the create step then fails, and nothing
+was made. Google says a new key may take 60 seconds or more to work.
+
 ### A Pinecone key's first generation (`rotate plan --phase create`)
 
 A key that has never been rotated by keylineage, or that does not exist yet, starts with `create`.

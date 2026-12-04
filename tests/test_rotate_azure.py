@@ -552,6 +552,7 @@ def test_every_recipe_is_offered_by_name_and_made_from_loose_options():
         "azure-app-secret",
         "azure-storage-key",
         "databricks-token",
+        "gcp-service-account-key",
         "openai-api-key",
         "pinecone-api-key",
     ]

@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from ..model import bounded, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
-from . import http
+from . import gcp_iam, http
 from .plan import Plan, PlanError, Step, capturable, choose, fill
 
 STEP_TIMEOUT_SECONDS = 120
@@ -142,6 +142,10 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
         return ""
     if tool == http.PROGRAM:
         return http.read_refusal(command)
+    if tool == "gcloud":
+        # Its options are `--option=value`, and a read names the service account as a word of its own: each read is
+        # taken only in the one shape `gcp_iam.py` writes it.
+        return gcp_iam.read_refusal(command)
     if tool not in READS:
         return f"{bounded(tool)} runs no read keylineage writes"
     options: dict[str, str] = {}
@@ -208,7 +212,14 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
             for name, value in environ.items()
             if not name.startswith("DATABRICKS_") or name == "DATABRICKS_CONFIG_FILE"
         }
-    return {**environ, "AWS_PAGER": "", "AWS_CLI_AUTO_PROMPT": "off", "NO_COLOR": "1"}
+    # gcloud with `core/log_http` set writes every answer to its log files: a new key's, made by `keys create`, too.
+    return {
+        **environ,
+        "AWS_PAGER": "",
+        "AWS_CLI_AUTO_PROMPT": "off",
+        "NO_COLOR": "1",
+        "CLOUDSDK_CORE_LOG_HTTP": "false",
+    }
 
 
 def _read_step(command: tuple[str, ...]) -> tuple[bool, str, str]:

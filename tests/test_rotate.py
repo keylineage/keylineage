@@ -1271,8 +1271,10 @@ def test_a_program_is_never_filled_in():
 
 KEYS = {"aws-iam-key": ("AKIAOLD1234567890123", "AKIANEW1234567890123"), "azure-app-secret": ("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"),
         "databricks-token": ("1" * 32, "2" * 32), "pinecone-api-key": ("aaaaaaaa-0000-0000-0000-000000000001", "aaaaaaaa-0000-0000-0000-000000000002"),
-        "openai-api-key": ("key_old0001", "key_new0001")}  # fmt: skip
+        "openai-api-key": ("key_old0001", "key_new0001"), "gcp-service-account-key": ("1" * 40, "2" * 40)}  # fmt: skip
 NAMES = {"openai-api-key": "OPENAI__PROD__ADMIN__V1"}
+# A Google Cloud project's id and a service account's email are of their own forms.
+GCP = {"project": "ml-prod-1", "service_account": "deploy@ml-prod-1.iam.gserviceaccount.com"}
 PLANNED = [
     (r, p)
     for r, p in [
@@ -1285,10 +1287,11 @@ PLANNED = [
             "databricks-token",
             "pinecone-api-key",
             "openai-api-key",
+            "gcp-service-account-key",
         )
         for p in ("introduce", "retire", "remove")
     ]
-    if not (r != "aws-iam-key" and p == "remove")
+    if not (r not in ("aws-iam-key", "gcp-service-account-key") and p == "remove")
 ]
 
 
@@ -1302,7 +1305,7 @@ def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
         "store": ["aws-sm:app/key", "azure-kv:kv-prod/key", "vault:[secret]app/key#api_key", "databricks:ml/key"] if recipe != "databricks-token" else ["databricks:ml/key"],
         "app_id": "00000000-0000-0000-0000-000000000000", "years": 1, "lifetime_days": 90, "project": "pppppppp-0000-0000-0000-000000000000", "organization": "-Org_00000000000001", "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
         "service_account": "svc_acct_0001",
-    }  # fmt: skip
+    } | (GCP if recipe == "gcp-service-account-key" else {})  # fmt: skip
     environ = {"VAULT_ADDR": "https://vault.example.com:8200"}
     plan = recipes.build(recipe, phase, options, environ)
     assert any(step.effect == "read" for step in plan.steps)
@@ -1311,7 +1314,14 @@ def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
 
 @pytest.mark.parametrize(
     "recipe",
-    ["aws-iam-key", "azure-app-secret", "databricks-token", "pinecone-api-key", "openai-api-key"],
+    [
+        "aws-iam-key",
+        "azure-app-secret",
+        "databricks-token",
+        "pinecone-api-key",
+        "openai-api-key",
+        "gcp-service-account-key",
+    ],
 )
 def test_the_new_id_is_shown_before_any_copy_is_made(recipe):
     # A copy that fails stops the run: the id the retire phase needs must already be shown (the review of 2026-11-29).
@@ -1337,7 +1347,8 @@ def test_the_new_id_is_shown_before_any_copy_is_made(recipe):
             "organization": "-Org_00000000000001",
             "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
             "service_account": "svc_acct_0001",
-        },
+        }
+        | (GCP if recipe == "gcp-service-account-key" else {}),
     )
     ids = [step.id for step in plan.steps]
     shown = next(i for i, step in enumerate(plan.steps) if step.capture in ("new_key", "new_token"))
