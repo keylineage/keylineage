@@ -24,6 +24,7 @@ from keylineage.naming.plan import (
 )
 from keylineage.naming.policy import load_policy_bytes
 from keylineage.naming.spans import ManualHit
+from keylineage.scan import scan
 
 POLICY_TOML = '[naming]\n[naming.schemas.pinecone]\nsegments = ["provider", "project", "role"]\n'
 POLICY = load_policy_bytes(POLICY_TOML.encode())
@@ -904,3 +905,13 @@ def test_a_read_an_audit_log_shows_is_no_reference_to_move(tmp_path):
     document = one_site(tmp_path, "a.yaml", "key: ml/pinecone\n", "vault.audit-log", SECRET)
     document["edges"][0]["kind"] = "read-at-runtime"
     assert entries.edits(str(tmp_path), document, OLD_V, NEW_V) == ([], [])
+
+
+def test_the_twins_a_rotation_names_are_found_under_the_default_policy(made):
+    # `rotate plan --link-names` with no policy file names the twin PINECONE__DEFAULT__PROJECT_EDITOR: the
+    # default policy, which declares no provider, takes it for a standardized name too.
+    root, statement, probe = made
+    document = scan(root, (), [probe], "vault", (), copies_of(statement))
+    pairs, skipped = entries.twins(document, LABEL, load_policy_bytes(b"[naming]\n"))
+    assert sorted((old.spec, twin.spec) for old, twin in pairs) == [(SCOPE_OLD, SCOPE_TWIN), (VAULT_OLD, VAULT_TWIN)]  # fmt: skip
+    assert skipped == []
