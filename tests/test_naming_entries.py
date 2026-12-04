@@ -893,3 +893,9 @@ def test_the_twin_gains_no_reference_left_for_review_and_only_an_old_entry_may_g
         NamingPlanError, match=r"a new finding, no-reference-read on databricks:\[h\]other/x"
     ):
         _verify_entries(replace(plan, entries=()), empty, unread, root, root)
+
+
+def test_a_read_an_audit_log_shows_is_no_reference_to_move(tmp_path):
+    document = one_site(tmp_path, "a.yaml", "key: ml/pinecone\n", "vault.audit-log", SECRET)
+    document["edges"][0]["kind"] = "read-at-runtime"
+    assert entries.edits(str(tmp_path), document, OLD_V, NEW_V) == ([], [])

@@ -3026,6 +3026,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('entries cli: --entries is taken alone', 'src/keylineage/cli.py', '        if args.entries != bool(args.credential):', '        if False:'),
     ('entries apply: any new finding is allowed', 'src/keylineage/naming/apply.py', '        gap for gap in new_gaps if not (gap[0] == "no-reference-read" and gap[1] in left_unread)', '        gap for gap in new_gaps if False'),
     ('entries apply: a no-reference-read on any node is allowed', 'src/keylineage/naming/apply.py', 'gap[0] == "no-reference-read" and gap[1] in left_unread', 'gap[0] == "no-reference-read"'),
+    ('entries: a read at runtime is a reference to move', 'src/keylineage/naming/entries.py', '        if reference is None or edge.get("kind") == "read-at-runtime":', '        if reference is None:'),
 ]
 
 

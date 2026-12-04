@@ -348,7 +348,8 @@ def sites(document: dict, found: Sequence[_Reference]) -> list[Site]:
     seen: dict[tuple[str, int, str], Site] = {}
     for edge in document.get("edges", []):
         reference = by_node.get(str(edge.get("dst", "")))
-        if reference is None:
+        # A read an audit log shows is a program at runtime, not a reference a file makes.
+        if reference is None or edge.get("kind") == "read-at-runtime":
             continue
         for evidence in edge.get("evidence", []):
             rel, line = evidence.get("file"), evidence.get("line")
