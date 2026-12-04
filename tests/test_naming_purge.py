@@ -23,6 +23,7 @@ from keylineage.cli import main
 from keylineage.naming import purge
 from keylineage.naming.apply import apply_plan
 from keylineage.naming.entries import EntryPlanError, parse_entry
+from keylineage.scan import scan
 
 
 @pytest.fixture
@@ -179,8 +180,19 @@ def test_a_runtime_read_of_the_secret_is_a_note_since_the_log_cannot_say_which_f
             "attrs": {"workspace": "ws.example", "scope": "s", "key": TWIN},
         }
     )
+    # A read the log shows of a field node is no read of the secret it records: only the secret's are noted.
+    document["edges"].append(
+        {
+            "kind": "read-at-runtime",
+            "src": "runtime:vault:field",
+            "dst": VAULT_OLD,
+            "attrs": {},
+            "evidence": [],
+        }
+    )
     log = purge.purgeable(str(tmp_path), document, POLICY)
     vault = next(e for e in log["entries"] if e["old"] == VAULT_OLD)
+    assert not any("runtime:vault:field" in note for note in vault["notes"])
     assert vault["status"] == "eligible" and vault["notes"][:2] == [
         "its secret is read at runtime by runtime:vault:app (3 times, last 2026-12-01T00:00:00Z); the audit log does not say which field: check that it reads the twin",
         "its secret is read at runtime by runtime:vault:ops (? times); the audit log does not say which field: check that it reads the twin",
@@ -209,3 +221,26 @@ def test_with_no_old_entry_the_log_says_so(tmp_path):
     with pytest.raises(purge.PurgeError):
         purge.purgeable(str(tmp_path), document, POLICY, ["other"])
     assert issubclass(EntryPlanError, ValueError) and parse_entry(SCOPE_OLD) is not None
+
+
+def test_every_credential_is_logged_and_a_reference_that_cannot_move_holds_its_entry(made):
+    root, statement, probe = made
+    with open(f"{root}/job.py", "a") as handle:
+        handle.write("use(resp)\n")
+    document = scan(root, (), [probe], "vault", (), copies_of(statement))
+    document["edges"] += [
+        {"kind": "copy-of", "src": src, "dst": "credential:other"}
+        for src in ("vault:[secret]other/key#old_name", f"vault:[secret]other/key#{TWIN}")
+    ]
+    log = purge.purgeable(root, document, POLICY)
+    assert [(e["credential"], e["old"], e["status"]) for e in log["entries"]] == [
+        ("other", "vault:[secret]other/key#old_name", "eligible"),
+        (LABEL, SCOPE_OLD, "held"),
+        (LABEL, VAULT_OLD, "held"),
+    ]
+    vault = log["entries"][2]
+    assert {
+        "file": "job.py",
+        "line": 6,
+        "why": "a field of it is read in another way, at line 10",
+    } in vault["held_by"]
