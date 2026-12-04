@@ -67,12 +67,16 @@ brew uninstall keylineage && brew untap local/keylineage-test
 ## Publish to TestPyPI first
 
 1. Run the **Release** workflow by hand (`workflow_dispatch`) with `target: testpypi`.
-2. In a clean environment, install from TestPyPI and check it. Dependencies are on the main index:
+2. In a new, empty directory, take only keylineage from TestPyPI, and its dependencies from PyPI.
+   Never give TestPyPI to the install itself: anyone can upload a package there under a dependency's
+   name.
 
    ```sh
-   uv tool install --index-url https://test.pypi.org/simple/ \
-     --index-strategy unsafe-best-match keylineage==X.Y.Z
-   keylineage --version
+   uvx --python '>=3.11' pip download --no-deps --only-binary=:all: \
+     --index-url https://test.pypi.org/simple/ --dest . keylineage==X.Y.Z
+   uv venv --python '>=3.11' env
+   uv pip install --python env/bin/python ./keylineage-X.Y.Z-py3-none-any.whl
+   env/bin/keylineage --version
    ```
 
 ## Publish
