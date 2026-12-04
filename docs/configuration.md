@@ -235,6 +235,37 @@ keylineage naming apply names.json --approve HASH --root DIR
 
 `naming check` always exits 0; it reports and does not fail.
 
+### Standardized store entries (`naming plan --entries`)
+
+A rotation with `--link-names` writes the new key under its standardized name beside the old one:
+a field of the same Vault secret, or a key of the same Databricks scope. Once those twins are stated
+as copies of the credential, `naming plan --entries` moves every reference the files make to an old
+entry so it names the twin instead:
+
+```sh
+keylineage naming plan DIR --policy naming.toml --entries --credential pinecone-prod \
+  --copies copies.toml --probe databricks.json --out entries.json
+keylineage naming apply entries.json --approve HASH --root DIR --probe databricks.json --copies copies.toml
+```
+
+- **The twin.** For each old entry, the twin is the one entry of the same secret or scope, stated as a
+  copy of the same credential, whose name follows the policy. If there is none, or more than one, the
+  old entry is listed with why. A Databricks twin must also be one a probe listed. A Vault probe
+  cannot list a secret's fields without reading their values, so a Vault twin is taken as stated:
+  apply the plan once the rotation that wrote it has run.
+- **What moves.** `dbutils.secrets.get(SCOPE, KEY)`, `databricks secrets get-secret SCOPE KEY` and
+  `{{secrets/SCOPE/KEY}}`; an ESO `remoteRef.property`, a CSI `secretKey` and argocd-vault-plugin's
+  `<path:PATH#FIELD>`; hvac's `["data"]["data"]["FIELD"]` on a `read_secret_version` result, directly
+  or through one local name; and a Vault Agent template's `.Data.data.FIELD` inside
+  `{{ with secret "PATH" }}`. Each edit changes the name's own text and nothing else. The plan lists
+  every edit by file and line, since the diff hides values.
+- **What does not.** A reference written any other way: a computed name, a field read through `index`
+  or kept in a variable, a read of the whole secret. Each one is listed for review, and its entry is
+  not planned until it is handled.
+- **One step.** Both entries hold the same value, so no fallback is written, and the old entry is
+  left in place. `naming apply` checks, in a scan of the edited tree, that nothing refers to an old
+  entry, that its twin gained exactly the references moved, and that nothing else in the graph changed.
+
 ## The known-key catalog
 
 keylineage ships a catalog of the environment variables that vendors' own SDKs read as a key: names such
