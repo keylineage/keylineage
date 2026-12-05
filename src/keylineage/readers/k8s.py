@@ -67,6 +67,8 @@ READER_SEALED = "sealed-secrets.sealed-secret"
 READER_CSI = "csi.secret-provider-class"
 READER_CLUSTER_ES = "eso.cluster-external-secret"
 READER_UNREAD = "k8s.unread-kind"
+# What an unread object's kind, name or Secret is shown as when a template writes it.
+TEMPLATED = "(templated)"
 
 MAX_MERGE_DEPTH = 8
 _MERGE_TAG = "tag:yaml.org,2002:merge"
@@ -409,7 +411,7 @@ def _unread(c: _Context, obj: yaml.Node, kind: str, api: str) -> None:
             name_node or obj,
             READER_CLUSTER_ES,
             "a ClusterExternalSecret is not read: which ExternalSecrets it makes, in which namespaces, is not known",
-            f"ClusterExternalSecret {name}",
+            f"ClusterExternalSecret {name or TEMPLATED}",
         )
         return
     namespace = scalar(dig(obj, "metadata", "namespace"))
@@ -422,6 +424,8 @@ def _unread(c: _Context, obj: yaml.Node, kind: str, api: str) -> None:
         ),
         None,
     )
+    # A field a template writes is no plain text: it is said to be one, not left empty.
+    shown_kind, shown_name = kind or TEMPLATED, name or TEMPLATED
     for at, secret_name in _secrets_named(spec):
         plain = _NAME.fullmatch(secret_name) is not None
         c.facts.unresolved.add(
@@ -429,8 +433,8 @@ def _unread(c: _Context, obj: yaml.Node, kind: str, api: str) -> None:
                 c.rel,
                 c.line(at),
                 READER_UNREAD,
-                f"a {bounded(kind)} is not a kind keylineage reads, and it runs containers that read a Secret",
-                bounded(f"{kind} {name}: Secret {secret_name}"),
+                f"a {bounded(shown_kind)} is not a kind keylineage reads, and it runs containers that read a Secret",
+                bounded(f"{shown_kind} {shown_name}: Secret {secret_name or TEMPLATED}"),
                 (k8s_secret(c.unit, namespace, secret_name).id,) if plain else (),
             )
         )

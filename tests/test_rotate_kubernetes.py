@@ -160,7 +160,7 @@ def test_what_the_refresh_state_must_be_before_anything_changes():
         ({"store": ["vault:[secret]ml/pinecone#api_key"]}, "kubernetes-sync writes to no store"),
         ({"external_secret": [f"e{n}" for n in range(8)], "workload": [f"deployment/w{n}" for n in range(2)]}, "8 ExternalSecrets and 2 workloads make 69 steps"),
         ({"external_secret": [f"e{n}" for n in range(7)], "workload": [f"deployment/w{n}" for n in range(3)]}, "7 ExternalSecrets and 3 workloads make 68 steps"),
-        ({"external_secret": ["a"], "workload": [f"deployment/w{n}" for n in range(10)]}, "1 ExternalSecrets and 10 workloads make 68 steps"),
+        ({"external_secret": ["a"], "workload": [f"deployment/w{n}" for n in range(10)]}, "1 ExternalSecret and 10 workloads make 68 steps"),
         ({"external_secret": ["a"], "workload": [f"deployment/w{n}" for n in range(16)]}, "more than 64: make one plan for some of them, then another"),
         ({"external_secret": [f"e{n}" for n in range(10)], "workload": []}, "10 ExternalSecrets and 0 workloads make 71 steps"),
     ],
@@ -1204,7 +1204,7 @@ spec:
 """
 KNATIVE = "serving.knative.dev/v1"
 ALSO = "the scan could not read this"
-OTHER = "{} more unresolved entries elsewhere in the graph, in another namespace or reading other Secrets: see `keylineage scan`"
+OTHER = "1 more unresolved entry elsewhere in the graph, in another namespace or reading other Secrets: see `keylineage scan`"
 LAYOUTS = {
     # A manifest that states no namespace is in the plan's, on either side.
     "the workload states no namespace": ({"m.yaml": [_es("a", "ml", "s-a"), _reader("d-a", "", "s-a")]}, ["a"], ["Deployment/d-a"], []),
@@ -1219,12 +1219,12 @@ LAYOUTS = {
     "a manifest that does not parse": ({"m.yaml": [_es("t", "ml", "s-t"), "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: x\n  labels: [\n"]}, ["t"], [],
         ["m.yaml: the scan could not read this file in full (yaml-error): what it reads or makes past that point is not known: check by hand whether it holds the credential"]),
     "a kind not read, reading the Secret": ({"m.yaml": [_es("i", "ml", "s-i"), _reader("kn", "ml", "s-i", "Service", KNATIVE), _reader("kn-other", "ml", "unrelated", "Service", KNATIVE)]}, ["i"], [],
-        ["m.yaml:25: Service kn: Secret s-i: a Service is not a kind keylineage reads, and it runs containers that read a Secret. Restart it by hand once the Secret is refreshed", OTHER.format(1)]),
+        ["m.yaml:25: Service kn: Secret s-i: a Service is not a kind keylineage reads, and it runs containers that read a Secret. Restart it by hand once the Secret is refreshed", OTHER]),
     # What the scan could not read in a file of another namespace alone is counted, not listed.
-    "what the scan could not read in another namespace": ({"m.yaml": [_es("v", "ml", "s-v")], "other.yaml": [_reader("d-v", "other", "s-x"), _es("z", "other", "s-z", key="ml/other"), _reader("{{ .Release.Name }}-api", "other", "s-y")]}, ["v"], [], [OTHER.format(1)]),
+    "what the scan could not read in another namespace": ({"m.yaml": [_es("v", "ml", "s-v")], "other.yaml": [_reader("d-v", "other", "s-x"), _es("z", "other", "s-z", key="ml/other"), _reader("{{ .Release.Name }}-api", "other", "s-y")]}, ["v"], [], [OTHER]),
     "what the scan could not read where no namespace is stated": ({"m.yaml": [_es("y", "ml", "s-y")], "none.yaml": [_reader("d-y", "", "s-z"), _reader("{{ .Release.Name }}-api", "", "s-y")]}, ["y"], [],
         [f"none.yaml:17: {ALSO} (Deployment name is templated or missing: {{{{ .Release.Name }}}}-api)"]),
-    "a file of another namespace that does not parse": ({"m.yaml": [_es("x", "ml", "s-x")], "other.yaml": [_reader("d-x", "other", "s-x"), "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: x\n  labels: [\n"]}, ["x"], [], [OTHER.format(1)]),
+    "a file of another namespace that does not parse": ({"m.yaml": [_es("x", "ml", "s-x")], "other.yaml": [_reader("d-x", "other", "s-x"), "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: x\n  labels: [\n"]}, ["x"], [], [OTHER]),
     "what the scan could not read beside the plan's namespace": ({"m.yaml": [_es("w", "ml", "s-w")], "both.yaml": [_reader("d-w", "other", "s-x"), _reader("d-w2", "ml", "s-x"), _reader("{{ .Release.Name }}-api", "other", "s-y")]}, ["w"], [],
         [f"both.yaml:32: {ALSO} (Deployment name is templated or missing: {{{{ .Release.Name }}}}-api)"]),
     "a ClusterExternalSecret": ({"m.yaml": [_es("j", "ml", "s-j"), CES]}, ["j"], [],
@@ -1280,6 +1280,111 @@ def test_what_the_scan_could_not_read_is_listed_up_to_a_bound_then_counted():
     assert lines[0] == "t0.yaml:1: the scan could not read this (name is templated : {{ x }}); what it reads or makes is not known: check by hand whether it holds the credential"  # fmt: skip
     assert lines[-1] == "4 more entries the scan could not read, which may bear on namespace ml: see `keylineage scan`, and check each by hand"  # fmt: skip
     assert len(kubernetes._unread({"unresolved": unread[:20]}, set(), lambda a: a, "ml")) == 20
+    # One is one entry, not one entries.
+    one = kubernetes._unread({"unresolved": unread[:21]}, set(), lambda a: a, "ml")
+    assert one[-1].startswith(
+        "1 more entry the scan could not read, which may bear on namespace ml"
+    )
+
+
+def test_a_note_on_any_file_a_manifest_may_be_is_listed_and_one_on_a_graph_is_not():
+    notes = [
+        {"file": "x.json", "kind": "too-large"},
+        {"file": "chart/templates/d.tpl", "kind": "not-utf8"},
+        {"file": "deploy.yml", "kind": "yaml-error"},
+        {"file": "graph.json", "kind": "keylineage-output"},
+        {"file": "main.tf", "kind": "too-large"},
+    ]
+    lines = kubernetes._unread({"notes": notes}, set(), lambda a: a, "ml")
+    assert [line.split(":")[0] for line in lines] == [
+        "x.json",
+        "chart/templates/d.tpl",
+        "deploy.yml",
+    ]
+
+
+def test_an_entry_that_names_a_secret_is_judged_by_its_own_namespace_not_its_file_s():
+    # One file, two documents: the graph shows only the Deployment in `other`, and a Service it does not
+    # read names a Secret in the plan's namespace. That document is the plan's, whatever else the file holds.
+    document = {
+        "nodes": [
+            {"id": "workload:.:Deployment/other/d", "attrs": {"namespace": "other"}},
+            {"id": "k8s-secret:.:other/t", "attrs": {"namespace": "other"}},
+        ],
+        "edges": [
+            {
+                "src": "workload:.:Deployment/other/d",
+                "dst": "k8s-secret:.:other/t",
+                "kind": "env-from",
+                "evidence": [{"file": "mixed.yaml", "line": 9}],
+            }
+        ],
+        "unresolved": [
+            {
+                "file": "mixed.yaml",
+                "line": 30,
+                "reader": "k8s.unread-kind",
+                "reason": "not read",
+                "text": "Service kn: Secret s",
+                "candidates": ["k8s-secret:.:ml/s"],
+            },
+            {
+                "file": "mixed.yaml",
+                "line": 40,
+                "reader": "k8s.unread-kind",
+                "reason": "not read",
+                "text": "Service unset: Secret s",
+                "candidates": ["k8s-secret:.:_/s"],
+            },
+            {
+                "file": "mixed.yaml",
+                "line": 50,
+                "reader": "eso.templated",
+                "reason": "templated",
+                "text": "x",
+            },
+            {
+                "file": "here.yaml",
+                "line": 5,
+                "reader": "eso.ref",
+                "reason": "not found",
+                "text": "y",
+                "candidates": ["k8s-secret:.:other/u"],
+            },
+        ],
+    }
+    lines = kubernetes._unread(document, {("ml", "s")}, lambda a: ("ml" if a["namespace"] == "_" else a["namespace"], a["name"]), "ml")  # fmt: skip
+    assert [line.split(": ")[0] for line in lines] == ["mixed.yaml:30", "mixed.yaml:40", "2 more unresolved entries elsewhere in the graph, in another namespace or reading other Secrets"]  # fmt: skip
+
+
+def test_a_not_handled_line_is_bounded_however_many_names_a_graph_gives():
+    # A graph edited by hand: one Secret, in another namespace, made by 2,000 ExternalSecrets.
+    names = ",".join(f"es-{n:04d}" for n in range(2000))
+    document = {
+        "nodes": [
+            {
+                "id": "k8s-secret:.:other/s#k",
+                "attrs": {"namespace": "other", "name": "s", "key": "k"},
+            }
+        ],
+        "edges": [
+            {
+                "src": "vault:[secret]ml/pinecone#api_key",
+                "dst": "credential:cred",
+                "kind": "copy-of",
+            },
+            {
+                "src": "k8s-secret:.:other/s#k",
+                "dst": "vault:[secret]ml/pinecone#api_key",
+                "kind": "synced-from",
+                "attrs": {"external_secret": names},
+                "evidence": [{"file": "m.yaml", "line": 3, "reader": "eso.external-secret"}],
+            },
+        ],
+    }
+    (line,) = kubernetes.from_graph(document, "cred", "ml")[2]
+    assert len(line) == kubernetes.MAX_LINE and line.endswith("…")
+    assert line.startswith("the Secret s, made by the ExternalSecret es-0000, es-0001, ")
 
 
 def test_a_namespace_a_graph_names_is_shown_on_one_plain_line():
@@ -1412,6 +1517,46 @@ def test_a_kind_not_read_is_recorded_for_each_secret_its_containers_read(tmp_pat
     assert [line.split(":")[1] for line in lines[:2]] == ["18", "23"]
     # What reads another Secret is counted, not left out without a word.
     assert lines[2:] == ["2 more unresolved entries elsewhere in the graph, in another namespace or reading other Secrets: see `keylineage scan`"]  # fmt: skip
+
+
+def test_a_field_a_template_writes_is_said_to_be_one_not_left_empty(tmp_path, capfd):
+    # YAML reads `{{ .Values.x }}` unquoted as a mapping: no plain text for the kind, name or Secret.
+    templated = """apiVersion: serving.knative.dev/v1
+kind: {{ .Values.kind }}
+metadata:
+  name: {{ .Values.name }}
+spec:
+  template:
+    spec:
+      containers:
+        - name: c
+          envFrom:
+            - secretRef: {name: {{ .Values.secret }}}
+---
+apiVersion: external-secrets.io/v1
+kind: ClusterExternalSecret
+metadata:
+  name: {{ .Values.name }}
+"""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "svc.yaml").write_text(templated)
+    path = tmp_path / "graph.json"
+    assert main(["scan", str(tree), "--json", str(path)]) == 0
+    capfd.readouterr()
+    found = sorted((u["reader"], u["reason"], u["text"]) for u in json.loads(path.read_text())["unresolved"])  # fmt: skip
+    assert found == [
+        (
+            "eso.cluster-external-secret",
+            "a ClusterExternalSecret is not read: which ExternalSecrets it makes, in which namespaces, is not known",
+            "ClusterExternalSecret (templated)",
+        ),
+        (
+            "k8s.unread-kind",
+            "a (templated) is not a kind keylineage reads, and it runs containers that read a Secret",
+            "(templated) (templated): Secret (templated)",
+        ),
+    ]
 
 
 @pytest.mark.parametrize(

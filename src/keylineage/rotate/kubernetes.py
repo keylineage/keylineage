@@ -106,6 +106,10 @@ MANIFEST_READERS = ("k8s.", "eso.", "vso.", "csi.", "sealed-secrets.", "avp.", "
 UNREAD_KIND = "k8s.unread-kind"
 # At most this many of what the scan could not read are listed in a plan, then a count of the rest.
 MAX_UNREAD = 20
+# A not-handled line is at most this long: a graph is a file, and names in it may be many or long.
+MAX_LINE = 1000
+# The files a manifest may be: what the scan could not read in full in one of these is listed.
+MANIFEST_FILES = (".yaml", ".yml", ".json", ".tpl")
 _SECRET_ID = re.compile(r"k8s-secret:.*:([^:/]+)/([^:/#]+)(?:#.*)?")
 
 # An environment's name, as a workspace declares it; a plan's hash, which a plan that runs after it names.
@@ -207,7 +211,8 @@ def plan(
     count = 1 + 7 * len(secrets) + 6 * len(restarted)
     if count > MAX_STEPS:
         raise PlanError(
-            f"{len(secrets)} ExternalSecrets and {len(restarted)} workloads make {count} steps, more than {MAX_STEPS}: "
+            f"{_count(len(secrets), 'ExternalSecret', 'ExternalSecrets')} and {_count(len(restarted), 'workload', 'workloads')} "
+            f"make {count} steps, more than {MAX_STEPS}: "
             "make one plan for some of them, then another"
         )
     where = f"{context}/{namespace}"
@@ -533,8 +538,23 @@ def from_graph(
                     f"the {bounded(source.get('workload_kind', ''))} {bounded(source.get('name', ''))} ({where}) "
                     f"reads a Secret the credential fills, but {why}"
                 )
-        return synced, restarted, list(dict.fromkeys([*lines, *not_handled]))
-    return _found(document, label, namespace)
+        return synced, restarted, _capped([*lines, *not_handled])
+    synced, restarted, not_handled = _found(document, label, namespace)
+    return synced, restarted, _capped(not_handled)
+
+
+def _capped(lines: list[str]) -> list[str]:
+    """Each line once, and each at most `MAX_LINE` long."""
+    return list(
+        dict.fromkeys(
+            line if len(line) <= MAX_LINE else line[: MAX_LINE - 1] + "…" for line in lines
+        )
+    )
+
+
+def _count(number: int, one: str, many: str) -> str:
+    """A number and what it counts: `1 workload`, `2 workloads`."""
+    return f"{number} {one if number == 1 else many}"
 
 
 def _found(
@@ -722,9 +742,10 @@ def _unread(
 ) -> list[str]:
     """What the scan of the cluster's manifests could not read: each may read or copy the credential, unseen.
 
-    Listed only when it may be in the plan's namespace: its file holds no object the graph shows in
-    another one alone. An object of a kind not read is listed only when it reads one of `secrets`, or a
-    Secret whose name is not plain. At most `MAX_UNREAD` are listed, then a count of the rest; what is
+    Listed only when it may be in the plan's namespace. An entry that names a Secret is judged by that
+    Secret's namespace, which its own document gives; any other by its file, which must hold no object
+    the graph shows in another namespace alone (a file the graph shows nothing of is listed). An object
+    of a kind not read is listed only when it reads one of `secrets`, or a Secret whose name is not plain. At most `MAX_UNREAD` are listed, then a count of the rest; what is
     left out is counted too, so nothing goes without a word.
     """
     spaces = _namespaces(document)
@@ -742,7 +763,9 @@ def _unread(
         where = bounded(f"{entry.get('file', '?')}:{entry.get('line', '?')}")
         text, reason = bounded(str(entry.get("text", ""))), bounded(str(entry.get("reason", "")))
         named = [_SECRET_ID.fullmatch(str(c)) for c in entry.get("candidates", [])]
-        if not here(str(entry.get("file", ""))) or (
+        own = {found[1] for found in named if found}
+        near = bool(own & {"", NOT_WRITTEN, namespace}) if own else here(str(entry.get("file", "")))
+        if not near or (
             reader == UNREAD_KIND
             and named
             and not any(
@@ -762,7 +785,8 @@ def _unread(
     # A manifest whose structure was not read in full may hold anything past the point it stopped.
     for note in document.get("notes", []):
         file = str(note.get("file", ""))
-        if not file.endswith((".yaml", ".yml")):
+        # A document keylineage wrote (a graph) is no manifest.
+        if not file.endswith(MANIFEST_FILES) or note.get("kind") == "keylineage-output":
             continue
         if not here(file):
             other += 1
@@ -774,11 +798,11 @@ def _unread(
     lines = list(dict.fromkeys(lines))
     if len(lines) > MAX_UNREAD:
         lines[MAX_UNREAD:] = [
-            f"{len(lines) - MAX_UNREAD} more entries the scan could not read, which may bear on namespace {namespace}: "
+            f"{_count(len(lines) - MAX_UNREAD, 'more entry', 'more entries')} the scan could not read, which may bear on namespace {namespace}: "
             "see `keylineage scan`, and check each by hand"
         ]
     if other:
         lines.append(
-            f"{other} more unresolved entries elsewhere in the graph, in another namespace or reading other Secrets: see `keylineage scan`"
+            f"{_count(other, 'more unresolved entry', 'more unresolved entries')} elsewhere in the graph, in another namespace or reading other Secrets: see `keylineage scan`"
         )
     return lines

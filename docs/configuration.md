@@ -491,10 +491,16 @@ keylineage rotate plan pinecone-api-key --phase retire ...   # only once sync ha
     refresh may write the old value back;
   - an ExternalSecret whose store the scan did not find, reading a key like the credential's;
   - what the scan could not read in the manifests it read: a templated name, a `dataFrom.find` or a
-    generator, a kustomize transform not applied, a `ClusterExternalSecret`, a file that did not parse.
-    Only what may be in the plan's namespace is listed: a file whose objects the graph shows only in
-    another namespace is not, nor an object of a kind not read that reads only other Secrets. At most
-    20 are listed. What is left out is counted, on a line of its own; `keylineage scan` shows each.
+    generator, a kustomize transform not applied, a `ClusterExternalSecret`, a manifest (YAML, JSON or
+    a Helm `.tpl`) that was not read in full. A kind, name or Secret a template writes is shown as
+    `(templated)`. Only what may be in the plan's namespace is listed. An entry that names a Secret is
+    judged by that Secret's namespace, which its own document gives, whatever else its file holds. Any
+    other entry is judged by its file: a file whose objects the graph shows only in another namespace
+    is not listed, and a file the graph shows nothing of is. So an ExternalSecret the scan could not
+    read, in a file of its own that states another namespace, is still listed as one that may bear on
+    this plan. An object of a kind not read that reads only other Secrets is not listed. At most 20
+    are listed, and each line is at most 1,000 characters. What is left out is counted, on a line of
+    its own; `keylineage scan` shows each.
 
   What the scan could not see is not listed: manifests outside the trees you scanned, objects made by
   hand or by another tool, and charts rendered elsewhere. Reloader's annotations are not read: a
