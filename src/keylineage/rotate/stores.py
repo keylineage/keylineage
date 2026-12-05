@@ -3,7 +3,8 @@ r"""Where a rotation writes a new secret: one command that reads the value from 
 A store is named as the graph names it: `aws-sm:SECRET_ID`, `azure-kv:VAULT/NAME`,
 `databricks:SCOPE/KEY` or `vault:[MOUNT]KEY#FIELD`; a key a probe listed is
 `databricks:[HOST]SCOPE/KEY`, of the workspace at that host, and the plan then names the profile
-that asks it (`recipes.build`). A Vault secret is written one field at a time, so its field is named,
+that asks it (`recipes.build`). A repository's GitHub Actions secret is
+`gh-secret:HOST/OWNER/REPO:NAME`, as the graph names one in a repository cloned as `HOST/OWNER/REPO`. A Vault secret is written one field at a time, so its field is named,
 and the plan pins every `vault` command to the server and namespace this shell asks (`recipes.build`).
 Every writer takes the value on standard input, so it is never an argument. Between the program
 that makes a value and the one that stores it sit two filters:
@@ -18,6 +19,22 @@ A Databricks scope gives a value back only encoded, so it can be written to and 
 Vault's `kv patch FIELD=-` reads the one field from standard input and leaves the secret's other
 fields as they are; it is KV version 2's alone, and the plan checks the mount is one before
 anything is made. `kv get -field` prints the one field with no newline of its own.
+
+A GitHub Actions secret is written with `gh secret set NAME --repo HOST/OWNER/REPO --app actions`
+(gh 2.105.0). With no `--body`, gh reads the value from standard input when it cannot prompt, which
+it can only with a terminal on both standard input and output (`pkg/cmd/secret/set/set.go`
+`getBody`, `iostreams.CanPrompt`), and takes the newlines off its end. It seals the value with the
+repository's public key before it sends it, so the request carries only the sealed box; `GH_DEBUG`
+logs requests to standard error, which a secret step throws away, and is not passed on anyway
+(`run._environment`). GitHub never gives a secret's value back, so a GitHub secret can be written to
+and not copied from. Only a repository's own secret is written: an organisation's is written with
+the repositories it is given to (`--visibility`, which gh sets to `private` when it is not named),
+and an environment's is not told apart from the repository's in the graph's name. GitHub gives a job
+the secret at the lowest level, an environment's before the repository's ("Secrets reference",
+docs.github.com), so the plan first reads that the repository holds a secret of that name
+(`gh api repos/OWNER/REPO/actions/secrets/NAME`: its name and dates, never its value, and only to a
+login that may also write it), and a copy the graph says an environment holds too is refused
+(`fanout.stores_of`).
 """
 
 from __future__ import annotations
@@ -47,12 +64,18 @@ _VAULT = re.compile(
     r"(?P<key>(?:(?!\.\.?/)[A-Za-z0-9_.@][A-Za-z0-9_.@-]*/)*(?!\.\.?(?:#|\Z))[A-Za-z0-9_@][A-Za-z0-9_.@-]*)"
     r"#(?P<field>[A-Za-z0-9_.][A-Za-z0-9_.-]{0,127})"
 )
-KINDS = ("aws-sm", "azure-kv", "databricks", "vault")
+# A repository's GitHub Actions secret: the host, owner and repository as `gh --repo` takes them, then the name as
+# GitHub stores it, in capitals (`[A-Z0-9_]`, never starting with a digit or `GITHUB_`).
+_GH_SECRET = re.compile(
+    r"(?P<repo>(?P<host>[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)/(?P<owner>[A-Za-z0-9][A-Za-z0-9-]{0,38})"
+    r"/(?P<name>(?!\.\.?:)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99})):(?P<secret>(?!GITHUB_)[A-Z_][A-Z0-9_]{0,254})"
+)
+KINDS = ("aws-sm", "azure-kv", "databricks", "gh-secret", "vault")
 
 
 @dataclass(frozen=True)
 class Store:
-    """Validated target secret store descriptor (`aws-sm`, `azure-kv`, or `databricks`).
+    """Validated target secret store descriptor (`aws-sm`, `azure-kv`, `databricks`, `gh-secret` or `vault`).
 
     Attributes:
         kind: Store kind identifier.
@@ -92,6 +115,32 @@ class Store:
         )
 
     @property
+    def github(self) -> tuple[str, str, str, str]:
+        """A GitHub secret's host, owner, repository and name; empty for any other store.
+
+        Returns:
+            The host, the owner, the repository and the secret's name, or four empty strings.
+        """
+        found = _GH_SECRET.fullmatch(self.address) if self.kind == "gh-secret" else None
+        return (
+            (found["host"], found["owner"], found["name"], found["secret"])
+            if found
+            else ("", "", "", "")
+        )
+
+    def described(self) -> tuple[str, ...]:
+        """The read that a GitHub repository holds the secret: its name, as GitHub lists it; never its value.
+
+        Returns:
+            The command that prints the secret's name, or fails when the repository holds none of it.
+        """
+        host, owner, repository, name = self.github
+        return (
+            "gh", "api", "--hostname", host, "--method", "GET",
+            f"repos/{owner}/{repository}/actions/secrets/{name}", "--jq", ".name",
+        )  # fmt: skip
+
+    @property
     def spec(self) -> str:
         """Return canonical `kind:address` store specification string.
 
@@ -118,6 +167,18 @@ class Store:
         if self.kind == "databricks":
             scope, key = self.address.split("]")[-1].split("/")
             return ("databricks", "secrets", "put-secret", scope, key)
+        if self.kind == "gh-secret":
+            host, owner, repository, name = self.github
+            return (
+                "gh",
+                "secret",
+                "set",
+                name,
+                "--repo",
+                f"{host}/{owner}/{repository}",
+                "--app",
+                "actions",
+            )
         if self.kind == "vault":
             # `--` ends the options: what follows is the secret's path and `FIELD=-`, the one field, from standard input.
             mount, key, field = self.secret
@@ -149,6 +210,10 @@ class Store:
             )
         if self.kind == "databricks":
             raise PlanError("a Databricks scope cannot be copied from: name another store first")
+        if self.kind == "gh-secret":
+            raise PlanError(
+                "GitHub never gives a secret's value back, so it cannot be copied from: name another store first"
+            )
         if self.kind == "vault":
             mount, key, field = self.secret
             return ("vault", "kv", "get", f"-mount={mount}", f"-field={field}", "--", key)
@@ -195,14 +260,38 @@ def parse(spec: str, default_kind: str = "") -> Store:
         return Store(kind, address)
     if kind == "vault" and _VAULT.fullmatch(address):
         return Store(kind, address)
+    if kind == "gh-secret" and _GH_SECRET.fullmatch(address):
+        return Store(kind, address)
     raise PlanError(
-        "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly; an AWS secret may name its account and region, aws-sm:[ACCOUNT/REGION]NAME, and a Databricks key its workspace's host, databricks:[HOST]SCOPE/KEY"
+        "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD, written plainly; an AWS secret may name its account and region, aws-sm:[ACCOUNT/REGION]NAME, and a Databricks key its workspace's host, databricks:[HOST]SCOPE/KEY"
         + (
             "; a Vault secret is written one field at a time, vault:[MOUNT]KEY#FIELD"
             if kind == "vault"
+            else "; a GitHub Actions secret is a repository's, named as GitHub stores it (A-Z, 0-9 and _, not starting with a digit or GITHUB_)"
+            if kind == "gh-secret"
             else ""
         )
     )
+
+
+def github_read_refusal(command: tuple[str, ...]) -> str:
+    """Why a `gh` read is not the one a plan makes (`Store.described`); empty when it is.
+
+    Args:
+        command: A read step's command, starting with `gh`.
+
+    Returns:
+        Why a check may not run it unapproved; empty when it may.
+    """
+    if len(command) == 9 and command[6].count("/") == 5:
+        _, owner, repository, _, _, name = command[6].split("/")
+        try:
+            store = parse(f"gh-secret:{command[3]}/{owner}/{repository}:{name}")
+        except PlanError:
+            store = None
+        if store is not None and store.described() == tuple(command):
+            return ""
+    return "a gh read is only of whether a repository holds one secret, by its name, as a plan writes it"
 
 
 def parse_all(specs: Sequence[str], default_kind: str = "") -> tuple[Store, ...]:

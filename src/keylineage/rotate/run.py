@@ -27,6 +27,7 @@ from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
 from ..verify import _TRACES
 from . import gcp_iam, http, kubectl
+from . import stores as store_module
 from .plan import Plan, PlanError, Step, capturable, choose, fill, named
 
 STEP_TIMEOUT_SECONDS = 120
@@ -179,6 +180,8 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
         return gcp_iam.read_refusal(command)
     if tool == kubectl.PROGRAM:
         return kubectl.read_refusal(command)
+    if tool == "gh":
+        return store_module.github_read_refusal(command)
     if tool not in READS:
         return f"{bounded(tool)} runs no read keylineage writes"
     options: dict[str, str] = {}

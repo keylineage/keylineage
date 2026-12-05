@@ -8,7 +8,7 @@ out without a word. It is named, with why, and the plan is refused until `--by-h
 each such copy is replaced another way.
 
 The copies a value can be read back from are written first, since every further copy is copied
-from the first store: a Databricks scope gives a value back only encoded.
+from the first store: a Databricks scope gives a value back only encoded, and GitHub never gives one.
 """
 
 from __future__ import annotations
@@ -20,18 +20,22 @@ from . import stores as store_module
 from .plan import PlanError
 
 WHY_NOT = {
-    "gh-secret": "a GitHub Actions secret, which no tool writes from a pipe",
-    "gh-org-secret": "a GitHub Actions secret, which no tool writes from a pipe",
+    "gh-secret": "a GitHub Actions secret of a repository not named HOST/OWNER/REPO: clone it as HOST/OWNER/NAME, or state --address DIR=HOST/OWNER/NAME, and scan again",
+    "gh-org-secret": "an organisation's GitHub Actions secret: a write names the repositories it is given to, which a plan does not change",
     "vault": "a Vault secret named without its field: a plan writes one field (vault:[MOUNT]KEY#FIELD), on a KV version 2 mount",
 }
 
 
-def _why_not(entry: str, node: dict) -> str:
-    """Why no recipe writes to this entry; empty when one does."""
+def _why_not(entry: str, node: dict, levels: Sequence[str] = ()) -> str:
+    """Why no recipe writes to this entry; empty when one does. `levels` are where a probe listed it."""
     kind = entry.split(":", 1)[0]
     attrs = node.get("attrs") or {}
     if node.get("kind") == "azure-keyvault" and attrs.get("object_type", "secret") != "secret":
         return f"a Key Vault {attrs.get('object_type')}, which no recipe writes"
+    # A job is given an environment's secret before the repository's: a plan writes the repository's alone.
+    held = sorted(level for level in levels if level.startswith("environment "))
+    if kind == "gh-secret" and held:
+        return f"a GitHub Actions secret an environment holds too ({bounded(held[0])}): a job there is given that one, which a plan does not write"
     try:
         store_module.parse(entry)
     except PlanError:
@@ -65,7 +69,17 @@ def stores_of(
             f"no copy of the credential {bounded(label)!r} is in the graph: state its copies (--copies), or tag them, and scan again"
         )
     nodes = {str(node.get("id", "")): node for node in document.get("nodes", [])}
-    unwritable = {entry: why for entry in copies if (why := _why_not(entry, nodes.get(entry, {})))}
+    levels: dict[str, list[str]] = {}
+    for edge in document.get("edges", []):
+        if edge.get("kind") == "in-store":
+            levels.setdefault(str(edge.get("src", "")), []).append(
+                str((edge.get("attrs") or {}).get("level", ""))
+            )
+    unwritable = {
+        entry: why
+        for entry in copies
+        if (why := _why_not(entry, nodes.get(entry, {}), levels.get(entry, ())))
+    }
     named = list(dict.fromkeys(by_hand))
     stray = [entry for entry in named if entry not in unwritable]
     if stray:
@@ -88,5 +102,5 @@ def stores_of(
     if not writable:
         raise PlanError(f"no copy of {bounded(label)} is one a plan writes to")
     # The first store is written from the tool that makes the value, and copied from: one whose value can be read back.
-    readable = [entry for entry in writable if not entry.startswith("databricks:")]
+    readable = [entry for entry in writable if not entry.startswith(("databricks:", "gh-secret:"))]
     return [*readable, *(entry for entry in writable if entry not in readable)], named

@@ -266,6 +266,27 @@ have made one of the same name at the same moment, and keylineage cannot tell wh
   so once this run's key is made the other key is it. The plan shows this under the find ("the user's
   key other than ...").
 
+### Where a rotation writes (`rotate plan --store`)
+
+A store is named as the graph names it, so `--credential LABEL` takes the stores from a graph's copies:
+
+| Store | `--store` | What the plan writes |
+| --- | --- | --- |
+| AWS Secrets Manager | `aws-sm:SECRET_ID`, or `aws-sm:[ACCOUNT/REGION]NAME` | a new secret value (the old one stays as `AWSPREVIOUS`) |
+| Azure Key Vault | `azure-kv:VAULT/NAME` | a new version of the secret |
+| Databricks secret scope | `databricks:SCOPE/KEY`, or `databricks:[HOST]SCOPE/KEY` | the key; a scope cannot be copied from |
+| GitHub Actions secret of a repository | `gh-secret:HOST/OWNER/REPO:NAME` | the secret, sealed by `gh` with the repository's public key; it cannot be copied from |
+| HashiCorp Vault KV version 2 | `vault:[MOUNT]KEY#FIELD` | the one field, keeping the secret's others |
+
+A GitHub secret is the graph's name for one in a repository cloned as `HOST/OWNER/REPO` (or given
+that address with `--address`). Before it is written, the plan reads that the repository holds a
+secret of that name (`gh api repos/OWNER/REPO/actions/secrets/NAME`, which gives its name and dates
+and never its value), so a write never adds one. GitHub gives a job an environment's secret before
+the repository's, and the graph's name does not say which a workflow reads: a copy a probe listed
+in an environment is refused, to be replaced `--by-hand`, as is an organisation's secret, whose
+write would name the repositories it is given to. Without a probe of the repository, check that no
+environment holds the name.
+
 ### An OpenAI API key (`rotate plan openai-api-key`)
 
 OpenAI has no command-line tool for its Administration API, so the recipe asks it with `curl`. The admin
