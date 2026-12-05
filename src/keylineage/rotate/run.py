@@ -22,6 +22,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
+from .. import settings
 from ..model import bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
@@ -46,6 +47,10 @@ MAX_PLAN_BYTES = 1024 * 1024
 # intercepts TLS with a CA given through one of these is refused, one whose CA is in that store is not, and a proxy
 # named in HTTPS_PROXY is still used (docs/configuration.md).
 CURL_UNSET = ("CURL_HOME", "SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")
+# What `gh` is not given, for the same reason: a CA that a machine-in-the-middle could hold, which Go takes from these
+# on Linux. gh seals a secret with the public key the host gives it, so who answers for the host can read the secret.
+# A proxy named in HTTPS_PROXY is still used (docs/configuration.md).
+GH_UNSET = ("SSL_CERT_FILE", "SSL_CERT_DIR")
 # What a value filled into a step that changes something, or into `curl`, may be: a plain id, never `.`, `/`, `@` or `:`,
 # which can change where a command acts (`_filled`).
 _PLAIN_FILLED = re.compile(r"[A-Za-z0-9_-]{1,200}")
@@ -339,6 +344,52 @@ def history_refusal(plan: Plan, run: Runner) -> str:
     return ""
 
 
+def _github_unset(command: tuple[str, ...]) -> set[str]:
+    """What a command is not given of GitHub's: no token but to `gh`; to `gh`, no CA of the shell's.
+
+    Nor the enterprise tokens, unless the host it asks is one the settings list: `gh` sends them to any host but
+    github.com.
+    """
+    if command[:1] != ("gh",):
+        return set(store_module.GITHUB_TOKENS)
+    host = store_module.github_host(command)
+    # Settings that cannot be read list no host: a run has already said why (`github_refusal`).
+    try:
+        enterprise = host != settings.GITHUB and host in store_module.github_hosts()
+    except PlanError:
+        enterprise = False
+    return set(GH_UNSET) | (set() if enterprise else set(store_module.ENTERPRISE_TOKENS))
+
+
+def github_refusal(plan: Plan) -> str:
+    """Why a plan is not run: a `gh` command in it asks a host that is not github.com nor one the settings list.
+
+    A plan is a file anyone may hand over: the host its `gh` commands ask is the plan's to say, and which hosts may be
+    asked is the person running it's (`settings.py`). Asked before any step runs, in a check too.
+
+    Args:
+        plan: The plan to run.
+
+    Returns:
+        Why the plan is not run, or an empty string.
+
+    Raises:
+        PlanError: keylineage's settings could not be read.
+    """
+    allowed = store_module.github_hosts()
+    for step in plan.steps:
+        for command in (c for inner in (step, *step.undo) for c in inner.pipeline):
+            if command[0] != "gh":
+                continue
+            host = store_module.github_host(command)
+            if host not in allowed:
+                return (
+                    f"step {step.id}: its gh command asks {bounded(host) or 'no one host'}, which is not github.com, nor a "
+                    f"host listed in keylineage's settings ([github] hosts in {settings.path()})"
+                )
+    return ""
+
+
 def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     """Build the subprocess environment for a rotation step command.
 
@@ -353,6 +404,7 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     given = {name for name in http.ADMIN_KEYS if curl and f"%{name}" in command}
     # No program a run starts writes TLS session keys (`http.KEY_LOG`).
     unset = (http.ADMIN_KEYS - given) | {http.KEY_LOG} | (set(CURL_UNSET) if curl else set())
+    unset |= _github_unset(command)
     # No trace of a tool's HTTP traffic, which would hold the value it carries, as `copies verify` runs its tools.
     environ = {
         name: value
@@ -788,6 +840,10 @@ def execute(
     Returns:
         The result of each step that ran, or was skipped.
     """
+    # Before anything else, a check's read too: a host the person running this has not listed is never asked.
+    elsewhere = github_refusal(plan)
+    if elsewhere:
+        raise PlanError(elsewhere)
     here = vault_asked(None) if reads_only else None
     if reads_only:
         checkable(plan)

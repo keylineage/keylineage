@@ -125,11 +125,27 @@ def _state(root: Path) -> dict:
     }  # fmt: skip
 
 
+GITHUB_GIVEN = frozenset(
+    {
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    }
+)
+
+
 def main() -> int:
     root = Path(os.environ["FAKE_STORES"])
     tool, args = Path(sys.argv[0]).name, sys.argv[1:]
     with (root / "log").open("a") as log:
         log.write(json.dumps([tool, *args]) + "\n")
+    # Which GitHub tokens and CA settings each program was given, by name: only `gh` may hold a token.
+    given = sorted(n for n in os.environ if n in GITHUB_GIVEN)
+    with (root / "given").open("a") as log:
+        log.write(json.dumps([tool, *given]) + "\n")
     fail = root / "fail"
     if fail.exists() and fail.read_text() in " ".join([tool, *args]):
         sys.stderr.write("refused\n")

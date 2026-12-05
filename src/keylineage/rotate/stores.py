@@ -26,7 +26,8 @@ anything is made. `kv get -field` prints the one field with no newline of its ow
 A GitHub Actions secret is written with `gh secret set NAME --repo HOST/OWNER/REPO --app actions`
 (gh 2.105.0). With no `--body`, gh reads the value from standard input when it cannot prompt, which
 it can only with a terminal on both standard input and output (`pkg/cmd/secret/set/set.go`
-`getBody`, `iostreams.CanPrompt`), and takes the newlines off its end. It seals the value with the
+`getBody`, `iostreams.CanPrompt`), and takes the newlines and carriage returns off its end
+(`bytes.TrimRight(body, "\r\n")`). It seals the value with the
 repository's public key before it sends it, so the request carries only the sealed box; `GH_DEBUG`
 logs requests to standard error, which a secret step throws away, and is not passed on anyway
 (`run._environment`). GitHub never gives a secret's value back, so a GitHub secret can be written to
@@ -35,9 +36,18 @@ the repositories it is given to (`--visibility`, which gh sets to `private` when
 and an environment's is not told apart from the repository's in the graph's name. GitHub gives a job
 the secret at the lowest level, an environment's before the repository's ("Secrets reference",
 docs.github.com), so the plan first reads that the repository holds a secret of that name
-(`gh api repos/OWNER/REPO/actions/secrets/NAME`: its name and dates, never its value, and only to a
-login that may also write it), and a copy the graph says an environment holds too is refused
-(`fanout.stores_of`).
+(`gh api repos/OWNER/REPO/actions/secrets/NAME`: its name and dates, never its value), and a copy
+the graph says an environment holds too is refused (`fanout.stores_of`). That read shows the login
+may read the repository's secrets, not that it may write them: a classic token needs `repo` for
+both, but a fine-grained token or a GitHub App reads them with "Secrets: Read" and writes them only
+with "Secrets: Read and write". A login that may only read fails at the write, after the key is
+made. A read that fails may also be a repository the login cannot see, which GitHub answers as one
+that is not there.
+
+The host is github.com, or one the person running keylineage listed in its settings (`settings.py`):
+never one only a plan or a graph names, since `gh` sends `GH_ENTERPRISE_TOKEN` to any host but
+github.com, and seals the value with whatever public key the host it asks gives back. `gh` alone is
+given the GitHub tokens, and the enterprise ones only for a listed host (`run._environment`).
 
 A Parameter Store parameter is written with `put-parameter --overwrite --value file:///dev/stdin`.
 The aws tool loads a `file://` value itself, for every parameter but a few its source sets aside,
@@ -61,10 +71,12 @@ account that owns it. A reader of a label or a version keeps the old value: a wr
 from __future__ import annotations
 
 import hashlib
+import itertools
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from .. import settings
 from ..vault_probe import MOUNT
 from .plan import NOT_EMPTY, STRIP_NEWLINES, PlanError
 
@@ -103,6 +115,12 @@ _GH_SECRET = re.compile(
     r"/(?P<name>(?!\.\.?:)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99})):(?P<secret>(?!GITHUB_)[A-Z_][A-Z0-9_]{0,254})"
 )
 KINDS = ("aws-sm", "aws-ssm", "azure-kv", "databricks", "gh-secret", "vault")
+# The variables `gh` takes a token from: github.com's (and its tenancies'), then every other host's. No other program a
+# plan runs is given any, and `gh` is given the enterprise ones only for a host the settings list (`run._environment`).
+GITHUB_TOKENS = frozenset(
+    {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+)
+ENTERPRISE_TOKENS = frozenset({"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"})
 
 
 @dataclass(frozen=True)
@@ -360,7 +378,12 @@ def parse(spec: str, default_kind: str = "") -> Store:
         return Store(kind, address)
     if kind == "vault" and _VAULT.fullmatch(address):
         return Store(kind, address)
-    if kind == "gh-secret" and _GH_SECRET.fullmatch(address):
+    if kind == "gh-secret" and (found := _GH_SECRET.fullmatch(address)):
+        if found["host"] not in github_hosts():
+            raise PlanError(
+                f"gh-secret:{address}: {found['host']} is not github.com, nor a host listed in keylineage's settings "
+                f"([github] hosts in {settings.path()}): a GitHub Enterprise Server host is written to only once listed there"
+            )
         return Store(kind, address)
     raise PlanError(
         "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD, written plainly; an AWS secret may name its account and region, aws-sm:[ACCOUNT/REGION]NAME, and a Databricks key its workspace's host, databricks:[HOST]SCOPE/KEY"
@@ -374,6 +397,38 @@ def parse(spec: str, default_kind: str = "") -> Store:
         if kind != "aws-ssm"
         else "a parameter is aws-ssm:NAME, or aws-ssm:[ACCOUNT/REGION]NAME where several accounts are probed: by its name (letters, digits and _ . / -, not starting with -), never its ARN or a version; a shared parameter is written in the account that owns it"
     )
+
+
+def github_hosts() -> frozenset[str]:
+    """The GitHub hosts keylineage's settings allow (`settings.github_hosts`), or why they could not be read.
+
+    Returns:
+        github.com, and each host the settings list.
+
+    Raises:
+        PlanError: The settings are there and could not be read as keylineage reads them.
+    """
+    try:
+        return settings.github_hosts()
+    except ValueError as err:
+        raise PlanError(str(err)) from None
+
+
+def github_host(command: tuple[str, ...]) -> str:
+    """The host a `gh` command asks, as a plan writes one: its `--hostname`, or the host of its `--repo`; else empty.
+
+    Args:
+        command: A command starting with `gh`.
+
+    Returns:
+        The host, or an empty string when the command names none, or names it twice.
+    """
+    named = [
+        value if option == "--hostname" else value.split("/", 1)[0]
+        for option, value in itertools.pairwise(command)
+        if option in ("--hostname", "--repo")
+    ]
+    return named[0] if len(named) == 1 else ""
 
 
 def github_read_refusal(command: tuple[str, ...]) -> str:

@@ -1165,7 +1165,11 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
         if refused:
             raise ValueError("not rotated in place:\n  " + "\n  ".join(refused))
         above = (
-            [*_who_uses(graph, stores), *guard.pinned(graph, stores)]
+            [
+                *_who_uses(graph, stores),
+                *guard.pinned(graph, stores),
+                *guard.environments_unlisted(graph, stores),
+            ]
             if graph is not None
             else ([guard.NOT_CHECKED] if stores else [])
         )

@@ -49,7 +49,10 @@ def _why_not(entry: str, node: dict, levels: Sequence[str], types: set[str]) -> 
         return f"a {other[0]} parameter: a plan writes only a SecureString, keeping its key"
     try:
         store_module.parse(entry)
-    except PlanError:
+    except PlanError as err:
+        # A GitHub host the settings do not list is said so: listing it is how a plan comes to write there.
+        if kind == "gh-secret" and str(err).startswith(f"{entry}: "):
+            return str(err).removeprefix(f"{entry}: ")
         return WHY_NOT.get(kind, "a kind of store no recipe writes to")
     return ""
 
