@@ -1024,3 +1024,52 @@ def test_a_file_taken_in_twice_under_one_namespace_is_given_it(tmp_path: Path):
     )
     assert ids == ["k8s-secret:top:one/api-creds", "workload:top:Deployment/one/web"]
     assert unread == []
+
+
+def _renamed(tmp_path: Path, files: dict[str, str]) -> list[tuple[str, str, list[str]]]:
+    write_tree(tmp_path, files)
+    document = scan(str(tmp_path))
+    return [
+        (u["file"], u["reason"], u["candidates"])
+        for u in document["unresolved"]
+        if u["reader"] == "kustomize.renamed"
+    ]
+
+
+def test_an_object_a_kustomization_renames_is_recorded_by_its_node_in_each_unit(tmp_path: Path):
+    # A base's prefix, and an overlay's suffix on top of it: both rename what the overlay takes in.
+    found = _renamed(
+        tmp_path,
+        {
+            "base/kustomization.yaml": "namePrefix: b-\nresources:\n  - es.yaml\n  - web.yaml\n",
+            "base/es.yaml": NS_ES.replace("NAMESPACE", ""),
+            "base/web.yaml": NS_DEPLOYMENT.replace("NAMESPACE", ""),
+            "prod/kustomization.yaml": "nameSuffix: -p\nresources:\n  - ../base\n",
+            "plain/kustomization.yaml": "resources:\n  - web.yaml\n",
+            "plain/web.yaml": NS_DEPLOYMENT.replace("NAMESPACE", ""),
+        },
+    )
+    why = "read in prod, whose namePrefix and nameSuffix keylineage does not apply: its name in the cluster is not "  # fmt: skip
+    assert found == [
+        ("base/es.yaml", why + "api", ["k8s-secret:prod:_/api-creds"]),
+        ("base/web.yaml", why + "web", ["workload:prod:Deployment/_/web"]),
+    ]
+
+
+def test_a_file_renamed_on_one_way_down_and_not_another_is_renamed(tmp_path: Path):
+    found = _renamed(
+        tmp_path,
+        {
+            "base/kustomization.yaml": "resources:\n  - web.yaml\n",
+            "base/web.yaml": NS_DEPLOYMENT.replace("NAMESPACE", ""),
+            "a/kustomization.yaml": "namePrefix: a-\nresources:\n  - ../base\n",
+            "b/kustomization.yaml": "nameSuffix: -b\nresources:\n  - ../base\n",
+            "top/kustomization.yaml": "resources:\n  - ../a\n  - ../b\n  - ../base\n",
+        },
+    )
+    assert [reason for _, reason, _ in found] == [
+        "read in top, whose namePrefix and nameSuffix keylineage does not apply: its name in the cluster is not web"
+    ]
+    # An ExternalSecret whose Secret is templated has no node to name: the reader says why already.
+    templated = NS_ES.replace("NAMESPACE", "").replace("name: api-creds", 'name: "{{ x }}"')
+    assert "name: api-creds" in NS_ES and _renamed(tmp_path / "t", {"o/kustomization.yaml": "namePrefix: o-\nresources:\n  - es.yaml\n", "o/es.yaml": templated}) == []  # fmt: skip

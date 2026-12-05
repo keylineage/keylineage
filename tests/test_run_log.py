@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from test_clean import ADDRESS, SAMPLE
@@ -43,6 +44,9 @@ def test_a_check_and_an_apply_are_each_logged_beside_the_plan(tmp_path, capsys, 
         ("apply", "ok"),
         ("apply", "ok"),
     ]
+    # Each run's lines carry one id of its own: a later plan's order check tells runs apart by it.
+    runs = [line.pop("run_id") for line in lines]
+    assert runs[0] == runs[1] != runs[2] == runs[3] and re.fullmatch(r"[0-9a-f]{16}", runs[0])
     assert lines[0] | {"at": "T"} == {
         "at": "T",
         "plan": digest,
