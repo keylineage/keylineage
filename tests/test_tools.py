@@ -51,7 +51,7 @@ def test_each_tool_is_installed_or_not_and_logged_in_or_not_and_no_token_is_aske
     )
     text, able = report(run)
 
-    assert text.splitlines()[0] == "keylineage tools: 4 of 10 ready"
+    assert text.splitlines()[0] == "keylineage tools: 4 of 11 ready"
     assert "  git        2.50.1     ready\n" in text
     assert "  gh         2.105.0    logged in as octo\n" in text
     assert "  aws        2.42.1     logged in as arn:aws:iam::123456789012:user/op\n" in text
@@ -93,6 +93,9 @@ def test_a_tap_to_trust_is_said_before_an_install_that_needs_it():
     # Without git nothing can be cloned, whichever host's tool is logged in.
     ("repos fetch", {"glab": "glab 1.2"}, {"glab": json.dumps({"username": "me"}).encode()}, False),
     ("repos fetch", {"git": "git version 2.50.1"}, {}, False),
+    # A kubernetes-sync plan names its own context: none selected does not stop it.
+    ("rotate kubernetes-sync", {"kubectl": "Client Version: v1.34.1"}, {}, True),
+    ("rotate kubernetes-sync", {}, {}, False),
 ])  # fmt: skip
 def test_one_command_is_ready_when_what_it_needs_is(wanted, installed, logged_in, able):
     run, _ = machine(installed, logged_in)

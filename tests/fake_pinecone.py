@@ -1,12 +1,18 @@
-"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's API), `gcloud` (a service account's keys) and `gh` (a repository's Actions secrets), as one program told apart by the name it is run by.
+"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's API), `gcloud` (a service account's keys), `gh` (a repository's Actions secrets) and `kubectl`, as one program told apart by the name it is run by.
 
 Each keeps its state in the directory `FAKE_STORES` names, and logs each call. They print what the
 real tools print where the plan reads it (`pc`'s JSON, as `pinecone-io/cli` v1.0.1 writes it; `vault
 kv get -field`, with no newline), and take a value on standard input where the real ones do.
+
+`kubectl` stands in for a cluster too: its External Secrets Operator copies a Vault field into a
+Secret when an ExternalSecret's annotations change (after `lag` reads of its status, as a controller
+takes a moment), and a workload restarted takes the Secret's value as it is then. Asked for a Secret,
+it prints the Secret's data, as the real one would: the tests find that no plan ever asks.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -168,6 +174,8 @@ def main() -> int:
         return _gcloud(args, state, save)
     if tool == "gh":
         return _github(args, state, save)
+    if tool == "kubectl":
+        return _kubectl(args, state, save)
     if tool == "databricks" and args[:2] == ["secrets", "put-secret"]:
         state["databricks"][f"{args[2]}/{args[3]}"] = sys.stdin.read()
         save()
@@ -204,6 +212,117 @@ def _github(args: list[str], state: dict, save) -> int:
             return 1
         print(name)
         return 0
+    return 2
+
+
+def _kubectl(args: list[str], state: dict, save) -> int:
+    """A cluster with the External Secrets Operator, behind `kubectl`: the answers the real one gives, as its source reads."""
+    cluster = state["k8s"]
+    if args[:2] == ["config", "get-contexts"]:
+        if args[2] not in cluster["contexts"]:
+            sys.stderr.write(f"error: context {args[2]} not found\n")
+            return 1
+        print(args[2])
+        return 0
+    flags = [a for a in args if a.startswith(("--context=", "--namespace="))]
+    context = next((a.removeprefix("--context=") for a in flags if a.startswith("--context=")), "")
+    if context not in cluster["contexts"]:
+        sys.stderr.write(f'error: context "{context}" does not exist\n')
+        return 1
+    words = [a for a in args if a not in flags]
+    named = {"auth": 3, "rollout": 2}.get(words[0], 1)  # where the TYPE/NAME is
+    kind, _, name = words[named].partition("/")
+
+    def operator(es: dict) -> None:
+        """The operator's refresh, if it runs: the store's value copied into the Secret, and the status set."""
+        if not es["runs"] or es["seen"] == es["annotations"]:
+            return
+        if es["lag"] > 0:
+            es["lag"] -= 1
+            return
+        mount, _, key = es["store"].partition("/")
+        field = es["field"]
+        if es["store_fails"]:
+            # Ready False, the version kept, and the operator tries again: `store_fails` times, or always when True.
+            es["ready"] = "False"
+            if es["store_fails"] is not True:
+                es["store_fails"] -= 1
+            return
+        else:
+            cluster["secrets"][es["target"]] = {
+                es["secret_key"]: state["vault"][f"{mount}/{key}"][field]
+            }
+            marked = json.dumps(es["annotations"], sort_keys=True).encode()
+            es["synced"] = f"1-{hashlib.sha256(marked).hexdigest()[:28]}"
+            es["ready"] = "True"
+        es["seen"] = dict(es["annotations"])
+
+    if words[:2] == ["auth", "can-i"]:
+        # A denial names the object, for every verb, or one verb and the object.
+        denied = cluster.get("denied", [])
+        if f"{kind}/{name}" in denied or f"{words[2]} {kind}/{name}" in denied:
+            print("no")
+            return 1
+        print("yes")
+        return 0
+    if words[0] == "get" and kind == "externalsecrets.external-secrets.io":
+        es = cluster["external_secrets"].get(name)
+        if es is None:
+            sys.stderr.write(
+                f'Error from server (NotFound): externalsecrets.external-secrets.io "{name}" not found\n'
+            )
+            return 1
+        operator(es)
+        save()
+        path = words[2].removeprefix("--output=jsonpath=")
+        reason = "SecretSynced" if es["ready"] == "True" else "SecretSyncedError"
+        if path.startswith("{.status.syncedResourceVersion}"):
+            print(f"{es['synced']}/{es['ready']}/{reason}")
+        elif path.startswith("{.spec.data[*]"):
+            print(es.get("pinned", ""))
+        else:
+            print(f"{es['policy']}/{es['interval']}/{es.get('creation', '')}/{es['ready']}")
+        return 0
+    if words[0] == "get" and kind == "secret":
+        print(json.dumps({"data": cluster["secrets"].get(name, {})}))
+        return 0
+    workload = cluster["workloads"].get(f"{kind}/{name}")
+    if words[0] == "get" and workload is not None:
+        if kind == "deployment":
+            print(str(workload["paused"]).lower())
+        elif kind == "statefulset":
+            print(f"{workload['strategy']}/{workload.get('partition', '')}")
+        else:
+            print(workload["strategy"])
+        return 0
+    if (
+        words[0] in ("get", "rollout")
+        and workload is None
+        and kind in ("deployment", "statefulset", "daemonset")
+    ):
+        sys.stderr.write(f'Error from server (NotFound): {kind}s.apps "{name}" not found\n')
+        return 1
+    if words[0] == "annotate":
+        key, _, value = words[2].partition("=")
+        cluster["external_secrets"][name]["annotations"][key] = value
+        save()
+        print(f"externalsecret.external-secrets.io/{name} annotated")
+        return 0
+    if words[:2] == ["rollout", "restart"] and workload is not None:
+        if workload["paused"]:
+            sys.stderr.write("error: can't restart paused deployment (run rollout resume first)\n")
+            return 1
+        workload["sees"] = dict(cluster["secrets"].get(workload["reads"], {}))
+        save()
+        print(f"{kind}.apps/{name} restarted")
+        return 0
+    if words[:2] == ["rollout", "status"] and workload is not None:
+        if workload["fails"]:
+            sys.stderr.write(f'error: {kind} "{name}" exceeded its progress deadline\n')
+            return 1
+        print(f'{kind} "{name}" successfully rolled out')
+        return 0
+    sys.stderr.write(f"error: the stand-in does not know {' '.join(words)}\n")
     return 2
 
 
