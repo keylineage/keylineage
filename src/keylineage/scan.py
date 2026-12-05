@@ -319,12 +319,16 @@ def scan(
         if rel in through_render:
             continue
         for unit in units_by_file[rel]:
-            k8s.read(rel, text, unit, repository, facts, index)
+            given = facts.kustomize_namespaces.get((unit, rel), "")
+            k8s.read(rel, text, unit, repository, facts, index, given)
     for render, document in planned:
         rel = f"{document.template}{render.tag}"
         index = LineIndex(document.text)
         for unit in units_by_file[document.template]:
-            k8s.read(rel, document.text, unit, yaml_files[document.template][1], facts, index)
+            given = facts.kustomize_namespaces.get((unit, document.template), "")
+            k8s.read(
+                rel, document.text, unit, yaml_files[document.template][1], facts, index, given
+            )
         written.read(rel, document.text, index, facts)
     by_directory = terraform.modules(hcl)
     terraform.read_modules(

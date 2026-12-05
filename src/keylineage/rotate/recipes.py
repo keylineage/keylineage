@@ -134,6 +134,8 @@ def _kubernetes_sync(phase: str, o: Mapping[str, object]) -> Plan:
         _text(o, "credential"),
         sync if isinstance(sync, int) else kubernetes.DEFAULT_SYNC_SECONDS,
         rollout if isinstance(rollout, int) else kubernetes.DEFAULT_ROLLOUT_SECONDS,
+        _text(o, "env"),
+        _text(o, "after"),
     )
 
 

@@ -8,6 +8,7 @@ affected unit uncertain so downstream linking never emits a false join or false 
 from __future__ import annotations
 
 import posixpath
+import re
 from collections import deque
 from collections.abc import Mapping, Sequence
 
@@ -53,6 +54,8 @@ STORE_TRANSFORMS = frozenset(
         "configurations",
     }
 )
+# A namespace a kustomization may give its objects: a plain DNS label, as Kubernetes takes it.
+_NAMESPACE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _REMOTE_PREFIXES = (
     "git::",
     "gh:",
@@ -73,6 +76,8 @@ class _Parsed:
         self.direct_files: list[str] = []
         self.reasons: set[str] = set()
         self.store_risk = False
+        # Its `namespace:`, when that is plain: applied to every object it takes in, as Kustomize does.
+        self.namespace = ""
 
 
 def _is_non_empty(node: yaml.Node) -> bool:
@@ -223,7 +228,13 @@ def _parse_kustomization(
             continue
         key = key_node.value
         key_line = index.line_of(key_node.start_mark.index)
-        if key in UNAPPLIED_TRANSFORMS and _is_non_empty(value_node):
+        if (
+            key == "namespace"
+            and isinstance(value_node, yaml.ScalarNode)
+            and _NAMESPACE.fullmatch(value_node.value)
+        ):
+            info.namespace = value_node.value
+        elif key in UNAPPLIED_TRANSFORMS and _is_non_empty(value_node):
             facts.unresolved.add(
                 Unresolved(rel, key_line, READER, "kustomize transform is not applied", key)
             )
@@ -312,6 +323,48 @@ def _mark_cycles(parsed: Mapping[str, _Parsed], facts: Facts) -> set[tuple[str, 
     return cycle_edges
 
 
+def _apply_namespaces(
+    top: str, parsed: Mapping[str, _Parsed], cycle_edges: set[tuple[str, str]], facts: Facts
+) -> set[str]:
+    """The namespace each file a top-level kustomization takes in is given, as Kustomize gives it.
+
+    A kustomization's `namespace:` is set on every object it takes in, its bases' included, after
+    theirs: so the outermost one on the way down from `top` wins. A file taken in under two namespaces
+    is given neither, and is listed as not applied: then the unit's reasons for doubt are returned.
+    """
+    given: dict[str, set[str]] = {}
+    seen: set[tuple[str, str]] = set()
+    queue: deque[tuple[str, str]] = deque([(top, parsed[top].namespace)])
+    while queue:
+        directory, namespace = queue.popleft()
+        if (directory, namespace) in seen:
+            continue
+        seen.add((directory, namespace))
+        info = parsed[directory]
+        for file_rel in info.direct_files:
+            given.setdefault(file_rel, set()).add(namespace)
+        for child_dir, _, _ in info.child_dirs:
+            if (directory, child_dir) not in cycle_edges:
+                queue.append((child_dir, namespace or parsed[child_dir].namespace))
+    reasons: set[str] = set()
+    for file_rel, namespaces in sorted(given.items()):
+        if len(namespaces) == 1:
+            if namespace := next(iter(namespaces)):
+                facts.kustomize_namespaces[(top, file_rel)] = namespace
+            continue
+        facts.unresolved.add(
+            Unresolved(
+                parsed[top].rel,
+                1,
+                READER,
+                "kustomize namespace is not applied: the file is taken in under two namespaces",
+                bounded(file_rel),
+            )
+        )
+        reasons.add("unapplied: namespace")
+    return reasons
+
+
 def keeps_bindings(reasons: Sequence[str]) -> bool:
     """Whether a unit's bindings, as its files write them, are the ones Kustomize builds.
 
@@ -397,7 +450,7 @@ def plan_units(
     for top in top_levels:
         seen_dirs: set[str] = {top}
         queue: deque[str] = deque([top])
-        reasons: set[str] = set()
+        reasons: set[str] = _apply_namespaces(top, parsed, cycle_edges, facts)
         store_risk = False
         while queue:
             curr = queue.popleft()

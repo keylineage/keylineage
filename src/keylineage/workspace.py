@@ -49,15 +49,32 @@ tree. A repository two roots give is refused, naming the `exclude` line that lea
     as = "github.com/acme/api"
 
 `sources` is refused until it is read.
+
+The clusters a rotation reaches are declared as environments, each an `[environments.NAME]`
+table, which `rotate plan kubernetes-sync --env NAME` reads (a scan does not):
+
+    [environments.prod]
+    context = "prod-eu"                         # one context of your kubeconfig
+    namespaces = ["ml"]                         # one plan each
+    paths = ["overlays/prod/**"]                # the manifests deployed there, as the graph names files
+    renders = ["renders/prod.yaml"]             # a chart's render for it, as `rendered` gives one
+
+`paths` are globs over the files of the tree, as `exclude`'s are: `*` stays inside one name, `**`
+crosses directories. A base an overlay takes in is read in the overlay's unit, so `overlays/prod/**`
+takes in the base too, as deployed there. A chart's templates are the same files in every
+environment, so a render is told by its own file, `renders`, from the workspace file's directory.
+Two environments may name one context only with no namespace in common.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 
 from .model import _NOT_SHOWN, bounded, open_regular
+from .rotate import kubectl, kubernetes
 from .walk import Root
 
 MARKER = "workspace"
@@ -83,6 +100,22 @@ PATHS = frozenset({"root", "probe", "copies", "same_key"})
 LATER = frozenset({"sources"})
 ROOT_KEYS = frozenset({"path", "as", "exclude", "repositories"})
 MAX_ROOTS = 64
+ENVIRONMENT_KEYS = frozenset({"context", "namespaces", "paths", "renders"})
+MAX_ENVIRONMENTS = 32
+
+
+@dataclass(frozen=True)
+class Environment:
+    """A cluster a rotation reaches: its context, its namespaces, and the manifests deployed to it.
+
+    `renders` are paths made from the workspace file's directory.
+    """
+
+    name: str
+    context: str
+    namespaces: tuple[str, ...]
+    paths: tuple[str, ...]
+    renders: tuple[str, ...] = field(default=())
 
 
 @dataclass(frozen=True)
@@ -107,6 +140,7 @@ class Workspace:
     github_owner: tuple[str, ...] = field(default=())
     probe_for: tuple[str, ...] = field(default=())
     roots: tuple[Root, ...] = field(default=())
+    environments: tuple[Environment, ...] = field(default=())
 
 
 def is_workspace(path: str) -> bool:
@@ -171,7 +205,9 @@ def load(path: str) -> Workspace:
     later = sorted(LATER & set(found))
     if later:
         raise ValueError(f"{name}: {', '.join(later)} is not read yet")
-    unknown = sorted(set(found) - {"keylineage", "version", "roots", *SINGLE, *LISTS})
+    unknown = sorted(
+        set(found) - {"keylineage", "version", "roots", "environments", *SINGLE, *LISTS}
+    )
     if unknown:
         raise ValueError(f"{name}: {bounded(', '.join(unknown))} is not a key of a workspace")
     if ("root" in found) == ("roots" in found):
@@ -225,6 +261,7 @@ def load(path: str) -> Workspace:
     return Workspace(
         root=one("root"),
         roots=tuple(roots),
+        environments=_environments(name, found.get("environments", {}), here),
         avp_backend=one("avp_backend"),
         copies=one("copies"),
         same_key=one("same_key"),
@@ -239,3 +276,73 @@ def load(path: str) -> Workspace:
         github_owner=many("github_owner"),
         probe_for=many("probe_for"),
     )
+
+
+def _environments(name: str, tables: object, here: str) -> tuple[Environment, ...]:
+    """The `[environments.NAME]` tables, each checked; two of one context have no namespace in common."""
+    if not isinstance(tables, dict) or len(tables) > MAX_ENVIRONMENTS:
+        raise ValueError(
+            f"{name}: environments are at most {MAX_ENVIRONMENTS} [environments.NAME] tables"
+        )
+    found: list[Environment] = []
+    for env, entry in tables.items():
+        # A plan's input, and a part of a file's name: plain, short, lower case.
+        if not re.fullmatch(kubernetes.ENVIRONMENT, env):
+            raise ValueError(
+                f"{name}: {bounded(env)!r} is not an environment's name: lower-case letters, digits and -, at most 32"
+            )
+        if not isinstance(entry, dict):
+            raise ValueError(f"{name}: environment {env} is an [environments.{env}] table")
+        extra = sorted(set(entry) - ENVIRONMENT_KEYS)
+        if extra:
+            raise ValueError(f"{name}: {bounded(', '.join(extra))} is not a key of an environment")
+        context = entry.get("context")
+        if not isinstance(context, str) or not re.fullmatch(kubectl.CONTEXT, context):
+            raise ValueError(
+                f"{name}: environment {env} names one context of your kubeconfig, as context"
+            )
+
+        def listed(
+            key: str, pattern: str, what: str, entry: dict = entry, env: str = env
+        ) -> tuple[str, ...]:
+            values = entry.get(key, [])
+            if (
+                not isinstance(values, list)
+                or len(values) > MAX_ITEMS
+                or not all(isinstance(v, str) and re.fullmatch(pattern, v) for v in values)
+                or len(set(values)) != len(values)
+            ):
+                raise ValueError(f"{name}: environment {env}'s {key} are {what}, each once")
+            return tuple(values)
+
+        namespaces = listed("namespaces", kubectl.NAMESPACE, "Kubernetes namespaces")
+        paths = listed("paths", r"[^\x00-\x1f\x7f]{1,1024}", "globs of the tree's files")
+        renders = listed("renders", r"[^\x00-\x1f\x7f]{1,1024}", "a chart's rendered files")
+        if not namespaces or not (paths or renders):
+            raise ValueError(
+                f"{name}: environment {env} names its namespaces, and its manifests as paths or renders"
+            )
+        for glob in paths:
+            climbs = {"", ".", ".."} & set(glob.split("/"))
+            if glob.startswith("/") or "\\" in glob or climbs:
+                raise ValueError(
+                    f"{name}: environment {env}'s path {bounded(glob)!r} is not a glob of the tree's files: "
+                    "a path down from its top, as overlays/prod/**"
+                )
+        for other in found:
+            shared = sorted(set(other.namespaces) & set(namespaces))
+            if other.context == context and shared:
+                raise ValueError(
+                    f"{name}: environments {other.name} and {env} both name context {context} and namespace {shared[0]}: "
+                    "one namespace of one cluster is one environment"
+                )
+        found.append(
+            Environment(
+                env,
+                context,
+                namespaces,
+                paths,
+                tuple(os.path.normpath(os.path.join(here, r)) for r in renders),
+            )
+        )
+    return tuple(found)
