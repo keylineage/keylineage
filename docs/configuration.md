@@ -240,11 +240,12 @@ keylineage naming apply names.json --approve HASH --root DIR
 ### An OpenAI API key (`rotate plan openai-api-key`)
 
 OpenAI has no command-line tool for its Administration API, so the recipe asks it with `curl`, which
-holds no login of its own: it sends an admin key (made in the dashboard's admin keys) that you put in the
-environment as `OPENAI_ADMIN_KEY`. `curl` reads it there itself, so it is on no command line and in no
-plan, and keylineage never reads it; of the programs a plan runs, only `curl` is given it. A plan holds a
-`curl` command only in the one shape keylineage writes, to `api.openai.com` over HTTPS, reading no
-`.curlrc` of yours, and a check runs only its `GET`s.
+holds no login of its own: it sends an admin key (made in the dashboard's admin keys) that you give
+keylineage's process as `OPENAI_ADMIN_KEY`. `curl` reads it there itself, so it is on no command line and
+in no plan. keylineage's process inherits it, as any program started with it does, but never reads it,
+and of every program keylineage starts (a plan's, a probe's, a fetch's), only a plan's `curl` is given it.
+A plan holds a `curl` command only in the one shape keylineage writes, to `api.openai.com` over HTTPS,
+reading no `.curlrc` of yours, and a check runs only its `GET`s.
 
 The new key is made for one of the project's service accounts, the only kind of key the API can make,
 and named by the policy then its generation, as Pinecone's is. A key keylineage did not make (any other
@@ -252,23 +253,34 @@ name) is replaced by `__V1`; after that, each rotation is the next generation, a
 named the generation before:
 
 ```sh
-read -rs OPENAI_ADMIN_KEY && export OPENAI_ADMIN_KEY   # typed, not shown, and not in the shell's history
+read -rs OPENAI_ADMIN_KEY   # typed, not shown, not in the history; a shell variable, not exported
 keylineage rotate plan openai-api-key --project proj_... --service-account svc_acct_... \
   --old-key key_... --name OPENAI__PROD__SEARCH__V1 --store 'vault:[secret]ml/openai#api_key' --out openai.json
-keylineage rotate apply openai.json --approve HASH
+OPENAI_ADMIN_KEY="$OPENAI_ADMIN_KEY" keylineage rotate check openai.json
+OPENAI_ADMIN_KEY="$OPENAI_ADMIN_KEY" keylineage rotate apply openai.json --approve HASH
 keylineage rotate plan openai-api-key --phase retire --project proj_... --old-key key_... --new-key key_... --out retire.json
 ```
 
+The key is given to the one keylineage command that needs it (`check`, `apply`, `tools --for`), never
+exported: an exported variable reaches every program the shell starts after it.
+
 - **What the new key may do.** It is made with its name alone: no scopes, no spend limit and no expiry.
   OpenAI's description of a key shows no scopes, so the old key's cannot be carried over, and its
-  reference does not say what a key made without scopes may do. Restrict the new key in the dashboard
-  before the code that reads it relies on it.
+  reference does not say what a key made without scopes may do. `introduce` stores the key and copies it
+  to every store in the same run, so restrict it in the dashboard right after `introduce`, before anything
+  reads the stores again (an ExternalSecret's refresh, a restart).
 - **A project of 100 keys or more is refused** before anything is made: the plan finds keys by name in
-  one listing of 100, and the new key must be in it.
-- **If `new-key-id` finds nothing**, the key was made and stored, but the listing did not show it yet. Find
-  its id in the dashboard, and give it to retire.
-- **`curl` is not given** `CURL_HOME`, `SSLKEYLOGFILE`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` or `SSL_CERT_DIR`:
-  it trusts only the CAs it was built with, so a proxy that intercepts TLS stops the request.
+  one listing of 100, and the new key must be in it. Keys someone else makes between that check and the
+  create can still push the new key past the listing; then `new-key-id` finds nothing, as below.
+- **If `new-key-id` finds nothing**, the key was made and stored in the first store only: the run stops
+  before the copies. Copy it to the other stores (or make and apply a plan with `--store` for each), and
+  give its id, from the dashboard, to retire. Retire before that would leave the other stores' readers
+  with a deleted key.
+- **`curl` is not given** `CURL_HOME`, `SSLKEYLOGFILE`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` or `SSL_CERT_DIR`,
+  so it checks the vendor's certificate against its default CA store only (on macOS's own curl, the
+  system keychain). A TLS-intercepting proxy whose CA you gave through one of those variables stops the
+  request; one whose CA is in the system store does not, and sees the request. A proxy named in
+  `HTTPS_PROXY` is still used.
 - **Retire** deletes the old key even if it was revoked. Run again after a retire that deleted it, it stops
   at the old key's read with a 404: the key is already gone.
 

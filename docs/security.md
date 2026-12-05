@@ -46,8 +46,10 @@ never holds the new value: that moves between the vendor tools through an operat
   requests are made by `gh`, `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc` or `git`, each with the
   login its owner already set up. A vendor with no tool of its own (OpenAI) is asked with `curl`, in one
   fixed shape that keylineage writes and checks, reading no `.curlrc`: `curl` sends that vendor's admin key,
-  which you put in an environment variable (`OPENAI_ADMIN_KEY`), and reads it there itself. keylineage
-  never reads that variable and gives it only to `curl`. It never holds a token, never reads a credential
+  which you give keylineage's process in an environment variable (`OPENAI_ADMIN_KEY`), and reads it there
+  itself. keylineage's process inherits it from your shell, as any program does, never reads it, and
+  passes it to no program it starts but a plan's `curl`. Export it, and every other program your shell
+  starts gets it too: give it to the one command instead (configuration). It never holds a token, never reads a credential
   file, and never asks for a scope.
 - **No shell.** Each tool is run with an argument list, never through a shell, and only five modules
   start a process. The test suite checks both.

@@ -18,7 +18,7 @@ keylineage --version
 
 Run it once without installing: `uvx keylineage audit .`. Requires **Python 3.11 or later**.
 
-The vendor command-line tools (`gh`, `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc`) are needed only by the commands that ask a service something; `curl` asks a vendor with no tool of its own (OpenAI), with an admin key you put in an environment variable. `keylineage tools` says which are installed and logged in.
+The vendor command-line tools (`gh`, `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc`) are needed only by the commands that ask a service something; `curl` asks a vendor with no tool of its own (OpenAI), with an admin key you give it in an environment variable; only `curl` is given it. `keylineage tools` says which are installed and logged in.
 
 ## Quick start
 
