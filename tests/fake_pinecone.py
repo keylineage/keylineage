@@ -1,4 +1,4 @@
-"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's API) and `gcloud` (a service account's keys), as one program told apart by the name it is run by.
+"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's API), `gcloud` (a service account's keys) and `aws` (Parameter Store), as one program told apart by the name it is run by.
 
 Each keeps its state in the directory `FAKE_STORES` names, and logs each call. They print what the
 real tools print where the plan reads it (`pc`'s JSON, as `pinecone-io/cli` v1.0.1 writes it; `vault
@@ -166,9 +166,78 @@ def main() -> int:
         return _openai(args, state, save)
     if tool == "gcloud":
         return _gcloud(args, state, save)
+    if tool == "aws":
+        return _ssm(args, state, save)
     if tool == "databricks" and args[:2] == ["secrets", "put-secret"]:
         state["databricks"][f"{args[2]}/{args[3]}"] = sys.stdin.read()
         save()
+        return 0
+    return 2
+
+
+SSM_QUERY = "Parameters[?Type=='SecureString'].{KeyId: KeyId, Tier: Tier} | [0]"
+
+
+def _ssm(args: list[str], state: dict, save) -> int:
+    """Parameter Store behind `aws ssm`, as the PutParameter and DescribeParameters references describe it.
+
+    A `file://` value is loaded from the file, as the aws tool does; any other is stored as written. A write that
+    names no KMS key takes `alias/aws/ssm`, and one that names no tier the default, `Standard`.
+    """
+
+    def arg(flag: str) -> str:
+        return args[args.index(flag) + 1] if flag in args else ""
+
+    parameters = state.setdefault("ssm", {})
+    if args[:2] == ["sts", "get-caller-identity"]:
+        print(state.get("account", "123456789012"))
+        return 0
+    if args[:2] == ["ssm", "describe-parameters"]:
+        filters = arg("--parameter-filters")
+        if not filters.startswith("Key=Name,Option=Equals,Values=") or arg("--query") != SSM_QUERY:
+            return 2  # this stand-in answers only the one read a plan makes
+        found = parameters.get(filters.removeprefix("Key=Name,Option=Equals,Values="))
+        held = (
+            {"KeyId": found["KeyId"], "Tier": found["Tier"]}
+            if found and found["Type"] == "SecureString"
+            else None
+        )
+        print(json.dumps(held, indent=4))
+        return 0
+    name = arg("--name")
+    if args[:2] == ["ssm", "get-parameter"]:
+        if name not in parameters:
+            sys.stderr.write("An error occurred (ParameterNotFound)\n")
+            return 254
+        found = parameters[name]
+        decrypted = found["Type"] != "SecureString" or "--with-decryption" in args
+        print(found["Value"] if decrypted else "AQICAHciphertext")
+        return 0
+    if args[:2] == ["ssm", "put-parameter"]:
+        given = arg("--value")
+        if given.startswith("file://"):
+            given = Path(given.removeprefix("file://")).read_text()
+        old = parameters.get(name)
+        if old is not None and "--overwrite" not in args:
+            sys.stderr.write("An error occurred (ParameterAlreadyExists)\n")
+            return 254
+        kind = arg("--type") or (old["Type"] if old else "")
+        tier = arg("--tier") or "Standard"
+        if not kind or (
+            old and (old["Type"] != kind or (old["Tier"], tier) == ("Advanced", "Standard"))
+        ):
+            sys.stderr.write("An error occurred (ValidationException)\n")
+            return 254
+        parameters[name] = {
+            "Type": kind,
+            "KeyId": arg("--key-id") or "alias/aws/ssm",
+            "Tier": tier,
+            "Value": given,
+            "Version": old["Version"] + 1 if old else 1,
+            "History": [*old["History"], old["Value"]] if old else [],
+        }
+        save()
+        print(json.dumps({"Version": parameters[name]["Version"], "Tier": tier}, indent=4))
         return 0
     return 2
 

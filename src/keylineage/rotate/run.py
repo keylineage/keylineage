@@ -27,6 +27,7 @@ from ..vault_probe import asked as vault_asked
 from ..verify import _TRACES
 from . import gcp_iam, http
 from .plan import Plan, PlanError, Step, capturable, choose, fill, named
+from .stores import SSM_FILTER, SSM_QUERY
 
 STEP_TIMEOUT_SECONDS = 120
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -40,6 +41,7 @@ READS: dict[str, set[tuple[str, ...]]] = {
         ("iam", "list-access-keys"),
         ("iam", "get-access-key-last-used"),
         ("secretsmanager", "describe-secret"),
+        ("ssm", "describe-parameters"),
     },
     "az": {
         ("account", "show"),
@@ -69,6 +71,7 @@ READ_OPTIONS = {
         "--user-name",
         "--access-key-id",
         "--secret-id",
+        "--parameter-filters",
     },
     "az": {
         "--query",
@@ -99,6 +102,7 @@ QUERIES = re.compile(
     rf"|length\(\[\?keyId=={_ID}(?: \|\| keyId=={_ID})*\]\)"
     r"|join\(' in ', \[user\.name, name\]\)|join\(',', sort\(\[\]\.keyName\)\)|length\(@\)"
     rf"|\[\?name=={_ID}\]\.name \| \[0\]"
+    rf"|{re.escape(SSM_QUERY)}"
 )
 # Any other value a read is given: a name, an id, an ARN, a region. Never a URL or a file, which the aws tool would follow
 # and send (the audit of 2026-11-29, S1): `file://`, `fileb://`, `http://`, `https://`.
@@ -194,6 +198,17 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
             return f"{bounded(words[0])} is not an option keylineage gives this read"
         options[words[0]] = words[1]
         words = words[2:]
+    # One parameter, by its exact name: unfiltered, `describe-parameters` lists them all. The filter is given no other read.
+    parameters = path == ["ssm", "describe-parameters"]
+    if parameters != ("--parameter-filters" in options) or (
+        parameters
+        and (
+            not SSM_FILTER.fullmatch(options["--parameter-filters"])
+            or options.get("--query") != SSM_QUERY
+            or options.get("--output") != "json"
+        )
+    ):
+        return "a read of Parameter Store is of one parameter, by its exact name, for its KMS key and tier as JSON"
     if path[-2:] == ["keys", "list"] and options.get("--query") not in KEY_QUERIES:
         return (
             "a list of keys without the query that keeps only their names or number prints the keys"
@@ -201,7 +216,11 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
     for name, value in options.items():
         if name == "--query" and not QUERIES.fullmatch(value):
             return f"its query {bounded(value)!r} is not one a recipe writes"
-        if name != "--query" and value and not PLAIN_VALUE.fullmatch(value):
+        if (
+            name not in ("--query", "--parameter-filters")
+            and value
+            and not PLAIN_VALUE.fullmatch(value)
+        ):
             return f"its {bounded(name)} {bounded(value)!r} is not a plain value: a URL or a file would be followed"
     return ""
 

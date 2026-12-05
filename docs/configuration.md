@@ -266,6 +266,25 @@ have made one of the same name at the same moment, and keylineage cannot tell wh
   so once this run's key is made the other key is it. The plan shows this under the find ("the user's
   key other than ...").
 
+### Where a rotation writes (`rotate plan --store`)
+
+A store is named as the graph names it, so `--credential LABEL` takes the stores from a graph's copies:
+
+| Store | `--store` | What the plan writes |
+| --- | --- | --- |
+| AWS Secrets Manager | `aws-sm:SECRET_ID`, or `aws-sm:[ACCOUNT/REGION]NAME` | a new secret value (the old one stays as `AWSPREVIOUS`) |
+| AWS Systems Manager Parameter Store | `aws-ssm:NAME`, or `aws-ssm:[ACCOUNT/REGION]NAME` | a new version of a SecureString that is already there, with the KMS key and tier it has |
+| Azure Key Vault | `azure-kv:VAULT/NAME` | a new version of the secret |
+| Databricks secret scope | `databricks:SCOPE/KEY`, or `databricks:[HOST]SCOPE/KEY` | the key; a scope cannot be copied from |
+| HashiCorp Vault KV version 2 | `vault:[MOUNT]KEY#FIELD` | the one field, keeping the secret's others |
+
+A store named with an account and region is written in that region, and the plan first checks that
+it runs in that account. Before a parameter is written, the plan reads its type, KMS key and tier,
+and none of its value (`aws ssm describe-parameters`): a parameter that is not there, or is not a
+SecureString, stops the plan before any key is made, and the write names the key and tier it read,
+so that neither changes. The old value stays in the parameter's history until 100 newer versions
+push it out.
+
 ### An OpenAI API key (`rotate plan openai-api-key`)
 
 OpenAI has no command-line tool for its Administration API, so the recipe asks it with `curl`. The admin

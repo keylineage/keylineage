@@ -39,6 +39,9 @@ reviewer can make the same plan and approve the same hash.
 
 A rotation plan holds the commands that rotate a credential, and the store identifiers they use. It
 never holds the new value: that moves between the vendor tools through an operating-system pipe.
+The value is written only to the stores the plan names: AWS Secrets Manager, Parameter Store (a
+SecureString already there, under the KMS key and tier it has), Azure Key Vault, Databricks scopes
+and Vault KV version 2. Every writer takes it on standard input, never as an argument.
 
 ## What it asks
 

@@ -348,20 +348,20 @@ def test_a_copy_no_recipe_writes_is_named_with_why_until_it_is_said_to_be_replac
         "gh-secret:app:PINECONE_API_KEY",
         "vault:[secret]ml/pinecone",
         "azure-kv:kv-prod/cert",
-        "aws-ssm:/prod/pinecone",
+        "1password:ml/pinecone",
         extra_nodes=({"id": "azure-kv:kv-prod/cert", "kind": "azure-keyvault", "attrs": {"object_type": "certificate"}},),
     )  # fmt: skip
     with pytest.raises(PlanError) as refused:
         fanout.stores_of(copies, LABEL)
     assert str(refused.value) == (
         "no plan writes to every copy of pinecone-prod:\n"
-        "  aws-ssm:/prod/pinecone: a kind of store no recipe writes to\n"
+        "  1password:ml/pinecone: a kind of store no recipe writes to\n"
         "  azure-kv:kv-prod/cert: a Key Vault certificate, which no recipe writes\n"
         "  gh-secret:app:PINECONE_API_KEY: a GitHub Actions secret, which no tool writes from a pipe\n"
         "  vault:[secret]ml/pinecone: a Vault secret named without its field: a plan writes one field (vault:[MOUNT]KEY#FIELD), on a KV version 2 mount\n"
         "replace each another way and name it with --by-hand ENTRY, so that none is left with the old value"
     )
-    by_hand = ["gh-secret:app:PINECONE_API_KEY", "vault:[secret]ml/pinecone", "azure-kv:kv-prod/cert", "aws-ssm:/prod/pinecone"]  # fmt: skip
+    by_hand = ["gh-secret:app:PINECONE_API_KEY", "vault:[secret]ml/pinecone", "azure-kv:kv-prod/cert", "1password:ml/pinecone"]  # fmt: skip
     assert fanout.stores_of(copies, LABEL, by_hand) == ([VAULT], by_hand)
     with pytest.raises(
         PlanError, match=r"--by-hand vault:\[secret\]ml/pinecone#api_key: a plan writes to it"

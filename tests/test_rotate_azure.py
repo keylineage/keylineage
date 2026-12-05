@@ -463,7 +463,7 @@ def test_the_name_given_to_a_new_application_secret_depends_on_what_it_replaces(
         ),
         (
             lambda: azure.storage_key(GROUP, STORAGE_ACCOUNT, "key1", stores=["no-kind-given"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
         ),
         (
             lambda: azure.app_secret("not-a-guid", OLD_SECRET, stores=["azure-kv:kv-prod/a"]),
@@ -625,7 +625,7 @@ def test_a_store_of_no_known_kind_or_not_plainly_written_is_refused(spec):
     with pytest.raises(
         PlanError,
         match=re.escape(
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly"
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly"
         ),
     ):
         parse(spec)

@@ -27,7 +27,7 @@ SETTINGS = settings(
     suppress_health_check=[HealthCheck.too_slow],
 )
 PLAIN = st.text(alphabet="abcXYZ0123456789-_./:", min_size=1, max_size=12)
-AWS_STORES = ["aws-sm:app/key", "aws-sm:app/other"]
+AWS_STORES = ["aws-sm:app/key", "aws-sm:app/other", "aws-ssm:/app/key"]
 AZURE_STORES = ["azure-kv:kv-prod/key", "azure-kv:kv-prod/other"]
 STORES_BY_RECIPE = {
     "aws-iam-key": AWS_STORES,
