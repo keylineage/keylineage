@@ -263,7 +263,8 @@ def _parsed(
             loaded = json.loads(words[words.index("--json") + 1])
         except ValueError:
             return None
-        if not _plain_body(loaded, VENDORS[vendor].wrapped):
+        # Read as any vendor's body may be: `request`, rebuilding the command, refuses one this vendor's may not be.
+        if not _plain_body(loaded, True):
             return None
         body = loaded
     scope = (

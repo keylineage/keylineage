@@ -284,6 +284,10 @@ def test_both_keys_are_sent_each_from_its_own_variable_and_only_to_datadog():
 def test_a_body_wrapped_in_objects_and_a_boolean_is_sent_to_datadog_alone():
     sent = json.loads(body())
     assert http.refusal(http.request("datadog-us1", "POST", "/api/v2/api_keys", sent)) == ""
+    # Read back, a flat vendor's command with such a body is refused by its rebuild, with the reason.
+    langsmith = http.request("langsmith-us", "POST", "/api/v1/orgs/current/service-keys", {"description": NAME}, scope="0e0e0e0e-0000-4000-8000-000000000001")  # fmt: skip
+    wrapped = (*langsmith[:-2], compact({"data": {"description": NAME}}), langsmith[-1])
+    assert http.refusal(wrapped) == "a POST, and only a POST, has a body of plain strings"
     for vendor in ("openai", "langsmith-us"):
         scope = "0e0e0e0e-0000-4000-8000-000000000001" if vendor.startswith("langsmith") else ""
         for flat in ({"data": {"name": NAME}}, {"name": NAME, "read_only": True}):

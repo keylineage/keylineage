@@ -3093,7 +3093,6 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('http: the second key is sent first', 'src/keylineage/rotate/http.py', '        return ((self.variable, self.header), *self.also)', '        return (*self.also, (self.variable, self.header))'),
     ('http: the second key is sent alone', 'src/keylineage/rotate/http.py', '        return ((self.variable, self.header), *self.also)', '        return self.also or ((self.variable, self.header),)'),
     ('http: a second key is given to every program', 'src/keylineage/rotate/http.py', 'ADMIN_KEYS = frozenset(variable for vendor in VENDORS.values() for variable, _ in vendor.keys)', 'ADMIN_KEYS = frozenset(vendor.variable for vendor in VENDORS.values())'),
-    ('http: a body read back is taken as wrapped', 'src/keylineage/rotate/http.py', '        if not _plain_body(loaded, VENDORS[vendor].wrapped):', '        if not _plain_body(loaded, True):'),
     ("http: Datadog's check may read any key", 'src/keylineage/rotate/http.py', '        reads=(r"/api/v2/api_keys\\?page%5Bsize%5D=100",),', '        reads=(r"/api/v2/api_keys.*",),'),
     ('plan: a select may name a field ten deep', 'src/keylineage/rotate/plan.py', '(?:\\.[A-Za-z_][A-Za-z0-9_]{0,63}){0,3}")', '(?:\\.[A-Za-z_][A-Za-z0-9_]{0,63}){0,9}")'),
     ("plan: a select's list key may be dotted", 'src/keylineage/rotate/plan.py', '            and (_FIELD.fullmatch(self.select[0]) or not self.select[0])\n', '            and (_FIELD_PATH.fullmatch(self.select[0]) or not self.select[0])\n'),
