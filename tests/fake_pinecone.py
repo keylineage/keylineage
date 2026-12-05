@@ -1,4 +1,4 @@
-"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's and LangSmith's APIs), `gcloud` (a service account's keys) and `kubectl`, as one program told apart by the name it is run by.
+"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's, LangSmith's and Datadog's APIs), `gcloud` (a service account's keys) and `kubectl`, as one program told apart by the name it is run by.
 
 Each keeps its state in the directory `FAKE_STORES` names, and logs each call. They print what the
 real tools print where the plan reads it (`pc`'s JSON, as `pinecone-io/cli` v1.0.1 writes it; `vault
@@ -110,6 +110,35 @@ def langsmith_key(key_id: str, description: str, workspaces: list[str] | None = 
     }
 
 
+DATADOG_OLD = "0a0a0a0a-0000-4000-8000-0000000000dd"
+# A Datadog API key: 32 hexadecimal characters.
+DATADOG_VALUE = "0123456789abcdef" + "fedcba9876543210"
+DATADOG_LISTING = "/api/v2/api_keys?page%5Bsize%5D=100"
+
+
+def datadog_key(key_id: str, name: str, remote_config: bool | None = True) -> dict:
+    """An API key as Datadog lists it (`PartialAPIKey`): its value is not there, only its last four characters."""
+    attributes = {
+        "category": "default",
+        "created_at": "2026-12-05T10:00:00.000000+00:00",
+        "date_last_used": None,
+        "last4": "3210",
+        "modified_at": "2026-12-05T10:00:00.000000+00:00",
+        "name": name,
+        "remote_config_read_enabled": remote_config,
+    }
+    if remote_config is None:
+        del attributes["remote_config_read_enabled"]
+    return {
+        "type": "api_keys",
+        "id": key_id,
+        "attributes": attributes,
+        "relationships": {
+            "created_by": {"data": {"type": "users", "id": "00000000-0000-4000-8000-00000000000u"}}
+        },
+    }
+
+
 def _state(root: Path) -> dict:
     path = root / "state.json"
     if path.exists():
@@ -122,6 +151,7 @@ def _state(root: Path) -> dict:
         "openai": {"keys": [{"id": OPENAI_OLD, "name": "prod", "status": "active"}]},
         "gcp": gcp_state(),
         "langsmith": {"host": "api.smith.langchain.com", "indent": False, "keys": [langsmith_key(LANGSMITH_OLD, "prod")]},
+        "datadog": {"host": "api.datadoghq.com", "keys": [datadog_key(DATADOG_OLD, "prod")]},
     }  # fmt: skip
 
 
@@ -204,6 +234,14 @@ def main() -> int:
         return _openai(args, state, save)
     if tool == "gcloud":
         return _gcloud(args, state, save)
+    if (
+        tool == "curl"
+        and "datadog" in state
+        and args[-1].startswith(f"https://{state['datadog']['host']}/")
+    ):
+        return _datadog(args, state, save)
+    if tool == "curl" and any(a.startswith("DD-") for a in args):
+        return 6  # curl: could not resolve host, or another site's: the organization is on another site
     if tool == "curl":
         return _langsmith(args, state, save)
     if tool == "gh":
@@ -644,6 +682,59 @@ def _langsmith(args: list[str], state: dict, save) -> int:
         held["keys"] = [key for key in keys if key not in gone]
         save()
         return answer(gone[0])
+    return 22
+
+
+def _datadog(args: list[str], state: dict, save) -> int:
+    """Datadog's API behind `curl`, on the one site `state` names: compact JSON on one line, as Datadog answers."""
+    held = state["datadog"]
+    for variable in ("DATADOG_ADMIN_API_KEY", "DATADOG_ADMIN_APP_KEY"):
+        if not os.environ.get(variable) or f"%{variable}" not in args:
+            sys.stderr.write("curl: option --variable: variable expansion failure\n")
+            return 2
+    method, path = (
+        args[args.index("--request") + 1],
+        args[-1].removeprefix(f"https://{held['host']}"),
+    )
+    keys = held["keys"]
+
+    def answer(found: object) -> int:
+        print(json.dumps(found, separators=(",", ":")))
+        return 0
+
+    if method == "GET" and path in (DATADOG_LISTING, "/api/v2/api_keys"):
+        # Ten keys a page unless asked for more, at most 100.
+        page = keys[: 100 if path == DATADOG_LISTING else 10]
+        total = held.get("total", len(keys))
+        meta = (
+            {"max_allowed": 50, "page": {"total_filtered_count": total}}
+            if total is not None
+            else {}
+        )
+        return answer({"data": page, "meta": meta} if meta else {"data": page})
+    if method == "POST" and path == "/api/v2/api_keys":
+        asked = json.loads(args[args.index("--json") + 1])["data"]
+        attributes = asked["attributes"]
+        if any(key["attributes"]["name"] == attributes["name"] for key in keys):
+            return 22  # curl --fail on a 400: Datadog lets no two keys share a name
+        key = datadog_key(
+            f"0f0f0f0f-0000-4000-8000-{len(keys):012d}",
+            attributes["name"],
+            attributes.get("remote_config_read_enabled", held.get("default_remote_config", True)),
+        )
+        keys.append(key)
+        save()
+        made = {**key, "attributes": {**key["attributes"], "key": DATADOG_VALUE}}
+        if held.get("second_key"):
+            made["relationships"] = {"created_by": {"data": {"key": "OTHER"}}}
+        return answer({"data": made})
+    if method == "DELETE" and path.startswith("/api/v2/api_keys/"):
+        gone = [key for key in keys if key["id"] == path.removeprefix("/api/v2/api_keys/")]
+        if not gone:
+            return 22
+        held["keys"] = [key for key in keys if key not in gone]
+        save()
+        return 0  # 204, no content
     return 22
 
 

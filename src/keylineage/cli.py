@@ -1933,7 +1933,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--old-key",
         default="",
-        help="the id of the key, secret or token being replaced (aws-iam-key, azure-app-secret, databricks-token, gcp-service-account-key, langsmith-api-key, openai-api-key, pinecone-api-key); for gcp-service-account-key, the account's newest user-managed key",
+        help="the id of the key, secret or token being replaced (aws-iam-key, azure-app-secret, databricks-token, datadog-api-key, gcp-service-account-key, langsmith-api-key, openai-api-key, pinecone-api-key); for gcp-service-account-key, the account's newest user-managed key",
     )
     plan_parser.add_argument(
         "--new-key",
@@ -2002,16 +2002,30 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="ID",
         help="langsmith-api-key: the id of the old key's organization role (org_role_id in the key listing); introduce gives it to the new key, retire finds it on both",
     )
+    # Datadog's options start `--dd-`, its own prefix (`DD_SITE`, `DD-API-KEY`): `--da`, `--dat` and `--data` name
+    # --databricks-profile still, as they did before.
+    plan_parser.add_argument(
+        "--dd-site",
+        default="",
+        metavar="SITE",
+        help="datadog-api-key: the Datadog site whose API is asked, as DD_SITE names it: datadoghq.com (the default), us3.datadoghq.com, us5.datadoghq.com, datadoghq.eu, ap1.datadoghq.com, ap2.datadoghq.com, uk1.datadoghq.com, ddog-gov.com or us2.ddog-gov.com",
+    )
+    plan_parser.add_argument(
+        "--dd-remote-config",
+        default="",
+        metavar="TRUE_OR_FALSE",
+        help="datadog-api-key: whether the old key serves Remote Configuration, true or false (remote_config_read_enabled in the key listing); introduce makes the new key so, retire finds it on both",
+    )
     plan_parser.add_argument(
         "--name",
         default="",
-        help="langsmith-api-key, openai-api-key, pinecone-api-key: the new key's name, by the naming policy then its generation (OPENAI__PROD__SEARCH__V1, PINECONE__PROJECT__PROJECT_EDITOR__V1, LANGSMITH__PROD__TRACING__V1)",
+        help="datadog-api-key, langsmith-api-key, openai-api-key, pinecone-api-key: the new key's name, by the naming policy then its generation (OPENAI__PROD__SEARCH__V1, PINECONE__PROJECT__PROJECT_EDITOR__V1, LANGSMITH__PROD__TRACING__V1, DATADOG__PROD__AGENT__V1)",
     )
     plan_parser.add_argument(
         "--policy",
         default="",
         metavar="FILE",
-        help="langsmith-api-key, openai-api-key, pinecone-api-key: the naming policy (TOML) --name follows; the default policy if not given",
+        help="datadog-api-key, langsmith-api-key, openai-api-key, pinecone-api-key: the naming policy (TOML) --name follows; the default policy if not given",
     )
     plan_parser.add_argument(
         "--years",

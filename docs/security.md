@@ -53,9 +53,9 @@ intercepts TLS, with its CA given to the tool through the profile's `ca_bundle`,
 
 - **Vendor tools, and `curl` for a vendor with none.** `keylineage` has no network code of its own. Remote
   requests are made by `gh`, `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc`, `kubectl` or `git`, each
-  with the login its owner already set up. A vendor with no tool of its own (OpenAI, LangSmith) is asked with `curl`, in one
+  with the login its owner already set up. A vendor with no tool of its own (OpenAI, LangSmith, Datadog) is asked with `curl`, in one
   fixed shape that keylineage writes and checks, reading no `.curlrc`: `curl` sends that vendor's admin key,
-  which you give keylineage's process in an environment variable (`OPENAI_ADMIN_KEY`, `LANGSMITH_ADMIN_KEY`), and reads it there
+  which you give keylineage's process in an environment variable (`OPENAI_ADMIN_KEY`, `LANGSMITH_ADMIN_KEY`, Datadog's `DATADOG_ADMIN_API_KEY` and `DATADOG_ADMIN_APP_KEY`), and reads it there
   itself. keylineage's process inherits it from your shell, as any program does, never reads it, and
   passes it to no program it starts but a plan's `curl` for that vendor. Export it, and every other program your shell
   starts gets it too: give it to the one command instead (configuration). It never holds a token, never reads a credential

@@ -10,7 +10,7 @@ from ..model import bounded
 from ..naming.policy import Policy, PolicyError, load_policy, load_policy_bytes
 from ..probe import PROFILE
 from ..vault_probe import asked as vault_asked
-from . import aws_iam, azure, databricks, gcp_iam, kubernetes, langsmith, openai, pinecone
+from . import aws_iam, azure, databricks, datadog, gcp_iam, kubernetes, langsmith, openai, pinecone
 from . import stores as store_module
 from .plan import Plan, PlanError, Step
 
@@ -107,6 +107,19 @@ def _langsmith_api_key(phase: str, o: Mapping[str, object]) -> Plan:
     )
 
 
+def _datadog_api_key(phase: str, o: Mapping[str, object]) -> Plan:
+    return datadog.plan(
+        _text(o, "old_key"),
+        phase,
+        _stores(o),
+        _text(o, "new_key"),
+        _text(o, "name"),
+        _policy(o),
+        _text(o, "dd_remote_config"),
+        _text(o, "dd_site") or "datadoghq.com",
+    )
+
+
 def _pinecone_api_key(phase: str, o: Mapping[str, object]) -> Plan:
     policy = _policy(o)
     return pinecone.plan(
@@ -165,6 +178,7 @@ RECIPES: dict[str, Callable[[str, Mapping[str, object]], Plan]] = {
     openai.RECIPE: _openai_api_key,
     gcp_iam.RECIPE: _gcp_service_account_key,
     langsmith.RECIPE: _langsmith_api_key,
+    datadog.RECIPE: _datadog_api_key,
     kubernetes.RECIPE: _kubernetes_sync,
 }
 

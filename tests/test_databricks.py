@@ -1041,7 +1041,10 @@ def test_what_is_shown_is_the_chosen_value_and_never_the_whole_reply():
 @pytest.mark.parametrize(
     "select",
     [("a", "b", "c"), ("a", "b", "c", "d", "e"), ("a", "b", "c", ""), ("a b", "b", "c", "d"), ("a", "b-c", "c", "d"),
-     ("a", "b", "c", "d.e"), ("a", "b", "two\nlines", "d"), ("a", "b", 7, "d"), ("a", "b", "x" * 201, "d")],
+     ("a", "b", "c", "d..e"), ("a", "b", "c", "d."), ("a", "b", "c", ".d"), ("a", "b.", "c", "d"),
+     # A field inside objects is named by at most four fields; the list itself is the answer's own field.
+     ("a", "b", "c", "a.b.c.d.e"), ("a.b", "b", "c", "d"),
+     ("a", "b", "two\nlines", "d"), ("a", "b", 7, "d"), ("a", "b", "x" * 201, "d")],
 )  # fmt: skip
 def test_a_select_that_is_not_four_plain_parts_cannot_be_made(select):
     with pytest.raises(

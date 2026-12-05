@@ -259,7 +259,8 @@ same name at the same moment, and keylineage cannot tell which.
 **How is the key found?**
 
 - By the name the plan gave it (`databricks-token`'s comment, `openai-api-key`'s and
-  `pinecone-api-key`'s name, `azure-app-secret`'s display name, `langsmith-api-key`'s description). The plan shows this under the find:
+  `pinecone-api-key`'s name, `azure-app-secret`'s display name, `langsmith-api-key`'s description,
+  `datadog-api-key`'s name). The plan shows this under the find:
   "found by its name, ...". Two keys of that name fail the find. After a key surely made, the find is
   asked again for up to 90 seconds, as a listing can lag, and the key is deleted. After a step that
   may have made nothing, the find is asked once, and nothing is deleted, since a key of that name could
@@ -561,6 +562,66 @@ What to know before you run it:
   and a stand-in, not against a live organization.
 
 The listing of keys has no pages, so every key is read.
+
+### A Datadog API key (`rotate plan datadog-api-key`)
+
+Datadog's API is asked with `curl`, as OpenAI's and LangSmith's are. Every Datadog request sends two keys,
+and `curl` reads each from the environment itself: an API key of the organization, `DATADOG_ADMIN_API_KEY`,
+sent as `DD-API-KEY`, and an application key, `DATADOG_ADMIN_APP_KEY`, sent as `DD-APPLICATION-KEY`. The
+application key holds the permissions: its user's or service account's role must have `api_keys_read`,
+`api_keys_write` and `api_keys_delete`, and a scoped application key needs those scopes. The API key may be
+any of the organization's but the one being rotated, since retire deletes that one. Neither is on a command
+line or in a plan, and keylineage never reads them. `--dd-site` names the site whose API is asked, as
+`DD_SITE` does: `datadoghq.com` (US1, the default), `us3.datadoghq.com`, `us5.datadoghq.com`, `datadoghq.eu`,
+`ap1.datadoghq.com`, `ap2.datadoghq.com`, `uk1.datadoghq.com`, `ddog-gov.com` (US1-FED) or `us2.ddog-gov.com`
+(US2-FED); the host is `api.` and the site.
+
+An API key has no permissions of its own, so there is nothing to carry over but whether it serves Remote
+Configuration: give it with `--dd-remote-config true` or `false`, as the key listing gives it
+(`remote_config_read_enabled`). The plan checks the old key has it before anything is made, makes the new
+key so, and retire checks the new key has it too. The listing is the request keylineage sends:
+
+```sh
+read -rs DATADOG_ADMIN_API_KEY   # typed, not shown, not in the history; a shell variable, not exported
+read -rs DATADOG_ADMIN_APP_KEY
+DATADOG_ADMIN_API_KEY="$DATADOG_ADMIN_API_KEY" DATADOG_ADMIN_APP_KEY="$DATADOG_ADMIN_APP_KEY" curl --disable \
+  --silent --show-error --fail --proto =https --max-time 60 \
+  --variable %DATADOG_ADMIN_API_KEY --expand-header 'DD-API-KEY: {{DATADOG_ADMIN_API_KEY}}' \
+  --variable %DATADOG_ADMIN_APP_KEY --expand-header 'DD-APPLICATION-KEY: {{DATADOG_ADMIN_APP_KEY}}' \
+  --request GET 'https://api.datadoghq.com/api/v2/api_keys?page%5Bsize%5D=100'
+```
+
+Each key is listed with its `id` and, in `attributes`, its `name`, `last4` and `remote_config_read_enabled`,
+never its value. The new key's name is its name by the policy, then its generation, as for LangSmith: a key
+keylineage did not make is replaced by `__V1`, then each rotation is the next generation. Retire is given the
+same `--name`, and deletes nothing unless the new key has it:
+
+```sh
+keylineage rotate plan datadog-api-key --old-key OLD_KEY_ID --dd-remote-config true \
+  --name DATADOG__PROD__AGENT__V1 --store 'vault:[secret]ml/datadog#api_key' --out datadog.json
+DATADOG_ADMIN_API_KEY="$DATADOG_ADMIN_API_KEY" DATADOG_ADMIN_APP_KEY="$DATADOG_ADMIN_APP_KEY" \
+  keylineage rotate apply datadog.json --approve HASH
+keylineage rotate plan datadog-api-key --phase retire --old-key OLD_KEY_ID --new-key NEW_KEY_ID \
+  --dd-remote-config true --name DATADOG__PROD__AGENT__V1 --out retire.json
+```
+
+What to know before you run it:
+
+- **Every read is of the listing**, one page of 100 keys: never of one key, which Datadog answers with its
+  value. The plan's first read stops it when the organization has more keys than that
+  (`meta.page.total_filtered_count`); an organization holds 50 unless Datadog has raised its limit.
+- **Names are unique** in an organization, Datadog says, so a run that already made its key stops at
+  `not-already-made`, and a key made but not stored is found by its name and deleted.
+- **A new or deleted key takes a few seconds** to reach all of Datadog: until then a new key may be refused
+  with a 401 or 403, and a deleted one may still be taken. Run retire only once every consumer uses the new key.
+- **Not carried over:** a key's category, and whether it may enroll a Private Action Runner (Datadog takes
+  neither when it makes a key).
+- **A deleted key**: Datadog's UI keeps a revoked key for 7 days and can restore it there; whether a key
+  deleted through the API is one it keeps is not documented. keylineage cannot restore it.
+- **An application key is not rotated** by this recipe.
+- **Not yet run against Datadog itself.** Every request was checked against Datadog's API reference (its
+  OpenAPI document) and a stand-in, not against a live organization; that key ids are lower-case UUIDs is
+  from the reference's examples, and a plan given another id is refused before it is made.
 
 ### Between introduce and retire: Kubernetes (`rotate plan kubernetes-sync`)
 

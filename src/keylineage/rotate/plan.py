@@ -84,10 +84,14 @@ _NAME = re.compile(r"[a-z][a-z0-9_-]{0,47}")
 _PLACEHOLDER = re.compile(r"<<([a-z][a-z0-9_]{0,31})>>")
 # What a captured value may be. It goes into a later command line, so it must be plain.
 _FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+# A field a `select` picks by or takes may be inside objects of the item, named by the fields to it, joined by dots: an
+# API that wraps what it lists (Datadog's `{"id": ..., "attributes": {"name": ...}}`) holds a key's name there. A build
+# before this refuses a plan with one at its select check, so none reads it as some other field.
+_FIELD_PATH = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}(?:\.[A-Za-z_][A-Za-z0-9_]{0,63}){0,3}")
 # A find by name (`Step.by_name`) picks the item whose name, description or comment is the name the plan gives the new
 # key, one of these inputs: never any other field or value. Or, for Azure, an exact `--query` by display name, which
 # prints every match, so that two fail the find's pattern.
-NAME_FIELDS = ("name", "description", "comment")
+NAME_FIELDS = ("name", "description", "comment", "attributes.name")
 NAME_INPUTS = ("name", "comment", "display_name")
 # A find that may be asked again (`Step.retry`) without being by name: AWS's find of a user's other key, after the plan
 # checked the user had only the old one. IAM allows two keys, so once this run's key is made, the other key is it.
@@ -138,7 +142,8 @@ class Step:
     capture: str = ""  # a read step's output is kept under this name for later steps
     # For a tool that prints JSON and cannot pick a field itself: (list key, field, value, take).
     # The output becomes `take` of the one item whose `field` is `value`, or of the whole object
-    # when `field` is empty. It is applied before expect, matches and capture.
+    # when `field` is empty. It is applied before expect, matches and capture. `field` and `take` may name a field
+    # inside the item's objects (`attributes.name`).
     select: tuple[str, ...] = ()
     undo: tuple[Step, ...] = ()  # run in order if this step fails
     # An undo's read finds what its step made by the name the plan gave it (`named`), and fails on two: so it may be
@@ -194,8 +199,9 @@ class Step:
         if self.select and not (
             len(self.select) == 4
             and all(isinstance(part, str) and part == bounded(part) for part in self.select)
-            and all(_FIELD.fullmatch(part) or not part for part in self.select[:2])
-            and _FIELD.fullmatch(self.select[3])
+            and (_FIELD.fullmatch(self.select[0]) or not self.select[0])
+            and (_FIELD_PATH.fullmatch(self.select[1]) or not self.select[1])
+            and _FIELD_PATH.fullmatch(self.select[3])
         ):
             raise PlanError(
                 f"step {self.id}: select is a list key, a field, a value and the field to take"
@@ -531,6 +537,13 @@ def choose(output: str, select: tuple[str, ...], flag: bool = False) -> str:
         The chosen value, or an empty string when no item matches.
     """
     list_key, field, value, take = select
+
+    def at(item: object, path: str) -> object:
+        """The field a dotted path names, inside the item's objects; None when any of them is missing."""
+        for part in path.split("."):
+            item = item.get(part) if isinstance(item, dict) else None
+        return item
+
     try:
         found = json.loads(output)
     except ValueError:
@@ -545,14 +558,17 @@ def choose(output: str, select: tuple[str, ...], flag: bool = False) -> str:
         if not isinstance(found, list):
             raise PlanError("the output holds no list to choose from")
         matching = [
-            item for item in found if isinstance(item, dict) and str(item.get(field, "")) == value
+            item
+            for item in found
+            if isinstance(item, dict)
+            and (str(found_at) if (found_at := at(item, field)) is not None else "") == value
         ]
         if not matching:
             return ""
         if len(matching) > 1:
             raise PlanError(f"more than one item has that {field}")
         found = matching[0]
-    taken = found.get(take) if isinstance(found, dict) else None
+    taken = at(found, take)
     if flag:
         if not isinstance(taken, bool):
             raise PlanError(f"the output has no {take} that is true or false")
@@ -588,17 +604,20 @@ def _by_own_name(find: Step, step: Step, names: set[str]) -> bool:
     `--display-name`, a JSON body's name.
     """
     name = named(find)
+    field = find.select[1] if find.select else ""
     return (
         name in names
-        and any(_gives(argument, name) for command in step.pipeline for argument in command)
+        and any(_gives(argument, name, field) for command in step.pipeline for argument in command)
         and _keeps_one(find)
     )
 
 
-def _gives(argument: str, name: str) -> bool:
+def _gives(argument: str, name: str, field: str = "") -> bool:
     """Whether a command's argument gives this name whole: as itself, as `--option=name`, or as a JSON body's value.
 
-    A part of a URL or of another value (`api_keys`, `V2`) is no name given.
+    A value inside the body's objects is given only where the find reads it back: at the find's own dotted field, from
+    the body or an object in it (Datadog's `{"data": {"attributes": {"name": ...}}}`, found by `attributes.name`). A part
+    of a URL or of another value (`api_keys`, `V2`) is no name given.
     """
     if name in (argument, argument.partition("=")[2]):
         return True
@@ -606,7 +625,22 @@ def _gives(argument: str, name: str) -> bool:
         body = json.loads(argument)
     except ValueError:
         return False
-    return isinstance(body, dict) and name in body.values()
+    if not isinstance(body, dict):
+        return False
+    if name in body.values():
+        return True
+    path = field.split(".")
+
+    def holds(found: object) -> bool:
+        """Whether the find's whole dotted path, from this object or one inside it, holds the name."""
+        if not isinstance(found, dict):
+            return False
+        at: object = found
+        for part in path:
+            at = at.get(part) if isinstance(at, dict) else None
+        return at == name or any(holds(value) for value in found.values())
+
+    return len(path) > 1 and holds(body)
 
 
 def _one_query(command: Sequence[str]) -> bool:
