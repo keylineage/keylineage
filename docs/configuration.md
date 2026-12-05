@@ -266,6 +266,69 @@ have made one of the same name at the same moment, and keylineage cannot tell wh
   so once this run's key is made the other key is it. The plan shows this under the find ("the user's
   key other than ...").
 
+### Where a rotation writes (`rotate plan --store`)
+
+A store is named as the graph names it, so `--credential LABEL` takes the stores from a graph's copies:
+
+| Store | `--store` | What the plan writes |
+| --- | --- | --- |
+| AWS Secrets Manager | `aws-sm:SECRET_ID`, or `aws-sm:[ACCOUNT/REGION]NAME` | a new secret value (the old one stays as `AWSPREVIOUS`) |
+| AWS Systems Manager Parameter Store | `aws-ssm:NAME`, or `aws-ssm:[ACCOUNT/REGION]NAME` | a new version of a SecureString that is already there, with the KMS key and tier it has |
+| Azure Key Vault | `azure-kv:VAULT/NAME` | a new version of the secret |
+| Databricks secret scope | `databricks:SCOPE/KEY`, or `databricks:[HOST]SCOPE/KEY` | the key; a scope cannot be copied from |
+| HashiCorp Vault KV version 2 | `vault:[MOUNT]KEY#FIELD` | the one field, keeping the secret's others |
+
+A store named with an account and region is written in that region, and the plan first checks that
+it runs in that account. One named without them (`aws-sm:NAME`, `aws-ssm:NAME`) is written in the
+profile's region, in whatever account the profile reaches.
+
+Before any step runs, in `rotate check` too, the plan asks the aws tool whether each profile a value
+passes through keeps the tool's history (`aws configure get cli_history`). With `cli_history =
+enabled` the tool keeps every request and answer, the new key's value in them, in
+`~/.aws/cli/history/history.db`, so the plan stops: turn it off with `aws configure set cli_history
+disabled`. `copies verify` reads no AWS copy under such a profile. Every `aws` command goes to AWS's
+own endpoint: `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_<SERVICE>` are not given to it, nor is
+`AWS_CA_BUNDLE`, and an `endpoint_url` in the profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`).
+A `ca_bundle` in the profile, and a proxy in `HTTPS_PROXY`, are still used: a proxy that intercepts
+TLS, with its CA given to the tool, can read what the tool sends.
+
+#### A Parameter Store parameter
+
+A parameter is named by its name, never its ARN or a version (`NAME:3`). A shared parameter is
+written in the account that owns it. Before it is written, the plan reads its type, KMS key and
+tier, and none of its value (`aws ssm describe-parameters`, filtered to its exact name): a parameter
+that is not there, or is not a SecureString, stops the plan before any key is made, and the write
+names the key and tier it read, so that neither changes. What `put-parameter --overwrite` keeps,
+and what can make it fail once the key is made (the undo then deletes the key, as for any store
+written first):
+
+- **Its policies.** "All existing policies are preserved until you send new policies" (PutParameter),
+  and the plan sends none: an `Expiration` policy deletes the parameter, the new key in it, on its date.
+- **Its history.** The old value stays as an earlier version until 100 newer versions push it out.
+  If 100 versions are there and the oldest has a label, the write fails instead
+  (`ParameterMaxVersionLimitExceeded`): move the label to a newer version first.
+- **Its allowed pattern.** A parameter with an `AllowedPattern` the new key does not match refuses the write.
+- **Its size.** A standard parameter holds 4 KB and an advanced one 8 KB, and the write keeps the tier.
+  A Google Cloud key file is about 2.3 KB.
+
+A reader of a label (`NAME:LABEL`) or of a version (`NAME:3`, `{{resolve:ssm-secure:NAME:3}}`) keeps
+the old value: a write makes a new version, and moves no label. Move the label
+(`aws ssm label-parameter-version`) or change the reference by hand. With `--graph`, the plan lists
+over its hash each reader of one version the graph has.
+
+What the login needs, beyond what the recipe asks of it:
+
+| When | Permission |
+| --- | --- |
+| Every plan with a parameter | `ssm:DescribeParameters` (on `*`: it takes no resource) |
+| The parameter is written | `ssm:PutParameter` on it; under a customer managed key, `kms:Encrypt` (standard tier) or `kms:GenerateDataKey` (advanced tier) on that key |
+| It is the first store, so other stores are copied from it | `ssm:GetParameter` on it, and `kms:Decrypt` on its key |
+| It is named with an account | `sts:GetCallerIdentity`, which needs no permission |
+
+The AWS managed key (`alias/aws/ssm`) takes no access policy of yours ("you cannot establish access
+control policies for the default `aws/ssm` KMS key", Parameter Store's KMS page): the KMS permissions
+above are for a customer managed key.
+
 ### An OpenAI API key (`rotate plan openai-api-key`)
 
 OpenAI has no command-line tool for its Administration API, so the recipe asks it with `curl`, which

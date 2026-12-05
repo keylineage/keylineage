@@ -4,6 +4,8 @@ keys.json   the user's access keys and their status
 stores/     one file per Secrets Manager secret
 log         one JSON line per call: the arguments it was given
 fail        optional: command names that fail; a failing command prints what it was given to stderr
+history     optional: the profile's `cli_history` setting (absent: not set); each time it is asked is a line of
+            `history-asked`, not of `log`
 """
 
 from __future__ import annotations
@@ -19,6 +21,13 @@ NEW_KEY = "AKIANEWNEWNEWNEWNEW2"
 
 def main(argv: list[str]) -> int:
     state = Path(os.environ["FAKE_AWS"])
+    if argv == ["configure", "get", "cli_history"]:
+        with open(state / "history-asked", "a", encoding="utf-8") as asked:
+            asked.write(json.dumps(argv) + "\n")
+        if not (state / "history").exists():
+            return 1
+        print((state / "history").read_text().strip())
+        return 0
     with open(state / "log", "a", encoding="utf-8") as log:
         log.write(json.dumps(argv) + "\n")
     keys = json.loads((state / "keys.json").read_text())
