@@ -9,9 +9,9 @@ each such copy is replaced another way. Any copy may be named so, one a plan cou
 is then left out of the plan, and listed with what is replaced by hand.
 
 The copies a value can be read back from are written first, since every further copy is copied
-from the first store: a Databricks scope gives a value back only encoded. Among those, the kinds a
-plan wrote before Parameter Store come first, as they did: a parameter is the first store only
-when no other copy can be read back.
+from the first store: a Databricks scope gives a value back only encoded, and GitHub never gives one.
+Among those, the kinds a plan wrote before Parameter Store come first, as they did: a parameter is
+the first store only when no other copy can be read back.
 """
 
 from __future__ import annotations
@@ -23,23 +23,27 @@ from . import stores as store_module
 from .plan import PlanError
 
 WHY_NOT = {
-    "gh-secret": "a GitHub Actions secret, which no tool writes from a pipe",
-    "gh-org-secret": "a GitHub Actions secret, which no tool writes from a pipe",
+    "gh-secret": "a GitHub Actions secret of a repository not named HOST/OWNER/REPO: clone it as HOST/OWNER/NAME, or state --address DIR=HOST/OWNER/NAME, and scan again",
+    "gh-org-secret": "an organisation's GitHub Actions secret: a write names the repositories it is given to, which a plan does not change",
     "vault": "a Vault secret named without its field: a plan writes one field (vault:[MOUNT]KEY#FIELD), on a KV version 2 mount",
 }
 
 
-# Where a kind of store comes among a credential's stores: last, a Databricks scope, which gives a value back only
-# encoded; before it, a parameter; every other kind first, in the order of their names.
-LATER = {"aws-ssm": 1, "databricks": 2}
+# Where a kind of store comes among a credential's stores: last, a Databricks scope or a GitHub secret,
+# which cannot be copied from; before them, a parameter; every other kind first, in the order of their names.
+LATER = {"aws-ssm": 1, "databricks": 2, "gh-secret": 2}
 
 
-def _why_not(entry: str, node: dict, types: set[str]) -> str:
-    """Why no recipe writes to this entry; empty when one does. `types` are what a probe listed it as, where it did."""
+def _why_not(entry: str, node: dict, levels: Sequence[str], types: set[str]) -> str:
+    """Why no recipe writes to this entry; empty when one does. `levels` and `types` are as a probe listed it."""
     kind = entry.split(":", 1)[0]
     attrs = node.get("attrs") or {}
     if node.get("kind") == "azure-keyvault" and attrs.get("object_type", "secret") != "secret":
         return f"a Key Vault {attrs.get('object_type')}, which no recipe writes"
+    # A job is given an environment's secret before the repository's: a plan writes the repository's alone.
+    held = sorted(level for level in levels if level.startswith("environment "))
+    if kind == "gh-secret" and held:
+        return f"a GitHub Actions secret an environment holds too ({bounded(held[0])}): a job there is given that one, which a plan does not write"
     other = sorted(types - {"SecureString"})
     if kind == "aws-ssm" and other:
         return f"a {other[0]} parameter: a plan writes only a SecureString, keeping its key"
@@ -76,6 +80,12 @@ def stores_of(
             f"no copy of the credential {bounded(label)!r} is in the graph: state its copies (--copies), or tag them, and scan again"
         )
     nodes = {str(node.get("id", "")): node for node in document.get("nodes", [])}
+    levels: dict[str, list[str]] = {}
+    for edge in document.get("edges", []):
+        if edge.get("kind") == "in-store":
+            levels.setdefault(str(edge.get("src", "")), []).append(
+                str((edge.get("attrs") or {}).get("level", ""))
+            )
     # A parameter's type, as the probe listed it: on its `in-store` edge.
     types: dict[str, set[str]] = {}
     for edge in document.get("edges", []):
@@ -84,7 +94,11 @@ def stores_of(
     unwritable = {
         entry: why
         for entry in copies
-        if (why := _why_not(entry, nodes.get(entry, {}), types.get(entry, set())))
+        if (
+            why := _why_not(
+                entry, nodes.get(entry, {}), levels.get(entry, ()), types.get(entry, set())
+            )
+        )
     }
     named = list(dict.fromkeys(by_hand))
     stray = [entry for entry in named if entry not in copies]

@@ -276,7 +276,17 @@ A store is named as the graph names it, so `--credential LABEL` takes the stores
 | AWS Systems Manager Parameter Store | `aws-ssm:NAME`, or `aws-ssm:[ACCOUNT/REGION]NAME` | a new version of a SecureString that is already there, with the KMS key and tier it has |
 | Azure Key Vault | `azure-kv:VAULT/NAME` | a new version of the secret |
 | Databricks secret scope | `databricks:SCOPE/KEY`, or `databricks:[HOST]SCOPE/KEY` | the key; a scope cannot be copied from |
+| GitHub Actions secret of a repository | `gh-secret:HOST/OWNER/REPO:NAME` | the secret, sealed by `gh` with the repository's public key; it cannot be copied from |
 | HashiCorp Vault KV version 2 | `vault:[MOUNT]KEY#FIELD` | the one field, keeping the secret's others |
+
+A GitHub secret is the graph's name for one in a repository cloned as `HOST/OWNER/REPO` (or given
+that address with `--address`). Before it is written, the plan reads that the repository holds a
+secret of that name (`gh api repos/OWNER/REPO/actions/secrets/NAME`, which gives its name and dates
+and never its value), so a write never adds one. GitHub gives a job an environment's secret before
+the repository's, and the graph's name does not say which a workflow reads: a copy a probe listed
+in an environment is refused, to be replaced `--by-hand`, as is an organisation's secret, whose
+write would name the repositories it is given to. Without a probe of the repository, check that no
+environment holds the name.
 
 A store named with an account and region is written in that region, and the plan first checks that
 it runs in that account. One named without them (`aws-sm:NAME`, `aws-ssm:NAME`) is written in the

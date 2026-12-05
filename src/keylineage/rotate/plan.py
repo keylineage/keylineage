@@ -22,7 +22,7 @@ EFFECTS = ("read", "create", "write", "disable", "delete")
 # write (`stores.py`, `databricks.py`, `pinecone.py`, `openai.py`), each exactly so. `check` runs a plan's reads
 # unapproved, and `sed` with any script can write a file (its `w`), so a plan read back may hold nothing else.
 # `curl` is the one other program, and only in the shape `http.request` writes (`_allowed_programs`).
-TOOLS = frozenset({"aws", "az", "databricks", "gcloud", "pc", "vault"})
+TOOLS = frozenset({"aws", "az", "databricks", "gcloud", "gh", "pc", "vault"})
 STRIP_NEWLINES = ("tr", "-d", "\\n")
 # The lists a vendor's API leaves out when they are empty, answering `{}`: Databricks' token list, with no token
 # (`choose`). Any other listing that answers `{}` is no listing, so a find after a create that may have made its key

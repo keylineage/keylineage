@@ -250,6 +250,10 @@ def build(
     on a KV version 2 mount, the one kind whose field can be written alone, and only if the secret
     is there already.
 
+    A GitHub Actions secret (`gh-secret:HOST/OWNER/REPO:NAME`) is written only where the repository
+    already holds a secret of that name: the plan reads its name first (GitHub gives no value back),
+    which also shows the login may read the repository's secrets, as writing them needs.
+
     A Parameter Store parameter (`aws-ssm:NAME`) is written only where it is already a SecureString:
     before anything is made, the plan reads its KMS key and tier (no value), and the write names
     both, so that it keeps them (`stores.py`).
@@ -297,6 +301,34 @@ def build(
             f"--link-names writes a key under its standardized name beside each store, which only {pinecone.RECIPE} does"
         )
     made = RECIPES[recipe](phase, options)
+    # Of the stores the recipe took, its GitHub secrets, each read for its name: a write would make one not there.
+    secrets_held = [
+        store_module.parse(spec)
+        for spec in _stores(options)
+        if spec.startswith("gh-secret:") and phase not in ("remove", "retire")
+    ]
+    if secrets_held:
+        made = Plan(
+            made.recipe,
+            made.phase,
+            made.inputs,
+            (
+                *(
+                    Step(
+                        id=f"github-secret-there-{number}",
+                        says=bounded(
+                            f"Check that {host}/{owner}/{repository} holds a secret {name}, and that this login may read its name"
+                        ),
+                        effect="read",
+                        pipeline=(held.described(),),
+                        expect=name,
+                    )
+                    for number, held in enumerate(secrets_held, 1)
+                    for host, owner, repository, name in (held.github,)
+                ),
+                *made.steps,
+            ),
+        )
     # Of the stores the recipe took, its parameters, each read for the KMS key and tier its write keeps.
     parameters = [
         store_module.parse(spec)
