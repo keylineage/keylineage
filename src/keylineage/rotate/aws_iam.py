@@ -146,6 +146,9 @@ def plan(
                 ),
                 carries_secret=True,
                 undo=(
+                    # The user had only the old key, and may have two: once this run's key is made, it is the other one,
+                    # so the find may be asked again while IAM's list lags. Not after a create that may have made
+                    # nothing: the other key could then be someone else's.
                     Step(
                         id="find-the-new-key",
                         says="Find the key that was made but could not be stored",
@@ -153,6 +156,7 @@ def plan(
                         pipeline=(_keys(user, other_key),),
                         matches=KEY_ID,
                         capture="orphan_key",
+                        retry=True,
                     ),
                     Step(
                         id="delete-the-new-key",

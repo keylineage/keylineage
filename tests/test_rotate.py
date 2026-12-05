@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import time as clock
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,7 @@ from keylineage.rotate.plan import (
     fill,
     from_document,
     named,
+    other_key,
     render,
 )
 from keylineage.rotate.run import StepResult, execute, run_pipeline, succeeded
@@ -1601,6 +1603,10 @@ def test_after_a_create_that_may_have_made_nothing_a_find_by_name_reports_and_de
     create = next(step for step in built.steps if step.undo)
     find = create.undo[0]
     assert [inner.by_name for inner in create.undo if inner.effect == "read"] == [by_name]
+    # Only AWS's find of the other key, which is not by name, may be asked again after a key surely made.
+    assert [inner.retry for inner in create.undo if inner.effect == "read"] == [
+        recipe == "aws-iam-key"
+    ]
     # The plan says so, keeps saying so when read back, and shows it to the person who approves it.
     assert from_document(json.loads(json.dumps(built.document()))) == built
     assert (f"found by its name, {named(find)}:" in render(built)) == by_name
@@ -1762,5 +1768,76 @@ def test_only_an_undo_s_read_finds_by_name_and_a_plan_without_it_keeps_its_hash(
     )
     doctored = by_name.document()
     doctored["steps"][0]["undo"][0]["by_name"] = "yes"
+    with pytest.raises(PlanError, match="a step's fields are not as keylineage writes them"):
+        from_document(doctored)
+
+
+def aws_find(old: str = "AKIAOLD1234567890123", **fields) -> Step:
+    query = f"AccessKeyMetadata[?AccessKeyId!='{old}'].AccessKeyId | [0]"
+    return Step("look", "read look", "read", (("aws", "iam", "list-access-keys", "--user-name", "ci", "--query", query, "--output", "text"),), **({"matches": "[A-Z0-9]+", "capture": "found", "retry": True} | fields))  # fmt: skip
+
+
+def test_aws_s_find_of_the_other_key_is_asked_again_once_the_key_is_surely_made(monkeypatch):
+    # IAM allows two keys, and the plan checked the user had only the old one: once this run's key is made, the other key
+    # is it, so the find may be asked again while IAM's list lags. After a create that may have made nothing, it is not.
+    monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 3600.0)
+    monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
+    built = introduced("aws-iam-key")
+    create = next(step for step in built.steps if step.undo)
+    find = create.undo[0]
+    assert find.retry and not find.by_name and other_key(find) == KEYS["aws-iam-key"][0]
+    assert f"the user's key other than {KEYS['aws-iam-key'][0]}: asked again" in render(built)
+    assert from_document(json.loads(json.dumps(built.document()))) == built
+    new = KEYS["aws-iam-key"][1]
+    for failure, asks in (("aws secretsmanager failed (exit code 254)", 3), (f"aws iam failed (exit code 254): {rotate_run.NOTHING_MADE}", 0)):  # fmt: skip
+        asked: list = []
+
+        def answer(pipeline, secret, failure=failure, asked=asked):
+            if secret:
+                return False, "", failure
+            if pipeline[0][2] == "list-access-keys":
+                asked.append(1)
+                return True, new if len(asked) == 3 else "None", ""
+            return True, "", ""
+
+        results = statuses(
+            execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, answer)
+        )
+        assert len(asked) == asks
+        if asks:
+            assert results[1:] == [("create-and-store/undo/find-the-new-key", "ok", ""), ("create-and-store/undo/delete-the-new-key", "ok", "")]  # fmt: skip
+        else:
+            assert "nothing is undone: look with aws iam list-access-keys" in results[0][2]
+
+
+@pytest.mark.parametrize(
+    ("undo", "inputs"),
+    [
+        ((aws_find(old="AKIAOTHER123456789012"),), (("old_key", "AKIAOLD1234567890123"),)),  # leaves out another key
+        ((aws_find(),), ()),  # no old key in the plan
+        ((aws_find(matches=""),), (("old_key", "AKIAOLD1234567890123"),)),  # no pattern to fail on other output
+        ((Step("look", "read look", "read", (("tool", "look"),), retry=True),), (("old_key", "AKIAOLD1234567890123"),)),  # not that find
+        ((replace(named_plan(True).steps[0].undo[0], retry=True),), (("name", "NAME"), ("old_key", "AKIAOLD1234567890123"))),  # by name already
+    ],
+)  # fmt: skip
+def test_retry_is_refused_on_any_find_but_aws_s_other_key_of_the_plan_s_old_one(undo, inputs):
+    with pytest.raises(PlanError, match="is asked again only as the find of a user's other key"):
+        Plan("r", "p", inputs, (change("break", undo=undo),))
+
+
+def test_retry_is_only_an_undo_s_read_written_when_set_and_read_back_as_a_bool():
+    with pytest.raises(PlanError, match="only a read step is asked again"):
+        change("clean", retry=True)
+    with pytest.raises(PlanError, match="only an undo's find finds by name or is asked again"):
+        Plan("r", "p", (("old_key", "AKIAOLD1234567890123"),), (aws_find(),))
+    plan = Plan(
+        "r", "p", (("old_key", "AKIAOLD1234567890123"),), (change("break", undo=(aws_find(),)),)
+    )
+    assert plan.document()["steps"][0]["undo"][0]["retry"] is True
+    assert "retry" not in json.dumps(
+        Plan("r", "p", (), (change("break", undo=(aws_find(retry=False),)),)).document()
+    )
+    doctored = plan.document()
+    doctored["steps"][0]["undo"][0]["retry"] = 1
     with pytest.raises(PlanError, match="a step's fields are not as keylineage writes them"):
         from_document(doctored)

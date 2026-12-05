@@ -140,9 +140,8 @@ NOT_OF_FORM = "the output is not of the expected form"
 NOTHING_TO_UNDO = "nothing to undo: no key of that name was made"
 # A find by name that fails, after a step that made its value, is asked again until this many seconds have passed: a
 # listing can lag the change it should show, and two of the name fail the find. A find by time is asked once, since
-# asked again it could find a value someone else made meanwhile. So is AWS's find of "the other key", though IAM's
-# limit of two keys would make asking again safe there: a key made but not stored that IAM does not list yet is left,
-# with the command that looks.
+# asked again it could find a value someone else made meanwhile. AWS's find of "the other key" is asked again too
+# (`Step.retry`): once this run's key is made, IAM's limit of two keys makes it the only other one.
 UNDO_WAIT_SECONDS = 90.0
 UNDO_POLL_SECONDS = 10.0
 FULL_PIPE_BYTES = 16 * 1024
@@ -464,8 +463,8 @@ def _look(step: Step, captured: dict[str, str]) -> str:
 
 
 def _undo(step: Step, inner: Step, captured: dict[str, str], run: Runner) -> StepResult:
-    """One of the undo steps of a step that made its value: a find by name is asked again for a while."""
-    deadline = time.monotonic() + (UNDO_WAIT_SECONDS if inner.by_name else 0.0)
+    """One of the undo steps of a step that made its value: a find by name, or one marked `retry`, is asked again."""
+    deadline = time.monotonic() + (UNDO_WAIT_SECONDS if inner.by_name or inner.retry else 0.0)
     undone = _one(inner, captured, run, prefix=f"{step.id}/undo/")
     while undone.status == "failed" and inner.effect == "read" and time.monotonic() < deadline:
         time.sleep(UNDO_POLL_SECONDS)

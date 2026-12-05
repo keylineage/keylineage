@@ -258,11 +258,13 @@ have made one of the same name at the same moment, and keylineage cannot tell wh
   no key of that name was made", or "a key named X exists (id Y): if this run made it, delete it
   with ...", since the key could be the other run's.
 - Otherwise: `aws-iam-key` finds it as the user's other key, `gcp-service-account-key` as the one
-  key made after the old one. Either could be someone else's. After a key surely made, the find is
-  asked once, and the key deleted if found. After a step that may have made nothing, the undo is not
-  run, and the step's message gives the command that looks. For `aws-iam-key` asking again would be
-  safe (a user has two keys at most, so the other key is ours), but it is not done: a key made but not
-  stored that IAM does not list yet is left, and the find's message gives the command that looks.
+  key made after the old one. Either could be someone else's after a step that may have made
+  nothing: then the undo is not run, and the step's message gives the command that looks. After a key
+  surely made, the key is deleted if found. `gcp-service-account-key`'s find is asked once, since a
+  key someone makes meanwhile would be found too. `aws-iam-key`'s is asked again for up to 90 seconds,
+  as IAM's list can lag: the plan checked the user had only the old key, and a user has two at most,
+  so once this run's key is made the other key is it. The plan shows this under the find ("the user's
+  key other than ...").
 
 ### An OpenAI API key (`rotate plan openai-api-key`)
 

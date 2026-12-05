@@ -53,6 +53,11 @@ _FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 # prints every match, so that two fail the find's pattern.
 NAME_FIELDS = ("name", "description", "comment")
 NAME_INPUTS = ("name", "comment", "display_name")
+# A find that may be asked again (`Step.retry`) without being by name: AWS's find of a user's other key, after the plan
+# checked the user had only the old one. IAM allows two keys, so once this run's key is made, the other key is it.
+_OTHER_KEY = re.compile(
+    r"AccessKeyMetadata\[\?AccessKeyId!='([A-Z0-9]{16,128})'\]\.AccessKeyId \| \[0\]"
+)
 _BY_DISPLAY_NAME = re.compile(r"\[\?displayName=='([A-Za-z0-9_-]{1,128})'\]\.keyId")
 _CAPTURED = re.compile(r"[A-Za-z0-9_+=,.@/:][A-Za-z0-9_+=,.@/:-]{0,199}")
 
@@ -81,6 +86,7 @@ class Step:
         select: Optional `(list_key, field, value, take)` JSON selector tuple.
         undo: Rollback steps executed in order if this step fails.
         by_name: An undo's read that finds what was made by a name the plan chose, which nothing else has.
+        retry: An undo's read, not by name, that may still be asked again after its step surely made its value.
     """
 
     id: str
@@ -102,6 +108,10 @@ class Step:
     # finds (`run.execute`). A find by a time, or as "the other key", leaves this false. Written in the plan only when
     # true, so a plan without it keeps its hash; accepted only on a find that is by the plan's own name (`Plan`).
     by_name: bool = False
+    # An undo's read that is not by name, but that only this run's value can answer once the value is made (`other_key`):
+    # asked again, after a step that surely made its value, while a listing lags. Not after a step that may have made
+    # nothing, when it could find another's. Written only when true; accepted only on such a find (`Plan`).
+    retry: bool = False
 
     def __post_init__(self) -> None:
         if not _NAME.fullmatch(self.id):
@@ -151,6 +161,8 @@ class Step:
                 raise PlanError(f"step {self.id}: matches is not a pattern") from None
         if self.by_name and self.effect != "read":
             raise PlanError(f"step {self.id}: only a read step finds by name")
+        if self.retry and self.effect != "read":
+            raise PlanError(f"step {self.id}: only a read step is asked again")
         if any(inner.undo for inner in self.undo):
             raise PlanError(f"step {self.id}: an undo step has no undo of its own")
 
@@ -183,6 +195,8 @@ def step_document(step: Step) -> dict:
         document["undo"] = [step_document(inner) for inner in step.undo]
     if step.by_name:
         document["by_name"] = True
+    if step.retry:
+        document["retry"] = True
     return document
 
 
@@ -201,6 +215,7 @@ def _step_from(found: object) -> Step:
         "select",
         "undo",
         "by_name",
+        "retry",
     }
     if set(found) - known:
         raise PlanError(f"a step has an unknown field {sorted(set(found) - known)[0]!r}")
@@ -223,11 +238,12 @@ def _step_from(found: object) -> Step:
         )
     }
     expect, secret = found.get("expect"), found.get("carries_secret", False)
-    by_name = found.get("by_name", False)
+    by_name, retry = found.get("by_name", False), found.get("retry", False)
     if (
         not all(isinstance(v, str) for v in text.values())
         or not isinstance(secret, bool)
         or not isinstance(by_name, bool)
+        or not isinstance(retry, bool)
         or not isinstance(expect, str | None)
     ):
         raise PlanError("a step's fields are not as keylineage writes them")
@@ -243,6 +259,7 @@ def _step_from(found: object) -> Step:
         select=tuple(select),
         undo=tuple(_step_from(inner) for inner in undo),
         by_name=by_name,
+        retry=retry,
     )
 
 
@@ -267,12 +284,20 @@ class Plan:
             raise PlanError("a plan needs a plain recipe name and phase")
         names = {value for key, value in self.inputs if key in NAME_INPUTS and value}
         for step in self.steps:
-            if step.by_name:
-                raise PlanError(f"step {step.id}: only an undo's find finds by name")
+            if step.by_name or step.retry:
+                raise PlanError(
+                    f"step {step.id}: only an undo's find finds by name or is asked again"
+                )
             for inner in step.undo:
                 if inner.by_name and named(inner) not in names:
                     raise PlanError(
                         f"step {step.id}: {inner.id} finds by name only by the name this plan gives, in a name field"
+                    )
+                if inner.retry and (
+                    inner.by_name or other_key(inner) != dict(self.inputs).get("old_key")
+                ):
+                    raise PlanError(
+                        f"step {step.id}: {inner.id} is asked again only as the find of a user's other key, not the plan's old one"
                     )
         if not all(_no_controls(k) and _no_controls(v) for k, v in self.inputs):
             raise PlanError("a plan's inputs must be plain text")
@@ -456,6 +481,26 @@ def named(step: Step) -> str:
     return ""
 
 
+def other_key(step: Step) -> str:
+    """The old key an AWS find of a user's other key leaves out; else empty.
+
+    Args:
+        step: A read step.
+
+    Returns:
+        The old key's id, or an empty string when the step is no such find.
+    """
+    command = step.pipeline[0]
+    if (
+        command[:3] != ("aws", "iam", "list-access-keys")
+        or not step.matches
+        or "--query" not in command
+    ):
+        return ""
+    found = _OTHER_KEY.fullmatch(command[command.index("--query") + 1])
+    return found[1] if found else ""
+
+
 def _lines(step: Step, number: str, indent: str) -> list[str]:
     lines = [f"{indent}{number} [{step.effect}] {step.says}"]
     lines.append(
@@ -483,6 +528,11 @@ def _lines(step: Step, number: str, indent: str) -> list[str]:
         lines.append(
             f"{indent}    found by its name, {named(step)}: asked again for a while; if the step may have made nothing,"
             " it is only reported, and nothing is deleted"
+        )
+    if step.retry:
+        lines.append(
+            f"{indent}    the user's key other than {other_key(step)}: asked again for a while if the step made its key,"
+            " which a user's limit of two makes the only other; not asked if the step may have made nothing"
         )
     for position, inner in enumerate(step.undo, 1):
         lines += _lines(inner, f"if this fails, {position}:", indent + "    ")
