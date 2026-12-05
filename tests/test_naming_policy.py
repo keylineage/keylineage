@@ -224,3 +224,7 @@ def test_a_provider_a_recipe_names_keys_after_is_known_without_being_declared():
     # A provider the policy declares is found first, even one whose segment a recipe's would take.
     taken = load_policy_bytes(b'[naming]\n[naming.providers]\nvector-db = "PINECONE"\n')
     assert provider_id_for_segment(taken, "PINECONE") == "vector-db"
+    # Under one underscore, no recipe gives a name (each refuses that separator), so none of its providers is known.
+    single = load_policy_bytes(b'[naming]\nseparator = "_"\n')
+    assert provider_id_for_segment(single, "OPENAI") is None
+    assert provider_id_for_segment(single, "PINECONE") is None

@@ -6,23 +6,44 @@ the Administration API can make: a person's own key is made only in the dashboar
 made is replaced by one of the service account, so the code that read it reads a key no person owns.
 
 The admin key (`OPENAI_ADMIN_KEY`, made in the dashboard's admin keys) is read by `curl` from the
-environment: it is on no command line and in no plan, and keylineage never reads it.
+environment: it is on no command line and in no plan, keylineage never reads it, and no other program keylineage
+starts is given it (`run._environment`, `http.unshared`).
 
-What each request takes and gives is from OpenAI's API reference, read 2026-12-04:
+What each request takes and gives is from OpenAI's API reference, read 2026-12-04
+(developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/projects):
 
 - `POST /v1/organization/projects/{project}/service_accounts/{account}/api_keys` makes a key and gives
   it once, in the answer's top-level `value` (`{"id": "key_...", "name": ..., "value": "sk-..."}`). `sed`
-  takes the value out on the way to the store (`JSON_VALUE`); keylineage reads none of it.
-- `GET .../api_keys/{key}` describes a key (its `id`, `name`, `status`), and `GET .../api_keys` lists the
-  project's keys under `data`, never with their value: a listing gives `redacted_value` only.
+  takes the first `value` that begins `sk-`, as the reference's example does, out on the way to the store
+  (`JSON_VALUE`); keylineage reads none of it.
+- `GET .../api_keys/{key}` describes a key (its `id`, `name`, `status`); with `?include_disabled=true` a
+  revoked key too, as `inactive`. `GET .../api_keys` lists the project's keys under `data`, at most 100 at a
+  time, with `has_more` when there are more, never with their value: a listing gives `redacted_value` only.
 - `DELETE .../api_keys/{key}` deletes a key, and not its service account.
 
 The new key is named as Pinecone's is (`names.py`): the policy's name for the key, then its generation,
 `OPENAI__PROD__ADMIN__V2`. The plan proves the old key is the generation before, or, for `V1`, no
 generation of this name.
 
-Not checked: whether more than 100 keys are in the project. A listing gives the first 100; a key of the
-new name past them would not stop a second run.
+**What the new key may do.** It is made with its name alone: no `scopes`, no spend limit and no expiry. A key's
+description shows its spend limit and expiry but not its scopes, so the old key's cannot be carried over, and the
+reference does not say what a key made without `scopes` may do. Restrict it in the dashboard, or with the API's
+update of a key, right after `introduce`, which stores and copies it, before anything reads the stores again.
+
+**A project of 100 keys or more is refused** before anything is made (`fewer-than-100-keys`): every later read
+finds a key by name in one listing of 100, and the new key must be in it, so the project must hold 99 at most.
+Keys someone else makes between that read and the create can still push the new key past 100: then `new-key-id`
+finds nothing (the key is stored in the first store only), or the undo's find misses it, as below.
+
+**A listing just after the create.** OpenAI says a listing filtered by status may take time to show a change; the
+plan's listings are not filtered, and nothing is said of them, so they are not retried: a retry is no step a plan
+holds. If `new-key-id` finds nothing, the key was made and stored in the first store only, since the copies come
+after it: copy it to the others, and give its id, from the dashboard, to retire.
+If the undo's `find-the-new-key` finds nothing, a key may have been made and not stored: look for one of the new
+name in the dashboard, and delete it.
+
+**Retire, run again.** The old key is read with `include_disabled=true`, so a revoked one can still be deleted.
+After a retire that deleted it, a 404 at that read or at the delete means the old key is already gone.
 """
 
 from __future__ import annotations
@@ -40,10 +61,15 @@ from .plan import JSON_VALUE, Plan, PlanError, Step
 
 RECIPE = "openai-api-key"
 PHASES = ("introduce", "retire")
-# A project's, a service account's or a key's id: `proj_...`, `svc_acct_...`, `key_...` in the reference's examples.
-ID = r"[A-Za-z0-9][A-Za-z0-9_-]{2,63}"
+LISTED = 100  # the most keys one listing gives
+# A project's, a service account's and a key's id: `proj_...`, `svc_acct_...`, `key_...` in the reference's examples.
+# A project's and a key's prefix is required. A service account's is not, since only the examples show it; it may not
+# start `sk-`, as a secret key does, so a key given where an id goes is refused and never printed.
+ID = r"(?!sk-)[A-Za-z0-9][A-Za-z0-9_-]{2,63}"
+PROJECT_ID = r"proj_[A-Za-z0-9_-]{1,59}"
+KEY_ID = r"key_[A-Za-z0-9_-]{1,60}"
 
-_ID = re.compile(ID)
+_ID, _PROJECT_ID, _KEY_ID = re.compile(ID), re.compile(PROJECT_ID), re.compile(KEY_ID)
 
 
 def _get(
@@ -78,7 +104,7 @@ def _listed(
         effect="read",
         pipeline=(
             http.request(
-                "openai", "GET", f"/v1/organization/projects/{project}/api_keys?limit=100"
+                "openai", "GET", f"/v1/organization/projects/{project}/api_keys?limit={LISTED}"
             ),
         ),
         select=("data", "name", name, "id"),
@@ -115,9 +141,9 @@ def plan(
     """
     if phase not in PHASES:
         raise PlanError(f"phase must be one of {', '.join(PHASES)}")
-    if not _ID.fullmatch(project):
+    if not _PROJECT_ID.fullmatch(project):
         raise PlanError("project must be the id of the project the key is in (proj_...)")
-    if not _ID.fullmatch(old_key):
+    if not _KEY_ID.fullmatch(old_key):
         raise PlanError(
             "old-key must be the id of the key being replaced (key_...), not the key itself"
         )
@@ -130,10 +156,11 @@ def plan(
         "id",
         expect=project,
     )
+    # Retire reads a revoked key too: it can still be deleted.
     in_project = _get(
         "old-key-is-in-the-project",
         f"Check that the key {old_key} is in the project {project}",
-        f"{keys}/{old_key}",
+        f"{keys}/{old_key}" + ("?include_disabled=true" if phase == "retire" else ""),
         "id",
         expect=old_key,
     )
@@ -176,16 +203,27 @@ def plan(
                 "name",
                 **before,
             ),
+            # Every later read finds a key by name in one listing; the new key, made after this, must be in it too.
+            Step(
+                id="fewer-than-100-keys",
+                says=f"Check that the project holds fewer than {LISTED} keys: one listing must show them all",
+                effect="read",
+                pipeline=(http.request("openai", "GET", f"{keys}?limit={LISTED - 1}"),),
+                select=("", "", "", "has_more"),
+                expect="false",
+            ),
             _listed(
                 "not-already-made",
-                f"Check that no key named {name} is among the project's first 100 keys: this plan has not already been run",
+                f"Check that no key is named {name}: this plan has not run before",
                 project,
                 name,
                 expect="",
             ),
+            # Made with its name alone (see above). The service account and the store are in the plan's inputs and the
+            # commands: a name of the policy's longest, and its generation, must fit in one line here.
             Step(
                 id="create-and-store",
-                says=f"Make the key {name} for the service account {account}, and store it in the first store",
+                says=f"Make the key {name} (no scopes, spend limit or expiry) and store it",
                 effect="create",
                 pipeline=store_module.write_from(
                     http.request(
@@ -208,7 +246,7 @@ def plan(
                             "Find the key that was made but could not be stored",
                             project,
                             name,
-                            matches=ID,
+                            matches=KEY_ID,
                             capture="orphan_key",
                         ),
                         by_name=True,
@@ -227,22 +265,31 @@ def plan(
                 "Show the new key's id (an id, not a secret): the retire phase needs it",
                 project,
                 name,
-                matches=ID,
+                matches=KEY_ID,
                 capture="new_key",
             ),
             *copies(targets),
         ]
         return Plan(RECIPE, phase, tuple(sorted(inputs.items())), tuple(steps))
 
-    if not _ID.fullmatch(new_key) or new_key == old_key:
-        raise PlanError("retire needs new-key, the id of the key made in the introduce phase")
+    if not _KEY_ID.fullmatch(new_key) or new_key == old_key:
+        raise PlanError(
+            "retire needs new-key, the id of the key made in the introduce phase (key_...)"
+        )
     inputs["new_key"] = new_key
     steps = [
         reached,
         in_project,
         _get(
+            "new-key-is-in-the-project",
+            f"Check that the new key {new_key} is in the project {project}",
+            f"{keys}/{new_key}",
+            "id",
+            expect=new_key,
+        ),
+        _get(
             "new-key-is-active",
-            f"Check that the new key {new_key} is in the project {project}, and active",
+            f"Check that the new key {new_key} is active",
             f"{keys}/{new_key}",
             "status",
             expect="active",
