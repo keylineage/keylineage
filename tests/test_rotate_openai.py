@@ -25,6 +25,7 @@ from keylineage.remote import api, fetch
 from keylineage.rotate import http, openai, recipes
 from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import JSON_VALUE, Plan, PlanError, Step, from_document
+from keylineage.rotate.stores import SSM_KEY
 
 HERE = {"VAULT_ADDR": "https://vault.example.com:8200"}
 VAULT = "vault:[secret]ml/openai#api_key"
@@ -764,14 +765,14 @@ def test_a_name_longer_than_any_the_policy_allows_is_refused_for_its_length():
 
 
 def test_a_value_may_be_filled_in_as_the_shape_of_the_read_that_took_it_only_by_the_table():
-    # A KMS key's alias holds `/`: no plain id. The table (empty: no recipe needs it yet) is keyed by the `matches` of
+    # A KMS key's alias holds `/`: no plain id. The table (a parameter's KMS key alone) is keyed by the `matches` of
     # the read that took the value, so only a value that read checked has the wider shape.
     alias = r"alias/[A-Za-z0-9/_-]{1,250}"
     find = Step("find", "Find", "read", (("pc", "api-key", "list", "--id", "p", "--json"),), select=("data", "id", "key_attacker", "name"), matches=alias, capture="x")  # fmt: skip
     use = Step("use", "Use it", "delete", (("pc", "api-key", "delete", "--id", "<<x>>"),))
     plan = Plan("r", "p", (), (find, use))
     sent: list[tuple[str, ...]] = []
-    assert rotate_run.FILLED_SHAPES == {}
+    assert list(rotate_run.FILLED_SHAPES) == [SSM_KEY]
     assert [
         r.status for r in rotate_run.execute(plan, False, _recording(sent, "alias/aws/ssm"))
     ] == ["ok", "failed"]

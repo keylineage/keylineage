@@ -5,10 +5,13 @@ A statement of copies, or a store's tag, says which entries hold one credential 
 a copy missed keeps the old value, and breaks when the old key is deleted. So the stores of the
 plan are taken from the graph, not typed one by one, and a copy no recipe can write to is not left
 out without a word. It is named, with why, and the plan is refused until `--by-hand ENTRY` says
-each such copy is replaced another way.
+each such copy is replaced another way. Any copy may be named so, one a plan could write too: it
+is then left out of the plan, and listed with what is replaced by hand.
 
 The copies a value can be read back from are written first, since every further copy is copied
-from the first store: a Databricks scope gives a value back only encoded.
+from the first store: a Databricks scope gives a value back only encoded. Among those, the kinds a
+plan wrote before Parameter Store come first, as they did: a parameter is the first store only
+when no other copy can be read back.
 """
 
 from __future__ import annotations
@@ -26,12 +29,20 @@ WHY_NOT = {
 }
 
 
-def _why_not(entry: str, node: dict) -> str:
-    """Why no recipe writes to this entry; empty when one does."""
+# Where a kind of store comes among a credential's stores: last, a Databricks scope, which gives a value back only
+# encoded; before it, a parameter; every other kind first, in the order of their names.
+LATER = {"aws-ssm": 1, "databricks": 2}
+
+
+def _why_not(entry: str, node: dict, types: set[str]) -> str:
+    """Why no recipe writes to this entry; empty when one does. `types` are what a probe listed it as, where it did."""
     kind = entry.split(":", 1)[0]
     attrs = node.get("attrs") or {}
     if node.get("kind") == "azure-keyvault" and attrs.get("object_type", "secret") != "secret":
         return f"a Key Vault {attrs.get('object_type')}, which no recipe writes"
+    other = sorted(types - {"SecureString"})
+    if kind == "aws-ssm" and other:
+        return f"a {other[0]} parameter: a plan writes only a SecureString, keeping its key"
     try:
         store_module.parse(entry)
     except PlanError:
@@ -47,7 +58,7 @@ def stores_of(
     Args:
         document: A graph document.
         label: The credential's label, as a statement or a tag gives it.
-        by_hand: The copies said to be replaced another way: each must be one no recipe writes to.
+        by_hand: The copies said to be replaced another way: each a copy of the credential, left out of the plan.
 
     Returns:
         The stores, as `rotate plan --store` names them; and the copies replaced by hand, as given.
@@ -65,17 +76,21 @@ def stores_of(
             f"no copy of the credential {bounded(label)!r} is in the graph: state its copies (--copies), or tag them, and scan again"
         )
     nodes = {str(node.get("id", "")): node for node in document.get("nodes", [])}
-    unwritable = {entry: why for entry in copies if (why := _why_not(entry, nodes.get(entry, {})))}
+    # A parameter's type, as the probe listed it: on its `in-store` edge.
+    types: dict[str, set[str]] = {}
+    for edge in document.get("edges", []):
+        if edge.get("kind") == "in-store" and (listed := (edge.get("attrs") or {}).get("type")):
+            types.setdefault(str(edge.get("src", "")), set()).add(str(listed))
+    unwritable = {
+        entry: why
+        for entry in copies
+        if (why := _why_not(entry, nodes.get(entry, {}), types.get(entry, set())))
+    }
     named = list(dict.fromkeys(by_hand))
-    stray = [entry for entry in named if entry not in unwritable]
+    stray = [entry for entry in named if entry not in copies]
     if stray:
         raise PlanError(
-            f"--by-hand {bounded(stray[0])}: "
-            + (
-                "a plan writes to it, so it is not replaced by hand"
-                if stray[0] in copies
-                else f"not a copy of {bounded(label)} in the graph"
-            )
+            f"--by-hand {bounded(stray[0])}: not a copy of {bounded(label)} in the graph"
         )
     left = [entry for entry in unwritable if entry not in named]
     if left:
@@ -84,9 +99,12 @@ def stores_of(
             + "\n  ".join(f"{bounded(entry)}: {unwritable[entry]}" for entry in left)
             + "\nreplace each another way and name it with --by-hand ENTRY, so that none is left with the old value"
         )
-    writable = [entry for entry in copies if entry not in unwritable]
+    writable = [entry for entry in copies if entry not in unwritable and entry not in named]
     if not writable:
-        raise PlanError(f"no copy of {bounded(label)} is one a plan writes to")
+        raise PlanError(
+            f"no copy of {bounded(label)} is one a plan writes to"
+            + (", other than those replaced by hand" if named else "")
+        )
     # The first store is written from the tool that makes the value, and copied from: one whose value can be read back.
-    readable = [entry for entry in writable if not entry.startswith("databricks:")]
-    return [*readable, *(entry for entry in writable if entry not in readable)], named
+    # A parameter comes after the kinds a plan wrote before it, so a credential's first store is the one it was.
+    return sorted(writable, key=lambda entry: LATER.get(entry.split(":", 1)[0], 0)), named

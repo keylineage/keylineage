@@ -391,39 +391,39 @@ def test_any_change_to_what_would_run_changes_the_hash():
         (dict(stores=["a", "aws-sm:a"]), "give one or more distinct stores"),
         (
             dict(stores=["--secret-binary"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly",
         ),
         (
             dict(stores=["a b"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["a;rm"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=[""]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:vault-without-a-name"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:kv/under_score"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:-kv/name"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:kv-prod/-name"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:kv-prod/a/b"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
         ),
         (dict(id_field="a-b"), "id-field and secret-field must be two different plain field names"),
         (dict(id_field="x", secret_field="x"), "id-field and secret-field must be two different"),
@@ -1618,6 +1618,8 @@ def test_after_a_create_that_may_have_made_nothing_a_find_by_name_reports_and_de
     asked: list = []
 
     def answer(pipeline, secret):
+        if pipeline == (("aws", "configure", "get", "cli_history"),):
+            return False, "", "exit code 1"  # the aws tool keeps no history
         asked.append(pipeline)
         if secret:
             return False, "", f"{pipeline[0][0]} failed (exit code 1): {rotate_run.NOTHING_MADE}"
@@ -1866,7 +1868,12 @@ def test_an_empty_object_after_a_create_that_may_have_made_its_key_is_nothing_on
     answers = iter(
         [(False, "", f"{recipe} failed (exit code 1): {rotate_run.NOTHING_MADE}"), (True, "{}", "")]
     )
-    results = execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, lambda pipeline, secret: next(answers))  # fmt: skip
+
+    def answer(pipeline, secret):
+        # The aws tool, asked whether it keeps a history, has no such setting.
+        return (False, "", "exit code 1") if "cli_history" in pipeline[0] else next(answers)
+
+    results = execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, answer)
     undone = [result for result in results if "/undo/" in result.id]
     assert [result.status for result in undone] == [status]
     assert (undone[0].detail == rotate_run.NOTHING_TO_UNDO) == (status == "ok")

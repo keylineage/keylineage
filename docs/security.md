@@ -39,6 +39,14 @@ reviewer can make the same plan and approve the same hash.
 
 A rotation plan holds the commands that rotate a credential, and the store identifiers they use. It
 never holds the new value: that moves between the vendor tools through an operating-system pipe.
+The value is written only to the stores the plan names: AWS Secrets Manager, Parameter Store (a
+SecureString already there, under the KMS key and tier it has), Azure Key Vault, Databricks scopes
+and Vault KV version 2. Every writer takes it on standard input, never as an argument. The aws tool
+writes it nowhere else: before any step runs, the plan asks whether the profile keeps the tool's
+history (`cli_history`, which would keep every request and answer in
+`~/.aws/cli/history/history.db`) and stops if it does, and the tool is sent to AWS's own endpoint,
+whatever `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or the profile's `endpoint_url` say. A proxy that
+intercepts TLS, with its CA given to the tool through the profile's `ca_bundle`, can still read it.
 
 ## What it asks
 
