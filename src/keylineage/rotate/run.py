@@ -8,6 +8,7 @@ step is discarded, because a tool's error text can quote what it was given.
 
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import json
 import mmap
@@ -25,11 +26,13 @@ from ..model import bounded, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
 from ..verify import _TRACES
-from . import gcp_iam, http
+from . import gcp_iam, http, kubectl
 from .plan import Plan, PlanError, Step, capturable, choose, fill, named
 
 STEP_TIMEOUT_SECONDS = 120
 MAX_OUTPUT_BYTES = 64 * 1024
+# How long a read that waits (`Step.waits`) rests before it is run again.
+WAIT_SECONDS = 5.0
 
 # What a check runs unapproved. A plan read back is a file like any other, and that a step is a "read"
 # is only what the file says: so a check runs a read step only when it is one keylineage writes. Each is
@@ -175,6 +178,8 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
         # Its options are `--option=value`, and a read names the service account as a word of its own: each read is
         # taken only in the one shape `gcp_iam.py` writes it.
         return gcp_iam.read_refusal(command)
+    if tool == kubectl.PROGRAM:
+        return kubectl.read_refusal(command)
     if tool not in READS:
         return f"{bounded(tool)} runs no read keylineage writes"
     options: dict[str, str] = {}
@@ -215,6 +220,17 @@ def checkable(plan: Plan, environ: dict[str, str] | None = None) -> None:
         environ: The environment the checks run in; this process's when None.
     """
     here = vault_asked(environ)
+    # A plan asks one cluster: an edited one cannot send its reads to the other contexts of a kubeconfig.
+    contexts = {
+        kubectl.context_of(command)
+        for step in plan.steps
+        for command in step.pipeline
+        if command[0] == kubectl.PROGRAM
+    } - {""}
+    if len(contexts) > 1:
+        raise PlanError(
+            f"the plan's kubectl commands name {len(contexts)} contexts: a plan asks one cluster"
+        )
     for step in plan.steps:
         if step.effect == "read":
             why = _unwritten(step.pipeline[0], here)
@@ -242,6 +258,10 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
             for name, value in environ.items()
             if not name.startswith("DATABRICKS_") or name == "DATABRICKS_CONFIG_FILE"
         }
+    if command[:1] == (kubectl.PROGRAM,):
+        # A user's kuberc can set a command's options or name aliases: it is left unread, so the command runs as written
+        # (kubernetes.io/docs/reference/kubectl/kuberc: `KUBERC=off`, or the feature gate `KUBECTL_KUBERC=false`).
+        environ |= {"KUBERC": "off", "KUBECTL_KUBERC": "false"}
     # gcloud with `core/log_http` set in its configuration writes every HTTP answer to its log files: a new key's, made
     # by `keys create`, too. The variable comes before the configuration.
     return {
@@ -415,7 +435,10 @@ def _one(
     """Execute one rotation step after substituting captured placeholders.
 
     When `here` is supplied (check mode), re-validates the substituted read command
-    against the allow-list before executing it.
+    against the allow-list before executing it. A read that waits is run again, every
+    `WAIT_SECONDS`, until it passes or its `waits` seconds are over, or fails in a way asking again
+    cannot change (`kubectl.lasting`). A check runs every read once: what a read waits for is a
+    change the check does not make.
     """
     name = prefix + step.id
     try:
@@ -430,6 +453,37 @@ def _one(
             "failed",
             detail=f"filled in, it is not a read keylineage writes: {why}",
         )
+    if step.differs and step.differs not in captured:
+        return StepResult(
+            name,
+            step.effect,
+            "failed",
+            detail=f"needs <<{step.differs}>>, which no earlier step that ran has given",
+        )
+    waits = step.waits if here is None else 0
+    deadline = time.monotonic() + waits
+    while True:
+        result = _checked(step, name, pipeline, captured, run)
+        if result.status == "ok" or kubectl.lasting(result.detail):
+            return result
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(WAIT_SECONDS)
+    if waits:
+        return dataclasses.replace(
+            result, detail=f"{result.detail}; still so after {waits} seconds"
+        )
+    return result
+
+
+def _checked(
+    step: Step,
+    name: str,
+    pipeline: tuple[tuple[str, ...], ...],
+    captured: dict[str, str],
+    run: Runner,
+) -> StepResult:
+    """Run a step's commands once, and check what they printed as the step says."""
     ok, output, detail = run(pipeline, step.carries_secret)
     if not ok:
         return StepResult(name, step.effect, "failed", detail=detail)
@@ -443,6 +497,10 @@ def _one(
         return StepResult(name, step.effect, "failed", shown, f"expected {step.expect}")
     if step.matches and not re.fullmatch(step.matches, output):
         return StepResult(name, step.effect, "failed", shown, NOT_OF_FORM)
+    if step.differs and output == captured[step.differs]:
+        return StepResult(
+            name, step.effect, "failed", shown, f"unchanged: it is still <<{step.differs}>>"
+        )
     if step.capture:
         if not capturable(output):
             return StepResult(

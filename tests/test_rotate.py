@@ -1346,7 +1346,7 @@ PLANNED = [
         for p in ("introduce", "retire", "remove")
     ]
     if not (r not in ("aws-iam-key", "gcp-service-account-key") and p == "remove")
-]
+] + [("kubernetes-sync", "sync")]
 
 
 @pytest.mark.parametrize(("recipe", "phase"), PLANNED)
@@ -1360,6 +1360,8 @@ def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
         "app_id": "00000000-0000-0000-0000-000000000000", "years": 1, "lifetime_days": 90, "project": "pppppppp-0000-0000-0000-000000000000", "organization": "-Org_00000000000001", "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
         "service_account": "svc_acct_0001",
     } | (GCP if recipe == "gcp-service-account-key" else {})  # fmt: skip
+    if recipe == "kubernetes-sync":  # it writes no store, and reads a cluster
+        options = {"context": "prod", "namespace": "ml", "external_secret": ["pinecone"], "workload": ["deployment/search", "statefulset/index", "daemonset/agent"], "force_sync": "keylineage-20261204T120000Z"}  # fmt: skip
     environ = {"VAULT_ADDR": "https://vault.example.com:8200"}
     plan = recipes.build(recipe, phase, options, environ)
     assert any(step.effect == "read" for step in plan.steps)
@@ -1882,7 +1884,7 @@ def test_only_an_undo_s_read_finds_by_name_and_a_plan_without_it_keeps_its_hash(
         by_name.document()["steps"][0]["undo"][0]["by_name"] is True and by_name.hash != plain.hash
     )
     az_find = Step("look", "read look", "read", ((*AZ_LIST, "--query", "[?displayName=='N1'].keyId"),), **KEEPS)  # fmt: skip
-    # The name is in the step's own command as part of an argument (`--display-name=N1`, a JSON body), not only whole.
+    # The step gives the name as an option's value (`--display-name=N1`): whole, after the `=`.
     assert named(az_find) == "N1" and Plan(
         "r",
         "p",
@@ -1975,9 +1977,10 @@ def test_retry_is_only_an_undo_s_read_written_when_set_and_read_back_as_a_bool()
         "r", "p", (("old_key", "AKIAOLD1234567890123"),), (change("break", undo=(aws_find(),)),)
     )
     assert plan.document()["steps"][0]["undo"][0]["retry"] is True
-    assert "retry" not in json.dumps(
-        Plan("r", "p", (), (change("break", undo=(aws_find(retry=False),)),)).document()
-    )
+    assert plan.schema == plan.document()["schema"] == "1.1"
+    unretried = Plan("r", "p", (), (change("break", undo=(aws_find(retry=False),)),))
+    assert "retry" not in json.dumps(unretried.document())
+    assert unretried.schema == "1.0"
     doctored = plan.document()
     doctored["steps"][0]["undo"][0]["retry"] = 1
     with pytest.raises(PlanError, match="a step's fields are not as keylineage writes them"):
