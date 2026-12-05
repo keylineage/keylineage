@@ -880,7 +880,8 @@ def applied(plan_hash: str, directory: str) -> tuple[bool, list[str]]:
 
     What it shows is what the log says, and no more. It is a guard against applying plans out of
     order by mistake, not a control: anyone who can write the directory can write a log, and the
-    cluster may have been changed by hand since. No link is followed.
+    cluster may have been changed by hand since. No link is followed. When logs are there and no plan
+    beside one is that plan, that is said: a plan moved, renamed or remade after it ran.
 
     Args:
         plan_hash: The hash of the plan that must have run.
@@ -889,11 +890,14 @@ def applied(plan_hash: str, directory: str) -> tuple[bool, list[str]]:
     Returns:
         Whether some apply run of that plan logged every step ok; and what was not read, and why.
     """
-    names = sorted(name for name in os.listdir(directory) if name.endswith(".json.log"))
+    found = os.listdir(directory)
+    names = sorted(name for name in found if name.endswith(".json.log"))
     skipped: list[str] = []
     read = 0
     for name in names:
-        steps = _steps_of(os.path.join(directory, name.removesuffix(".log")), plan_hash)
+        steps, unread = _steps_of(os.path.join(directory, name.removesuffix(".log")), plan_hash)
+        if unread:
+            skipped.append(unread)
         if steps is None:
             continue
         # Only the logs of that plan are read, and at most so many: a log may be large.
@@ -928,22 +932,46 @@ def applied(plan_hash: str, directory: str) -> tuple[bool, list[str]]:
         for lines in runs.values():
             if all(status == "ok" for _, status in lines) and steps <= {step for step, _ in lines}:
                 return True, skipped
+    if not read and not skipped and any(name.endswith(".log") for name in found):
+        # A log whose plan was moved away cannot show that plan ran: say so, not just no.
+        skipped.append(moved(plan_hash))
     return False, skipped
 
 
-def _steps_of(path: str, plan_hash: str) -> set[object] | None:
-    """The ids of the steps of the plan at `path`, when it is the plan of `plan_hash`; else None."""
+def moved(plan_hash: str) -> str:
+    """What `applied` says when logs are there and no plan beside one is the plan of `plan_hash`."""
+    return (
+        f"no plan file with hash {bounded(plan_hash)} sits beside a log here (moved, renamed or remade?): "
+        "keep each plan beside its log"
+    )
+
+
+def _steps_of(path: str, plan_hash: str) -> tuple[set[object] | None, str]:
+    """The ids of the steps of the plan at `path`, when it is the plan of `plan_hash`; and why it was not read.
+
+    A plan that is not there, or is another plan, is passed over without a word. One that cannot be
+    read, is too large, or holds that hash and no steps is named: it may be the plan that ran.
+    """
+    name = bounded(os.path.basename(path))
     try:
         with open_regular(path, follow=False) as handle:
-            document = json.loads(handle.read(MAX_PLAN_BYTES))
+            data = handle.read(MAX_PLAN_BYTES + 1)
+    except FileNotFoundError:
+        return None, ""
     except (OSError, ValueError):
-        return None
+        return None, f"{name}, which cannot be read"
+    if len(data) > MAX_PLAN_BYTES:
+        return None, f"{name}, which is larger than {MAX_PLAN_BYTES // (1024 * 1024)} MiB"
+    try:
+        document = json.loads(data)
+    except ValueError:
+        return None, f"{name}, which is not a plan"
     if not isinstance(document, dict) or document.get("hash") != plan_hash:
-        return None
+        return None, ""
     steps = document.get("steps")
     if not isinstance(steps, list) or not steps:
-        return None
-    return {step.get("id") if isinstance(step, dict) else None for step in steps}
+        return None, f"{name}, which holds that plan's hash and no steps"
+    return {step.get("id") if isinstance(step, dict) else None for step in steps}, ""
 
 
 def log_lines(
