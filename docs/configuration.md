@@ -439,6 +439,129 @@ What to know before you run it:
 
 The listing of keys has no pages, so every key is read.
 
+### Between introduce and retire: Kubernetes (`rotate plan kubernetes-sync`)
+
+Once `introduce` has written the new key to Vault or AWS Secrets Manager, a cluster still holds the old
+one. The External Secrets Operator copies it into a Kubernetes Secret only at its next refresh, and a pod
+that read the Secret into its environment keeps the old value until it restarts. `kubernetes-sync` is the
+step between `introduce` and `retire`: it makes no key and writes no store, so its one phase is `sync`.
+
+```sh
+keylineage rotate apply introduce.json --approve HASH
+keylineage rotate plan kubernetes-sync --context prod-eu --namespace ml \
+  --credential pinecone-prod --graph graph.json --out sync.json
+keylineage rotate check sync.json
+keylineage rotate apply sync.json --approve HASH
+keylineage rotate plan pinecone-api-key --phase retire ...   # only once sync has run to its end
+```
+
+- **What it changes.** Each ExternalSecret gets a `force-sync` annotation, which makes the operator
+  refresh it at once. The plan waits until the ExternalSecret's synced version
+  (`status.syncedResourceVersion`) or its `Ready` condition is no longer what it noted first, then
+  checks that the version is new and `Ready` is `True` with the reason `SecretSynced`. Only then does it
+  restart each workload (`kubectl rollout restart`), one at a time, and wait for `kubectl rollout status`.
+- **What it proves, and what it does not.** A plan that runs to its end shows that each ExternalSecret
+  was refreshed from its store and wrote its Secret, and that each workload's new pods are running. It
+  does not show that the value is the new one: no Secret is read. That holds only if `introduce`
+  succeeded against the same store, server, namespace and region that the ExternalSecret's SecretStore
+  reads. Run `kubernetes-sync` only after that.
+- **Why the synced version, not `refreshTime`.** The operator writes both in one status update when a
+  refresh succeeds. But a periodic refresh already under way when the annotation is set also writes a
+  new `refreshTime`, from a fetch that may have been made before the new key was written. The synced
+  version is made from the ExternalSecret's annotations, so it changes only on a refresh that saw the
+  plan's own `force-sync` value.
+- **Where the targets come from.** Name them (`--external-secret NAME`, `--workload deployment/NAME`,
+  each repeatable), or give `--credential LABEL` with a graph. It finds the ExternalSecrets whose
+  `remoteRef` names a stated copy of the credential, and the Deployments, StatefulSets and DaemonSets
+  that read the Secret they make, by `env`, `envFrom` or a volume. A Secret is one object in a
+  namespace, so a workload is matched to it by namespace and name, wherever in the scanned trees its
+  manifest is. A plan with `--workload` and no ExternalSecret only restarts: after a rollout that
+  failed and was mended, it restarts the workloads the first plan did not reach.
+- **The cluster is always named.** A manifest does not say which cluster it is deployed to, so
+  `--context` is required. Every command that asks the cluster names it and `--namespace`; the plan's
+  first read, which reads only your kubeconfig, checks that it has that context. The context your shell
+  has selected is never used, and a plan whose commands name more than one context is refused. A
+  manifest that states no namespace is taken to be in `--namespace`, and the plan's reads find out if
+  it is not.
+- **Your kubeconfig decides where kubectl connects.** `--context` picks an entry of your kubeconfig;
+  the server, its certificates and the login behind it (a token, or a credential plugin such as
+  `aws eks get-token` or `gke-gcloud-auth-plugin`, which runs when the context is asked) are its own,
+  as they are for `gcloud`. A context pointed at another cluster between plan and apply is not
+  noticed: the plan names the context, not its server.
+- **Before anything changes**, `rotate check` runs these reads, each once:
+  - may this login patch each object, and list and watch each workload, as `rollout status` does
+    (`kubectl auth can-i`)?
+  - is each ExternalSecret `Ready`, and does it refresh when asked? With `refreshPolicy: OnChange`, or
+    `Periodic` with a `refreshInterval` above 0, it does; with `CreatedOnce`, or `refreshInterval: 0`,
+    it does not, and the check stops there;
+  - does it write its Secret? With `target.creationPolicy: None` the operator writes nothing yet says
+    `SecretSynced`, so the check stops;
+  - does any of its `remoteRef`s pin a `version`?
+  - is each Deployment unpaused, does each StatefulSet and DaemonSet use `RollingUpdate`, and has each
+    StatefulSet no `partition` above 0? `rollout status` calls a partitioned rollout complete while
+    the pods below the partition keep the old key.
+
+  The graph does not keep an ExternalSecret's refresh or creation policy, so these are found by the
+  check, not listed in the plan as not handled.
+- **No Secret is ever read.** A read takes one fixed field of an ExternalSecret's status or spec, or of
+  a workload's spec. A plan holds a `kubectl` command only in the shapes keylineage writes, so a plan file
+  edited to read a Secret, run `exec`, use another `--kubeconfig`, `--server`, `--token` or `--as`, or
+  call a plugin is refused. Your kuberc is left unread (`KUBERC=off`), so a command runs as written.
+  The Secret's `reconcile.external-secrets.io/data-hash` annotation, made from its value, is not read
+  either, nor the `message` of an ExternalSecret's condition, which a provider's error could fill.
+- **The resource is named in full**, `externalsecrets.external-secrets.io`, so that another CRD of the
+  kind `ExternalSecret` installed in the same cluster is never the one asked.
+- **Only a refresh or a rollout is waited for.** A plan read back is refused if any other read is to be
+  run again; a check runs every read once. A wait ends early on an answer that asking again cannot
+  change: the object not found, the login refused, a rollout past its progress deadline, a rollout
+  "only available for RollingUpdate" (an `OnDelete` strategy), or "no status viewer" for the kind.
+- **If a refresh fails or never comes**, the plan stops before any restart. When `Ready` turns
+  `False`, the wait ends and the operator's next tries are given up to 30 seconds (or `--sync-timeout`,
+  if shorter); then the plan stops, showing the condition's reason (`SecretSyncedError`,
+  `SecretImmutable`, ...). A refresh that never comes stops it when `--sync-timeout` is over. Pods keep
+  the old key, which still works.
+- **If a rollout fails or runs out of time**, the plan stops. Do not retire the old key. Past its
+  progress deadline, its new pods are failing on the new key. Refused (`Forbidden`), it was not
+  watched, and its pods may be fine or not: check it by hand. The reads before any change ask for
+  `list` and `watch` on each workload, so a refusal here means the login's access changed since. Nothing is rolled back: the Secret already holds the new value, so
+  pods rolled back would read it too. The workloads after it are not restarted: once the rollout is
+  mended, a plan of `--workload` alone restarts them.
+- **A rerun of the same plan** sets the same `force-sync` value, which changes nothing, so the plan
+  sees no refresh and stops before any restart. Make a new plan: its value is the time it is made.
+- **keylineage does not stop a retire plan.** It is made and runs whether or not sync ran, or
+  succeeded: running it only after sync has run to its end is yours to do.
+- **What the graph shows reading the credential another way** is listed in the plan as `not_handled`,
+  each with why:
+  - a Secret filled by the Vault Secrets Operator or the Secrets Store CSI driver;
+  - a file the Vault Agent injector writes;
+  - a Job, CronJob, bare Pod, ReplicaSet or Argo Rollout, and an object of a kind keylineage does not
+    read (a Knative Service, say) whose containers read the Secret;
+  - an ExternalSecret in another namespace, or one that pins a `version`. A pinned one fetches that
+    version again on every refresh;
+  - another ExternalSecret that writes the same Secret key from what is not a stated copy: its next
+    refresh may write the old value back;
+  - an ExternalSecret whose store the scan did not find, reading a key like the credential's;
+  - what the scan could not read in the manifests it read: a templated name, a `dataFrom.find` or a
+    generator, a kustomize transform not applied, a `ClusterExternalSecret`, a file that did not parse.
+    Only what may be in the plan's namespace is listed: a file whose objects the graph shows only in
+    another namespace is not, nor an object of a kind not read that reads only other Secrets. At most
+    20 are listed. What is left out is counted, on a line of its own; `keylineage scan` shows each.
+
+  What the scan could not see is not listed: manifests outside the trees you scanned, objects made by
+  hand or by another tool, and charts rendered elsewhere. Reloader's annotations are not read: a
+  workload Reloader watches is restarted by both, which does no harm.
+- **What a rollout does not wait for.** A Deployment's old pods, once terminating, are not counted by
+  `rollout status`: one may still hold the old key for its `terminationGracePeriodSeconds`. A GitOps
+  tool that heals drift (Argo CD's self-heal, Flux) may remove the `force-sync` annotation or revert
+  `restartedAt`; that makes the operator refresh again, or a workload roll out again, which does no harm.
+- **Not yet run against a real cluster.** What kubectl and the operator do is from their documentation
+  and source, and every command has been tested against a stand-in only.
+
+`--sync-timeout` (1 to 3600 seconds, default 120) and `--rollout-timeout` (1 to 3600, default 600) bound
+each wait. A plan holds at most 64 steps: one, then seven for each ExternalSecret and six for each
+workload. That is seven ExternalSecrets and two workloads, eight and one, one and nine, or none and
+ten. Make several plans for more, each for some of them.
+
 ### A Pinecone key's first generation (`rotate plan --phase create`)
 
 A key that has never been rotated by keylineage, or that does not exist yet, starts with `create`.

@@ -1281,7 +1281,9 @@
       "src": "k8s-secret:argo:_/batch-providers#pinecone"
     },
     {
-      "attrs": {},
+      "attrs": {
+        "external_secret": "rag-api-db"
+      },
       "dst": "external:chart:ClusterSecretStore/platform-aws:prod/rag-api/db",
       "evidence": [
         {
@@ -1330,6 +1332,7 @@
     },
     {
       "attrs": {
+        "external_secret": "rag-api-providers",
         "kv_version": "v2",
         "server": "https://vault.example.internal"
       },
@@ -1356,6 +1359,7 @@
     },
     {
       "attrs": {
+        "external_secret": "rag-api-providers",
         "kv_version": "v2",
         "server": "https://vault.example.internal"
       },

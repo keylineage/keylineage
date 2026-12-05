@@ -244,6 +244,8 @@ def _resolve_remote_refs(facts: Facts) -> None:
         else:
             local[(store.unit, store.namespace, store.name)].append(store)
 
+    # One edge for one Secret key filled from one remote key, whatever number of ExternalSecrets fill it: each is named.
+    synced: dict[tuple[str, str, Attrs], tuple[set[str], list[Evidence]]] = {}
     for ref in sorted(facts.remote_refs):
         if ref.store_kind == "ClusterSecretStore":
             candidates = cluster.get((ref.repository, ref.store_name), [])
@@ -276,9 +278,16 @@ def _resolve_remote_refs(facts: Facts) -> None:
             node = external(ref.unit, ref.store_kind, ref.store_name, ref.key, ref.property)
         merged = dict(edge_attrs)
         merged["version"] = ref.version
-        facts.edge(
-            Edge(ref.target, facts.node(node), "synced-from", "", attrs(**merged)), ref.evidence
+        names, found = synced.setdefault(
+            (ref.target, facts.node(node), attrs(**merged)), (set(), [])
         )
+        names.add(ref.external_secret)
+        found.append(ref.evidence)
+    for (target, source, kept), (names, found) in synced.items():
+        # The names, comma-separated: a Kubernetes object's name holds no comma.
+        named = attrs(**dict(kept), external_secret=",".join(sorted(names - {""})))
+        for evidence in found:
+            facts.edge(Edge(target, source, "synced-from", "", named), evidence)
 
 
 def _drop_repeated_mentions(facts: Facts) -> None:

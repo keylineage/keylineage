@@ -557,6 +557,7 @@ def test_every_recipe_is_offered_by_name_and_made_from_loose_options():
         "azure-storage-key",
         "databricks-token",
         "gcp-service-account-key",
+        "kubernetes-sync",
         "langsmith-api-key",
         "openai-api-key",
         "pinecone-api-key",

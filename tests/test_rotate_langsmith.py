@@ -108,6 +108,8 @@ def test_introduce_proves_the_old_key_s_scope_and_roles_then_makes_one_with_the_
     assert [undo.id for undo in create.undo] == ["find-the-new-key", "delete-the-new-key"]
     # Found by the name only this plan gives a key: after a create that may have made nothing, it is still asked.
     assert create.undo[0].by_name and not create.undo[0].retry
+    # A find by name is a field of schema 1.1: a build that reads only 1.0 refuses the plan rather than misread it.
+    assert plan.document()["schema"] == "1.1"
     assert create.undo[0].select == ("", "description", NAME, "id")
     assert create.undo[1].pipeline == ((*SHAPE, "--request", "DELETE", f"{KEYS}/<<orphan_key>>"),)
     assert steps["organization"].pipeline == ((*SHAPE, "--request", "GET", f"{HOST}/api/v1/platform/orgs/current/info"),)  # fmt: skip
@@ -189,6 +191,7 @@ def test_retire_checks_both_keys_are_alike_then_deletes_the_old_one():
         assert steps[f"{which}-key-org-role"].select == ("", "id", key, "org_role_id")
         assert steps[f"{which}-key-org-role"].expect == LANGSMITH_ORG_ROLE
     assert plan.steps[-1].pipeline == ((*SHAPE, "--request", "DELETE", f"{KEYS}/{LANGSMITH_OLD}"),)
+    assert plan.document()["schema"] == "1.0"  # no step finds by name or waits
     # Its text promises no time: how long LangSmith takes a deleted service key is not documented.
     assert "minute" not in plan.steps[-1].says
     assert "for service keys how long is not documented" in plan.steps[-1].says
@@ -659,10 +662,10 @@ def test_an_answer_with_a_second_key_field_stores_nothing_and_the_key_made_is_de
 
 def test_no_abbreviation_that_named_an_option_names_another_now(capfd):
     # `--org` for --organization (Pinecone's, written with `=`), `--re` for --resource-group: as before LangSmith's options.
+    # (`--r` names --rollout-timeout too since kubernetes-sync, with or without them.)
     assert main(["rotate", "plan", "pinecone-api-key", "--project", "pppppppp-0000-0000-0000-000000000001", "--old-key", "aaaaaaaa-0000-0000-0000-000000000001", "--org=-Org_00000000000001", "--name", "PINECONE__PROD__PROJECT_EDITOR__V2", "--store", "aws-sm:app/pinecone"]) == 0  # fmt: skip
     assert "  organization = -Org_00000000000001\n" in capfd.readouterr().out
     assert main(["rotate", "plan", "azure-storage-key", "--re", "rg", "--account", "mlprodstore", "--in-use", "key1", "--store", "azure-kv:kv-prod/a"]) == 0  # fmt: skip
-    assert main(["rotate", "plan", "azure-storage-key", "--r", "rg", "--account", "mlprodstore", "--in-use", "key1", "--store", "azure-kv:kv-prod/a"]) == 0  # fmt: skip
     capfd.readouterr()
     # LangSmith's options share a prefix no other option starts with.
     options = [o for a in plan_parser()._actions for o in a.option_strings if o.startswith("--")]
