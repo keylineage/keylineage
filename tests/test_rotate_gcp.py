@@ -553,3 +553,16 @@ def test_a_default_service_account_of_another_project_stops_the_plan_at_its_firs
     capfd.readouterr()
     assert main(["rotate", "check", str(tmp_path / "p.json")]) == 1
     assert "failed   service-account [read]" in capfd.readouterr().out
+
+
+def test_a_plan_doctored_to_find_by_name_where_it_finds_by_time_is_refused():
+    # Marked so, the find by time would be asked again, and asked after a create that may have made nothing.
+    built = plan_for()
+    document = built.document()
+    create = next(step for step in document["steps"] if step.get("undo"))
+    create["undo"][0]["by_name"] = True
+    document["hash"] = Plan(
+        built.recipe, built.phase, built.inputs, built.steps
+    ).hash  # any hash: refused before it
+    with pytest.raises(PlanError, match="finds by name only by the name this plan gives"):
+        from_document(document)

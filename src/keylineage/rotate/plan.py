@@ -48,6 +48,12 @@ _NAME = re.compile(r"[a-z][a-z0-9_-]{0,47}")
 _PLACEHOLDER = re.compile(r"<<([a-z][a-z0-9_]{0,31})>>")
 # What a captured value may be. It goes into a later command line, so it must be plain.
 _FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+# A find by name (`Step.by_name`) picks the item whose name, description or comment is the name the plan gives the new
+# key, one of these inputs: never any other field or value. Or, for Azure, an exact `--query` by display name, which
+# prints every match, so that two fail the find's pattern.
+NAME_FIELDS = ("name", "description", "comment")
+NAME_INPUTS = ("name", "comment", "display_name")
+_BY_DISPLAY_NAME = re.compile(r"\[\?displayName=='([A-Za-z0-9_-]{1,128})'\]\.keyId")
 _CAPTURED = re.compile(r"[A-Za-z0-9_+=,.@/:][A-Za-z0-9_+=,.@/:-]{0,199}")
 
 
@@ -91,10 +97,10 @@ class Step:
     # when `field` is empty. It is applied before expect, matches and capture.
     select: tuple[str, ...] = ()
     undo: tuple[Step, ...] = ()  # run in order if this step fails
-    # An undo's read finds what its step made by a name the plan chose, which nothing else has: so it cannot find
-    # another's value, and the undo runs even when the step is taken to have made nothing (`run.NOTHING_MADE`). A find
-    # by a time, or as "the other key", leaves this false. Written in the plan only when true, so a plan without it keeps
-    # its hash.
+    # An undo's read finds what its step made by the name the plan gave it (`named`), and fails on two: so it may be
+    # asked again while a listing lags, and after a step that may have made nothing it is still asked, to report what it
+    # finds (`run.execute`). A find by a time, or as "the other key", leaves this false. Written in the plan only when
+    # true, so a plan without it keeps its hash; accepted only on a find that is by the plan's own name (`Plan`).
     by_name: bool = False
 
     def __post_init__(self) -> None:
@@ -259,6 +265,15 @@ class Plan:
     def __post_init__(self) -> None:
         if not _NAME.fullmatch(self.recipe) or not _NAME.fullmatch(self.phase):
             raise PlanError("a plan needs a plain recipe name and phase")
+        names = {value for key, value in self.inputs if key in NAME_INPUTS and value}
+        for step in self.steps:
+            if step.by_name:
+                raise PlanError(f"step {step.id}: only an undo's find finds by name")
+            for inner in step.undo:
+                if inner.by_name and named(inner) not in names:
+                    raise PlanError(
+                        f"step {step.id}: {inner.id} finds by name only by the name this plan gives, in a name field"
+                    )
         if not all(_no_controls(k) and _no_controls(v) for k, v in self.inputs):
             raise PlanError("a plan's inputs must be plain text")
         if not 1 <= len(self.steps) <= MAX_STEPS:
@@ -419,6 +434,28 @@ def capturable(output: str) -> bool:
     return _CAPTURED.fullmatch(output) is not None
 
 
+def named(step: Step) -> str:
+    """The name a find picks its item by: a name field's value in its `select`, or an Azure display name; else empty.
+
+    Args:
+        step: A read step.
+
+    Returns:
+        The name, or an empty string when the step does not pick by one.
+    """
+    if step.select:
+        return step.select[2] if step.select[1] in NAME_FIELDS else ""
+    command = step.pipeline[0]
+    if (
+        command[:5] == ("az", "ad", "app", "credential", "list")
+        and step.matches
+        and "--query" in command
+    ):
+        found = _BY_DISPLAY_NAME.fullmatch(command[command.index("--query") + 1])
+        return found[1] if found else ""
+    return ""
+
+
 def _lines(step: Step, number: str, indent: str) -> list[str]:
     lines = [f"{indent}{number} [{step.effect}] {step.says}"]
     lines.append(
@@ -442,6 +479,11 @@ def _lines(step: Step, number: str, indent: str) -> list[str]:
         lines.append(f"{indent}    must match the pattern: {step.matches}")
     if step.capture:
         lines.append(f"{indent}    its output is kept as <<{step.capture}>>")
+    if step.by_name:
+        lines.append(
+            f"{indent}    found by its name, {named(step)}: asked again for a while; if the step may have made nothing,"
+            " it is only reported, and nothing is deleted"
+        )
     for position, inner in enumerate(step.undo, 1):
         lines += _lines(inner, f"if this fails, {position}:", indent + "    ")
     return lines

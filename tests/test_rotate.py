@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import os as system
+import shlex
 import stat
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from keylineage.rotate.plan import (
     capturable,
     fill,
     from_document,
+    named,
     render,
 )
 from keylineage.rotate.run import StepResult, execute, run_pipeline, succeeded
@@ -900,10 +902,11 @@ def test_a_program_that_hangs_is_stopped(monkeypatch):
     monkeypatch.setattr(rotate_run, "STEP_TIMEOUT_SECONDS", 0.3)
 
     assert run_pipeline((("sleep", "5"),), False) == (False, "", "no answer in 0.3 seconds")
+    # The first program, the one that makes the value, stopped: it may have made it.
     assert run_pipeline((("sleep", "5"), ("cat",)), True) == (
         False,
         "",
-        "sleep gave no answer in 0.3 seconds",
+        f"sleep gave no answer in 0.3 seconds: {rotate_run.MAYBE_MADE}",
     )
     assert run_pipeline((("true",), ("sleep", "5")), True) == (
         False,
@@ -947,9 +950,9 @@ def test_the_next_program_starts_only_if_the_one_before_succeeded(tmp_path):
     curl = tmp_path / "curl"
     curl.write_text('#!/bin/sh\nexit "$1"\n')
     curl.chmod(0o755)
-    for code, said in [(code, "") for code in (16, 18, 28, 52, 55, 56, 92)] + [
-        (22, f": {rotate_run.NOTHING_MADE}")
-    ]:
+    for code, said in [
+        (code, f": {rotate_run.MAYBE_MADE}") for code in (16, 18, 28, 52, 55, 56, 92)
+    ] + [(22, f": {rotate_run.NOTHING_MADE}")]:
         assert run_pipeline(((str(curl), str(code)), consumer), True) == (
             False,
             "",
@@ -1560,18 +1563,13 @@ def test_a_copy_from_a_secret_that_prints_no_value_stops_before_anything_is_writ
 
 # --- How an undo finds what its step made ------------------------------------------------------------------
 
-# The recipes whose undo finds the new key by a name the plan chose, which nothing else has; the others find it by a
-# time or as "the other key", which could be another's.
-BY_NAME = {"databricks-token": True, "pinecone-api-key": True, "openai-api-key": True,
-           "aws-iam-key": False, "azure-app-secret": False, "gcp-service-account-key": False}  # fmt: skip
+# The recipes whose undo finds the new key by the name the plan gave it; the others find it by a time or as "the other
+# key", which could be another's.
+BY_NAME = {"databricks-token": True, "pinecone-api-key": True, "openai-api-key": True, "azure-app-secret": True,
+           "aws-iam-key": False, "gcp-service-account-key": False}  # fmt: skip
 
 
-@pytest.mark.parametrize("listed", [True, False])
-@pytest.mark.parametrize(("recipe", "by_name"), sorted(BY_NAME.items()))
-def test_a_create_taken_to_have_made_nothing_is_undone_only_where_its_find_is_by_name(recipe, by_name, listed, monkeypatch):  # fmt: skip
-    # A wait long enough to ask many times, were the find asked again.
-    monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.5)
-    monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
+def introduced(recipe: str) -> Plan:
     old, new = KEYS[recipe]
     options = {
         "user": "ci", "old_key": old, "new_key": new, "app_id": "00000000-0000-0000-0000-000000000000", "years": 1,
@@ -1579,54 +1577,117 @@ def test_a_create_taken_to_have_made_nothing_is_undone_only_where_its_find_is_by
         "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"), "service_account": "svc_acct_0001",
         "store": ["databricks:ml/key"] if recipe == "databricks-token" else ["aws-sm:app/key"],
     } | (GCP if recipe == "gcp-service-account-key" else {})  # fmt: skip
-    built = recipes.build(
+    return recipes.build(
         recipe, "introduce", options, {"VAULT_ADDR": "https://vault.example.com:8200"}
     )
+
+
+def listing(find: Step, *items: tuple[str, str]) -> str:
+    """What a find's tool answers, listing these (name, id) items, in the form its step reads."""
+    if find.select:
+        _, field, _, take = find.select
+        rows = [{field: name, take: key} for name, key in items]
+        return json.dumps({find.select[0]: rows} if find.select[0] else rows)
+    return "\n".join(key for _, key in items)  # Azure: one id a line
+
+
+@pytest.mark.parametrize("found", ["nothing", "one", "error"])
+@pytest.mark.parametrize(("recipe", "by_name"), sorted(BY_NAME.items()))
+def test_after_a_create_that_may_have_made_nothing_a_find_by_name_reports_and_deletes_nothing(recipe, by_name, found, monkeypatch):  # fmt: skip
+    # A wait long enough to ask many times, were the find asked again.
+    monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.5)
+    monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
+    built = introduced(recipe)
     create = next(step for step in built.steps if step.undo)
-    assert [inner.by_name for inner in create.undo if inner.effect == "read"] == [by_name]
-    # The plan says so, and keeps saying so when read back.
-    assert from_document(json.loads(json.dumps(built.document()))) == built
-    asked: list = []
     find = create.undo[0]
+    assert [inner.by_name for inner in create.undo if inner.effect == "read"] == [by_name]
+    # The plan says so, keeps saying so when read back, and shows it to the person who approves it.
+    assert from_document(json.loads(json.dumps(built.document()))) == built
+    assert (f"found by its name, {named(find)}:" in render(built)) == by_name
+    key = KEYS[recipe][1]
+    asked: list = []
 
     def answer(pipeline, secret):
         asked.append(pipeline)
         if secret:
             return False, "", f"{pipeline[0][0]} failed (exit code 1): {rotate_run.NOTHING_MADE}"
-        if not listed:
-            return (
-                False,
-                "",
-                f"{pipeline[0][0]} failed (exit code 1)",
-            )  # the find itself could not answer
-        # The list the tool answers with, holding no item of that name.
-        return True, json.dumps({find.select[0]: []} if find.select else ""), ""
+        if found == "error":
+            return False, "", "the listing is unavailable"  # the find itself could not answer
+        # Another run of the same plan, or this run's lost answer, made a key of the plan's name.
+        return True, listing(find, *([(named(find), key)] if found == "one" else [])), ""
 
-    results = execute(Plan(built.recipe, built.phase, (), (create,)), False, answer)
-    undone = [result.id for result in results if "/undo/" in result.id]
-    if by_name:
-        # Found by name, the undo runs: asked once, since nothing was surely made.
-        assert undone == [f"{create.id}/undo/{find.id}"] and len(asked) == 2
-        if listed:
-            # It answered, and listed no key of that name: nothing to undo, which is no failed undo.
-            assert statuses(results)[1] == (undone[0], "ok", rotate_run.NOTHING_TO_UNDO)
-        else:
-            assert results[-1].status == "failed"
-            assert "what was made may still be there: look with" in results[-1].detail
-    else:
+    results = execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, answer)
+    undone = [result for result in results if "/undo/" in result.id]
+    # Nothing is deleted, whatever is found: what is found may be another run's. Only the create and the find ran.
+    if not by_name:
         assert undone == [] and len(asked) == 1
         # gcp's find needs the old key's time, which no step here gave: there is no command to show.
         assert f"{rotate_run.NOTHING_MADE}; nothing is undone" in results[0].detail
         assert ("look with" in results[0].detail) == (recipe != "gcp-service-account-key")
+        return
+    assert [result.id for result in undone] == [f"{create.id}/undo/{find.id}"] and len(asked) == 2
+    if found == "nothing":
+        assert (undone[0].status, undone[0].detail) == ("ok", rotate_run.NOTHING_TO_UNDO)
+    elif found == "one":
+        delete = shlex.join(fill(create.undo[1].pipeline[0], {find.capture: key}))
+        assert (undone[0].status, undone[0].output) == ("ok", key)
+        assert undone[0].detail == f"a key named {named(find)} exists (id {key}): if this run made it, delete it with {delete}"  # fmt: skip
+    else:
+        assert undone[0].status == "failed" and undone[0].detail.startswith(
+            "the listing is unavailable; what was made may still be there: look with "
+        )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        f"tool gave no answer in 120 seconds: {rotate_run.MAYBE_MADE}",  # keylineage stopped it
+        f"curl failed (exit code 28): {rotate_run.MAYBE_MADE}",  # sent, and no answer came
+    ],
+)
+@pytest.mark.parametrize("by_name", [True, False])
+def test_a_create_stopped_without_an_answer_is_treated_as_one_that_may_have_made_nothing(
+    failure, by_name
+):
+    plan = named_plan(by_name)
+    asked: list = []
+
+    def answer(pipeline, secret):
+        asked.append(pipeline[0][-1])
+        return (
+            (False, "", failure)
+            if pipeline[0][-1] == "break"
+            else (True, listing(plan.steps[0].undo[0], ("NAME", "k1")), "")
+        )
+
+    results = statuses(execute(plan, False, answer))
+    if by_name:
+        assert asked == ["break", "look"]
+        assert results[1] == ("break/undo/look", "ok", "a key named NAME exists (id k1): if this run made it, delete it with tool k1 clean")  # fmt: skip
+    else:
+        assert asked == ["break"] and results == [
+            ("break", "failed", f"{failure}; nothing is undone: look with tool look")
+        ]
+
+
+def named_plan(by_name: bool, *, delete: str = "<<found>>") -> Plan:
+    """A step whose undo finds what it made, by the plan's name or not, then deletes it."""
+    look = Step("look", "read look", "read", (("tool", "look"),), matches="[a-z0-9]+", capture="found", select=("data", "name", "NAME", "id"), by_name=by_name)  # fmt: skip
+    return Plan(
+        "r", "p", (("name", "NAME"),), (change("break", undo=(look, change("clean", delete))),)
+    )
 
 
 @pytest.mark.parametrize("by_name", [True, False])
-def test_after_a_value_surely_made_only_a_find_by_name_is_asked_again(by_name, monkeypatch):
-    # Stored nowhere, the value was made; a listing may not show it yet. A find by name is asked again until it does.
-    # A find by time is asked once: asked again, it could find a value someone else made meanwhile.
+def test_after_a_value_surely_made_only_a_find_by_name_is_asked_again_and_then_deletes(
+    by_name, monkeypatch
+):
+    # Stored nowhere, the value was made; a listing may not show it yet. A find by name is asked again until it does,
+    # then deletes it. A find by time is asked once: asked again, it could find a value someone else made meanwhile.
     monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 3600.0)
     monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
-    plan = Plan("r", "p", (), (change("break", undo=(read("look", capture="found", by_name=by_name), change("clean", "<<found>>"))),))  # fmt: skip
+    plan = named_plan(by_name)
+    find = plan.steps[0].undo[0]
     asked: list[int] = []
 
     def answer(pipeline, secret):
@@ -1634,7 +1695,7 @@ def test_after_a_value_surely_made_only_a_find_by_name_is_asked_again(by_name, m
             return False, "", "store failed (exit code 2)"
         if pipeline[0][-1] == "look":
             asked.append(1)
-            return True, "made" if len(asked) == 3 else "", ""
+            return True, listing(find, *([("NAME", "made")] if len(asked) == 3 else [])), ""
         return True, "", ""
 
     results = statuses(execute(plan, False, answer))
@@ -1643,39 +1704,63 @@ def test_after_a_value_surely_made_only_a_find_by_name_is_asked_again(by_name, m
         assert results[1:] == [("break/undo/look", "ok", ""), ("break/undo/clean", "ok", "")]
     else:
         assert len(asked) == 1
-        assert results[1:] == [
-            (
-                "break/undo/look",
-                "failed",
-                "the output is not plain enough to use in a later step; what was made may still be there: look with tool look",
-            )
-        ]
+        assert results[1:] == [("break/undo/look", "failed", "the output is not of the expected form; what was made may still be there: look with tool look")]  # fmt: skip
 
 
 def test_a_find_by_name_that_lists_nothing_after_a_value_surely_made_is_no_proof_none_was_made(
     monkeypatch,
 ):
     # The value was made (the store failed), and the listing has not shown it by the end of the wait: the undo fails,
-    # and says the value may still be there. Nothing to undo is said only after a step taken to have made nothing.
+    # and says the value may still be there. Nothing to undo is said only after a step that may have made nothing.
     monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.05)
     monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
-    plan = Plan("r", "p", (), (change("break", undo=(read("look", capture="found", matches="[a-z]+", by_name=True), change("clean", "<<found>>"))),))  # fmt: skip
-    answers = {"break": (False, "", "store failed (exit code 2)"), "look": (True, "", "")}
+    plan = named_plan(True)
+    answers = {
+        "break": (False, "", "store failed (exit code 2)"),
+        "look": (True, listing(plan.steps[0].undo[0]), ""),
+    }
     results = statuses(execute(plan, False, scripted(answers)))
-    assert results[1:] == [
-        ("break/undo/look", "failed", "the output is not of the expected form; what was made may still be there: look with tool look")
-    ]  # fmt: skip
+    assert results[1:] == [("break/undo/look", "failed", "the output is not of the expected form; what was made may still be there: look with tool look")]  # fmt: skip
 
 
-def test_only_a_read_finds_by_name_and_a_plan_without_it_keeps_its_hash():
+def test_a_found_key_whose_delete_cannot_be_filled_in_is_named_without_a_command():
+    plan = named_plan(True, delete="<<never>>")
+    answers = {"break": (False, "", f"tool failed (exit code 1): {rotate_run.NOTHING_MADE}"), "look": (True, listing(plan.steps[0].undo[0], ("NAME", "k1")), "")}  # fmt: skip
+    assert statuses(execute(plan, False, scripted(answers)))[1] == ("break/undo/look", "ok", "a key named NAME exists (id k1)")  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("look", "inputs"),
+    [
+        (Step("look", "read look", "read", (("tool", "look"),), by_name=True), (("name", "NAME"),)),  # no select: by time
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "created", "NAME", "id"), by_name=True), (("name", "NAME"),)),  # not a name field
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "OTHER", "id"), by_name=True), (("name", "NAME"),)),  # not the plan's name
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "NAME", "id"), by_name=True), (("project", "NAME"),)),  # not a name input
+        (Step("look", "read look", "read", (("az", "ad", "app", "credential", "list", "--query", "[?displayName=='NAME'].keyId | [0]"),), matches="x", by_name=True), (("display_name", "NAME"),)),  # takes the first of two
+        (Step("look", "read look", "read", (("az", "ad", "app", "credential", "list", "--query", "[?displayName=='NAME'].keyId"),), by_name=True), (("display_name", "NAME"),)),  # no pattern to fail two
+    ],
+)  # fmt: skip
+def test_by_name_is_refused_on_a_find_that_is_not_by_the_plan_s_own_name(look, inputs):
+    with pytest.raises(PlanError, match="finds by name only by the name this plan gives"):
+        Plan("r", "p", inputs, (change("break", undo=(look,)),))
+
+
+def test_only_an_undo_s_read_finds_by_name_and_a_plan_without_it_keeps_its_hash():
     with pytest.raises(PlanError, match="only a read step finds by name"):
         change("clean", by_name=True)
-    plain = Plan("r", "p", (), (change("break", undo=(read("look"),)),))
+    with pytest.raises(PlanError, match="only an undo's find finds by name"):
+        Plan("r", "p", (("name", "NAME"),), (named_plan(True).steps[0].undo[0],))
+    plain, by_name = named_plan(False), named_plan(True)
     # Not written when false: a plan made before the field keeps its hash.
     assert "by_name" not in json.dumps(plain.document())
-    named = Plan("r", "p", (), (change("break", undo=(read("look", by_name=True),)),))
-    assert named.document()["steps"][0]["undo"][0]["by_name"] is True and named.hash != plain.hash
-    doctored = named.document()
+    assert (
+        by_name.document()["steps"][0]["undo"][0]["by_name"] is True and by_name.hash != plain.hash
+    )
+    az_find = Step("look", "read look", "read", (("az", "ad", "app", "credential", "list", "--query", "[?displayName=='N1'].keyId"),), matches="x", by_name=True)  # fmt: skip
+    assert named(az_find) == "N1" and Plan(
+        "r", "p", (("display_name", "N1"),), (change("break", undo=(az_find,)),)
+    )
+    doctored = by_name.document()
     doctored["steps"][0]["undo"][0]["by_name"] = "yes"
     with pytest.raises(PlanError, match="a step's fields are not as keylineage writes them"):
         from_document(doctored)

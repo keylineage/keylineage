@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 SECRET = "dapiPLANTEDTOKENVALUE0123456789abcdef"
+OTHER_RUN_TOKEN_ID = "bb" * 32
 NEW_TOKEN_ID = "aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44"
 
 
@@ -33,6 +34,13 @@ def main(argv: list[str]) -> int:
     def option(name: str) -> str:
         return argv[argv.index(name) + 1] if name in argv else ""
 
+    if argv[:2] == ["tokens", "create"] and (state / "other-run").exists():
+        # Another run of the same plan made its token, with the same comment, just before this one was refused.
+        made = json.loads((state / "tokens.json").read_text())
+        made.append({"token_id": OTHER_RUN_TOKEN_ID, "comment": option("--comment")})
+        (state / "tokens.json").write_text(json.dumps(made))
+        sys.stderr.write("Error: RESOURCE_EXHAUSTED: too many requests\n")
+        return 1
     if argv[:2] == ["tokens", "list"] and (state / "list-broken").exists():
         sys.stderr.write("Error: the service is unavailable\n")
         return 1

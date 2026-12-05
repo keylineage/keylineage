@@ -237,6 +237,33 @@ keylineage naming apply names.json --approve HASH --root DIR
 
 `naming check` always exits 0; it reports and does not fail.
 
+### When a step that makes a key fails
+
+A step that makes a key and stores it has an undo: it finds the new key and deletes it, so that no key
+is left that nobody holds. What it does hangs on two things.
+
+**Was the key made?** If the program that makes the key ran and a later one failed (the store, say),
+the key was made. If the program that makes it failed, it is taken to have made nothing; if it gave
+no answer in time, or was curl that sent its request and had no full answer, it may have. In those
+two cases the vendor may have made the key with its answer lost, or another run of the same plan may
+have made one of the same name at the same moment, and keylineage cannot tell which.
+
+**How is the key found?**
+
+- By the name the plan gave it (`databricks-token`'s comment, `openai-api-key`'s and
+  `pinecone-api-key`'s name, `azure-app-secret`'s display name). The plan shows this under the find:
+  "found by its name, ...". Two keys of that name fail the find. After a key surely made, the find is
+  asked again for up to 90 seconds, as a listing can lag, and the key is deleted. After a step that
+  may have made nothing, the find is asked once, and nothing is deleted: it reports "nothing to undo:
+  no key of that name was made", or "a key named X exists (id Y): if this run made it, delete it
+  with ...", since the key could be the other run's.
+- Otherwise: `aws-iam-key` finds it as the user's other key, `gcp-service-account-key` as the one
+  key made after the old one. Either could be someone else's. After a key surely made, the find is
+  asked once, and the key deleted if found. After a step that may have made nothing, the undo is not
+  run, and the step's message gives the command that looks. For `aws-iam-key` asking again would be
+  safe (a user has two keys at most, so the other key is ours), but it is not done: a key made but not
+  stored that IAM does not list yet is left, and the find's message gives the command that looks.
+
 ### An OpenAI API key (`rotate plan openai-api-key`)
 
 OpenAI has no command-line tool for its Administration API, so the recipe asks it with `curl`. The admin
@@ -331,9 +358,8 @@ Vault secret's previous version), then plan again.
 **If the key could not be stored.** The plan deletes the key it made, which it finds the same way. It
 looks once: looked for again, the one key made after the old one could be someone else's. If it
 cannot find exactly one, it fails, saying the key may still be there and giving the `keys list`
-command that looks. If gcloud itself failed, the create is taken to have made nothing and nothing is
-deleted; gcloud can fail after Google made the key, though, so the step's message gives the same
-command to look with.
+command that looks. If gcloud itself failed, or gave no answer in time, nothing is deleted: see
+[when a step that makes a key fails](#when-a-step-that-makes-a-key-fails).
 
 A key id is what follows `keys/` in `gcloud iam service-accounts keys list`, and a key file's
 `private_key_id`. Google documents no form for it; its examples have 40 and 21 hexadecimal digits,
