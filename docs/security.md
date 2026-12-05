@@ -41,13 +41,24 @@ A rotation plan holds the commands that rotate a credential, and the store ident
 never holds the new value: that moves between the vendor tools through an operating-system pipe.
 The value is written only to the stores the plan names: AWS Secrets Manager, Parameter Store (a
 SecureString already there, under the KMS key and tier it has), Azure Key Vault, Databricks scopes
-and Vault KV version 2. Every writer takes it on standard input, never as an argument.
+and Vault KV version 2. Every writer takes it on standard input, never as an argument. The aws tool
+writes it nowhere else: before any step runs, the plan asks whether the profile keeps the tool's
+history (`cli_history`, which would keep every request and answer in
+`~/.aws/cli/history/history.db`) and stops if it does, and the tool is sent to AWS's own endpoint,
+whatever `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or the profile's `endpoint_url` say. A proxy that
+intercepts TLS, with its CA given to the tool through the profile's `ca_bundle`, can still read it.
 
 ## What it asks
 
-- **Vendor tools only.** `keylineage` has no network code of its own. Remote requests are made by
-  `gh`, `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc`, `kubectl`, `curl` or `git`, each
-  with the login its owner already set up. keylineage never holds a token, never reads a credential file, and never asks for a scope.
+- **Vendor tools, and `curl` for a vendor with none.** `keylineage` has no network code of its own. Remote
+  requests are made by `gh`, `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc`, `kubectl` or `git`, each
+  with the login its owner already set up. A vendor with no tool of its own (OpenAI) is asked with `curl`, in one
+  fixed shape that keylineage writes and checks, reading no `.curlrc`: `curl` sends that vendor's admin key,
+  which you give keylineage's process in an environment variable (`OPENAI_ADMIN_KEY`), and reads it there
+  itself. keylineage's process inherits it from your shell, as any program does, never reads it, and
+  passes it to no program it starts but a plan's `curl`. Export it, and every other program your shell
+  starts gets it too: give it to the one command instead (configuration). It never holds a token, never reads a credential
+  file, and never asks for a scope.
 - **No shell.** Each tool is run with an argument list, never through a shell, and only five modules
   start a process. The test suite checks both.
 - **Read-only, unless you approve a change.** Probes and scans only read. A cleanup or rotation runs

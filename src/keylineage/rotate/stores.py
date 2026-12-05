@@ -32,7 +32,11 @@ gives no value; `recipes.build`), since a write that names no key is encrypted u
 SSM API reference), and one that names no tier takes the account's default tier. Its policies are
 kept ("All existing policies are preserved until you send new policies"). The old value stays in
 the parameter's history, as Secrets Manager keeps the old one as `AWSPREVIOUS`, until 100 newer
-versions push it out. A standard parameter holds 4 KB, an advanced one 8 KB.
+versions push it out; with 100 there and a label on the oldest, the write fails
+(`ParameterMaxVersionLimitExceeded`, "Parameter Store versions"). A standard parameter holds 4 KB,
+an advanced one 8 KB. A parameter is never named by its ARN, and a shared one is written in the
+account that owns it. A reader of a label or a version keeps the old value: a write moves neither
+(`guard.pinned` lists such readers).
 """
 
 from __future__ import annotations

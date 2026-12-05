@@ -23,7 +23,7 @@ from keylineage.cli import main
 from keylineage.model import SCHEMA
 from keylineage.rotate import fanout, guard, recipes, stores
 from keylineage.rotate import run as rotate_run
-from keylineage.rotate.plan import Plan, PlanError, Step, choose
+from keylineage.rotate.plan import Plan, PlanError, Step, choose, fill
 
 PARAMETER = "aws-ssm:/ml/pinecone/api-key"
 SCOPED = "aws-ssm:[123456789012/eu-west-1]/ml/pinecone/api-key"
@@ -172,6 +172,7 @@ def test_the_key_and_tier_are_taken_from_the_one_parameter(output, take, kept):
             "of one parameter",
         ),
         (lambda c: (*c[:4], "Key=Name,Option=Equals,Values=-x", *c[5:]), "of one parameter"),
+        (lambda c: (*c[:4], c[4] + ",/ml/other", *c[5:]), "of one parameter"),  # two values
         (lambda c: (*c[:6], "Parameters", *c[7:]), "of one parameter"),
         (lambda c: (*c[:8], "text"), "of one parameter"),
         (lambda c: c[:7], "of one parameter"),  # no output named: the shell's own default
@@ -484,6 +485,12 @@ def test_a_parameter_listed_as_no_securestring_is_named_until_it_is_replaced_by_
     assert fanout.stores_of(document, "pinecone-prod", [other]) == ([PARAMETER], [other])
     # One a plan could write may be named too: left out, and listed with what is replaced by hand.
     assert fanout.stores_of(copies_of(PARAMETER, VAULT), "pinecone-prod", [PARAMETER]) == ([VAULT], [PARAMETER])  # fmt: skip
+    # The type is the probe's listing's alone: an edge of another kind says nothing of it.
+    said = copies_of(PARAMETER)
+    said["edges"].append(
+        {"src": PARAMETER, "dst": "file:x", "kind": "mentions", "attrs": {"type": "String"}}
+    )
+    assert fanout.stores_of(said, "pinecone-prod") == ([PARAMETER], [])
 
 
 def test_a_reader_of_one_version_of_a_parameter_is_listed_over_the_plan():
@@ -565,3 +572,38 @@ def test_copies_verify_reads_no_aws_copy_where_the_profile_keeps_the_aws_history
     monkeypatch.setenv("PATH", str(tmp_path / "nowhere"))
     assert "could not be asked" in verify.history_kept(verify.Options())
     assert "only where the profile keeps no history of the tool's answers: aws configure get cli_history" in verify.plan(stated, verify.Options())  # fmt: skip
+
+
+# --- A KMS key filled into the write ----------------------------------------------------------------
+
+ARN = "arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+
+
+@pytest.mark.parametrize("key", ["alias/aws/ssm", "alias/x", ARN])
+def test_a_parameter_s_kms_key_is_filled_into_its_write_as_read(tools, tmp_path, capfd, key):
+    start(tools, {"/ml/pinecone/api-key": {**parameter(), "KeyId": key}})
+    plan, approved = planned(tmp_path, capfd, PARAMETER)
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 0
+    capfd.readouterr()
+    stored = held(tools)["ssm"]["/ml/pinecone/api-key"]
+    assert (stored["KeyId"], stored["Value"]) == (key, NEW_VALUE)
+
+
+@pytest.mark.parametrize(
+    "key", ["file://x", "-x", "a b", "a=b", "a'b", 'a"b', "https://x", "alias/..", ""]
+)
+def test_a_kms_key_of_any_other_shape_is_never_filled_into_a_write(key):
+    store = stores.parse(PARAMETER)
+    name, tier = store.held_as
+    plan = plan_for(PARAMETER)
+    write = next(step for step in plan.steps if step.effect != "read")
+    takers = {name: stores.SSM_KEY, tier: stores.SSM_TIERS}
+    captured = {name: key, tier: "Standard", "new_key_id": "x"}
+    filled = tuple(fill(command, captured) for command in write.pipeline)
+    assert (
+        rotate_run._filled(write, filled, captured, takers)
+        == f"<<{name}>> is not a plain id (letters, digits, _ and -), so it is not filled in"
+    )
+    # Its shape is the read's that took it: a value another read took, or none, is a plain id.
+    assert rotate_run._shape(name, takers).pattern == stores.SSM_KEY
+    assert rotate_run._shape(name, {name: "[a-z/]+"}) is rotate_run._PLAIN_FILLED

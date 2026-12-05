@@ -279,33 +279,105 @@ A store is named as the graph names it, so `--credential LABEL` takes the stores
 | HashiCorp Vault KV version 2 | `vault:[MOUNT]KEY#FIELD` | the one field, keeping the secret's others |
 
 A store named with an account and region is written in that region, and the plan first checks that
-it runs in that account. Before a parameter is written, the plan reads its type, KMS key and tier,
-and none of its value (`aws ssm describe-parameters`): a parameter that is not there, or is not a
-SecureString, stops the plan before any key is made, and the write names the key and tier it read,
-so that neither changes. The old value stays in the parameter's history until 100 newer versions
-push it out.
+it runs in that account. One named without them (`aws-sm:NAME`, `aws-ssm:NAME`) is written in the
+profile's region, in whatever account the profile reaches.
+
+Before any step runs, in `rotate check` too, the plan asks the aws tool whether each profile a value
+passes through keeps the tool's history (`aws configure get cli_history`). With `cli_history =
+enabled` the tool keeps every request and answer, the new key's value in them, in
+`~/.aws/cli/history/history.db`, so the plan stops: turn it off with `aws configure set cli_history
+disabled`. `copies verify` reads no AWS copy under such a profile. Every `aws` command goes to AWS's
+own endpoint: `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_<SERVICE>` are not given to it, nor is
+`AWS_CA_BUNDLE`, and an `endpoint_url` in the profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`).
+A `ca_bundle` in the profile, and a proxy in `HTTPS_PROXY`, are still used: a proxy that intercepts
+TLS, with its CA given to the tool, can read what the tool sends.
+
+#### A Parameter Store parameter
+
+A parameter is named by its name, never its ARN or a version (`NAME:3`). A shared parameter is
+written in the account that owns it. Before it is written, the plan reads its type, KMS key and
+tier, and none of its value (`aws ssm describe-parameters`, filtered to its exact name): a parameter
+that is not there, or is not a SecureString, stops the plan before any key is made, and the write
+names the key and tier it read, so that neither changes. What `put-parameter --overwrite` keeps,
+and what can make it fail once the key is made (the undo then deletes the key, as for any store
+written first):
+
+- **Its policies.** "All existing policies are preserved until you send new policies" (PutParameter),
+  and the plan sends none: an `Expiration` policy deletes the parameter, the new key in it, on its date.
+- **Its history.** The old value stays as an earlier version until 100 newer versions push it out.
+  If 100 versions are there and the oldest has a label, the write fails instead
+  (`ParameterMaxVersionLimitExceeded`): move the label to a newer version first.
+- **Its allowed pattern.** A parameter with an `AllowedPattern` the new key does not match refuses the write.
+- **Its size.** A standard parameter holds 4 KB and an advanced one 8 KB, and the write keeps the tier.
+  A Google Cloud key file is about 2.3 KB.
+
+A reader of a label (`NAME:LABEL`) or of a version (`NAME:3`, `{{resolve:ssm-secure:NAME:3}}`) keeps
+the old value: a write makes a new version, and moves no label. Move the label
+(`aws ssm label-parameter-version`) or change the reference by hand. With `--graph`, the plan lists
+over its hash each reader of one version the graph has.
+
+What the login needs, beyond what the recipe asks of it:
+
+| When | Permission |
+| --- | --- |
+| Every plan with a parameter | `ssm:DescribeParameters` (on `*`: it takes no resource) |
+| The parameter is written | `ssm:PutParameter` on it; under a customer managed key, `kms:Encrypt` (standard tier) or `kms:GenerateDataKey` (advanced tier) on that key |
+| It is the first store, so other stores are copied from it | `ssm:GetParameter` on it, and `kms:Decrypt` on its key |
+| It is named with an account | `sts:GetCallerIdentity`, which needs no permission |
+
+The AWS managed key (`alias/aws/ssm`) takes no access policy of yours ("you cannot establish access
+control policies for the default `aws/ssm` KMS key", Parameter Store's KMS page): the KMS permissions
+above are for a customer managed key.
 
 ### An OpenAI API key (`rotate plan openai-api-key`)
 
-OpenAI has no command-line tool for its Administration API, so the recipe asks it with `curl`. The admin
-key (made in the dashboard's admin keys) stays in the environment as `OPENAI_ADMIN_KEY`: `curl` reads it
-there itself, so it is on no command line and in no plan, and keylineage never reads it. A plan holds a
-`curl` command only in the one shape keylineage writes, to `api.openai.com` over HTTPS, and a check runs
-only its `GET`s.
+OpenAI has no command-line tool for its Administration API, so the recipe asks it with `curl`, which
+holds no login of its own: it sends an admin key (made in the dashboard's admin keys) that you give
+keylineage's process as `OPENAI_ADMIN_KEY`. `curl` reads it there itself, so it is on no command line and
+in no plan. keylineage's process inherits it, as any program started with it does, but never reads it,
+and of every program keylineage starts (a plan's, a probe's, a fetch's), only a plan's `curl` is given it.
+A plan holds a `curl` command only in the one shape keylineage writes, to `api.openai.com` over HTTPS,
+reading no `.curlrc` of yours, and a check runs only its `GET`s.
 
 The new key is made for one of the project's service accounts, the only kind of key the API can make,
-and named by the policy then its generation, as Pinecone's is:
+and named by the policy then its generation, as Pinecone's is. A key keylineage did not make (any other
+name) is replaced by `__V1`; after that, each rotation is the next generation, and the old key must be
+named the generation before:
 
 ```sh
-export OPENAI_ADMIN_KEY=...   # never on the command line
+read -rs OPENAI_ADMIN_KEY   # typed, not shown, not in the history; a shell variable, not exported
 keylineage rotate plan openai-api-key --project proj_... --service-account svc_acct_... \
-  --old-key key_... --name OPENAI__PROD__SEARCH__V2 --store 'vault:[secret]ml/openai#api_key' --out openai.json
-keylineage rotate apply openai.json --approve HASH
+  --old-key key_... --name OPENAI__PROD__SEARCH__V1 --store 'vault:[secret]ml/openai#api_key' --out openai.json
+OPENAI_ADMIN_KEY="$OPENAI_ADMIN_KEY" keylineage rotate check openai.json
+OPENAI_ADMIN_KEY="$OPENAI_ADMIN_KEY" keylineage rotate apply openai.json --approve HASH
 keylineage rotate plan openai-api-key --phase retire --project proj_... --old-key key_... --new-key key_... --out retire.json
 ```
 
-A key a person made is replaced by one of the service account. Whether a key of the new name already
-exists is read from the project's first 100 keys.
+The key is given to the one keylineage command that needs it (`check`, `apply`, `tools --for`), never
+exported: an exported variable reaches every program the shell starts after it.
+
+- **What the new key may do.** It is made with its name alone: no scopes, no spend limit and no expiry.
+  OpenAI's description of a key shows no scopes, so the old key's cannot be carried over, and its
+  reference does not say what a key made without scopes may do. `introduce` stores the key and copies it
+  to every store in the same run, so restrict it in the dashboard right after `introduce`, before anything
+  reads the stores again (an ExternalSecret's refresh, a restart).
+- **A project of 100 keys or more is refused** before anything is made: the plan finds keys by name in
+  one listing of 100, and the new key must be in it. Keys someone else makes between that check and the
+  create can still push the new key past the listing; then `new-key-id` finds nothing, as below.
+- **If `new-key-id` finds nothing**, the key was made and stored in the first store only: the run stops
+  before the copies. Copy it to the other stores (or make and apply a plan with `--store` for each), and
+  give its id, from the dashboard, to retire. Retire before that would leave the other stores' readers
+  with a deleted key.
+- **`curl` is not given** `CURL_HOME`, `SSLKEYLOGFILE`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` or `SSL_CERT_DIR`,
+  so it checks the vendor's certificate against its default CA store only (on macOS's own curl, the
+  system keychain). A CA given only through one of those variables is not trusted by a plan's curl: put
+  it in the system store. So a TLS-intercepting proxy whose CA you gave that way stops the request; one
+  whose CA is in the system store does not, and sees the request. A proxy named in `HTTPS_PROXY` is still
+  used. A curl whose own CA store is empty or elsewhere (Nix, a minimal container) fails the same way.
+- **`check` and `apply` refuse at once** when `OPENAI_ADMIN_KEY` is not set, or is empty, in their
+  environment: nothing runs.
+- **Retire** deletes the old key even if it was revoked. Run again after a retire that deleted it, it stops
+  at the old key's read with a 404: the key is already gone.
 
 ### A Google Cloud service account key (`rotate plan gcp-service-account-key`)
 

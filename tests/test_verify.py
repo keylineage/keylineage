@@ -508,6 +508,8 @@ def test_a_tool_s_trace_settings_are_not_given_it(tools, monkeypatch):
         "AZURE_CORE_ENABLE_HTTP_LOGGER",
         "CLOUDSDK_CORE_LOG_HTTP",
         "AWS_TRACE",
+        "OPENAI_ADMIN_KEY",  # a vendor's admin key, which only `rotate`'s curl is given
+        "SSLKEYLOGFILE",  # aws and az would write the TLS session keys of the read that carries the value
     ):
         monkeypatch.setenv(name, "1")
     monkeypatch.setenv("KEPT_SETTING", "1")
@@ -520,6 +522,8 @@ def test_a_tool_s_trace_settings_are_not_given_it(tools, monkeypatch):
             "AZURE_CORE_ENABLE_HTTP_LOGGER",
             "CLOUDSDK_CORE_LOG_HTTP",
             "AWS_TRACE",
+            "OPENAI_ADMIN_KEY",
+            "SSLKEYLOGFILE",
         )
     )
 
@@ -562,3 +566,15 @@ def test_a_nested_or_dotted_vault_mount_is_read_as_the_probe_lists_it(entry, mou
     assert isinstance(
         verify.how_to_read("vault:[team/../kv]app/db", verify.Options("", "", {})), str
     )
+
+
+def test_an_aws_copy_is_read_from_aws_s_own_endpoint(tools, monkeypatch):
+    for name in ("AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSM", "AWS_CA_BUNDLE"):
+        monkeypatch.setenv(name, "https://127.0.0.1:9")
+    assert digest("aws-ssm:/app/openai")[0]
+    given = json.loads((tools / "aws.env").read_text())
+    assert "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS" in given
+    assert not {"AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSM", "AWS_CA_BUNDLE"} & set(given)
+    # Another store's tool is given its environment as it is.
+    assert digest("azure-kv:kv-prod/openai")[0]
+    assert "AWS_CA_BUNDLE" in json.loads((tools / "az.env").read_text())
