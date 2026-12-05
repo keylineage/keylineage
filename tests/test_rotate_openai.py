@@ -422,6 +422,7 @@ def test_only_curl_is_given_the_admin_key_and_curl_no_config_place_key_log_or_ot
     for command in [("vault", "kv", "patch"), JSON_VALUE, ("grep", "."), ("tr", "-d", "\\n"), ("aws", "secretsmanager")]:  # fmt: skip
         given = rotate_run._environment(command)
         assert "OPENAI_ADMIN_KEY" not in given
+        assert "SSLKEYLOGFILE" not in given  # aws and az write TLS session keys there too
         assert (
             given["CURL_HOME"] == "set-CURL_HOME"
         )  # what curl is not given, another tool may need
@@ -532,6 +533,8 @@ def _sed(answer: str) -> str:
         ('{"object":"organization.project.service_account.api_key","value":"sk-REAL","name":"N","spend_limit":{"value":"100.00"}}', "sk-REAL"),
         # Indented, with a later nested value on a line of its own: only the first, and sed stops there.
         ('{\n  "value": "sk-REAL",\n  "name": "N",\n  "spend_limit": {\n    "value": "100.00"\n  }\n}\n', "sk-REAL\n"),
+        # Indented, with a later nested value that is a key too: still only the first, since sed stops there.
+        ('{\n  "value": "sk-REAL",\n  "spend_limit": {\n    "value": "sk-OTHER"\n  }\n}\n', "sk-REAL\n"),
         # A listing's redacted_value is not the key's value.
         ('{"id":"key_1","redacted_value":"sk-...xyz","name":"N"}', ""),
         # The answer that makes a service account nests its key's value under api_key.
@@ -663,3 +666,25 @@ def test_a_key_given_as_the_name_is_refused_and_never_printed(tools, capfd):
         assert (
             "the name given does not, and holds more than upper-case letters, digits and _" in err
         )
+
+
+@pytest.mark.parametrize(
+    ("answer", "status", "said"),
+    [
+        # A 200 that is no listing (an error object): the find fails, and says where to look.
+        ('{"error":{"message":"busy"}}', "failed", "the output holds no list to choose from; what was made may still be there: look with "),
+        # An empty listing, or `{}`: no key of that name, so nothing to undo.
+        ('{"data":[],"has_more":false}', "ok", rotate_run.NOTHING_TO_UNDO),
+        ("{}", "ok", rotate_run.NOTHING_TO_UNDO),
+    ],
+)  # fmt: skip
+def test_after_a_create_that_may_have_made_its_key_only_a_real_empty_listing_is_nothing_to_undo(
+    answer, status, said
+):
+    create = next(step for step in plan_for().steps if step.id == "create-and-store")
+    answers = iter(
+        [(False, "", f"curl failed (exit code 28): {rotate_run.MAYBE_MADE}"), (True, answer, "")]
+    )
+    results = rotate_run.execute(Plan("openai-api-key", "introduce", (("name", NAME),), (create,)), False, lambda pipeline, secret: next(answers))  # fmt: skip
+    assert [(r.id, r.status) for r in results] == [("create-and-store", "failed"), ("create-and-store/undo/find-the-new-key", status)]  # fmt: skip
+    assert results[1].detail.startswith(said)
