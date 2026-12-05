@@ -47,6 +47,7 @@ NEEDS = {
     "rotate databricks-token": ("databricks",),
     "rotate pinecone-api-key": ("pc",),
     "rotate openai-api-key": ("curl",),
+    "rotate gcp-service-account-key": ("gcloud",),
     "naming apply --pr": ("git", "gh", "glab"),
     "pr-check": ("git",),
 }

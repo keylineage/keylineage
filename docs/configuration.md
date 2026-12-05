@@ -237,6 +237,35 @@ keylineage naming apply names.json --approve HASH --root DIR
 
 `naming check` always exits 0; it reports and does not fail.
 
+### When a step that makes a key fails
+
+A step that makes a key and stores it has an undo: it finds the new key and deletes it, so that no key
+is left that nobody holds. What it does hangs on two things.
+
+**Was the key made?** If the program that makes the key ran and a later one failed (the store, say),
+the key was made. If the program that makes it failed, it is taken to have made nothing; if it gave
+no answer in time, or was curl that sent its request and had no full answer, it may have. In those
+two cases the vendor may have made the key with its answer lost, or another run of the same plan may
+have made one of the same name at the same moment, and keylineage cannot tell which.
+
+**How is the key found?**
+
+- By the name the plan gave it (`databricks-token`'s comment, `openai-api-key`'s and
+  `pinecone-api-key`'s name, `azure-app-secret`'s display name). The plan shows this under the find:
+  "found by its name, ...". Two keys of that name fail the find. After a key surely made, the find is
+  asked again for up to 90 seconds, as a listing can lag, and the key is deleted. After a step that
+  may have made nothing, the find is asked once, and nothing is deleted: it reports "nothing to undo:
+  no key of that name was made", or "a key named X exists (id Y): if this run made it, delete it
+  with ...", since the key could be the other run's.
+- Otherwise: `aws-iam-key` finds it as the user's other key, `gcp-service-account-key` as the one
+  key made after the old one. Either could be someone else's after a step that may have made
+  nothing: then the undo is not run, and the step's message gives the command that looks. After a key
+  surely made, the key is deleted if found. `gcp-service-account-key`'s find is asked once, since a
+  key someone makes meanwhile would be found too. `aws-iam-key`'s is asked again for up to 90 seconds,
+  as IAM's list can lag: the plan checked the user had only the old key, and a user has two at most,
+  so once this run's key is made the other key is it. The plan shows this under the find ("the user's
+  key other than ...").
+
 ### An OpenAI API key (`rotate plan openai-api-key`)
 
 OpenAI has no command-line tool for its Administration API, so the recipe asks it with `curl`, which
@@ -283,6 +312,99 @@ exported: an exported variable reaches every program the shell starts after it.
   `HTTPS_PROXY` is still used.
 - **Retire** deletes the old key even if it was revoked. Run again after a retire that deleted it, it stops
   at the old key's read with a 404: the key is already gone.
+
+### A Google Cloud service account key (`rotate plan gcp-service-account-key`)
+
+The recipe asks through `gcloud`, with the login it holds, in three phases, as `aws-iam-key` does:
+`introduce` makes a new key and stores it, `retire` disables the old key (`gcloud iam service-accounts
+keys enable` switches it back on), and `remove` deletes it once it is disabled. A service account may
+have up to 10 keys, so the plan first checks the account has 9 user-managed keys or fewer.
+
+`rotate check` and `rotate apply` run gcloud as it is set up: its active configuration, with its
+account, any service account it impersonates, its proxy and any API endpoint it overrides, and any
+credential file or access token file that takes the account's place (`auth/credential_file_override`
+and `auth/access_token_file`, or `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` and
+`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`). The plan shows the account (`who`) and the service account gcloud
+acts as instead, if it impersonates one (`acting-as`, empty when it does not): read both before you
+approve. Neither shows a credential file or token file: check that none is set.
+
+The value stored is the whole JSON key file, what `GOOGLE_APPLICATION_CREDENTIALS` names. It goes from
+gcloud through a pipe into the first store, with the newlines between its lines taken out: it is the
+same JSON.
+
+A key has no name, so the plan goes by when keys were made. It reads when the old key was made, and
+checks that no user-managed key was made after it. After the create, the new key is the one key made
+after the old one. If another key was made in between, the step that shows the new key's id fails;
+see below.
+
+So `--old-key` must be the account's newest user-managed key: `introduce` stops before it makes
+anything while a newer one exists, and so does a plan run a second time. If the account holds a newer
+key, rotate that one first, or, if it is no longer needed, retire and remove it (`gcloud iam
+service-accounts keys disable`, then `delete`), and plan again.
+
+```sh
+keylineage rotate plan gcp-service-account-key --service-account deploy@my-project.iam.gserviceaccount.com \
+  --project my-project --old-key KEY_ID --store 'vault:[secret]ml/gcp#key_file' --out gcp.json
+keylineage rotate apply gcp.json --approve HASH
+# later, once every consumer is confirmed to use the new key:
+keylineage rotate plan gcp-service-account-key --phase retire --service-account deploy@my-project.iam.gserviceaccount.com \
+  --project my-project --old-key KEY_ID --new-key NEW_KEY_ID --out retire.json
+# later still, once nothing has broken with the old key disabled:
+keylineage rotate plan gcp-service-account-key --phase remove --service-account deploy@my-project.iam.gserviceaccount.com \
+  --project my-project --old-key KEY_ID --new-key NEW_KEY_ID --out remove.json
+```
+
+`retire` and `remove` check that `--new-key` is enabled and was made after the old key.
+
+**How the key leaves gcloud.** The plan runs `gcloud iam service-accounts keys create -`. Google's
+reference documents the output file only as a path, and does not mention `-`; the plan relies on what
+the source of Cloud SDK 594.0.1 does. Its check of the output file takes `-` as standard output
+(`lib/googlecloudsdk/command_lib/iam/iam_util.py`, lines 1476-1478); `keys create`
+(`lib/surface/iam/service_accounts/keys/create.py`, line 85) writes the key file there
+(`lib/googlecloudsdk/core/log.py`, lines 902-919); and its "created key" line goes to standard error
+(`log.py`, line 880), so the store holds the key file alone. A gcloud that did not take `-` so would
+write the key to a file named `-` in the directory keylineage runs in.
+
+**If the new key's id is not shown.** When `new-key-id` fails, the key file is in the first store
+and the copies were not made. Google says a new key may need 60 seconds or more before another
+operation with it, and keylineage takes listing to be one; or someone made another key meanwhile.
+List the keys:
+
+```sh
+gcloud iam service-accounts keys list --iam-account=deploy@my-project.iam.gserviceaccount.com \
+  --managed-by=user --project=my-project --format='table(name.scope(keys),validAfterTime)'
+```
+
+The new key is the newest one made after the old key, made when the plan ran. The safe way on is to
+copy the key file from the first store to the other stores by hand. If you delete the new key instead
+(`gcloud iam service-accounts keys delete NEW_KEY_ID --iam-account=... --project=...`), the first
+store still holds its key file, a key that no longer works: put the store's previous value back first
+(a Vault KV secret's previous version, `vault kv rollback`; Secrets Manager's `AWSPREVIOUS`; a Key
+Vault secret's previous version), then plan again.
+
+**If the key could not be stored.** The plan deletes the key it made, which it finds the same way. It
+looks once: looked for again, the one key made after the old one could be someone else's. If it
+cannot find exactly one, it fails, saying the key may still be there and giving the `keys list`
+command that looks. If gcloud itself failed, or gave no answer in time, nothing is deleted: see
+[when a step that makes a key fails](#when-a-step-that-makes-a-key-fails).
+
+A key id is what follows `keys/` in `gcloud iam service-accounts keys list`, and a key file's
+`private_key_id`. Google documents no form for it; its examples have 40 and 21 hexadecimal digits,
+and the plan takes 16 to 64.
+
+Only user-managed keys are counted against the limit of 10, since Google does not say whether its own
+keys count. If they do, the create step fails and nothing is made.
+
+An organisation policy may forbid new keys: `iam.disableServiceAccountKeyCreation` is enforced by
+default in an organisation made on or after 3 May 2024. The create step then fails with
+FAILED_PRECONDITION, the plan stops there, and nothing was made.
+
+Every command that asks the IAM API names the project. gcloud runs with `CLOUDSDK_CORE_LOG_HTTP=false`,
+which overrides `core/log_http` in its configuration: with that set, gcloud writes each HTTP answer,
+the new key's included, to its log files.
+
+Never run `retire` straight after `introduce`: wait until every consumer is confirmed to use the new
+key, since retire disables the old one.
 
 ### A Pinecone key's first generation (`rotate plan --phase create`)
 

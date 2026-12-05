@@ -264,7 +264,8 @@ def app_secret(
             "display_name": name,
             "years": str(years),
         }
-        mine = f"[?displayName=='{name}'].keyId | [0]"
+        # Every secret of that name, one id a line: two fail the GUID pattern, never one taken for the other.
+        mine = f"[?displayName=='{name}'].keyId"
         steps = [
             _WHO,
             Step(
@@ -308,6 +309,7 @@ def app_secret(
                 ),
                 carries_secret=True,
                 undo=(
+                    # Found by its display name, which no secret had before (`not-already-added`).
                     Step(
                         id="find-the-new-secret",
                         says="Find the secret that was added but could not be stored",
@@ -315,6 +317,7 @@ def app_secret(
                         pipeline=(credentials(mine),),
                         matches=GUID,
                         capture="orphan_key",
+                        by_name=True,
                     ),
                     Step(
                         id="delete-the-new-secret",

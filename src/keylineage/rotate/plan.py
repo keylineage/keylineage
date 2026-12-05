@@ -18,7 +18,7 @@ EFFECTS = ("read", "create", "write", "disable", "delete")
 # write (`stores.py`, `databricks.py`, `pinecone.py`, `openai.py`), each exactly so. `check` runs a plan's reads
 # unapproved, and `sed` with any script can write a file (its `w`), so a plan read back may hold nothing else.
 # `curl` is the one other program, and only in the shape `http.request` writes (`_allowed_programs`).
-TOOLS = frozenset({"aws", "az", "databricks", "pc", "vault"})
+TOOLS = frozenset({"aws", "az", "databricks", "gcloud", "pc", "vault"})
 STRIP_NEWLINES = ("tr", "-d", "\\n")
 NOT_EMPTY = ("grep", ".")
 TOKEN_VALUE = (
@@ -57,6 +57,17 @@ _NAME = re.compile(r"[a-z][a-z0-9_-]{0,47}")
 _PLACEHOLDER = re.compile(r"<<([a-z][a-z0-9_]{0,31})>>")
 # What a captured value may be. It goes into a later command line, so it must be plain.
 _FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+# A find by name (`Step.by_name`) picks the item whose name, description or comment is the name the plan gives the new
+# key, one of these inputs: never any other field or value. Or, for Azure, an exact `--query` by display name, which
+# prints every match, so that two fail the find's pattern.
+NAME_FIELDS = ("name", "description", "comment")
+NAME_INPUTS = ("name", "comment", "display_name")
+# A find that may be asked again (`Step.retry`) without being by name: AWS's find of a user's other key, after the plan
+# checked the user had only the old one. IAM allows two keys, so once this run's key is made, the other key is it.
+_OTHER_KEY = re.compile(
+    r"AccessKeyMetadata\[\?AccessKeyId!='([A-Z0-9]{16,128})'\]\.AccessKeyId \| \[0\]"
+)
+_BY_DISPLAY_NAME = re.compile(r"\[\?displayName=='([A-Za-z0-9_-]{1,128})'\]\.keyId")
 _CAPTURED = re.compile(r"[A-Za-z0-9_+=,.@/:][A-Za-z0-9_+=,.@/:-]{0,199}")
 
 
@@ -83,6 +94,8 @@ class Step:
         capture: Variable name to capture a `read` step's validated output under.
         select: Optional `(list_key, field, value, take)` JSON selector tuple.
         undo: Rollback steps executed in order if this step fails.
+        by_name: An undo's read that finds what was made by a name the plan chose, which nothing else has.
+        retry: An undo's read, not by name, that may still be asked again after its step surely made its value.
     """
 
     id: str
@@ -99,6 +112,15 @@ class Step:
     # when `field` is empty. It is applied before expect, matches and capture.
     select: tuple[str, ...] = ()
     undo: tuple[Step, ...] = ()  # run in order if this step fails
+    # An undo's read finds what its step made by the name the plan gave it (`named`), and fails on two: so it may be
+    # asked again while a listing lags, and after a step that may have made nothing it is still asked, to report what it
+    # finds (`run.execute`). A find by a time, or as "the other key", leaves this false. Written in the plan only when
+    # true, so a plan without it keeps its hash; accepted only on a find that is by the plan's own name (`Plan`).
+    by_name: bool = False
+    # An undo's read that is not by name, but that only this run's value can answer once the value is made (`other_key`):
+    # asked again, after a step that surely made its value, while a listing lags. Not after a step that may have made
+    # nothing, when it could find another's. Written only when true; accepted only on such a find (`Plan`).
+    retry: bool = False
 
     def __post_init__(self) -> None:
         if not _NAME.fullmatch(self.id):
@@ -146,6 +168,10 @@ class Step:
                 re.compile(self.matches)
             except re.error:
                 raise PlanError(f"step {self.id}: matches is not a pattern") from None
+        if self.by_name and self.effect != "read":
+            raise PlanError(f"step {self.id}: only a read step finds by name")
+        if self.retry and self.effect != "read":
+            raise PlanError(f"step {self.id}: only a read step is asked again")
         if any(inner.undo for inner in self.undo):
             raise PlanError(f"step {self.id}: an undo step has no undo of its own")
 
@@ -176,6 +202,10 @@ def step_document(step: Step) -> dict:
         document["select"] = list(step.select)
     if step.undo:
         document["undo"] = [step_document(inner) for inner in step.undo]
+    if step.by_name:
+        document["by_name"] = True
+    if step.retry:
+        document["retry"] = True
     return document
 
 
@@ -193,6 +223,8 @@ def _step_from(found: object) -> Step:
         "capture",
         "select",
         "undo",
+        "by_name",
+        "retry",
     }
     if set(found) - known:
         raise PlanError(f"a step has an unknown field {sorted(set(found) - known)[0]!r}")
@@ -215,9 +247,12 @@ def _step_from(found: object) -> Step:
         )
     }
     expect, secret = found.get("expect"), found.get("carries_secret", False)
+    by_name, retry = found.get("by_name", False), found.get("retry", False)
     if (
         not all(isinstance(v, str) for v in text.values())
         or not isinstance(secret, bool)
+        or not isinstance(by_name, bool)
+        or not isinstance(retry, bool)
         or not isinstance(expect, str | None)
     ):
         raise PlanError("a step's fields are not as keylineage writes them")
@@ -232,6 +267,8 @@ def _step_from(found: object) -> Step:
         capture=text["capture"],
         select=tuple(select),
         undo=tuple(_step_from(inner) for inner in undo),
+        by_name=by_name,
+        retry=retry,
     )
 
 
@@ -254,6 +291,22 @@ class Plan:
     def __post_init__(self) -> None:
         if not _NAME.fullmatch(self.recipe) or not _NAME.fullmatch(self.phase):
             raise PlanError("a plan needs a plain recipe name and phase")
+        names = {value for key, value in self.inputs if key in NAME_INPUTS and value}
+        for step in self.steps:
+            if step.by_name or step.retry:
+                raise PlanError(
+                    f"step {step.id}: only an undo's find finds by name or is asked again"
+                )
+            for inner in step.undo:
+                if inner.by_name and named(inner) not in names:
+                    raise PlanError(
+                        f"step {step.id}: {inner.id} finds by name only by the name this plan gives, in a name field"
+                    )
+                # A find by name is never AWS's find of the other key: by_name and retry never meet.
+                if inner.retry and other_key(inner) != dict(self.inputs).get("old_key"):
+                    raise PlanError(
+                        f"step {step.id}: {inner.id} is asked again only as the find of a user's other key, not the plan's old one"
+                    )
         if not all(_no_controls(k) and _no_controls(v) for k, v in self.inputs):
             raise PlanError("a plan's inputs must be plain text")
         if not 1 <= len(self.steps) <= MAX_STEPS:
@@ -440,6 +493,48 @@ def capturable(output: str) -> bool:
     return _CAPTURED.fullmatch(output) is not None
 
 
+def named(step: Step) -> str:
+    """The name a find picks its item by: a name field's value in its `select`, or an Azure display name; else empty.
+
+    Args:
+        step: A read step.
+
+    Returns:
+        The name, or an empty string when the step does not pick by one.
+    """
+    if step.select:
+        return step.select[2] if step.select[1] in NAME_FIELDS else ""
+    command = step.pipeline[0]
+    if (
+        command[:5] == ("az", "ad", "app", "credential", "list")
+        and step.matches
+        and "--query" in command
+    ):
+        found = _BY_DISPLAY_NAME.fullmatch(command[command.index("--query") + 1])
+        return found[1] if found else ""
+    return ""
+
+
+def other_key(step: Step) -> str:
+    """The old key an AWS find of a user's other key leaves out; else empty.
+
+    Args:
+        step: A read step.
+
+    Returns:
+        The old key's id, or an empty string when the step is no such find.
+    """
+    command = step.pipeline[0]
+    if (
+        command[:3] != ("aws", "iam", "list-access-keys")
+        or not step.matches
+        or "--query" not in command
+    ):
+        return ""
+    found = _OTHER_KEY.fullmatch(command[command.index("--query") + 1])
+    return found[1] if found else ""
+
+
 def _lines(step: Step, number: str, indent: str) -> list[str]:
     lines = [f"{indent}{number} [{step.effect}] {step.says}"]
     lines.append(
@@ -463,6 +558,16 @@ def _lines(step: Step, number: str, indent: str) -> list[str]:
         lines.append(f"{indent}    must match the pattern: {step.matches}")
     if step.capture:
         lines.append(f"{indent}    its output is kept as <<{step.capture}>>")
+    if step.by_name:
+        lines.append(
+            f"{indent}    found by its name, {named(step)}: asked again for a while; if the step may have made nothing,"
+            " it is only reported, and nothing is deleted"
+        )
+    if step.retry:
+        lines.append(
+            f"{indent}    the user's key other than {other_key(step)}: asked again for a while if the step made its key,"
+            " which a user's limit of two makes the only other; not asked if the step may have made nothing"
+        )
     for position, inner in enumerate(step.undo, 1):
         lines += _lines(inner, f"if this fails, {position}:", indent + "    ")
     return lines

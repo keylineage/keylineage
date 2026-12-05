@@ -1,4 +1,4 @@
-"""Stand-ins for `pc`, `vault`, `databricks` and `curl` (OpenAI's API), as one program told apart by the name it is run by.
+"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's API) and `gcloud` (a service account's keys), as one program told apart by the name it is run by.
 
 Each keeps its state in the directory `FAKE_STORES` names, and logs each call. They print what the
 real tools print where the plan reads it (`pc`'s JSON, as `pinecone-io/cli` v1.0.1 writes it; `vault
@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 PROJECT = "pppppppp-0000-0000-0000-000000000001"
@@ -20,6 +21,56 @@ ORGANIZATION = "-Org_00000000000001"
 NEW_VALUE = "_".join(("pcsk", "NewLb", "0123456789abcdef0123456789abcdef"))
 OPENAI_PROJECT, OPENAI_ACCOUNT, OPENAI_OLD = "proj_test0001", "svc_acct_test0001", "key_old000001"
 OPENAI_VALUE = "-".join(("sk", "svcacct", "NewOpenAi0123456789abcdef0123456789"))
+GCP_PROJECT = "ml-prod-1"
+GCP_ACCOUNT = f"deploy@{GCP_PROJECT}.iam.gserviceaccount.com"
+GCP_OLD = "0" * 39 + "1"
+# What no test may find in anything keylineage prints or writes. The PEM lines are made here, as the key's value is.
+GCP_PRIVATE = "PlantedGcpPrivateKey0123456789abcdef"
+_PEM = ("-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5, "-" * 5 + "END PRIVATE KEY" + "-" * 5)
+
+
+def gcp_key_file(key: str) -> str:
+    """A key file as gcloud writes one: indented JSON, its key's line breaks written as `\\n`, and a newline at the end."""
+    return (
+        json.dumps(
+            {
+                "type": "service_account",
+                "project_id": GCP_PROJECT,
+                "private_key_id": key,
+                "private_key": f"{_PEM[0]}\n{GCP_PRIVATE}\n{_PEM[1]}\n",
+                "client_email": GCP_ACCOUNT,
+                "client_id": "100000000000000000001",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+
+
+def gcp_state(*others: str) -> dict:
+    """The service account's keys: the old one, others made before it, and the time the next key made is stamped with.
+
+    Each key made moves that time a minute on, as Google's clock would. `impersonate` is what gcloud acts as, if set.
+    """
+    keys = [
+        {
+            "id": GCP_OLD,
+            "made": "2020-06-01T09:00:00Z",
+            "disabled": False,
+            "origin": "GOOGLE_PROVIDED",
+        }
+    ]
+    keys += [
+        {
+            "id": key,
+            "made": f"2019-{position:02d}-02T10:00:00Z",
+            "disabled": False,
+            "origin": "GOOGLE_PROVIDED",
+        }
+        for position, key in enumerate(others, 1)
+    ]
+    return {"keys": keys, "now": "2021-01-04T12:00:00Z"}  # fmt: skip
 
 
 def _state(root: Path) -> dict:
@@ -32,6 +83,7 @@ def _state(root: Path) -> dict:
         "kv1": [],
         "databricks": {},
         "openai": {"keys": [{"id": OPENAI_OLD, "name": "prod", "status": "active"}]},
+        "gcp": gcp_state(),
     }  # fmt: skip
 
 
@@ -112,6 +164,8 @@ def main() -> int:
         return 2
     if tool == "curl":
         return _openai(args, state, save)
+    if tool == "gcloud":
+        return _gcloud(args, state, save)
     if tool == "databricks" and args[:2] == ["secrets", "put-secret"]:
         state["databricks"][f"{args[2]}/{args[3]}"] = sys.stdin.read()
         save()
@@ -180,6 +234,90 @@ def _openai(args: list[str], state: dict, save) -> int:
             }
         )
     return 22
+
+
+def _gcloud(args: list[str], state: dict, save) -> int:
+    """gcloud's `iam service-accounts` commands, in the shapes the recipe writes: anything else fails, as a typo would."""
+    gcp = state["gcp"]
+    options = dict(a.split("=", 1) for a in args if a.startswith("--") and "=" in a)
+    words = [a for a in args if not a.startswith("--")]
+    if args == ["config", "get-value", "account"]:
+        print("op@example.com")
+        return 0
+    if args == ["config", "get-value", "auth/impersonate_service_account"]:
+        if not gcp.get("impersonate"):
+            sys.stderr.write("(unset)\n")
+            return 0
+        print(gcp["impersonate"])
+        return 0
+    if words[:3] == ["iam", "service-accounts", "describe"]:
+        if words[3] != GCP_ACCOUNT or options.get("--format") != "value(projectId)":
+            sys.stderr.write("ERROR: (gcloud.iam.service-accounts.describe) PERMISSION_DENIED\n")
+            return 1
+        print(GCP_PROJECT)
+        return 0
+    if (
+        words[:3] != ["iam", "service-accounts", "keys"]
+        or options.get("--iam-account") != GCP_ACCOUNT
+    ):
+        return 2
+    keys = gcp["keys"]
+    if words[3] == "list":
+        found = sorted(keys, key=lambda k: k["made"])
+        for term in options["--filter"].split(" AND ") if "--filter" in options else []:
+            # gcloud compares two times as times, not as text (`resource_expr`); `-PT0S` is now.
+            if term.startswith("name~/keys/") and term.endswith("$"):
+                found = [k for k in found if k["id"] == term[len("name~/keys/") : -1]]
+            elif term == "validAfterTime<-PT0S":
+                found = [k for k in found if datetime.fromisoformat(k["made"]) < datetime.now(UTC)]
+            elif term.startswith("validAfterTime>"):
+                after = datetime.fromisoformat(term.removeprefix("validAfterTime>"))
+                found = [k for k in found if datetime.fromisoformat(k["made"]) > after]
+            else:
+                return 2
+        field = {
+            "value(name.scope(keys))": "id",
+            "value(validAfterTime)": "made",
+            "value(disabled.yesno(yes=disabled,no=enabled))": "status",
+        }.get(options.get("--format", ""))
+        if field is None:
+            return 2
+        for key in found:
+            print(
+                ("disabled" if key["disabled"] else "enabled") if field == "status" else key[field]
+            )
+        return 0
+    if words[3] == "create" and words[4:] == ["-"] and options.get("--key-file-type") == "json":
+        # Ten keys, or an organisation policy that forbids keys (`iam.disableServiceAccountKeyCreation`): nothing is made.
+        if len(keys) >= 10 or gcp.get("forbidden"):
+            sys.stderr.write(
+                "ERROR: (gcloud.iam.service-accounts.keys.create) FAILED_PRECONDITION\n"
+            )
+            return 1
+        key = {
+            "id": f"{len(keys) + 1:040x}",
+            "made": gcp["now"],
+            "disabled": False,
+            "origin": "GOOGLE_PROVIDED",
+        }
+        keys.append(key)
+        made = datetime.fromisoformat(gcp["now"]) + timedelta(minutes=1)
+        gcp["now"] = made.strftime("%Y-%m-%dT%H:%M:%SZ")
+        save()
+        sys.stdout.write(gcp_key_file(key["id"]))
+        sys.stderr.write(f"created key [{key['id']}] of type [json] as [-] for [{GCP_ACCOUNT}]\n")
+        return 0
+    # `keys disable` and `keys enable` take the key as a project's resource: without a project they fail.
+    if words[3] in ("disable", "enable", "delete") and "--project" in options:
+        if not [k for k in keys if k["id"] == words[4]]:
+            return 1
+        if words[3] == "delete":
+            gcp["keys"] = [k for k in keys if k["id"] != words[4]]
+        else:
+            next(k for k in keys if k["id"] == words[4])["disabled"] = words[3] == "disable"
+        save()
+        return 0
+    return 2
 
 
 if __name__ == "__main__":

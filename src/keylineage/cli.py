@@ -1667,7 +1667,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="introduce",
         choices=recipes.PHASES,
         help="which part of the rotation to plan: introduce the new credential beside the old (the default); "
-        "retire the old one once consumers have picked the new one up; remove, for aws-iam-key alone, deletes the key retired; "
+        "retire the old one once consumers have picked the new one up; remove, for aws-iam-key and gcp-service-account-key, deletes the key retired; "
         "create, for pinecone-api-key alone, makes a name's first key (__V1), which replaces none, and stores it",
     )
     plan_parser.add_argument(
@@ -1693,10 +1693,12 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--old-key",
         default="",
-        help="the id of the key, secret or token being replaced (aws-iam-key, azure-app-secret, databricks-token, openai-api-key, pinecone-api-key)",
+        help="the id of the key, secret or token being replaced (aws-iam-key, azure-app-secret, databricks-token, gcp-service-account-key, openai-api-key, pinecone-api-key); for gcp-service-account-key, the account's newest user-managed key",
     )
     plan_parser.add_argument(
-        "--new-key", default="", help="the id the introduce phase gave, for retire"
+        "--new-key",
+        default="",
+        help="the id the introduce phase gave, for retire (and gcp-service-account-key's remove)",
     )
     plan_parser.add_argument("--user", default="", help="aws-iam-key: the IAM user")
     plan_parser.add_argument(
@@ -1720,13 +1722,13 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--project",
         default="",
-        help="openai-api-key, pinecone-api-key: the id of the project the key is in",
+        help="openai-api-key, pinecone-api-key: the id of the project the key is in; gcp-service-account-key: the id of the project the service account is in",
     )
     plan_parser.add_argument(
         "--service-account",
         default="",
-        metavar="ID",
-        help="openai-api-key, introduce: the id of the project's service account the new key is made for (svc_acct_...)",
+        metavar="ACCOUNT",
+        help="openai-api-key, introduce: the id of the project's service account the new key is made for (svc_acct_...); gcp-service-account-key: the service account's email",
     )
     plan_parser.add_argument(
         "--link-names",

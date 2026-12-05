@@ -5,12 +5,20 @@ from pathlib import Path
 
 import pytest
 
+from keylineage.rotate import run as rotate_run
+
 
 @pytest.fixture(autouse=True)
 def _no_vault_address(monkeypatch: pytest.MonkeyPatch) -> None:
     """A probe of Vault records where the shell points it, and a cleanup compares: the same in every test whatever the shell sets."""
     for name in ("VAULT_ADDR", "VAULT_AGENT_ADDR", "VAULT_NAMESPACE"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _undo_asks_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An undo's read that fails is asked again for 90 seconds in a real run; a test that wants that sets its own wait."""
+    monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.0)
 
 
 def write_tree(root: Path, files: dict[str, str]) -> str:

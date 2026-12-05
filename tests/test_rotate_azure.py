@@ -19,7 +19,8 @@ from fake_az import NEW_KEY_ID, SECRET
 
 from keylineage.cli import main
 from keylineage.rotate import aws_iam, azure, recipes
-from keylineage.rotate.plan import PlanError, from_document
+from keylineage.rotate import run as rotate_run
+from keylineage.rotate.plan import Plan, PlanError, from_document
 from keylineage.rotate.stores import STRIP_NEWLINES, Store, copy, parse, parse_all, write_from
 
 GROUP, STORAGE_ACCOUNT, AI_ACCOUNT = "ml-rg", "mlprodstore", "ml-openai"
@@ -206,7 +207,8 @@ def test_a_key_that_could_not_be_regenerated_is_never_stored_as_nothing(clouds, 
 
     assert (
         code == 1
-        and "failed   regenerate-and-store [create] (az storage failed (exit code 1))\n" in out
+        and f"failed   regenerate-and-store [create] (az storage failed (exit code 1): {rotate_run.NOTHING_MADE})\n"
+        in out
     )
     assert not any("keyvault" in call for call in clouds.calls())
 
@@ -275,8 +277,10 @@ def test_a_secret_that_was_never_added_leaves_nothing_to_delete(clouds, tmp_path
     )
 
     assert code == 1
+    # The program that adds the secret failed. The undo's find, by the plan's display name, is asked and lists none.
+    assert f"(az ad failed (exit code 1): {rotate_run.NOTHING_MADE})\n" in out
     assert (
-        "failed   add-and-store/undo/find-the-new-secret [read] (the output is not of the expected form)\n"
+        f"ok       add-and-store/undo/find-the-new-secret [read] ({rotate_run.NOTHING_TO_UNDO})\n"
         in out
     )
     assert not any("delete" in call for call in clouds.calls())
@@ -552,6 +556,7 @@ def test_every_recipe_is_offered_by_name_and_made_from_loose_options():
         "azure-app-secret",
         "azure-storage-key",
         "databricks-token",
+        "gcp-service-account-key",
         "openai-api-key",
         "pinecone-api-key",
     ]
@@ -679,3 +684,23 @@ def test_each_store_reads_its_value_from_standard_input_and_prints_nothing_of_it
         kv.put(),
     )
     assert copy(aws, kv) == (aws.get(), ("grep", "."), ("tr", "-d", "\\n"), kv.put())
+
+
+def test_two_secrets_of_the_plan_s_name_are_never_taken_one_for_the_other():
+    # The find prints every secret of that name, one id a line: two fail its pattern, and nothing is deleted.
+    plan = recipes.build("azure-app-secret", "introduce", {"app_id": APP, "old_key": OLD_SECRET, "years": 1, "store": ["azure-kv:kv-prod/s"]}, {})  # fmt: skip
+    create = next(step for step in plan.steps if step.undo)
+    find = create.undo[0]
+    assert find.by_name and find.pipeline[0][find.pipeline[0].index("--query") + 1].endswith(
+        "].keyId"
+    )
+    two = f"{OLD_SECRET}\n{OLD_SECRET.replace('a', 'b')}"
+    ran: list = []
+
+    def answer(pipeline, secret):
+        ran.append(pipeline[0])
+        return (False, "", "az keyvault failed (exit code 1)") if secret else (True, two, "")
+
+    results = {result.id: result for result in rotate_run.execute(Plan(plan.recipe, plan.phase, plan.inputs, (create,)), False, answer)}  # fmt: skip
+    assert results["add-and-store/undo/find-the-new-secret"].status == "failed"
+    assert not [command for command in ran if "delete" in command]
