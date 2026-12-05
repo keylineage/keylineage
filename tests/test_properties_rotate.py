@@ -39,7 +39,13 @@ STORES_BY_RECIPE = {
     "openai-api-key": ["vault:[secret]app/key#api_key", "aws-sm:app/key"],
     "gcp-service-account-key": ["vault:[secret]app/key#key_file", "azure-kv:kv-prod/key"],
 }
-ALL_STORES = [*AWS_STORES, *AZURE_STORES, "databricks:ml/key", "vault:[secret]app/key#api_key"]
+ALL_STORES = [
+    *AWS_STORES,
+    *AZURE_STORES,
+    "databricks:ml/key",
+    "vault:[secret]app/key#api_key",
+    "gh-secret:github.com/acme/app:API_KEY",
+]
 PHASES_BY_RECIPE = {
     "aws-iam-key": ("introduce", "retire", "remove"),
     "azure-storage-key": ("introduce", "retire"),

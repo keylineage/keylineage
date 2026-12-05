@@ -391,39 +391,39 @@ def test_any_change_to_what_would_run_changes_the_hash():
         (dict(stores=["a", "aws-sm:a"]), "give one or more distinct stores"),
         (
             dict(stores=["--secret-binary"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly",
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD, written plainly",
         ),
         (
             dict(stores=["a b"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["a;rm"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=[""]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:vault-without-a-name"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:kv/under_score"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:-kv/name"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:kv-prod/-name"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:kv-prod/a/b"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (dict(id_field="a-b"), "id-field and secret-field must be two different plain field names"),
         (dict(id_field="x", secret_field="x"), "id-field and secret-field must be two different"),

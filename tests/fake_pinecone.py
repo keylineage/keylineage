@@ -1,4 +1,4 @@
-"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's API) and `gcloud` (a service account's keys), as one program told apart by the name it is run by.
+"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's API), `gcloud` (a service account's keys) and `gh` (a repository's Actions secrets), as one program told apart by the name it is run by.
 
 Each keeps its state in the directory `FAKE_STORES` names, and logs each call. They print what the
 real tools print where the plan reads it (`pc`'s JSON, as `pinecone-io/cli` v1.0.1 writes it; `vault
@@ -166,9 +166,43 @@ def main() -> int:
         return _openai(args, state, save)
     if tool == "gcloud":
         return _gcloud(args, state, save)
+    if tool == "gh":
+        return _github(args, state, save)
     if tool == "databricks" and args[:2] == ["secrets", "put-secret"]:
         state["databricks"][f"{args[2]}/{args[3]}"] = sys.stdin.read()
         save()
+        return 0
+    return 2
+
+
+def _github(args: list[str], state: dict, save) -> int:
+    """A repository's Actions secrets behind `gh`, as gh 2.105.0 asks for them.
+
+    `secret set` reads the value from standard input with no `--body` and takes the newlines off its
+    end, as gh does; `api` answers the one read of a secret's name, and 404 for one not there.
+    """
+    held = state.setdefault("github", {})
+    if args[:2] == ["secret", "set"]:
+        if "--body" in args or args[args.index("--app") + 1] != "actions":
+            return 2
+        repository = args[args.index("--repo") + 1]
+        if repository not in held:
+            sys.stderr.write("HTTP 404: Not Found\n")
+            return 1
+        held[repository][args[2]] = sys.stdin.read().rstrip("\r\n")
+        save()
+        return 0
+    if (
+        args[:2] == ["api", "--hostname"]
+        and args[3:5] == ["--method", "GET"]
+        and args[6:] == ["--jq", ".name"]
+    ):
+        _, owner, repository, _, _, name = args[5].split("/")
+        secrets = held.get(f"{args[2]}/{owner}/{repository}", {})
+        if name not in secrets:
+            sys.stderr.write("gh: Not Found (HTTP 404)\n")
+            return 1
+        print(name)
         return 0
     return 2
 

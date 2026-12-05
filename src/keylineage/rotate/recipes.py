@@ -6,6 +6,7 @@ import dataclasses
 import re
 from collections.abc import Callable, Mapping
 
+from ..model import bounded
 from ..naming.policy import Policy, PolicyError, load_policy, load_policy_bytes
 from ..probe import PROFILE
 from ..vault_probe import asked as vault_asked
@@ -176,6 +177,10 @@ def build(
     on a KV version 2 mount, the one kind whose field can be written alone, and only if the secret
     is there already.
 
+    A GitHub Actions secret (`gh-secret:HOST/OWNER/REPO:NAME`) is written only where the repository
+    already holds a secret of that name: the plan reads its name first (GitHub gives no value back),
+    which also shows the login may read the repository's secrets, as writing them needs.
+
     Args:
         recipe: The recipe's name, such as `aws-iam-key`.
         phase: The phase: `introduce`, `retire`, `remove`, or `create`.
@@ -219,6 +224,34 @@ def build(
             f"--link-names writes a key under its standardized name, which only {pinecone.RECIPE} is given (--name)"
         )
     made = RECIPES[recipe](phase, options)
+    # Of the stores the recipe took, its GitHub secrets, each read for its name: a write would make one not there.
+    secrets_held = [
+        store_module.parse(spec)
+        for spec in _stores(options)
+        if spec.startswith("gh-secret:") and phase not in ("remove", "retire")
+    ]
+    if secrets_held:
+        made = Plan(
+            made.recipe,
+            made.phase,
+            made.inputs,
+            (
+                *(
+                    Step(
+                        id=f"github-secret-there-{number}",
+                        says=bounded(
+                            f"Check that {host}/{owner}/{repository} holds a secret {name}, and that this login may read its name"
+                        ),
+                        effect="read",
+                        pipeline=(held.described(),),
+                        expect=name,
+                    )
+                    for number, held in enumerate(secrets_held, 1)
+                    for host, owner, repository, name in (held.github,)
+                ),
+                *made.steps,
+            ),
+        )
     if accounts:
         made = Plan(
             made.recipe,

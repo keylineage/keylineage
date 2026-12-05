@@ -26,6 +26,7 @@ from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
 from ..verify import _TRACES
 from . import gcp_iam, http
+from . import stores as store_module
 from .plan import Plan, PlanError, Step, capturable, choose, fill, named
 
 STEP_TIMEOUT_SECONDS = 120
@@ -170,6 +171,8 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
         return ""
     if tool == http.PROGRAM:
         return http.read_refusal(command)
+    if tool == "gh":
+        return store_module.github_read_refusal(command)
     if tool == "gcloud":
         # Its options are `--option=value`, and a read names the service account as a word of its own: each read is
         # taken only in the one shape `gcp_iam.py` writes it.
