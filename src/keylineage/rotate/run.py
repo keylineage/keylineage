@@ -154,7 +154,7 @@ _VAULT_METADATA = re.compile(
 # a 100-byte write, Ubuntu 26.04), so within a page of its size counts as full there.
 TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when its value could not be carried
 # What a step's detail says when the first program of a secret step, the one that makes the value, failed: it is taken
-# to have made nothing. Or, when that program was stopped for giving no answer in time, or was curl that sent its
+# to have made nothing, though it ran. Or, when that program was stopped for giving no answer in time, or was curl that sent its
 # request and had no full answer (its time limit, 28; a connection lost, 52, 56; a partial answer, 18; an HTTP/2
 # error, 16, 92; a failed send, which may come after the request went out, 55): it may have made its value. Either
 # way it is not known that it did, and the vendor may have acted with its answer lost. What follows hangs on how the
@@ -164,11 +164,11 @@ TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when i
 # - otherwise (by a time, or as "the other key"): the undo is not run, and the detail gives the command that looks.
 # After a later program failed, or the first printed too much, the value was made: the undo runs (the reviews of
 # PR #11).
-NOTHING_MADE = "the first program failed or could not be run, so it is taken to have made nothing"
-# What a step's detail says when it was refused before its first program started (a value not filled in, a filled read
-# not as keylineage writes it): nothing ran, so nothing was made. `execute` takes it as NOTHING_MADE (the review of
-# PR #15): the undo of a step that surely made nothing must not delete what another run of the plan made.
-NOTHING_RUN = "nothing was run, so it made nothing"
+NOTHING_MADE = "the first program failed, so it is taken to have made nothing"
+# What a step's detail says when nothing of it ran: it was refused before its first program started (a value not filled
+# in, a filled read not as keylineage writes it), or that program could not be started. It surely made nothing, so no
+# undo step runs, not even a find by name: what that finds can only be another run's (the reviews of PRs #13 and #17).
+NOTHING_RUN = "nothing was run, so nothing is undone"
 MAYBE_MADE = "it may have made its value"
 # What a step's detail says when the write to a store that keeps no old value (`stores.NO_HISTORY`) gave no answer in
 # time: the write may have landed, so the store may hold the new value and nothing else. The value is then not undone,
@@ -521,9 +521,9 @@ def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]
                     env=_environment(command),
                 )
             except OSError as err:
-                # The program that makes the value never started: it made nothing.
+                # The program that makes the value never started: nothing ran, and it made nothing.
                 unrun = f"{command[0]} could not be run: {err.strerror or err}"
-                return False, "", f"{unrun}: {NOTHING_MADE}" if position == 0 else unrun
+                return False, "", f"{unrun}: {NOTHING_RUN}" if position == 0 else unrun
             if upstream is not None:
                 upstream.close()  # this process's copy of the pipe: the data is never read here
             upstream = process.stdout
@@ -699,7 +699,7 @@ def _one(
 
 
 def _refused(step: Step, name: str, why: str) -> StepResult:
-    """A step refused before its first program started: nothing ran, so it made nothing.
+    """A step refused before its first program started: nothing ran, so it made nothing, and nothing is undone.
 
     A step with an undo says so (`NOTHING_RUN`), since what `execute` does after it hangs on it.
     """
@@ -895,10 +895,12 @@ def execute(
         results.append(result)
         if result.status == "failed" and not reads_only:
             undo_captured = dict(captured)
-            unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN))
+            unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE))
             # The find the undo starts with: what it captures is what the later undo steps act on.
             find = next((inner for inner in step.undo if inner.effect == "read"), None)
-            if MAYBE_STORED in result.detail and step.undo:
+            if NOTHING_RUN in result.detail:
+                pass  # nothing ran, so nothing was made, and the detail says nothing is undone
+            elif MAYBE_STORED in result.detail and step.undo:
                 results[-1] = replace(
                     result,
                     detail=f"{result.detail}; nothing is undone, as the store may hold the new key: write the store again, or run introduce again",

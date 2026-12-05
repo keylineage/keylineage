@@ -250,11 +250,13 @@ A step that makes a key and stores it has an undo: it finds the new key and dele
 is left that nobody holds. What it does hangs on two things.
 
 **Was the key made?** If the program that makes the key ran and a later one failed (the store, say),
-the key was made. If the program that makes it failed or could not be started, or the step was refused
-before anything ran ("nothing was run"), it is taken to have made nothing; if it gave no answer in
-time, or was curl that sent its request and had no full answer, it may have. In those cases the vendor
-may have made the key with its answer lost, or another run of the same plan may have made one of the
-same name at the same moment, and keylineage cannot tell which.
+the key was made. If that program could not be started, or the step was refused before anything ran,
+nothing ran and nothing was made: no undo step runs, not even a find, and the step says "nothing was
+run, so nothing is undone". A key of the plan's name found then could only be another run's. If the
+program that makes the key ran and failed, it is taken to have made nothing; if it gave no answer in
+time, or was curl that sent its request and had no full answer, it may have. In those two cases the
+vendor may have made the key with its answer lost, or another run of the same plan may have made one of
+the same name at the same moment, and keylineage cannot tell which.
 
 **How is the key found?**
 

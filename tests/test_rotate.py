@@ -999,10 +999,10 @@ def test_the_next_program_starts_only_if_the_one_before_succeeded(tmp_path):
     ok, _, detail = run_pipeline((("true",), ("keylineage-no-such-program",)), True)
     assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
     assert rotate_run.NOTHING_MADE not in detail and rotate_run.MAYBE_MADE not in detail
-    # The program that makes the value cannot start: it made nothing, and the undo only finds (the reviews of PR #11).
+    # The program that makes the value cannot start: nothing ran, so it made nothing, and nothing is undone.
     ok, _, detail = run_pipeline((("keylineage-no-such-program",), consumer), True)
     assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
-    assert detail.endswith(f": {rotate_run.NOTHING_MADE}")
+    assert detail.endswith(f": {rotate_run.NOTHING_RUN}") and rotate_run.NOTHING_MADE not in detail
     assert not marker.exists()
 
 
@@ -2060,7 +2060,7 @@ def test_an_empty_object_after_a_create_that_may_have_made_its_key_is_nothing_on
 
 @pytest.mark.parametrize("path", ["fill", "read"])
 @pytest.mark.parametrize("recipe", ["openai-api-key", "aws-iam-key"])
-def test_a_step_refused_before_its_first_program_made_nothing_and_its_undo_deletes_nothing(recipe, path, monkeypatch):  # fmt: skip
+def test_a_step_refused_before_its_first_program_made_nothing_and_no_undo_step_runs(recipe, path, monkeypatch):  # fmt: skip
     # The review of PR #15: a create refused before it ran (a value not filled in, or a filled read not as keylineage
     # writes it) was taken to have made its key, and its undo deleted a key of the plan's name: another run's.
     monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
@@ -2086,10 +2086,43 @@ def test_a_step_refused_before_its_first_program_made_nothing_and_its_undo_delet
         return True, listing(find, *([(named(find), KEYS[recipe][1])] if find.by_name else [])), ""
 
     results = execute(Plan(built.recipe, built.phase, built.inputs, (take, refused)), False, answer)
-    assert results[1].status == "failed" and rotate_run.NOTHING_RUN in results[1].detail
-    # Nothing is deleted: a find by name only reports what it finds; any other find is not run, and says where to look.
+    assert results[1].status == "failed" and results[1].detail.endswith(
+        f"; {rotate_run.NOTHING_RUN}"
+    )
+    # Nothing ran, so nothing was made: no undo step runs, not even a find by name, which could only find another
+    # run's key (the reviews of PRs #13 and #17).
+    assert len(results) == 2 and find.pipeline[0] not in asked and asked[-1] == take.pipeline[0]
+
+
+@pytest.mark.parametrize(
+    ("said", "found"),
+    [
+        # The program that makes the key could not be started: nothing ran, so no undo step runs, not even the find.
+        (f"curl could not be run: No such file or directory: {rotate_run.NOTHING_RUN}", False),
+        # It ran and failed, or had no full answer: it may have made the key, so a find by name still looks.
+        (f"curl failed (exit code 22): {rotate_run.NOTHING_MADE}", True),
+        (f"curl failed (exit code 28): {rotate_run.MAYBE_MADE}", True),
+    ],
+)
+@pytest.mark.parametrize("recipe", ["openai-api-key", "aws-iam-key"])
+def test_a_find_runs_only_when_the_program_that_makes_the_key_may_have_made_it(recipe, said, found, monkeypatch):  # fmt: skip
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
+    built = introduced(recipe)
+    create = next(step for step in built.steps if step.undo)
+    find = create.undo[0]
+    asked: list = []
+
+    def answer(pipeline, secret):
+        asked.append(pipeline[0])
+        if secret:
+            return False, "", said
+        return True, listing(find, (named(find), KEYS[recipe][1])) if find.by_name else "", ""
+
+    results = execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, answer)
+    undone = [result for result in results if "/undo/" in result.id]
+    # A find by name looks only when the key may have been made; a find of any other kind never runs when unsure.
+    assert len(undone) == (1 if found and find.by_name else 0) and asked.count(
+        find.pipeline[0]
+    ) == len(undone)
     assert not any("delete" in " ".join(command) or "DELETE" in command for command in asked)
-    if find.by_name:
-        assert results[2].id.endswith("/undo/find-the-new-key") and "exists" in results[2].detail
-    else:
-        assert len(results) == 2 and "; nothing is undone: look with " in results[1].detail
+    assert results[0].detail.endswith(rotate_run.NOTHING_RUN) == (not found)
