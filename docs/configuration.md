@@ -745,8 +745,9 @@ and prod may still hold it. Every plan before the last says so, naming the last.
 
 - **An environment.** `context` is one context of your kubeconfig. `namespaces` are one or more, one
   plan each; `--namespace` narrows that to one. `paths` are globs over the tree's files as the graph
-  names them (`*` inside one name, `**` across directories). A glob of every file (`**`, `*/**`) is
-  refused: it would take in every other environment's manifests. Two environments may share a context
+  names them (`*` inside one name, `**` across directories). A glob of every file (`**`, `*/**`), or
+  of every name at one depth (`*`, `*/*`), is refused: it would take in every other environment's
+  manifests. Two environments may share a context
   only with no namespace in common. A table keylineage cannot take is refused, saying why.
 - **An environment of several namespaces.** A manifest that states its namespace is in that
   namespace's plan. One that states none is in no plan of the environment, and is listed: which
@@ -805,8 +806,12 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   takes in is in every plan. A plan lists at most 20 lines of each kind, then a count of the rest,
   and names at most 5 ExternalSecrets in one line.
 - **Files.** `--out sync.json` writes `sync.ENV.json`, or `sync.ENV.NAMESPACE.json` for an environment
-  of several namespaces. In a chain, a namespace with nothing of the credential to refresh is left
-  out, with a line that says so; if none has anything, the plan is refused. Every plan is made, and
+  of several namespaces. In a chain, a namespace where nothing of the credential is at all is left
+  out, with a line that says so; if none has anything, the plan is refused. An environment that holds
+  objects of the credential keylineage lists rather than plans (renamed, stating no namespace, written
+  another way) and nothing it plans refuses the chain, with those objects: "environment stage holds
+  objects of pinecone-prod keylineage does not plan (listed above): refresh them by hand, or leave
+  stage out with --env dev,prod". A chain never leaves out an environment that still holds the old key. Every plan is made, and
   every place it goes checked, before any is written: if one cannot be made, or a link or anything
   but a file is where one goes, none is. Each is written beside its place and then renamed into it.
 - **The plan says which environment.** Its inputs record `env`, and each after the first records

@@ -214,7 +214,11 @@ def test_a_workspace_declares_each_environment_with_its_context_namespaces_and_m
         ),
         (
             '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["*"]\n',
-            "takes in every file",
+            "path '*' takes in every top-level file and folder of the tree, every other",
+        ),
+        (
+            '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["*/*"]\n',
+            "takes in every file and folder 1 down in the tree",
         ),
         # A render is a file down from the workspace file's directory.
         (
@@ -365,14 +369,26 @@ def test_an_environment_of_several_namespaces_gives_a_plan_each_and_namespace_na
     listed = '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml", "api"]\npaths = ["overlays/prod/**"]\n'
     graph, space = _tree(tmp_path, files, listed)
     # What states no namespace is in neither plan: which of the two it is deployed to is not known.
+    # The environment holds it all the same: no plan is made, and what it holds is said.
     code, printed, err = _plan(
         capfd, graph, space, "--env", "prod", "--out", str(tmp_path / "sync")
     )
+    assert code == 1 and not list(tmp_path.glob("sync*"))
+    assert "keylineage: not handled in environment prod: the ExternalSecret pinecone (base/es.yaml:10, read in overlays/prod) copies the credential, but states no namespace, and environment prod has several: map its manifest under [environments.prod.namespaces], or state its namespace\n" in err  # fmt: skip
+    assert err.endswith("keylineage: environment prod holds objects of cred keylineage does not plan (listed above): refresh them by hand\n")  # fmt: skip
+    # In a chain, the whole chain is refused: never a chain that leaves out an environment holding the old key.
+    space.write_text(HEAD + ENVIRONMENTS.split("[environments.stage]")[0] + listed)
+    code, printed, err = _plan(
+        capfd, graph, space, "--env", "dev,prod", "--out", str(tmp_path / "sync")
+    )
+    assert code == 1 and not list(tmp_path.glob("sync*")) and "Environment" not in printed
+    assert err.endswith("keylineage: environment prod holds objects of cred keylineage does not plan (listed above): refresh them by hand, or leave prod out with --env dev\n")  # fmt: skip
+    # Narrowed to the namespace that states its own, the plan is made.
+    space.write_text(HEAD + listed)
+    code, _, err = _plan(capfd, graph, space, "--env", "prod", "--namespace", "api", "--out", str(tmp_path / "sync"))  # fmt: skip
     assert code == 0, err
-    assert "Environment prod, namespace ml: the graph shows no ExternalSecret there that copies cred, so no plan is made for it.\n" in printed  # fmt: skip
     only = json.loads((tmp_path / "sync.prod.api.json").read_text())["inputs"]
     assert only["external_secrets"] == "pinecone-api" and "after" not in only
-    assert "the ExternalSecret pinecone (base/es.yaml:10, read in overlays/prod) copies the credential, but states no namespace, and environment prod has several: map its manifest under [environments.prod.namespaces], or state its namespace" in only.values()  # fmt: skip
     # Mapped, it is in its namespace's plan alone; the other plan does not list it.
     mapped = '[environments.prod]\ncontext = "prod"\n[environments.prod.namespaces]\nml = ["overlays/prod/**"]\napi = []\n'  # fmt: skip
     space.write_text(HEAD + mapped)
@@ -538,7 +554,7 @@ def test_a_render_is_its_environment_s_by_its_file(tmp_path, capfd, monkeypatch)
     assert code == 1 and "environment dev's renders: dev.yaml cannot be read (No such file or directory)" in err  # fmt: skip
     os.symlink(tmp_path / "gone.yaml", tmp_path / "dev.yaml")
     code, _, err = _plan(capfd, graph, space, "--env", "prod")
-    assert code == 1 and "environment dev's renders: dev.yaml cannot be read" in err
+    assert code == 1 and "environment dev's renders: dev.yaml cannot be read (it is a link, which is not followed: name the file itself)" in err  # fmt: skip
     (tmp_path / "dev.yaml").unlink()
     (tmp_path / "gone.yaml").rename(tmp_path / "dev.yaml")
     # One scan reads one render of a chart: each environment is found in a graph of its own, in one chain.
@@ -838,13 +854,16 @@ def test_a_name_a_kustomization_prefixes_or_suffixes_is_listed_not_planned(tmp_p
     files = plain | {"overlays/stage/kustomization.yaml": "namePrefix: stage-\nresources:\n  - ../../base\n"}  # fmt: skip
     graph, space = _tree(tmp_path, files)
     code, _, err = _plan(capfd, graph, space, "--env", "stage")
-    assert code == 1 and "nothing for this plan to refresh" in err
-    assert "not handled: Deployment search (base/search.yaml:11) reads the Secret pinecone-creds, made by the ExternalSecret pinecone (base/es.yaml:10), read in overlays/stage, whose namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with --external-secret\n" in err  # fmt: skip
+    assert code == 1 and err.endswith("keylineage: environment stage holds objects of cred keylineage does not plan (listed above): refresh them by hand\n")  # fmt: skip
+    assert "keylineage: not handled in environment stage: Deployment search (base/search.yaml:11) reads the Secret pinecone-creds, made by the ExternalSecret pinecone (base/es.yaml:10), read in overlays/stage, whose namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with --external-secret\n" in err  # fmt: skip
     # Said once, where the plan would have taken it: not again among what the scan could not read.
     assert err.count("whose namePrefix keylineage does not apply") == 1
-    # The others are as they were; a chain goes on without stage, and says so.
-    code, printed, err = _plan(capfd, graph, space, "--env", "dev,stage,prod")
-    assert code == 0 and "Environment stage, namespace ml: the graph shows no ExternalSecret there" in printed  # fmt: skip
+    # A chain is refused whole: stage still holds the old key after dev's and prod's plans have run.
+    code, _, err = _plan(capfd, graph, space, "--env", "dev,stage,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
+    assert code == 1 and not list(tmp_path.glob("sync*"))
+    assert err.endswith("keylineage: environment stage holds objects of cred keylineage does not plan (listed above): refresh them by hand, or leave stage out with --env dev,prod\n")  # fmt: skip
+    # Left out of --env on purpose, it is not asked of.
+    assert _plan(capfd, graph, space, "--env", "dev,prod")[0] == 0
     # A workload renamed where its ExternalSecret is not: the refresh is planned, the restart listed.
     app = {"overlays/prod/app/kustomization.yaml": "nameSuffix: -v2\nresources:\n  - worker.yaml\n", "overlays/prod/app/worker.yaml": _reader("worker"), "overlays/prod/kustomization.yaml": "resources:\n  - ../../base\n  - index.yaml\n  - app\n"}  # fmt: skip
     graph, space = _tree(tmp_path, plain | app)
@@ -919,10 +938,21 @@ def test_a_run_whose_log_cannot_be_opened_is_not_started(tools, tmp_path, capfd)
     victim.write_text("precious\n")
     os.symlink(victim, tmp_path / "sync.dev.json.log")
     code, err = _apply(capfd, dev)
-    assert code == 1 and f"the log {tmp_path / 'sync.dev.json.log'} cannot be opened (" in err and "): nothing was run" in err  # fmt: skip
+    assert code == 1 and f"the log {tmp_path / 'sync.dev.json.log'} cannot be opened (it is a link, which is not followed): nothing was run" in err  # fmt: skip
     # Nothing was asked of the cluster: the ExternalSecret was not refreshed.
     assert not held(tools)["k8s"]["external_secrets"]["pinecone"]["annotations"]
     assert victim.read_text() == "precious\n" and not (tools / "log").exists()
+    # A folder, or a FIFO, is said as plainly; a check is not started either.
+    (tmp_path / "sync.dev.json.log").unlink()
+    (tmp_path / "sync.dev.json.log").mkdir()
+    code, err = _apply(capfd, dev)
+    assert code == 1 and "cannot be opened (it is a folder): nothing was run" in err
+    (tmp_path / "sync.dev.json.log").rmdir()
+    os.mkfifo(tmp_path / "sync.dev.json.log")
+    capfd.readouterr()
+    assert main(["rotate", "check", str(dev)]) == 1
+    assert "cannot be opened (it is a FIFO): nothing was run" in capfd.readouterr().err
+    assert not (tools / "log").exists()
 
 
 def test_a_render_under_a_folder_linked_out_of_the_workspace_s_is_refused(tmp_path, capfd):

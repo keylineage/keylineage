@@ -3519,7 +3519,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('k8s-18 unread: an entry this environment takes is dropped too', 'src/keylineage/rotate/kubernetes.py', '        return not any(scope.takes(unit, [file]) for unit in units) and any(', '        return any('),
     ('k8s-18 unread: an entry no environment takes is dropped', 'src/keylineage/rotate/kubernetes.py', '        return not any(scope.takes(unit, [file]) for unit in units) and any(\n            other.takes(unit, [file]) for other in others for unit in units\n        )', '        return not any(scope.takes(unit, [file]) for unit in units)'),
     ('k8s-18 unread: the units a file is read in are not used', 'src/keylineage/rotate/kubernetes.py', '        units = read_in.get(file) or {""}', '        units = {""}'),
-    ('k8s-18b bare: a glob of every file is taken', 'src/keylineage/workspace.py', '            if set(glob.split("/")) <= {"*", "**"}:', '            if False:'),
+    ('k8s-18b bare: a glob of every file is taken', 'src/keylineage/workspace.py', '            if set(parts) <= {"*", "**"}:', '            if False:'),
     ('k8s-18b overlap: two environments taking one overlay are taken', 'src/keylineage/cli.py', '            if overlap:\n                raise ValueError(overlap)', '            if False:\n                raise ValueError(overlap)'),
     ('k8s-18b overlap: alike globs are refused too', 'src/keylineage/rotate/kubernetes.py', '        if len({(scope.paths, scope.own) for scope in taking}) > 1:', '        if len(taking) > 1:'),
     ('k8s-18b shared: a shared object is not said', 'src/keylineage/cli.py', '                options["shared"] = kubernetes.shared(graph, scope, others)', '                pass'),
@@ -3536,7 +3536,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('k8s-18b renders: an absolute render is taken', 'src/keylineage/workspace.py', '            if os.path.isabs(render) or "\\\\" in render or ".." in render.split("/"):', '            if "\\\\" in render or ".." in render.split("/"):'),
     ('k8s-18b renders: a climbing render is taken', 'src/keylineage/workspace.py', '            if os.path.isabs(render) or "\\\\" in render or ".." in render.split("/"):', '            if os.path.isabs(render) or "\\\\" in render:'),
     ('k8s-18b renders: a link is followed', 'src/keylineage/cli.py', '        with open_regular(path, follow=False) as handle:\n            data = handle.read(rendered.MAX_BYTES + 1)', '        with open_regular(path) as handle:\n            data = handle.read(rendered.MAX_BYTES + 1)'),
-    ('k8s-18b renders: one that cannot be read is a raw error', 'src/keylineage/cli.py', '    except (OSError, ValueError) as error:\n        why = error.strerror if isinstance(error, OSError) and error.strerror else str(error)\n        raise ValueError(f"environment {env}\'s renders', '    except ValueError as error:\n        why = error.strerror if isinstance(error, OSError) and error.strerror else str(error)\n        raise ValueError(f"environment {env}\'s renders'),
+    ('k8s-18b renders: one that cannot be read is a raw error', 'src/keylineage/cli.py', '    except (OSError, ValueError) as error:\n        why = error.strerror if isinstance(error, OSError) and error.strerror else str(error)\n        if isinstance(error, OSError) and error.errno == errno.ELOOP:', '    except ValueError as error:\n        why = error.strerror if isinstance(error, OSError) and error.strerror else str(error)\n        if isinstance(error, OSError) and error.errno == errno.ELOOP:'),
     ('k8s-18b applied: a run need not have every step', 'src/keylineage/rotate/run.py', ' and steps <= {step for step, _ in lines}:', ':'),
     ('k8s-18b applied: a log beside another plan is read', 'src/keylineage/rotate/run.py', '    if not isinstance(document, dict) or document.get("hash") != plan_hash:\n        return None', '    if not isinstance(document, dict):\n        return None'),
     ('k8s-18b applied: a linked log is read', 'src/keylineage/rotate/run.py', '            with open_regular(os.path.join(directory, name), follow=False) as handle:', '            with open_regular(os.path.join(directory, name)) as handle:'),
@@ -3586,6 +3586,15 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('k8s-19 applied: a plan of no steps is not named', 'src/keylineage/rotate/run.py', '        return None, f"{name}, which holds that plan\'s hash and no steps"', '        return None, ""'),
     ('k8s-19 applied: a plan that is not JSON is not named', 'src/keylineage/rotate/run.py', '        return None, f"{name}, which is not a plan"', '        return None, ""'),
     ('k8s-19 renders: a linked folder leads out', 'src/keylineage/cli.py', '    if os.path.commonpath([os.path.realpath(path), inside]) != inside:', '    if False:'),
+    ('k8s-19 held: an environment holding what it does not plan is left out', 'src/keylineage/cli.py', '            if not synced and not args.external_secret and env and held:', '            if False:'),
+    ('k8s-19 held: what it holds and does not plan is not said', 'src/keylineage/cli.py', '                for line in not_handled:\n                    sys.stderr.write(f"keylineage: not handled in environment', '                for line in []:\n                    sys.stderr.write(f"keylineage: not handled in environment'),
+    ('k8s-19 held: leaving it out is not offered', 'src/keylineage/cli.py', '                    + (f", or leave {env.name} out with --env {\',\'.join(rest)}" if rest else "")', '                    + ""'),
+    ('k8s-19 held: what states no namespace is not held', 'src/keylineage/rotate/kubernetes.py', '        theirs = [edge for edge in seen.get("edges", []) if listed.get(id(edge)) != NOWHERE]', '        theirs = mine.get("edges", [])'),
+    ('k8s-19 held: what no environment takes in is held', 'src/keylineage/rotate/kubernetes.py', '        theirs = [edge for edge in seen.get("edges", []) if listed.get(id(edge)) != NOWHERE]', '        theirs = seen.get("edges", [])'),
+    ('k8s-19 held: what is listed rather than planned is not held', 'src/keylineage/rotate/kubernetes.py', '        held.update(by_operator.keys() | elsewhere.keys())', '        held.update(by_operator.keys())'),
+    ("k8s-19 log: why it cannot be opened is the OS's", 'src/keylineage/cli.py', '            why = NOT_A_LOG.get(error.errno or 0, why)', '            pass'),
+    ('k8s-19 renders: a link is said as the OS says it', 'src/keylineage/cli.py', '        if isinstance(error, OSError) and error.errno == errno.ELOOP:', '        if False:'),
+    ('k8s-19 bare: every glob is said to take in every file', 'src/keylineage/workspace.py', '                    if "**" in parts', '                    if True'),
 ]
 
 

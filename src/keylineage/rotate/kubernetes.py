@@ -112,6 +112,8 @@ MAX_UNREAD = 20
 MAX_LINE = 1000
 # At most this many ExternalSecrets are named in one line, then a count of the rest.
 MAX_NAMES = 5
+# Why an object no environment takes in is in no plan: it is listed in every one.
+NOWHERE = "no environment's paths take in its manifest, so no --env plan has it: add its path to the environment it is deployed to, or plan it with --context"
 # The files a manifest may be: what the scan could not read in full in one of these is listed.
 MANIFEST_FILES = (".yaml", ".yml", ".json", ".tpl")
 _SECRET_ID = re.compile(r"k8s-secret:.*:([^:/]+)/([^:/#]+)(?:#.*)?")
@@ -580,7 +582,7 @@ def _scoped(
         f"states no namespace, and environment {scope.name} has several: map its manifest under "
         f"[environments.{scope.name}.namespaces], or state its namespace"
     )
-    nowhere = "no environment's paths take in its manifest, so no --env plan has it: add its path to the environment it is deployed to, or plan it with --context"
+    nowhere = NOWHERE
     for edge in document.get("edges", []):
         ends = [
             end
@@ -637,6 +639,7 @@ def from_graph(
     scope: Scope | None = None,
     others: Sequence[Scope] = (),
     covered: Sequence[str] = (),
+    held: set[tuple[str, str]] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """What a graph says reads a credential in a cluster: what a plan refreshes and restarts, and what it does not.
 
@@ -653,6 +656,9 @@ def from_graph(
         scope: The environment the plan is for: only what its manifests make is planned. None for all.
         others: The other environments the workspace declares: what they take in is theirs, and left out.
         covered: The namespaces of the plan's environment: what is in another of them is that one's plan's.
+        held: Given, each Secret of the credential the plan's environment holds in its namespace (or in
+            one it does not declare) is added, planned or not: one renamed, or stating no namespace,
+            is held too. What no environment takes in is not.
 
     Returns:
         The ExternalSecrets to refresh; the workloads to restart, as `Kind/name`; and what reads the
@@ -663,6 +669,10 @@ def from_graph(
         return synced, restarted, _capped(not_handled)
     mine, seen, listed, elsewhere = _scoped(document, scope, others)
     synced, restarted, _ = _found(mine, label, namespace, env=scope.name, covered=covered)
+    if held is not None:
+        # What the environment takes in, the objects it lists rather than plans included.
+        theirs = [edge for edge in seen.get("edges", []) if listed.get(id(edge)) != NOWHERE]
+        _found(seen | {"edges": theirs}, label, namespace, None, scope.name, 0, covered, held)
     chosen: list[dict] = []
     _, _, not_handled = _found(seen, label, namespace, chosen, scope.name, elsewhere, covered)
     # What the plan may not take is never guessed into it: each such object it would have taken is
@@ -727,12 +737,14 @@ def _found(
     env: str = "",
     elsewhere_count: int = 0,
     covered: Sequence[str] = (),
+    held: set[tuple[str, str]] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """`from_graph` for the whole graph given; each edge planned is added to `chosen`, when given.
 
     `env` is the environment of a plan of one, and `elsewhere_count` what the scan could not read in
     another environment's files, which is counted, not listed. What is in another of `covered`, the
-    environment's namespaces, is that namespace's plan's, and not listed here.
+    environment's namespaces, is that namespace's plan's, and not listed here. `held`, when given,
+    gets each Secret of the credential found in the plan's namespace, or in none of `covered`.
     """
     chosen = [] if chosen is None else chosen
     # What a kustomization renames, which the scan does not: its name in the cluster is not the file's.
@@ -907,6 +919,9 @@ def _found(
         for at, why in sorted(elsewhere.items())
         if at not in read
     ]
+    if held is not None:
+        # Another of `covered` was passed over above: what is left is this namespace's, or one undeclared.
+        held.update(by_operator.keys() | elsewhere.keys())
     not_handled = _most(not_handled)
     not_handled += _unread(
         document, by_operator.keys() | elsewhere.keys(), place, namespace, elsewhere_count

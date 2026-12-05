@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import errno
 import hashlib
 import json
 import os
@@ -806,6 +807,14 @@ def _clean(args: argparse.Namespace) -> int:
     return 0
 
 
+# Why a log cannot be opened, said plainly: what is where the log goes.
+NOT_A_LOG = {
+    errno.ELOOP: "it is a link, which is not followed",
+    errno.ENXIO: "it is a FIFO",
+    errno.EISDIR: "it is a folder",
+}
+
+
 def _render_digest(env: str, path: str, shown: str, here: str) -> str:
     """A render's SHA-256, as a scan of it records it; no link is followed. `shown` is how it is named.
 
@@ -821,6 +830,8 @@ def _render_digest(env: str, path: str, shown: str, here: str) -> str:
             data = handle.read(rendered.MAX_BYTES + 1)
     except (OSError, ValueError) as error:
         why = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+        if isinstance(error, OSError) and error.errno == errno.ELOOP:
+            why = "it is a link, which is not followed: name the file itself"
         raise ValueError(f"environment {env}'s renders: {shown} cannot be read ({why})") from None
     if len(data) > rendered.MAX_BYTES:
         raise ValueError(f"environment {env}'s renders: {shown} is larger than a render can be")
@@ -1005,9 +1016,28 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                     several=len(env.namespaces) > 1,
                 )
             others = [scope for name, scope in scopes.items() if env and name != env.name]
+            held: set[tuple[str, str]] = set()
             synced, workloads, not_handled = kubernetes.from_graph(
-                graph, args.credential, namespace, scope, others, env.namespaces if env else ()
+                graph,
+                args.credential,
+                namespace,
+                scope,
+                others,
+                env.namespaces if env else (),
+                held,
             )
+            if not synced and not args.external_secret and env and held:
+                # What it holds is renamed, states no namespace, or is written another way: never left out unsaid.
+                for line in not_handled:
+                    sys.stderr.write(f"keylineage: not handled in environment {env.name}: {line}\n")
+                rest = [
+                    name for name in dict.fromkeys(e.name for e, _ in plans) if name != env.name
+                ]
+                raise ValueError(
+                    f"environment {env.name} holds objects of {bounded(args.credential)} keylineage does not plan (listed above): "
+                    "refresh them by hand"
+                    + (f", or leave {env.name} out with --env {','.join(rest)}" if rest else "")
+                )
             if not synced and not args.external_secret and len(plans) > 1 and env:
                 # A namespace of a chain the credential is not in: the chain goes on without it.
                 left_out.append(
@@ -1231,6 +1261,8 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
         logged = open_to_append(log)
     except (OSError, ValueError) as error:
         why = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+        if isinstance(error, OSError):
+            why = NOT_A_LOG.get(error.errno or 0, why)
         raise ValueError(
             f"the log {bounded(log)} cannot be opened ({why}): nothing was run"
         ) from None

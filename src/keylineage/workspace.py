@@ -383,9 +383,18 @@ def _environments(name: str, tables: object, here: str) -> tuple[Environment, ..
                     "a path down from its top, as overlays/prod/**"
                 )
             # A glob of every file takes in every other environment's manifests too, without a word.
-            if set(glob.split("/")) <= {"*", "**"}:
+            parts = glob.split("/")
+            if set(parts) <= {"*", "**"}:
+                depth = len(parts) - 1
+                every = (
+                    "every file of the tree"
+                    if "**" in parts
+                    else "every top-level file and folder of the tree"
+                    if not depth
+                    else f"every file and folder {depth} down in the tree"
+                )
                 raise ValueError(
-                    f"{name}: environment {env}'s path {bounded(glob)!r} takes in every file of the tree, every other "
+                    f"{name}: environment {env}'s path {bounded(glob)!r} takes in {every}, every other "
                     "environment's too: name the manifests deployed there, as overlays/prod/**"
                 )
         for render in renders:
