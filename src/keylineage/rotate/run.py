@@ -13,18 +13,20 @@ import json
 import mmap
 import os
 import re
+import shlex
 import subprocess
 import sys
 import termios
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..model import bounded, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
-from . import http
-from .plan import Plan, PlanError, Step, capturable, choose, fill
+from ..verify import _TRACES
+from . import gcp_iam, http
+from .plan import Plan, PlanError, Step, capturable, choose, fill, named
 
 STEP_TIMEOUT_SECONDS = 120
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -92,6 +94,7 @@ QUERIES = re.compile(
     rf"|AccessKeyMetadata\[\?AccessKeyId(?:!=|==){_ID}\]\.(?:AccessKeyId|Status) \| \[0\]"
     r"|join\(',', (?:sort\()?AccessKeyMetadata\[\]\.AccessKeyId\)?\)"
     rf"|\[\?displayName=={_ID}(?: \|\| displayName=={_ID})?\]\.keyId \| \[0\]"
+    rf"|\[\?displayName=={_ID}\]\.keyId"
     rf"|length\(\[\?displayName=={_ID}(?: \|\| displayName=={_ID})?\]\)"
     rf"|length\(\[\?keyId=={_ID}(?: \|\| keyId=={_ID})*\]\)"
     r"|join\(' in ', \[user\.name, name\]\)|join\(',', sort\(\[\]\.keyName\)\)|length\(@\)"
@@ -116,6 +119,31 @@ _VAULT_METADATA = re.compile(
 # short write left part-used stays so: such a pipe is full one page short of its size (64,932 bytes of 65,536 after
 # a 100-byte write, Ubuntu 26.04), so within a page of its size counts as full there.
 TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when its value could not be carried
+# What a step's detail says when the first program of a secret step, the one that makes the value, failed: it is taken
+# to have made nothing. Or, when that program was stopped for giving no answer in time, or was curl that sent its
+# request and had no full answer (its time limit, 28; a connection lost, 52, 56; a partial answer, 18; an HTTP/2
+# error, 16, 92; a failed send, which may come after the request went out, 55): it may have made its value. Either
+# way it is not known that it did, and the vendor may have acted with its answer lost. What follows hangs on how the
+# step's undo finds what was made (`Step.by_name`), since another run of the same plan may have made a value just then:
+# - by the name the plan gave it: the find runs, and reports what it finds, and the delete is not run. A value of that
+#   name could be the other run's.
+# - otherwise (by a time, or as "the other key"): the undo is not run, and the detail gives the command that looks.
+# After a later program failed, or the first printed too much, the value was made: the undo runs (the reviews of
+# PR #11).
+NOTHING_MADE = "the first program failed, so it is taken to have made nothing"
+MAYBE_MADE = "it may have made its value"
+NO_ANSWER = {"curl": (16, 18, 28, 52, 55, 56, 92)}
+NOT_OF_FORM = "the output is not of the expected form"
+# What a find by name says when, after a step not known to have made its value, it answered and listed no value of that
+# name: there is nothing to undo, which is not a failed undo. A find that could not answer (its tool failed, or printed
+# what is not a list) still fails, and says where to look.
+NOTHING_TO_UNDO = "nothing to undo: no key of that name was made"
+# A find by name that fails, after a step that made its value, is asked again until this many seconds have passed: a
+# listing can lag the change it should show, and two of the name fail the find. A find by time is asked once, since
+# asked again it could find a value someone else made meanwhile. AWS's find of "the other key" is asked again too
+# (`Step.retry`): once this run's key is made, IAM's limit of two keys makes it the only other one.
+UNDO_WAIT_SECONDS = 90.0
+UNDO_POLL_SECONDS = 10.0
 FULL_PIPE_BYTES = 16 * 1024
 STUCK_SECONDS = 2.0
 PAGE_BYTES = mmap.PAGESIZE
@@ -142,6 +170,10 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
         return ""
     if tool == http.PROGRAM:
         return http.read_refusal(command)
+    if tool == "gcloud":
+        # Its options are `--option=value`, and a read names the service account as a word of its own: each read is
+        # taken only in the one shape `gcp_iam.py` writes it.
+        return gcp_iam.read_refusal(command)
     if tool not in READS:
         return f"{bounded(tool)} runs no read keylineage writes"
     options: dict[str, str] = {}
@@ -201,14 +233,23 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     Strips `DATABRICKS_*` variables (except `DATABRICKS_CONFIG_FILE`) when a Databricks
     command explicitly names `--profile` so ambient variables cannot redirect it.
     """
-    environ = dict(os.environ)
+    # No trace of a tool's HTTP traffic, which would hold the value it carries, as `copies verify` runs its tools.
+    environ = {name: value for name, value in os.environ.items() if not _TRACES.search(name)}
     if command[:1] == ("databricks",) and "--profile" in command:
         environ = {
             name: value
             for name, value in environ.items()
             if not name.startswith("DATABRICKS_") or name == "DATABRICKS_CONFIG_FILE"
         }
-    return {**environ, "AWS_PAGER": "", "AWS_CLI_AUTO_PROMPT": "off", "NO_COLOR": "1"}
+    # gcloud with `core/log_http` set in its configuration writes every HTTP answer to its log files: a new key's, made
+    # by `keys create`, too. The variable comes before the configuration.
+    return {
+        **environ,
+        "AWS_PAGER": "",
+        "AWS_CLI_AUTO_PROMPT": "off",
+        "NO_COLOR": "1",
+        "CLOUDSDK_CORE_LOG_HTTP": "false",
+    }
 
 
 def _read_step(command: tuple[str, ...]) -> tuple[bool, str, str]:
@@ -303,7 +344,8 @@ def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-                return False, "", f"{command[0]} gave no answer in {STEP_TIMEOUT_SECONDS} seconds"
+                stopped = f"{command[0]} gave no answer in {STEP_TIMEOUT_SECONDS} seconds"
+                return False, "", f"{stopped}: {MAYBE_MADE}" if position == 0 else stopped
             if code is None:
                 process.kill()
                 process.wait()
@@ -313,13 +355,13 @@ def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]
                     f"{command[0]} {TOO_LARGE}, which nothing reads until it has ended: a value this large is not carried; replace it by hand",
                 )
             if code != 0:
-                return (
-                    False,
-                    "",
-                    f"{command[0]} {command[1] if len(command) > 1 else ''} failed (exit code {code})".replace(
-                        "  ", " "
-                    ),
+                failed = f"{command[0]} {command[1] if len(command) > 1 else ''} failed (exit code {code})".replace(
+                    "  ", " "
                 )
+                unanswered = code in NO_ANSWER.get(os.path.basename(command[0]), ())
+                if position:
+                    return False, "", failed
+                return False, "", f"{failed}: {MAYBE_MADE if unanswered else NOTHING_MADE}"
         return True, "", ""
     finally:
         if upstream is not None:
@@ -397,9 +439,7 @@ def _one(
     if step.expect is not None and output != step.expect:
         return StepResult(name, step.effect, "failed", shown, f"expected {step.expect}")
     if step.matches and not re.fullmatch(step.matches, output):
-        return StepResult(
-            name, step.effect, "failed", shown, "the output is not of the expected form"
-        )
+        return StepResult(name, step.effect, "failed", shown, NOT_OF_FORM)
     if step.capture:
         if not capturable(output):
             return StepResult(
@@ -411,6 +451,54 @@ def _one(
             )
         captured[step.capture] = output
     return StepResult(name, step.effect, "ok", shown)
+
+
+def _look(step: Step, captured: dict[str, str]) -> str:
+    """The undo's find, as this run filled it in, for a person to run: the first read of the undo finds what was made."""
+    look = next((u.pipeline[0] for u in step.undo if u.effect == "read"), None)
+    try:
+        return f": look with {shlex.join(fill(look, captured))}" if look else ""
+    except PlanError:
+        return ""
+
+
+def _undo(step: Step, inner: Step, captured: dict[str, str], run: Runner) -> StepResult:
+    """One of the undo steps of a step that made its value: a find by name, or one marked `retry`, is asked again."""
+    deadline = time.monotonic() + (UNDO_WAIT_SECONDS if inner.by_name or inner.retry else 0.0)
+    undone = _one(inner, captured, run, prefix=f"{step.id}/undo/")
+    while undone.status == "failed" and inner.effect == "read" and time.monotonic() < deadline:
+        time.sleep(UNDO_POLL_SECONDS)
+        undone = _one(inner, captured, run, prefix=f"{step.id}/undo/")
+    if undone.status == "ok":
+        return undone
+    return _may_remain(step, undone, captured)
+
+
+def _may_remain(step: Step, undone: StepResult, captured: dict[str, str]) -> StepResult:
+    return replace(
+        undone, detail=f"{undone.detail}; what was made may still be there{_look(step, captured)}"
+    )
+
+
+def _reported(step: Step, find: Step, captured: dict[str, str], run: Runner) -> StepResult:
+    """After a step not known to have made its value, its find by name, asked once: what it finds is reported, not deleted.
+
+    A value of that name may be another run's, of the same plan, made at the same time.
+    """
+    found = _one(find, captured, run, prefix=f"{step.id}/undo/")
+    if found.status == "ok":
+        later = [u.pipeline[0] for u in step.undo if u is not find]
+        try:
+            shown = " and ".join(shlex.join(fill(command, captured)) for command in later)
+        except PlanError:  # a later undo step needs what no step gave: nothing to show
+            shown = ""
+        delete = f": if this run made it, delete it with {shown}" if shown else ""
+        return replace(
+            found, detail=f"a key named {named(find)} exists (id {found.output}){delete}"
+        )
+    if not found.output and found.detail == NOT_OF_FORM:
+        return replace(found, status="ok", detail=NOTHING_TO_UNDO)
+    return _may_remain(step, found, captured)
 
 
 def execute(
@@ -458,11 +546,21 @@ def execute(
         results.append(result)
         if result.status == "failed" and not reads_only:
             undo_captured = dict(captured)
-            for inner in step.undo:
-                undone = _one(inner, undo_captured, run, prefix=f"{step.id}/undo/")
-                results.append(undone)
-                if undone.status == "failed":
-                    break
+            unsure = NOTHING_MADE in result.detail or MAYBE_MADE in result.detail
+            # The find the undo starts with: what it captures is what the later undo steps act on.
+            find = next((inner for inner in step.undo if inner.effect == "read"), None)
+            if unsure and find is not None and find.by_name:
+                results.append(_reported(step, find, undo_captured, run))
+            elif unsure and step.undo:
+                results[-1] = replace(
+                    result, detail=f"{result.detail}; nothing is undone{_look(step, captured)}"
+                )
+            else:
+                for inner in step.undo:
+                    undone = _undo(step, inner, undo_captured, run)
+                    results.append(undone)
+                    if undone.status == "failed":
+                        break
             done = {r.id for r in results}
             results += [
                 StepResult(later.id, later.effect, "not-run", detail="an earlier step failed")

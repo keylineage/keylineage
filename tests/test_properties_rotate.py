@@ -37,6 +37,7 @@ STORES_BY_RECIPE = {
     "databricks-token": ["databricks:ml/key"],  # one scope: a second one cannot be copied from it
     "pinecone-api-key": ["vault:[secret]app/key#api_key", "azure-kv:kv-prod/key"],
     "openai-api-key": ["vault:[secret]app/key#api_key", "aws-sm:app/key"],
+    "gcp-service-account-key": ["vault:[secret]app/key#key_file", "azure-kv:kv-prod/key"],
 }
 ALL_STORES = [*AWS_STORES, *AZURE_STORES, "databricks:ml/key", "vault:[secret]app/key#api_key"]
 PHASES_BY_RECIPE = {
@@ -47,6 +48,7 @@ PHASES_BY_RECIPE = {
     "databricks-token": ("introduce", "retire"),
     "pinecone-api-key": ("introduce", "retire"),
     "openai-api-key": ("introduce", "retire"),
+    "gcp-service-account-key": ("introduce", "retire", "remove"),
 }
 
 
@@ -117,6 +119,24 @@ def valid_case(draw) -> tuple[str, str, dict]:
             "old_key": old,
             "new_key": draw(key.filter(lambda k: k != old)),
             "name": f"OPENAI__{draw(st.sampled_from(['PROD', 'SEARCH']))}__{draw(st.sampled_from(['ADMIN', 'READER']))}__V{draw(st.integers(1, 9))}",
+        }
+    elif recipe == "gcp-service-account-key":
+        key = st.from_regex(r"[0-9a-f]{40}", fullmatch=True)
+        old = draw(key)
+        project = draw(st.from_regex(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", fullmatch=True))
+        options |= {
+            "project": project,
+            "service_account": draw(
+                st.sampled_from(
+                    [
+                        f"deploy@{project}.iam.gserviceaccount.com",
+                        "123456789012-compute@developer.gserviceaccount.com",
+                        f"{project}@appspot.gserviceaccount.com",
+                    ]
+                )
+            ),
+            "old_key": old,
+            "new_key": draw(key.filter(lambda k: k != old)),
         }
     else:  # databricks-token
         old = draw(st.from_regex(r"[0-9a-f]{32}", fullmatch=True))

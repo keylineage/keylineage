@@ -10,10 +10,12 @@ import fcntl
 import json
 import os
 import os as system
+import shlex
 import stat
 import subprocess
 import sys
 import time as clock
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -30,6 +32,8 @@ from keylineage.rotate.plan import (
     capturable,
     fill,
     from_document,
+    named,
+    other_key,
     render,
 )
 from keylineage.rotate.run import StepResult, execute, run_pipeline, succeeded
@@ -234,15 +238,18 @@ def test_a_key_that_could_not_be_made_is_never_stored_as_an_empty_value(aws, tmp
     assert main(["rotate", "apply", path, "--approve", plan_hash]) == 1
     captured = capfd.readouterr()
 
-    assert "failed   create-and-store [create] (aws iam failed (exit code 254))\n" in captured.out
+    # Taken to have made nothing, and its undo finds "the other key", which could be another's: no undo, and the
+    # command that looks.
+    assert (
+        f"failed   create-and-store [create] (aws iam failed (exit code 254): {rotate_run.NOTHING_MADE}; "
+        "nothing is undone: look with aws iam list-access-keys --user-name"
+    ) in captured.out
     # The storing program was never started, so the old value is still there.
     assert "secretsmanager put-secret-value" not in aws.commands()
     assert aws.store("prod/rag/aws").startswith('{"access_key_id": "old"')
-    # With no new key, the undo finds nothing to delete and stops.
-    assert (
-        "failed   create-and-store/undo/find-the-new-key [read]: None (the output is not of the expected form)\n"
-        in captured.out
-    )
+    # The program that makes the key failed: the undo is not run.
+    assert "create-and-store/undo/" not in captured.out
+    assert aws.commands()[-1] == "iam create-access-key"
     assert "iam delete-access-key" not in aws.commands()
     assert SECRET not in captured.out + captured.err
 
@@ -255,7 +262,10 @@ def test_a_copy_that_fails_leaves_the_first_store_and_both_keys_as_they_are(aws,
     out = capfd.readouterr().out
 
     assert "ok       create-and-store [create]\n" in out
-    assert "failed   copy-to-store-2 [write] (aws secretsmanager failed (exit code 254))\n" in out
+    assert (
+        f"failed   copy-to-store-2 [write] (aws secretsmanager failed (exit code 254): {rotate_run.NOTHING_MADE})\n"
+        in out
+    )
     # The new key's id was shown before the copy failed: the retire phase needs it (the review of 2026-11-29).
     assert out.index(f"ok       new-key-id [read]: {NEW_KEY}\n") < out.index(
         "failed   copy-to-store-2"
@@ -778,10 +788,29 @@ def test_undo_steps_run_in_order_see_earlier_captures_and_stop_at_their_first_fa
 
     results = execute(plan, False, scripted(answers | {"look": (False, "", "cannot look")}))
     assert statuses(results)[2:] == [
-        ("break/undo/look", "failed", "cannot look"),
+        (
+            "break/undo/look",
+            "failed",
+            "cannot look; what was made may still be there: look with tool look",
+        ),
         ("after", "not-run", "an earlier step failed"),
     ]
     assert not succeeded(results, False)
+
+
+def test_an_undo_that_fails_says_what_may_still_be_there_and_where_to_look_when_it_can():
+    # No read in the undo: nothing to look with. A read needing what no step gave: it cannot be filled in to show.
+    for undo, said in (
+        ((change("clean"),), "boom; what was made may still be there"),
+        ((Step("look", "read look", "read", (("tool", "<<never>>", "look"),)),), "needs <<never>>, which no earlier step that ran has given; what was made may still be there"),
+    ):  # fmt: skip
+        plan = Plan("r", "p", (), (change("break", undo=undo),))
+        answers = {"break": (False, "", "boom"), "clean": (False, "", "boom")}
+        assert statuses(execute(plan, False, scripted(answers)))[1] == (
+            f"break/undo/{undo[0].id}",
+            "failed",
+            said,
+        )
 
 
 def listed(step_id: str, **fields) -> Step:
@@ -875,10 +904,11 @@ def test_a_program_that_hangs_is_stopped(monkeypatch):
     monkeypatch.setattr(rotate_run, "STEP_TIMEOUT_SECONDS", 0.3)
 
     assert run_pipeline((("sleep", "5"),), False) == (False, "", "no answer in 0.3 seconds")
+    # The first program, the one that makes the value, stopped: it may have made it.
     assert run_pipeline((("sleep", "5"), ("cat",)), True) == (
         False,
         "",
-        "sleep gave no answer in 0.3 seconds",
+        f"sleep gave no answer in 0.3 seconds: {rotate_run.MAYBE_MADE}",
     )
     assert run_pipeline((("true",), ("sleep", "5")), True) == (
         False,
@@ -911,18 +941,35 @@ def test_the_next_program_starts_only_if_the_one_before_succeeded(tmp_path):
     marker = tmp_path / "started"
     consumer = ("sh", "-c", f"touch {marker}; cat > /dev/null")
 
+    # The first program makes the value: when it fails, nothing was made (`execute` then runs no undo).
     assert run_pipeline((("sh", "-c", "printf partial; exit 9"), consumer), True) == (
         False,
         "",
-        "sh -c failed (exit code 9)",
+        f"sh -c failed (exit code 9): {rotate_run.NOTHING_MADE}",
     )
     assert not marker.exists()
+    # curl that sent its request and had no answer may have made the value: the undo runs, to find it.
+    curl = tmp_path / "curl"
+    curl.write_text('#!/bin/sh\nexit "$1"\n')
+    curl.chmod(0o755)
+    for code, said in [
+        (code, f": {rotate_run.MAYBE_MADE}") for code in (16, 18, 28, 52, 55, 56, 92)
+    ] + [(22, f": {rotate_run.NOTHING_MADE}")]:
+        assert run_pipeline(((str(curl), str(code)), consumer), True) == (
+            False,
+            "",
+            f"{curl} {code} failed (exit code {code}){said}",
+        )
     assert run_pipeline((("true",), ("sh", "-c", "exit 2")), True) == (
         False,
         "",
         "sh -c failed (exit code 2)",
     )
-    assert run_pipeline((("false",), consumer), True) == (False, "", "false failed (exit code 1)")
+    assert run_pipeline((("false",), consumer), True) == (
+        False,
+        "",
+        f"false failed (exit code 1): {rotate_run.NOTHING_MADE}",
+    )
     ok, _, detail = run_pipeline((("true",), ("keylineage-no-such-program",)), True)
     assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
     assert not marker.exists()
@@ -1271,8 +1318,10 @@ def test_a_program_is_never_filled_in():
 
 KEYS = {"aws-iam-key": ("AKIAOLD1234567890123", "AKIANEW1234567890123"), "azure-app-secret": ("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"),
         "databricks-token": ("1" * 32, "2" * 32), "pinecone-api-key": ("aaaaaaaa-0000-0000-0000-000000000001", "aaaaaaaa-0000-0000-0000-000000000002"),
-        "openai-api-key": ("key_old0001", "key_new0001")}  # fmt: skip
+        "openai-api-key": ("key_old0001", "key_new0001"), "gcp-service-account-key": ("1" * 40, "2" * 40)}  # fmt: skip
 NAMES = {"openai-api-key": "OPENAI__PROD__ADMIN__V1"}
+# A Google Cloud project's id and a service account's email are of their own forms.
+GCP = {"project": "ml-prod-1", "service_account": "deploy@ml-prod-1.iam.gserviceaccount.com"}
 PLANNED = [
     (r, p)
     for r, p in [
@@ -1285,10 +1334,11 @@ PLANNED = [
             "databricks-token",
             "pinecone-api-key",
             "openai-api-key",
+            "gcp-service-account-key",
         )
         for p in ("introduce", "retire", "remove")
     ]
-    if not (r != "aws-iam-key" and p == "remove")
+    if not (r not in ("aws-iam-key", "gcp-service-account-key") and p == "remove")
 ]
 
 
@@ -1302,7 +1352,7 @@ def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
         "store": ["aws-sm:app/key", "azure-kv:kv-prod/key", "vault:[secret]app/key#api_key", "databricks:ml/key"] if recipe != "databricks-token" else ["databricks:ml/key"],
         "app_id": "00000000-0000-0000-0000-000000000000", "years": 1, "lifetime_days": 90, "project": "pppppppp-0000-0000-0000-000000000000", "organization": "-Org_00000000000001", "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
         "service_account": "svc_acct_0001",
-    }  # fmt: skip
+    } | (GCP if recipe == "gcp-service-account-key" else {})  # fmt: skip
     environ = {"VAULT_ADDR": "https://vault.example.com:8200"}
     plan = recipes.build(recipe, phase, options, environ)
     assert any(step.effect == "read" for step in plan.steps)
@@ -1311,7 +1361,14 @@ def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
 
 @pytest.mark.parametrize(
     "recipe",
-    ["aws-iam-key", "azure-app-secret", "databricks-token", "pinecone-api-key", "openai-api-key"],
+    [
+        "aws-iam-key",
+        "azure-app-secret",
+        "databricks-token",
+        "pinecone-api-key",
+        "openai-api-key",
+        "gcp-service-account-key",
+    ],
 )
 def test_the_new_id_is_shown_before_any_copy_is_made(recipe):
     # A copy that fails stops the run: the id the retire phase needs must already be shown (the review of 2026-11-29).
@@ -1337,7 +1394,8 @@ def test_the_new_id_is_shown_before_any_copy_is_made(recipe):
             "organization": "-Org_00000000000001",
             "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
             "service_account": "svc_acct_0001",
-        },
+        }
+        | (GCP if recipe == "gcp-service-account-key" else {}),
     )
     ids = [step.id for step in plan.steps]
     shown = next(i for i, step in enumerate(plan.steps) if step.capture in ("new_key", "new_token"))
@@ -1503,3 +1561,283 @@ def test_a_copy_from_a_secret_that_prints_no_value_stops_before_anything_is_writ
         ["sh", "-c", f"set -o pipefail; printf '\\n' | {shell} > {written}"], capture_output=True
     )
     assert done.returncode != 0 and written.read_bytes() == b""
+
+
+# --- How an undo finds what its step made ------------------------------------------------------------------
+
+# The recipes whose undo finds the new key by the name the plan gave it; the others find it by a time or as "the other
+# key", which could be another's.
+BY_NAME = {"databricks-token": True, "pinecone-api-key": True, "openai-api-key": True, "azure-app-secret": True,
+           "aws-iam-key": False, "gcp-service-account-key": False}  # fmt: skip
+
+
+def introduced(recipe: str) -> Plan:
+    old, new = KEYS[recipe]
+    options = {
+        "user": "ci", "old_key": old, "new_key": new, "app_id": "00000000-0000-0000-0000-000000000000", "years": 1,
+        "lifetime_days": 90, "project": "pppppppp-0000-0000-0000-000000000000", "organization": "-Org_00000000000001",
+        "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"), "service_account": "svc_acct_0001",
+        "store": ["databricks:ml/key"] if recipe == "databricks-token" else ["aws-sm:app/key"],
+    } | (GCP if recipe == "gcp-service-account-key" else {})  # fmt: skip
+    return recipes.build(
+        recipe, "introduce", options, {"VAULT_ADDR": "https://vault.example.com:8200"}
+    )
+
+
+def listing(find: Step, *items: tuple[str, str]) -> str:
+    """What a find's tool answers, listing these (name, id) items, in the form its step reads."""
+    if find.select:
+        _, field, _, take = find.select
+        rows = [{field: name, take: key} for name, key in items]
+        return json.dumps({find.select[0]: rows} if find.select[0] else rows)
+    return "\n".join(key for _, key in items)  # Azure: one id a line
+
+
+@pytest.mark.parametrize("found", ["nothing", "one", "error"])
+@pytest.mark.parametrize(("recipe", "by_name"), sorted(BY_NAME.items()))
+def test_after_a_create_that_may_have_made_nothing_a_find_by_name_reports_and_deletes_nothing(recipe, by_name, found, monkeypatch):  # fmt: skip
+    # A wait long enough to ask many times, were the find asked again.
+    monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.5)
+    monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
+    built = introduced(recipe)
+    create = next(step for step in built.steps if step.undo)
+    find = create.undo[0]
+    assert [inner.by_name for inner in create.undo if inner.effect == "read"] == [by_name]
+    # Only AWS's find of the other key, which is not by name, may be asked again after a key surely made.
+    assert [inner.retry for inner in create.undo if inner.effect == "read"] == [
+        recipe == "aws-iam-key"
+    ]
+    # The plan says so, keeps saying so when read back, and shows it to the person who approves it.
+    assert from_document(json.loads(json.dumps(built.document()))) == built
+    assert (f"found by its name, {named(find)}:" in render(built)) == by_name
+    key = KEYS[recipe][1]
+    asked: list = []
+
+    def answer(pipeline, secret):
+        asked.append(pipeline)
+        if secret:
+            return False, "", f"{pipeline[0][0]} failed (exit code 1): {rotate_run.NOTHING_MADE}"
+        if found == "error":
+            return False, "", "the listing is unavailable"  # the find itself could not answer
+        # Another run of the same plan, or this run's lost answer, made a key of the plan's name.
+        return True, listing(find, *([(named(find), key)] if found == "one" else [])), ""
+
+    results = execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, answer)
+    undone = [result for result in results if "/undo/" in result.id]
+    # Nothing is deleted, whatever is found: what is found may be another run's. Only the create and the find ran.
+    if not by_name:
+        assert undone == [] and len(asked) == 1
+        # gcp's find needs the old key's time, which no step here gave: there is no command to show.
+        assert f"{rotate_run.NOTHING_MADE}; nothing is undone" in results[0].detail
+        assert ("look with" in results[0].detail) == (recipe != "gcp-service-account-key")
+        return
+    assert [result.id for result in undone] == [f"{create.id}/undo/{find.id}"] and len(asked) == 2
+    if found == "nothing":
+        assert (undone[0].status, undone[0].detail) == ("ok", rotate_run.NOTHING_TO_UNDO)
+    elif found == "one":
+        delete = shlex.join(fill(create.undo[1].pipeline[0], {find.capture: key}))
+        assert (undone[0].status, undone[0].output) == ("ok", key)
+        assert undone[0].detail == f"a key named {named(find)} exists (id {key}): if this run made it, delete it with {delete}"  # fmt: skip
+    else:
+        assert undone[0].status == "failed" and undone[0].detail.startswith(
+            "the listing is unavailable; what was made may still be there: look with "
+        )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        f"tool gave no answer in 120 seconds: {rotate_run.MAYBE_MADE}",  # keylineage stopped it
+        f"curl failed (exit code 28): {rotate_run.MAYBE_MADE}",  # sent, and no answer came
+    ],
+)
+@pytest.mark.parametrize("by_name", [True, False])
+def test_a_create_stopped_without_an_answer_is_treated_as_one_that_may_have_made_nothing(
+    failure, by_name
+):
+    plan = named_plan(by_name)
+    asked: list = []
+
+    def answer(pipeline, secret):
+        asked.append(pipeline[0][-1])
+        return (
+            (False, "", failure)
+            if pipeline[0][-1] == "break"
+            else (True, listing(plan.steps[0].undo[0], ("NAME", "k1")), "")
+        )
+
+    results = statuses(execute(plan, False, answer))
+    if by_name:
+        assert asked == ["break", "look"]
+        assert results[1] == ("break/undo/look", "ok", "a key named NAME exists (id k1): if this run made it, delete it with tool k1 clean")  # fmt: skip
+    else:
+        assert asked == ["break"] and results == [
+            ("break", "failed", f"{failure}; nothing is undone: look with tool look")
+        ]
+
+
+def named_plan(by_name: bool, *, delete: str = "<<found>>") -> Plan:
+    """A step whose undo finds what it made, by the plan's name or not, then deletes it."""
+    look = Step("look", "read look", "read", (("tool", "look"),), matches="[a-z0-9]+", capture="found", select=("data", "name", "NAME", "id"), by_name=by_name)  # fmt: skip
+    return Plan(
+        "r", "p", (("name", "NAME"),), (change("break", undo=(look, change("clean", delete))),)
+    )
+
+
+@pytest.mark.parametrize("by_name", [True, False])
+def test_after_a_value_surely_made_only_a_find_by_name_is_asked_again_and_then_deletes(
+    by_name, monkeypatch
+):
+    # Stored nowhere, the value was made; a listing may not show it yet. A find by name is asked again until it does,
+    # then deletes it. A find by time is asked once: asked again, it could find a value someone else made meanwhile.
+    monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 3600.0)
+    monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
+    plan = named_plan(by_name)
+    find = plan.steps[0].undo[0]
+    asked: list[int] = []
+
+    def answer(pipeline, secret):
+        if pipeline[0][-1] == "break":
+            return False, "", "store failed (exit code 2)"
+        if pipeline[0][-1] == "look":
+            asked.append(1)
+            return True, listing(find, *([("NAME", "made")] if len(asked) == 3 else [])), ""
+        return True, "", ""
+
+    results = statuses(execute(plan, False, answer))
+    if by_name:
+        assert len(asked) == 3
+        assert results[1:] == [("break/undo/look", "ok", ""), ("break/undo/clean", "ok", "")]
+    else:
+        assert len(asked) == 1
+        assert results[1:] == [("break/undo/look", "failed", "the output is not of the expected form; what was made may still be there: look with tool look")]  # fmt: skip
+
+
+def test_a_find_by_name_that_lists_nothing_after_a_value_surely_made_is_no_proof_none_was_made(
+    monkeypatch,
+):
+    # The value was made (the store failed), and the listing has not shown it by the end of the wait: the undo fails,
+    # and says the value may still be there. Nothing to undo is said only after a step that may have made nothing.
+    monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
+    plan = named_plan(True)
+    answers = {
+        "break": (False, "", "store failed (exit code 2)"),
+        "look": (True, listing(plan.steps[0].undo[0]), ""),
+    }
+    results = statuses(execute(plan, False, scripted(answers)))
+    assert results[1:] == [("break/undo/look", "failed", "the output is not of the expected form; what was made may still be there: look with tool look")]  # fmt: skip
+
+
+def test_a_found_key_whose_delete_cannot_be_filled_in_is_named_without_a_command():
+    plan = named_plan(True, delete="<<never>>")
+    answers = {"break": (False, "", f"tool failed (exit code 1): {rotate_run.NOTHING_MADE}"), "look": (True, listing(plan.steps[0].undo[0], ("NAME", "k1")), "")}  # fmt: skip
+    assert statuses(execute(plan, False, scripted(answers)))[1] == ("break/undo/look", "ok", "a key named NAME exists (id k1)")  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("look", "inputs"),
+    [
+        (Step("look", "read look", "read", (("tool", "look"),), by_name=True), (("name", "NAME"),)),  # no select: by time
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "created", "NAME", "id"), by_name=True), (("name", "NAME"),)),  # not a name field
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "OTHER", "id"), by_name=True), (("name", "NAME"),)),  # not the plan's name
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "NAME", "id"), by_name=True), (("project", "NAME"),)),  # not a name input
+        (Step("look", "read look", "read", (("az", "ad", "app", "credential", "list", "--query", "[?displayName=='NAME'].keyId | [0]"),), matches="x", by_name=True), (("display_name", "NAME"),)),  # takes the first of two
+        (Step("look", "read look", "read", (("az", "ad", "app", "credential", "list", "--query", "[?displayName=='NAME'].keyId"),), by_name=True), (("display_name", "NAME"),)),  # no pattern to fail two
+    ],
+)  # fmt: skip
+def test_by_name_is_refused_on_a_find_that_is_not_by_the_plan_s_own_name(look, inputs):
+    with pytest.raises(PlanError, match="finds by name only by the name this plan gives"):
+        Plan("r", "p", inputs, (change("break", undo=(look,)),))
+
+
+def test_only_an_undo_s_read_finds_by_name_and_a_plan_without_it_keeps_its_hash():
+    with pytest.raises(PlanError, match="only a read step finds by name"):
+        change("clean", by_name=True)
+    with pytest.raises(PlanError, match="only an undo's find finds by name"):
+        Plan("r", "p", (("name", "NAME"),), (named_plan(True).steps[0].undo[0],))
+    plain, by_name = named_plan(False), named_plan(True)
+    # Not written when false: a plan made before the field keeps its hash.
+    assert "by_name" not in json.dumps(plain.document())
+    assert (
+        by_name.document()["steps"][0]["undo"][0]["by_name"] is True and by_name.hash != plain.hash
+    )
+    az_find = Step("look", "read look", "read", (("az", "ad", "app", "credential", "list", "--query", "[?displayName=='N1'].keyId"),), matches="x", by_name=True)  # fmt: skip
+    assert named(az_find) == "N1" and Plan(
+        "r", "p", (("display_name", "N1"),), (change("break", undo=(az_find,)),)
+    )
+    doctored = by_name.document()
+    doctored["steps"][0]["undo"][0]["by_name"] = "yes"
+    with pytest.raises(PlanError, match="a step's fields are not as keylineage writes them"):
+        from_document(doctored)
+
+
+def aws_find(old: str = "AKIAOLD1234567890123", **fields) -> Step:
+    query = f"AccessKeyMetadata[?AccessKeyId!='{old}'].AccessKeyId | [0]"
+    return Step("look", "read look", "read", (("aws", "iam", "list-access-keys", "--user-name", "ci", "--query", query, "--output", "text"),), **({"matches": "[A-Z0-9]+", "capture": "found", "retry": True} | fields))  # fmt: skip
+
+
+def test_aws_s_find_of_the_other_key_is_asked_again_once_the_key_is_surely_made(monkeypatch):
+    # IAM allows two keys, and the plan checked the user had only the old one: once this run's key is made, the other key
+    # is it, so the find may be asked again while IAM's list lags. After a create that may have made nothing, it is not.
+    monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 3600.0)
+    monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
+    built = introduced("aws-iam-key")
+    create = next(step for step in built.steps if step.undo)
+    find = create.undo[0]
+    assert find.retry and not find.by_name and other_key(find) == KEYS["aws-iam-key"][0]
+    assert f"the user's key other than {KEYS['aws-iam-key'][0]}: asked again" in render(built)
+    assert from_document(json.loads(json.dumps(built.document()))) == built
+    new = KEYS["aws-iam-key"][1]
+    for failure, asks in (("aws secretsmanager failed (exit code 254)", 3), (f"aws iam failed (exit code 254): {rotate_run.NOTHING_MADE}", 0)):  # fmt: skip
+        asked: list = []
+
+        def answer(pipeline, secret, failure=failure, asked=asked):
+            if secret:
+                return False, "", failure
+            if pipeline[0][2] == "list-access-keys":
+                asked.append(1)
+                return True, new if len(asked) == 3 else "None", ""
+            return True, "", ""
+
+        results = statuses(
+            execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, answer)
+        )
+        assert len(asked) == asks
+        if asks:
+            assert results[1:] == [("create-and-store/undo/find-the-new-key", "ok", ""), ("create-and-store/undo/delete-the-new-key", "ok", "")]  # fmt: skip
+        else:
+            assert "nothing is undone: look with aws iam list-access-keys" in results[0][2]
+
+
+@pytest.mark.parametrize(
+    ("undo", "inputs"),
+    [
+        ((aws_find(old="AKIAOTHER123456789012"),), (("old_key", "AKIAOLD1234567890123"),)),  # leaves out another key
+        ((aws_find(),), ()),  # no old key in the plan
+        ((aws_find(matches=""),), (("old_key", "AKIAOLD1234567890123"),)),  # no pattern to fail on other output
+        ((Step("look", "read look", "read", (("tool", "look"),), retry=True),), (("old_key", "AKIAOLD1234567890123"),)),  # not that find
+        ((replace(named_plan(True).steps[0].undo[0], retry=True),), (("name", "NAME"), ("old_key", "AKIAOLD1234567890123"))),  # a find by name is not that find
+    ],
+)  # fmt: skip
+def test_retry_is_refused_on_any_find_but_aws_s_other_key_of_the_plan_s_old_one(undo, inputs):
+    with pytest.raises(PlanError, match="is asked again only as the find of a user's other key"):
+        Plan("r", "p", inputs, (change("break", undo=undo),))
+
+
+def test_retry_is_only_an_undo_s_read_written_when_set_and_read_back_as_a_bool():
+    with pytest.raises(PlanError, match="only a read step is asked again"):
+        change("clean", retry=True)
+    with pytest.raises(PlanError, match="only an undo's find finds by name or is asked again"):
+        Plan("r", "p", (("old_key", "AKIAOLD1234567890123"),), (aws_find(),))
+    plan = Plan(
+        "r", "p", (("old_key", "AKIAOLD1234567890123"),), (change("break", undo=(aws_find(),)),)
+    )
+    assert plan.document()["steps"][0]["undo"][0]["retry"] is True
+    assert "retry" not in json.dumps(
+        Plan("r", "p", (), (change("break", undo=(aws_find(retry=False),)),)).document()
+    )
+    doctored = plan.document()
+    doctored["steps"][0]["undo"][0]["retry"] = 1
+    with pytest.raises(PlanError, match="a step's fields are not as keylineage writes them"):
+        from_document(doctored)

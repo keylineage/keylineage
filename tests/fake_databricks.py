@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 SECRET = "dapiPLANTEDTOKENVALUE0123456789abcdef"
+OTHER_RUN_TOKEN_ID = "bb" * 32
 NEW_TOKEN_ID = "aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44"
 
 
@@ -33,7 +34,20 @@ def main(argv: list[str]) -> int:
     def option(name: str) -> str:
         return argv[argv.index(name) + 1] if name in argv else ""
 
+    if argv[:2] == ["tokens", "create"] and (state / "other-run").exists():
+        # Another run of the same plan made its token, with the same comment, just before this one was refused.
+        made = json.loads((state / "tokens.json").read_text())
+        made.append({"token_id": OTHER_RUN_TOKEN_ID, "comment": option("--comment")})
+        (state / "tokens.json").write_text(json.dumps(made))
+        sys.stderr.write("Error: RESOURCE_EXHAUSTED: too many requests\n")
+        return 1
+    if argv[:2] == ["tokens", "list"] and (state / "list-broken").exists():
+        sys.stderr.write("Error: the service is unavailable\n")
+        return 1
     if any(word in argv for word in words("fail")):
+        if (state / "break-list").exists():
+            # From the failed command on, the list of tokens cannot be had either.
+            (state / "list-broken").touch()
         given = sys.stdin.read() if "put-secret" in argv else SECRET
         sys.stdout.write(f"partial {given}\n")
         sys.stderr.write(f"Error: something went wrong with {given}\n")
@@ -93,6 +107,10 @@ def main(argv: list[str]) -> int:
             }
         )
         (state / "tokens.json").write_text(json.dumps(tokens))
+        if (state / "lost").exists():
+            # The token is made, and the answer lost on its way back: the CLI fails, though the token is there.
+            sys.stderr.write("Error: unexpected EOF\n")
+            return 1
         shape = (state / "shape").read_text().strip() if (state / "shape").exists() else ""
         made = {
             "token_value" if shape != "other" else "value": SECRET,

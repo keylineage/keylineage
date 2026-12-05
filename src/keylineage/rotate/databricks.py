@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 
 from . import stores as store_module
 from .aws_iam import copies
@@ -140,13 +141,18 @@ def plan(
                 ),
                 carries_secret=True,
                 undo=(
-                    _token(
-                        "find-the-new-token",
-                        "Find the token that was made but could not be stored",
-                        "comment",
-                        name,
-                        matches=TOKEN_ID,
-                        capture="orphan_token",
+                    # Found by the token's comment, which no token had before (`not-already-made`): never another's,
+                    # so the undo runs even after a create taken to have made nothing.
+                    replace(
+                        _token(
+                            "find-the-new-token",
+                            "Find the token that was made but could not be stored",
+                            "comment",
+                            name,
+                            matches=TOKEN_ID,
+                            capture="orphan_token",
+                        ),
+                        by_name=True,
                     ),
                     Step(
                         id="delete-the-new-token",

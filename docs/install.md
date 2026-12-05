@@ -91,7 +91,7 @@ commands that use each tool are:
 | `az` | `probe azure-keyvault`, the Azure `rotate` recipes, `clean` on Key Vault, `copies verify`, `copies find` |
 | `vault` | `probe vault-kv`, Vault as a `rotate` store, Vault's `clean`, `copies verify`, `copies find` |
 | `databricks` | `probe databricks-secret-scopes`, `rotate databricks-token`, `copies verify`, `copies find` |
-| `gcloud` | `probe gcp-secrets`, `copies verify`, `copies find` |
+| `gcloud` | `probe gcp-secrets`, `rotate gcp-service-account-key` (checked against Cloud SDK 594.0.1's source, whose `keys create -` writes the key file to standard output), `copies verify`, `copies find` |
 | `curl` | `rotate openai-api-key`: curl 8.3 or later, which reads the vendor's admin key from the environment (`OPENAI_ADMIN_KEY`) itself, so it is on no command line and keylineage never reads it. Usually installed already; `brew install curl` for a newer one |
 | `pc` | `rotate pinecone-api-key`, with a user login or a service account and a target organisation (`pc target -o ORG`): the plan is given that organisation's id, from `pc auth whoami --json`, and checks it. Installed with `brew tap pinecone-io/tap && brew install --cask pinecone-io/tap/pinecone` |
 

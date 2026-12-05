@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from conftest import write_tree
-from fake_databricks import NEW_TOKEN_ID, SECRET
+from fake_databricks import NEW_TOKEN_ID, OTHER_RUN_TOKEN_ID, SECRET
 
 from keylineage import copies
 from keylineage import probe as probe_module
@@ -23,7 +23,7 @@ from keylineage.probe import load, probe_scopes, run_tool, summary
 from keylineage.report import summary as graph_summary
 from keylineage.rotate import databricks, recipes
 from keylineage.rotate.plan import Plan, PlanError, Step, choose, from_document, render
-from keylineage.rotate.run import execute
+from keylineage.rotate.run import NOTHING_MADE, NOTHING_TO_UNDO, execute
 from keylineage.rotate.stores import Store, parse
 from keylineage.scan import scan, to_json
 from keylineage.ui import rotations
@@ -743,6 +743,46 @@ def test_a_token_that_could_not_be_stored_is_deleted_again(dbx, tmp_path, capfd)
         and "failed   create-and-store [create] (databricks secrets failed (exit code 1))\n" in out
     )
     assert "ok       create-and-store/undo/delete-the-new-token [delete]\n" in out
+    assert tokens(dbx) == [{"token_id": OLD_TOKEN, "comment": "made by hand"}]
+
+
+@pytest.mark.parametrize("mode", ["lost", "other-run"])
+def test_a_token_of_the_plan_s_comment_after_a_failed_create_is_reported_never_deleted(dbx, tmp_path, capfd, mode):  # fmt: skip
+    # databricks failed. Either this run's token was made and its answer lost ("lost"), or another run of the same
+    # plan made one just then ("other-run"): keylineage cannot tell them apart, so it finds the token by its comment,
+    # names it and the command that deletes it, and deletes nothing.
+    (dbx / mode).write_text("")
+    code, out = applied(tmp_path, capfd, "--store", "databricks:ml-scope/workspace-token")
+
+    made = NEW_TOKEN_ID if mode == "lost" else OTHER_RUN_TOKEN_ID
+    comment = next(token["comment"] for token in tokens(dbx) if token["token_id"] == made)
+    assert code == 1 and f"(databricks tokens failed (exit code 1): {NOTHING_MADE})\n" in out
+    assert (
+        f"ok       create-and-store/undo/find-the-new-token [read]: {made} (a key named {comment} exists (id {made}): "
+        f"if this run made it, delete it with databricks tokens delete {made})\n"
+    ) in out
+    assert "delete-the-new-token" not in out
+    assert [token["token_id"] for token in tokens(dbx)] == [OLD_TOKEN, made]
+    assert stored(dbx, "ml-scope__workspace-token") is None
+
+
+@pytest.mark.parametrize(
+    ("fail", "said"),
+    [
+        # databricks refused the token: the undo's find lists the tokens, and none has the plan's comment.
+        ("create", f"ok       create-and-store/undo/find-the-new-token [read] ({NOTHING_TO_UNDO})\n"),
+        # The list of tokens could not be had either: the find itself failed, and the token may be there.
+        ("create break-list", "failed   create-and-store/undo/find-the-new-token [read] (Error: the service is unavailable; what was made may still be there: look with databricks tokens list"),
+    ],
+)  # fmt: skip
+def test_a_refused_token_leaves_nothing_to_undo_unless_the_tokens_could_not_be_listed(dbx, tmp_path, capfd, fail, said):  # fmt: skip
+    (dbx / "fail").write_text("create")
+    if "break-list" in fail:
+        (dbx / "break-list").write_text("")
+    code, out = applied(tmp_path, capfd, "--store", "databricks:ml-scope/workspace-token")
+
+    assert code == 1 and f"(databricks tokens failed (exit code 1): {NOTHING_MADE})\n" in out
+    assert said in out and "delete-the-new-token" not in out
     assert tokens(dbx) == [{"token_id": OLD_TOKEN, "comment": "made by hand"}]
 
 
