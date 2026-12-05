@@ -758,7 +758,7 @@ def test_a_token_of_the_plan_s_comment_after_a_failed_create_is_reported_never_d
     comment = next(token["comment"] for token in tokens(dbx) if token["token_id"] == made)
     assert code == 1 and f"(databricks tokens failed (exit code 1): {NOTHING_MADE})\n" in out
     assert (
-        f"ok       create-and-store/undo/find-the-new-token [read]: {made} (a key named {comment} exists (id {made}): "
+        f"failed   create-and-store/undo/find-the-new-token [read]: {made} (a key named {comment} exists (id {made}): "
         f"if this run made it, delete it with databricks tokens delete {made})\n"
     ) in out
     assert "delete-the-new-token" not in out
@@ -770,7 +770,7 @@ def test_a_token_of_the_plan_s_comment_after_a_failed_create_is_reported_never_d
     ("fail", "said"),
     [
         # databricks refused the token: the undo's find lists the tokens, and none has the plan's comment.
-        ("create", f"ok       create-and-store/undo/find-the-new-token [read] ({NOTHING_TO_UNDO})\n"),
+        ("create", f"ok       create-and-store/undo/find-the-new-token [read] ({NOTHING_TO_UNDO}; look again with databricks tokens list --output json in a minute)\n"),
         # The list of tokens could not be had either: the find itself failed, and the token may be there.
         ("create break-list", "failed   create-and-store/undo/find-the-new-token [read] (Error: the service is unavailable; what was made may still be there: look with databricks tokens list"),
     ],

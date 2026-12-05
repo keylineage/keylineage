@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import os as system
+import re
 import shlex
 import stat
 import subprocess
@@ -970,8 +971,14 @@ def test_the_next_program_starts_only_if_the_one_before_succeeded(tmp_path):
         "",
         f"false failed (exit code 1): {rotate_run.NOTHING_MADE}",
     )
+    # A later program that cannot start: the first may have made the value, so nothing says it made none.
     ok, _, detail = run_pipeline((("true",), ("keylineage-no-such-program",)), True)
     assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
+    assert rotate_run.NOTHING_MADE not in detail and rotate_run.MAYBE_MADE not in detail
+    # The program that makes the value cannot start: it made nothing, and the undo only finds (the reviews of PR #11).
+    ok, _, detail = run_pipeline((("keylineage-no-such-program",), consumer), True)
+    assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
+    assert detail.endswith(f": {rotate_run.NOTHING_MADE}")
     assert not marker.exists()
 
 
@@ -1633,10 +1640,16 @@ def test_after_a_create_that_may_have_made_nothing_a_find_by_name_reports_and_de
         return
     assert [result.id for result in undone] == [f"{create.id}/undo/{find.id}"] and len(asked) == 2
     if found == "nothing":
-        assert (undone[0].status, undone[0].detail) == ("ok", rotate_run.NOTHING_TO_UNDO)
+        # Nothing listed now, which may lag: ok, with the command to look again.
+        again = shlex.join(fill(find.pipeline[0], {}))
+        assert (undone[0].status, undone[0].detail) == (
+            "ok",
+            f"{rotate_run.NOTHING_TO_UNDO}; look again with {again} in a minute",
+        )
     elif found == "one":
         delete = shlex.join(fill(create.undo[1].pipeline[0], {find.capture: key}))
-        assert (undone[0].status, undone[0].output) == ("ok", key)
+        # A key that may be left: failed, so a scan of the log for failures sees it.
+        assert (undone[0].status, undone[0].output) == ("failed", key)
         assert undone[0].detail == f"a key named {named(find)} exists (id {key}): if this run made it, delete it with {delete}"  # fmt: skip
     else:
         assert undone[0].status == "failed" and undone[0].detail.startswith(
@@ -1669,7 +1682,7 @@ def test_a_create_stopped_without_an_answer_is_treated_as_one_that_may_have_made
     results = statuses(execute(plan, False, answer))
     if by_name:
         assert asked == ["break", "look"]
-        assert results[1] == ("break/undo/look", "ok", "a key named NAME exists (id k1): if this run made it, delete it with tool k1 clean")  # fmt: skip
+        assert results[1] == ("break/undo/look", "failed", "a key named NAME exists (id k1): if this run made it, delete it with tool k1 clean")  # fmt: skip
     else:
         assert asked == ["break"] and results == [
             ("break", "failed", f"{failure}; nothing is undone: look with tool look")
@@ -1680,7 +1693,10 @@ def named_plan(by_name: bool, *, delete: str = "<<found>>") -> Plan:
     """A step whose undo finds what it made, by the plan's name or not, then deletes it."""
     look = Step("look", "read look", "read", (("tool", "look"),), matches="[a-z0-9]+", capture="found", select=("data", "name", "NAME", "id"), by_name=by_name)  # fmt: skip
     return Plan(
-        "r", "p", (("name", "NAME"),), (change("break", undo=(look, change("clean", delete))),)
+        "r",
+        "p",
+        (("name", "NAME"),),
+        (change("break", "NAME", undo=(look, change("clean", delete))),),
     )
 
 
@@ -1732,23 +1748,34 @@ def test_a_find_by_name_that_lists_nothing_after_a_value_surely_made_is_no_proof
 def test_a_found_key_whose_delete_cannot_be_filled_in_is_named_without_a_command():
     plan = named_plan(True, delete="<<never>>")
     answers = {"break": (False, "", f"tool failed (exit code 1): {rotate_run.NOTHING_MADE}"), "look": (True, listing(plan.steps[0].undo[0], ("NAME", "k1")), "")}  # fmt: skip
-    assert statuses(execute(plan, False, scripted(answers)))[1] == ("break/undo/look", "ok", "a key named NAME exists (id k1)")  # fmt: skip
+    assert statuses(execute(plan, False, scripted(answers)))[1] == ("break/undo/look", "failed", "a key named NAME exists (id k1)")  # fmt: skip
+
+
+AZ_LIST = ("az", "ad", "app", "credential", "list")
+# A find that keeps the one id it finds: each refusal below differs from it in one thing.
+KEEPS = {"matches": "[a-z0-9]+", "capture": "found", "by_name": True}
 
 
 @pytest.mark.parametrize(
-    ("look", "inputs"),
+    ("look", "inputs", "made"),
     [
-        (Step("look", "read look", "read", (("tool", "look"),), by_name=True), (("name", "NAME"),)),  # no select: by time
-        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "created", "NAME", "id"), by_name=True), (("name", "NAME"),)),  # not a name field
-        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "OTHER", "id"), by_name=True), (("name", "NAME"),)),  # not the plan's name
-        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "NAME", "id"), by_name=True), (("project", "NAME"),)),  # not a name input
-        (Step("look", "read look", "read", (("az", "ad", "app", "credential", "list", "--query", "[?displayName=='NAME'].keyId | [0]"),), matches="x", by_name=True), (("display_name", "NAME"),)),  # takes the first of two
-        (Step("look", "read look", "read", (("az", "ad", "app", "credential", "list", "--query", "[?displayName=='NAME'].keyId"),), by_name=True), (("display_name", "NAME"),)),  # no pattern to fail two
+        (Step("look", "read look", "read", (("tool", "look"),), **KEEPS), (("name", "NAME"),), "NAME"),  # no select: by time
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "created", "NAME", "id"), **KEEPS), (("name", "NAME"),), "NAME"),  # not a name field
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "OTHER", "id"), **KEEPS), (("name", "NAME"),), "NAME"),  # not the plan's name
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "NAME", "id"), **KEEPS), (("project", "NAME"),), "NAME"),  # not a name input
+        # The plan's name, and the find's, are another's: the step makes OWN. An input and a select edited together.
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "NAME", "id"), **KEEPS), (("name", "NAME"),), "OWN"),  # another's name
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "NAME", "id"), matches="[a-z0-9]+", by_name=True), (("name", "NAME"),), "NAME"),  # keeps nothing
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "NAME", "id"), matches="[a-z0-9]*", capture="found", by_name=True), (("name", "NAME"),), "NAME"),  # takes "" for an id
+        (Step("look", "read look", "read", ((*AZ_LIST, "--query", "[?displayName=='NAME'].keyId | [0]"),), **KEEPS), (("display_name", "NAME"),), "NAME"),  # takes the first of two
+        (Step("look", "read look", "read", ((*AZ_LIST, "--query", "[?displayName=='NAME'].keyId"),), capture="found", by_name=True), (("display_name", "NAME"),), "NAME"),  # no pattern to fail two
+        # az takes the last of two `--query`s: "the first secret of any name".
+        (Step("look", "read look", "read", ((*AZ_LIST, "--query", "[?displayName=='NAME'].keyId", "--query", "[0].keyId"),), **KEEPS), (("display_name", "NAME"),), "NAME"),  # two queries
     ],
 )  # fmt: skip
-def test_by_name_is_refused_on_a_find_that_is_not_by_the_plan_s_own_name(look, inputs):
-    with pytest.raises(PlanError, match="finds by name only by the name this plan gives"):
-        Plan("r", "p", inputs, (change("break", undo=(look,)),))
+def test_by_name_is_refused_on_a_find_that_is_not_by_the_plan_s_own_name(look, inputs, made):
+    with pytest.raises(PlanError, match="finds by name only by the name this plan gives its step"):
+        Plan("r", "p", inputs, (change("break", made, undo=(look,)),))
 
 
 def test_only_an_undo_s_read_finds_by_name_and_a_plan_without_it_keeps_its_hash():
@@ -1762,10 +1789,28 @@ def test_only_an_undo_s_read_finds_by_name_and_a_plan_without_it_keeps_its_hash(
     assert (
         by_name.document()["steps"][0]["undo"][0]["by_name"] is True and by_name.hash != plain.hash
     )
-    az_find = Step("look", "read look", "read", (("az", "ad", "app", "credential", "list", "--query", "[?displayName=='N1'].keyId"),), matches="x", by_name=True)  # fmt: skip
+    az_find = Step("look", "read look", "read", ((*AZ_LIST, "--query", "[?displayName=='N1'].keyId"),), **KEEPS)  # fmt: skip
+    # The name is in the step's own command as part of an argument (`--display-name=N1`, a JSON body), not only whole.
     assert named(az_find) == "N1" and Plan(
-        "r", "p", (("display_name", "N1"),), (change("break", undo=(az_find,)),)
+        "r",
+        "p",
+        (("display_name", "N1"),),
+        (change("break", "--display-name=N1", undo=(az_find,)),),
     )
+    # A plan with a find by name is 1.1, so a build that reads only 1.0 refuses it by its schema; others stay 1.0.
+    assert (plain.document()["schema"], by_name.document()["schema"]) == ("1.0", "1.1")
+    # aws-iam-key's find is asked again (`retry`): 1.1 too. Only GCP's plan, with neither, stays 1.0.
+    for recipe in BY_NAME:
+        plan = introduced(recipe)
+        assert from_document(plan.document()) == plan
+        assert plan.schema == ("1.0" if recipe == "gcp-service-account-key" else "1.1")
+    for plan, other in ((by_name, "1.0"), (plain, "1.1")):
+        claimed = plan.document() | {"schema": other}
+        with pytest.raises(
+            PlanError,
+            match=f"the plan has schema {re.escape(other)}, but its steps are those of schema",
+        ):
+            from_document(claimed)
     doctored = by_name.document()
     doctored["steps"][0]["undo"][0]["by_name"] = "yes"
     with pytest.raises(PlanError, match="a step's fields are not as keylineage writes them"):
@@ -1816,13 +1861,17 @@ def test_aws_s_find_of_the_other_key_is_asked_again_once_the_key_is_surely_made(
         ((aws_find(old="AKIAOTHER123456789012"),), (("old_key", "AKIAOLD1234567890123"),)),  # leaves out another key
         ((aws_find(),), ()),  # no old key in the plan
         ((aws_find(matches=""),), (("old_key", "AKIAOLD1234567890123"),)),  # no pattern to fail on other output
+        ((aws_find(matches="[A-Z0-9]*"),), (("old_key", "AKIAOLD1234567890123"),)),  # takes "" for an id
+        ((aws_find(capture=""),), (("old_key", "AKIAOLD1234567890123"),)),  # keeps nothing
+        # The aws CLI takes the last of two `--query`s: any key of the user.
+        ((replace(aws_find(), pipeline=((*aws_find().pipeline[0], "--query", "AccessKeyMetadata[0].AccessKeyId"),)),), (("old_key", "AKIAOLD1234567890123"),)),  # two queries
         ((Step("look", "read look", "read", (("tool", "look"),), retry=True),), (("old_key", "AKIAOLD1234567890123"),)),  # not that find
         ((replace(named_plan(True).steps[0].undo[0], retry=True),), (("name", "NAME"), ("old_key", "AKIAOLD1234567890123"))),  # a find by name is not that find
     ],
 )  # fmt: skip
 def test_retry_is_refused_on_any_find_but_aws_s_other_key_of_the_plan_s_old_one(undo, inputs):
     with pytest.raises(PlanError, match="is asked again only as the find of a user's other key"):
-        Plan("r", "p", inputs, (change("break", undo=undo),))
+        Plan("r", "p", inputs, (change("break", "NAME", undo=undo),))
 
 
 def test_retry_is_only_an_undo_s_read_written_when_set_and_read_back_as_a_bool():

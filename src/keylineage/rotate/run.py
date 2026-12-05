@@ -135,9 +135,10 @@ MAYBE_MADE = "it may have made its value"
 NO_ANSWER = {"curl": (16, 18, 28, 52, 55, 56, 92)}
 NOT_OF_FORM = "the output is not of the expected form"
 # What a find by name says when, after a step not known to have made its value, it answered and listed no value of that
-# name: there is nothing to undo, which is not a failed undo. A find that could not answer (its tool failed, or printed
-# what is not a list) still fails, and says where to look.
-NOTHING_TO_UNDO = "nothing to undo: no key of that name was made"
+# name: there is nothing to undo now, which is not a failed undo (status ok). The listing may lag, or not reach the key
+# (OpenAI's lists 100), so it gives the command to look again. A find that finds a key, or could not answer (its tool
+# failed, or printed what is not a list), fails: a key may be left (the reviews of PR #11).
+NOTHING_TO_UNDO = "nothing to undo: no key of that name is listed now (a listing can lag)"
 # A find by name that fails, after a step that made its value, is asked again until this many seconds have passed: a
 # listing can lag the change it should show, and two of the name fail the find. A find by time is asked once, since
 # asked again it could find a value someone else made meanwhile. AWS's find of "the other key" is asked again too
@@ -335,7 +336,9 @@ def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]
                     env=_environment(command),
                 )
             except OSError as err:
-                return False, "", f"{command[0]} could not be run: {err.strerror or err}"
+                # The program that makes the value never started: it made nothing.
+                unrun = f"{command[0]} could not be run: {err.strerror or err}"
+                return False, "", f"{unrun}: {NOTHING_MADE}" if position == 0 else unrun
             if upstream is not None:
                 upstream.close()  # this process's copy of the pipe: the data is never read here
             upstream = process.stdout
@@ -453,13 +456,18 @@ def _one(
     return StepResult(name, step.effect, "ok", shown)
 
 
-def _look(step: Step, captured: dict[str, str]) -> str:
+def _find(step: Step, captured: dict[str, str]) -> str:
     """The undo's find, as this run filled it in, for a person to run: the first read of the undo finds what was made."""
     look = next((u.pipeline[0] for u in step.undo if u.effect == "read"), None)
     try:
-        return f": look with {shlex.join(fill(look, captured))}" if look else ""
+        return shlex.join(fill(look, captured)) if look else ""
     except PlanError:
         return ""
+
+
+def _look(step: Step, captured: dict[str, str]) -> str:
+    find = _find(step, captured)
+    return f": look with {find}" if find else ""
 
 
 def _undo(step: Step, inner: Step, captured: dict[str, str], run: Runner) -> StepResult:
@@ -493,11 +501,16 @@ def _reported(step: Step, find: Step, captured: dict[str, str], run: Runner) -> 
         except PlanError:  # a later undo step needs what no step gave: nothing to show
             shown = ""
         delete = f": if this run made it, delete it with {shown}" if shown else ""
+        # Failed, though the find did as asked: a key may be left, which a scan of the log for failures must see.
         return replace(
-            found, detail=f"a key named {named(find)} exists (id {found.output}){delete}"
+            found,
+            status="failed",
+            detail=f"a key named {named(find)} exists (id {found.output}){delete}",
         )
     if not found.output and found.detail == NOT_OF_FORM:
-        return replace(found, status="ok", detail=NOTHING_TO_UNDO)
+        # The find just ran, filled in from what this run captured: it fills in again.
+        again = f"; look again with {_find(step, captured)} in a minute"
+        return replace(found, status="ok", detail=f"{NOTHING_TO_UNDO}{again}")
     return _may_remain(step, found, captured)
 
 

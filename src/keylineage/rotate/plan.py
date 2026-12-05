@@ -13,6 +13,11 @@ from ..model import MARKER_KEY, bounded
 from . import http
 
 PLAN_SCHEMA = "1.0"
+# A plan with a step field a 1.0 build does not know is 1.1: such a build refuses it by its schema ("this build reads
+# 1.0"), not by the field. Every other plan stays 1.0, and keeps its hash. The fields are named here, in one place:
+# kubernetes-sync's `waits` and `differs` join them when the two meet.
+PLAN_SCHEMA_1_1 = "1.1"
+FIELDS_1_1 = ("by_name", "retry")
 EFFECTS = ("read", "create", "write", "disable", "delete")
 # The tools a step may run, and the only other commands it may join to them: the filters the recipes
 # write (`stores.py`, `databricks.py`, `pinecone.py`), each exactly so. `check` runs a plan's reads unapproved,
@@ -289,14 +294,18 @@ class Plan:
                     f"step {step.id}: only an undo's find finds by name or is asked again"
                 )
             for inner in step.undo:
-                if inner.by_name and named(inner) not in names:
+                if inner.by_name and not _by_own_name(inner, step, names):
                     raise PlanError(
-                        f"step {step.id}: {inner.id} finds by name only by the name this plan gives, in a name field"
+                        f"step {step.id}: {inner.id} finds by name only by the name this plan gives its step, in a name"
+                        " field, and keeps the one id it finds"
                     )
                 # A find by name is never AWS's find of the other key: by_name and retry never meet.
-                if inner.retry and other_key(inner) != dict(self.inputs).get("old_key"):
+                if inner.retry and (
+                    other_key(inner) != dict(self.inputs).get("old_key") or not _keeps_one(inner)
+                ):
                     raise PlanError(
-                        f"step {step.id}: {inner.id} is asked again only as the find of a user's other key, not the plan's old one"
+                        f"step {step.id}: {inner.id} is asked again only as the find of a user's other key, not the plan's"
+                        " old one, and keeps the one id it finds"
                     )
         if not all(_no_controls(k) and _no_controls(v) for k, v in self.inputs):
             raise PlanError("a plan's inputs must be plain text")
@@ -306,10 +315,24 @@ class Plan:
         if len(set(ids)) != len(ids):
             raise PlanError("two steps share an id")
 
+    @property
+    def schema(self) -> str:
+        """The plan's schema: 1.1 when a step has a field of `FIELDS_1_1`, else 1.0.
+
+        Returns:
+            The schema this plan's document names.
+        """
+        steps = (*self.steps, *(inner for step in self.steps for inner in step.undo))
+        return (
+            PLAN_SCHEMA_1_1
+            if any(getattr(step, field) for step in steps for field in FIELDS_1_1)
+            else PLAN_SCHEMA
+        )
+
     def _body(self) -> dict:
         return {
             MARKER_KEY: "rotation-plan",
-            "schema": PLAN_SCHEMA,
+            "schema": self.schema,
             "recipe": self.recipe,
             "phase": self.phase,
             "inputs": dict(self.inputs),
@@ -356,9 +379,9 @@ def from_document(document: object) -> Plan:
     """
     if not isinstance(document, dict) or document.get(MARKER_KEY) != "rotation-plan":
         raise PlanError("this is not a keylineage rotation plan")
-    if document.get("schema") != PLAN_SCHEMA:
+    if document.get("schema") not in (PLAN_SCHEMA, PLAN_SCHEMA_1_1):
         raise PlanError(
-            f"the plan has schema {document.get('schema')!r}; this build reads {PLAN_SCHEMA}"
+            f"the plan has schema {document.get('schema')!r}; this build reads {PLAN_SCHEMA} and {PLAN_SCHEMA_1_1}"
         )
     inputs, steps = document.get("inputs"), document.get("steps")
     if (
@@ -375,6 +398,10 @@ def from_document(document: object) -> Plan:
         inputs=tuple(sorted(inputs.items())),
         steps=tuple(_step_from(step) for step in steps),
     )
+    if document["schema"] != plan.schema:
+        raise PlanError(
+            f"the plan has schema {document['schema']}, but its steps are those of schema {plan.schema}"
+        )
     if not all(_allowed_programs(step) for step in plan.steps):
         raise PlanError(
             "a step runs a program keylineage does not run, or joins a command keylineage does not write"
@@ -458,6 +485,28 @@ def capturable(output: str) -> bool:
     return _CAPTURED.fullmatch(output) is not None
 
 
+def _by_own_name(find: Step, step: Step, names: set[str]) -> bool:
+    """Whether a find is by the name the plan gives the key its step makes, and keeps the one id it finds.
+
+    The name is a name input of the plan, and is in the step's own commands (`--comment`, `--display-name`, a JSON
+    body).
+    """
+    name = named(find)
+    return (
+        name in names
+        and any(name in argument for command in step.pipeline for argument in command)
+        and _keeps_one(find)
+    )
+
+
+def _keeps_one(find: Step) -> bool:
+    """Whether a find keeps what it finds (`capture`) under a pattern that refuses an empty answer, one listing nothing.
+
+    No pattern is an empty one. So a find that lists two lines, or none, fails rather than keep one or nothing.
+    """
+    return bool(find.capture) and re.fullmatch(find.matches, "") is None
+
+
 def named(step: Step) -> str:
     """The name a find picks its item by: a name field's value in its `select`, or an Azure display name; else empty.
 
@@ -470,11 +519,8 @@ def named(step: Step) -> str:
     if step.select:
         return step.select[2] if step.select[1] in NAME_FIELDS else ""
     command = step.pipeline[0]
-    if (
-        command[:5] == ("az", "ad", "app", "credential", "list")
-        and step.matches
-        and "--query" in command
-    ):
+    # One `--query`: az takes the last of two, which need not be the one read here.
+    if command[:5] == ("az", "ad", "app", "credential", "list") and command.count("--query") == 1:
         found = _BY_DISPLAY_NAME.fullmatch(command[command.index("--query") + 1])
         return found[1] if found else ""
     return ""
@@ -490,11 +536,8 @@ def other_key(step: Step) -> str:
         The old key's id, or an empty string when the step is no such find.
     """
     command = step.pipeline[0]
-    if (
-        command[:3] != ("aws", "iam", "list-access-keys")
-        or not step.matches
-        or "--query" not in command
-    ):
+    # One `--query`: the aws CLI takes the last of two, which need not be the one read here.
+    if command[:3] != ("aws", "iam", "list-access-keys") or command.count("--query") != 1:
         return ""
     found = _OTHER_KEY.fullmatch(command[command.index("--query") + 1])
     return found[1] if found else ""
