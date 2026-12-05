@@ -56,10 +56,10 @@ _QUERY = re.compile(r"(?<=[A-Za-z0-9/_.~-])\?[^\s\"'<>)#]+")
 _FRAGMENT = re.compile(r"(?<=://)([^\s\"'<>#]*)#[^\s\"'<>)]+")
 # A name that says it holds a key, however it is prefixed or joined (`db_password`, `auth-token`, `"SecretString"`),
 # then `=`, `: ` or, after a quote, `:`, then its value: quoted, or up to white space or punctuation that ends it.
-_KEYISH = r"[A-Za-z0-9_.-]*(?:token|sig|signature|password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth)[A-Za-z0-9_.-]*"
+_KEYISH = r"[A-Za-z0-9_.-]*(?:token|sig|signature|password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth|(?<![A-Za-z])pat(?![A-Za-z])|(?<![A-Za-z0-9_])value(?![A-Za-z0-9_]))[A-Za-z0-9_.-]*"
 _SECRET_PAIR = re.compile(
     rf"(?i)(?<![A-Za-z0-9])(?P<name>[\"']?{_KEYISH}[\"']?)(?P<sep>\s*=\s*|(?<=[\"'])\s*:\s*|:\s+)"
-    r"(?!(?:bearer|basic|digest)\s)(?P<value>\\\"(?:(?!\\\").)*\\\"|\"[^\"]*\"|'[^']*'|[^\s;,&\"')}\]\\]+)"
+    r"(?!(?:bearer|basic|digest)\s)(?P<value>\\\"(?:(?!\\\").)*\\\"|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s;,&\"')}\]\\]+(?:[ \t]+(?![\"']?[A-Za-z0-9_.-]+[\"']?(?:\s*=|(?<=[\"'])\s*:|:\s+))[^\s;,&\"')}\]\\]+)*)"
 )
 # A name that holds where a secret is, not the secret: `SecretName`, `secret_id`, `SecretUri`, `secret_arn`.
 _NAMES_A_PLACE = re.compile(
@@ -67,7 +67,9 @@ _NAMES_A_PLACE = re.compile(
 )
 # A credential after its scheme (an `Authorization` header's own, with no scheme, is a key's name's value), and a default a template or a placeholder gives.
 _SCHEME = re.compile(r"(?i)\b(bearer|basic|digest)\s+[A-Za-z0-9._~+/=-]+")
-_DEFAULT = re.compile(r"(?i)\b(default\s*[:(]?\s*)(\"[^\"]*\"|'[^']*'|[^\s|>}]+)")
+_DEFAULT = re.compile(
+    r"(?i)\b(default\s*[:(]?\s*)(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s|>}]+)"
+)
 _KEY_WORDS = frozenset(
     {
         "TOKEN",
@@ -142,22 +144,24 @@ def open_regular(path: str) -> IO[bytes]:
     return os.fdopen(descriptor, "rb")
 
 
-def open_to_write(path: str) -> IO[str]:
+def open_to_write(path: str, append: bool = False) -> IO[str]:
     """A file keylineage writes, opened without following a link: a link planted where an output goes is refused, not written through.
 
     Args:
         path: The file to write.
+        append: When True, append to the file rather than emptying it first.
 
     Returns:
-        The file, opened for writing as UTF-8 text, emptied first.
+        The file, opened for writing (or appending) as UTF-8 text.
     """
     # Not blocking: a FIFO with no reader is refused at once (ENXIO), not waited on. A device (`/dev/null`) is written, not cut.
-    descriptor = os.open(
-        path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), 0o644
-    )
-    if stat.S_ISREG(os.fstat(descriptor).st_mode):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    if append:
+        flags |= os.O_APPEND
+    descriptor = os.open(path, flags, 0o644)
+    if not append and stat.S_ISREG(os.fstat(descriptor).st_mode):
         os.ftruncate(descriptor, 0)
-    return os.fdopen(descriptor, "w", encoding="utf-8")
+    return os.fdopen(descriptor, "a" if append else "w", encoding="utf-8")
 
 
 def literal_shape(value: str) -> str:

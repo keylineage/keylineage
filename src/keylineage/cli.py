@@ -169,9 +169,7 @@ def _repos(args: argparse.Namespace) -> int:
         )
     document = inventory.to_document(discoveries, fetched, unlisted)
     if args.repos_command == "fetch":
-        with open(
-            os.path.join(args.into, inventory.INVENTORY_FILE), "w", encoding="utf-8"
-        ) as handle:
+        with open_to_write(os.path.join(args.into, inventory.INVENTORY_FILE)) as handle:
             handle.write(to_json(document))
     if args.json == "-":
         sys.stdout.write(to_json(document))
@@ -1110,7 +1108,7 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
     sys.stdout.write(rotate_run.render(results))
     # Each run is logged beside its plan, a line a step, so what ran and how it ended outlasts the terminal.
     log = f"{args.plan}.log"
-    with open(log, "a", encoding="utf-8") as handle:
+    with open_to_write(log, append=True) as handle:
         handle.write(
             rotate_run.log_lines(
                 plan, results, reads_only, datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")

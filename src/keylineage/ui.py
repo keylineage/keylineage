@@ -31,6 +31,7 @@ from .naming.check import evaluate as naming_evaluate
 from .naming.policy import Policy
 from .overlap import shared as overlap_shared
 from .probe import PROFILE as _DBX_PROFILE
+from .rotate import guard
 from .rotate import stores as store_module
 from .rotate.plan import PlanError
 from .whouses import every as who_uses_every
@@ -1076,7 +1077,7 @@ def rotations(document: dict) -> dict[str, dict]:
     }
     for node in document.get("nodes", []):
         mine = _writes(node, profiles)
-        if mine is None:
+        if mine is None or guard.refusals(document, [mine[0]], check_shell=False):
             continue
         node_id = str(node["id"])
         # A field (`#key`) is rotated with its entry, so the copies of the entry are its copies too.
@@ -1090,7 +1091,7 @@ def rotations(document: dict) -> dict[str, dict]:
         by_hand = []
         for other in siblings:
             theirs = _writes(by_id.get(other, {"id": other}), profiles)
-            if theirs is None:
+            if theirs is None or guard.refusals(document, [theirs[0]], check_shell=False):
                 by_hand.append(other)
             else:
                 writable.append((other, theirs))

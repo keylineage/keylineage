@@ -60,7 +60,11 @@ def _place(evidence: dict) -> str:
 
 
 def refusals(
-    document: dict, stores: Sequence[str], environ: Mapping[str, str] | None = None
+    document: dict,
+    stores: Sequence[str],
+    environ: Mapping[str, str] | None = None,
+    *,
+    check_shell: bool = True,
 ) -> list[str]:
     """Why each store a plan writes to may not be rotated in place, by what the graph says; empty if nothing.
 
@@ -68,6 +72,7 @@ def refusals(
         document: A graph document.
         stores: The stores the plan writes to, as their specs.
         environ: The environment the plan's Vault commands take their server from; this process's when None.
+        check_shell: Whether to check the shell's Vault environment against probed mounts.
 
     Returns:
         The reason each store may not be rotated in place; empty when none may not.
@@ -114,7 +119,7 @@ def refusals(
         unstated = sorted(
             {gap["kind"] for gap in gaps if gap["node"] == store and gap["kind"] in NOT_PINNED}
         )
-        if store.startswith("vault:"):
+        if check_shell and store.startswith("vault:"):
             why = elsewhere(document, {store, store.split("#", 1)[0]}, environ)
             if why:
                 found.append(f"{bounded(store)}: {why}")

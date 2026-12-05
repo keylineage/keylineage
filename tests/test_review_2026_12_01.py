@@ -1,8 +1,4 @@
-"""Review of 2026-12-01: contract violations found by reading the code and fuzzing its commands.
-
-Each test states a contract that the code or its own documentation makes, and fails on `main`. They
-are strict xfails, so a fix turns each one into a failure that asks for its marker to be removed.
-To see each failure's trace, run `pytest tests/test_review_2026_12_01.py --runxfail`.
+"""Review of 2026-12-01: contract violations found by reading the code and fuzzing its commands, now fixed.
 
 Found by: reading each raw `open()` and write site against the I/O contract; probing the scrubber on
 values that a reader or a plan quotes; and a mutation fuzzer over every command that reads a JSON or
@@ -28,10 +24,6 @@ from keylineage.model import scrubbed
 # --- zero custody: what may be a value is scrubbed where a line is quoted --------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="scrubbed() replaces only the first word of an unquoted value; the words after a space are kept",
-)
 @pytest.mark.parametrize(
     ("text", "tail"),
     [
@@ -45,21 +37,11 @@ def test_an_unquoted_value_with_spaces_is_scrubbed_whole(text, tail):
     assert tail not in scrubbed(text)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a backslash-escaped quote ends the quoted value early: "
-    '\'password="ab\\"cd"\' -> \'password="…"cd"\'',
-)
 @pytest.mark.parametrize("text", ['password="ab\\"cd"', '{"password": "ab\\"cd"}'])
 def test_an_escaped_quote_inside_a_quoted_value_does_not_end_the_scrub(text):
     assert "cd" not in scrubbed(text)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a name that says it holds a credential but no key word (PAT) is not scrubbed: "
-    "'GH_PAT=SENTpat123' is returned unchanged",
-)
 def test_a_credential_named_without_a_key_word_is_scrubbed():
     assert "SENTpat123" not in scrubbed("GH_PAT=SENTpat123")
 
@@ -67,11 +49,6 @@ def test_a_credential_named_without_a_key_word_is_scrubbed():
 WORD = st.from_regex(r"SENT[a-z]{3,8}", fullmatch=True)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="only the first word of an unquoted secret value is scrubbed; the rest of the value "
-    "is kept (Hypothesis finds it at once)",
-)
 @settings(max_examples=100, deadline=None)
 @given(
     name=st.sampled_from(["password", "api_key", "client_secret", "auth_token"]),
@@ -105,12 +82,6 @@ MANIFEST = (
 APP = 'import os\nfrom pinecone import Pinecone\nclient = Pinecone(api_key=os.environ["VECTOR_STORE_PC"])\n'
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a literal that shares a line with a name being renamed is copied into the plan and "
-    "the terminal: the plan's manual-review line is scrubbed, and `value:` is not a key word, "
-    "so the literal stays. README: 'no secret value ... in naming plans'",
-)
 @pytest.mark.parametrize("literal", ['"pc-LITERAL-7f3a"', "pc-LITERAL-7f3a", "pc LITERAL two"])
 def test_a_literal_on_a_renamed_line_is_not_written_into_the_naming_plan(
     tmp_path: Path, capsys, literal: str
@@ -165,12 +136,6 @@ def _rotate_plan(tmp_path: Path) -> Path:
     return plan
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="rotate's run log is opened with open(path, 'a'), which follows a link: a symlink at "
-    "<plan>.log appends the run's lines to the file it names (the code's own rule, open_to_write, "
-    "refuses a link)",
-)
 def test_a_run_log_planted_as_a_link_is_refused_not_written_through(tmp_path, stub_path):
     plan = _rotate_plan(tmp_path)
     victim = tmp_path / "victim.txt"
@@ -182,11 +147,6 @@ def test_a_run_log_planted_as_a_link_is_refused_not_written_through(tmp_path, st
     assert victim.read_text(encoding="utf-8") == "precious\n"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a FIFO at <plan>.log makes `rotate check` block in open() for as long as no one reads "
-    "it: keylineage never finishes (open_to_write refuses a FIFO at once, with O_NONBLOCK)",
-)
 def test_a_run_log_that_is_a_fifo_is_refused_rather_than_waited_for(tmp_path, stub_path):
     plan = _rotate_plan(tmp_path)
     os.mkfifo(f"{plan}.log")
@@ -208,11 +168,6 @@ def test_a_run_log_that_is_a_fifo_is_refused_rather_than_waited_for(tmp_path, st
         pytest.fail("keylineage waited 15 seconds in open() on a FIFO at the run log's path")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="repos fetch writes its inventory with open(path, 'w'), which follows a link: a symlink at "
-    "WORK/keylineage-inventory.json overwrites the file it names",
-)
 def test_an_inventory_planted_as_a_link_is_refused_not_overwritten(tmp_path, stub_path):
     work = tmp_path / "work"
     work.mkdir()

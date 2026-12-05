@@ -400,7 +400,9 @@ def serves(file: str, deploys: Sequence[tuple[str, str]]) -> tuple[str, ...]:
         The repositories whose code the file's bindings are for; empty when nothing was stated for it.
     """
     over = [
-        (len(directory), code) for directory, code in deploys if file.startswith(f"{directory}/")
+        (0 if directory == "." else len(directory), code)
+        for directory, code in deploys
+        if directory == "." or file.startswith(f"{directory}/")
     ]
     return tuple(sorted({code for length, code in over if length == max(over)[0]}))
 
@@ -1279,7 +1281,7 @@ def _apply_several(
     references = sorted(node for node in facts.nodes.values() if node.kind in reads)
     ids = {node.id for node in references}
     sites = _sites(facts, ids)
-    by_length = sorted(stated, key=lambda pair: len(pair[0]), reverse=True)
+    by_length = sorted(stated, key=lambda pair: 0 if pair[0] == "." else len(pair[0]), reverse=True)
     meant: dict[
         str, dict[int, bool]
     ] = {}  # by reference: each probe it means, and whether a statement says so
@@ -1300,7 +1302,7 @@ def _apply_several(
                 (
                     at
                     for directory, at in by_length
-                    if file == directory or file.startswith(f"{directory}/")
+                    if directory == "." or file == directory or file.startswith(f"{directory}/")
                 ),
                 None,
             )
@@ -1983,16 +1985,21 @@ def _apply_vault_audit(facts: Facts, record: dict, probes: Sequence[dict] = ()) 
             )
 
 
-def _apply_aws_reads(facts: Facts, record: dict) -> None:
+def _apply_aws_reads(facts: Facts, record: dict, probes: Sequence[dict] = ()) -> None:
     """Each secret CloudTrail says was read, joined in as read by whoever read it (`read-at-runtime`).
 
     It is applied before a probe of Secrets Manager is, so that the secret is referenced as a
     file's reference is, by the name or the ARN its caller wrote: in use, and never a dead candidate.
     """
     file = _told(record.get("file"))
-    # The account the record says it read in (a newer record): with several probes, the read means that one.
+    # The account the record says it read in (a newer record): with one or more probes of Secrets Manager,
+    # a read in another account means none of their secrets. An older record without an account still joins.
     account = str(record.get("account") or "")
     account = account if re.fullmatch(r"[0-9]{12}", account) else ""
+    aws_probes = [probe for probe in probes if probe.get("kind") == "aws-secrets"]
+    wanted = {str(probe.get("account") or "") for probe in aws_probes}
+    if aws_probes and account and account not in wanted:
+        return
     for item in record["secrets"]:
         secret = facts.node(aws_secret(item["secret_id"]))
         for reader in item["readers"]:
@@ -2865,7 +2872,7 @@ def link(
         if probe.get("kind") == "vault-audit":
             _apply_vault_audit(facts, probe, probes)
         elif probe.get("kind") == "aws-secret-reads":
-            _apply_aws_reads(facts, probe)
+            _apply_aws_reads(facts, probe, probes)
     several = {
         kind: [at for at, probe in enumerate(probes) if probe.get("kind") == kind]
         for kind in SEVERAL
