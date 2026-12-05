@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
 import posixpath
+import secrets
+import stat
 import sys
 import time
 from collections.abc import Sequence
@@ -40,7 +43,15 @@ from . import probe as probe_module
 from .audit import audit
 from .diagram import markdown
 from .diff import PR_KINDS, diff
-from .model import MARKER_KEY, SCHEMA, bounded, open_regular, open_to_write, read_json
+from .model import (
+    MARKER_KEY,
+    SCHEMA,
+    bounded,
+    open_regular,
+    open_to_append,
+    open_to_write,
+    read_json,
+)
 from .naming import purge
 from .progress import Progress
 from .readers import terraform as terraform_reader
@@ -795,13 +806,17 @@ def _clean(args: argparse.Namespace) -> int:
     return 0
 
 
-def _render_digest(path: str) -> str:
-    """The first digits of a render's SHA-256, as an evidence place names a document of it."""
-    with open_regular(path) as handle:
-        data = handle.read(rendered.MAX_BYTES + 1)
+def _render_digest(env: str, path: str, shown: str) -> str:
+    """A render's SHA-256, as a scan of it records it; no link is followed. `shown` is how it is named."""
+    try:
+        with open_regular(path, follow=False) as handle:
+            data = handle.read(rendered.MAX_BYTES + 1)
+    except (OSError, ValueError) as error:
+        why = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+        raise ValueError(f"environment {env}'s renders: {shown} cannot be read ({why})") from None
     if len(data) > rendered.MAX_BYTES:
-        raise ValueError(f"{bounded(os.path.basename(path))} is larger than a render can be")
-    return hashlib.sha256(data).hexdigest()[: rendered.SHOWN]
+        raise ValueError(f"environment {env}'s renders: {shown} is larger than a render can be")
+    return hashlib.sha256(data).hexdigest()
 
 
 def _environments(args: argparse.Namespace) -> list[tuple[workspace.Environment, str]]:
@@ -909,23 +924,51 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
     plans = _environments(args)
     # The plan's own force-sync value: an ExternalSecret refreshes only when its annotations change.
     force_sync = datetime.now(UTC).strftime("keylineage-%Y%m%dT%H%M%SZ")
+    declared = workspace.load(args.workspace).environments if plans else ()
+    # A render is named as the workspace file names it: from the file's directory.
+    here = os.path.dirname(os.path.abspath(args.workspace)) if plans else ""
+    digests = {
+        env.name: [
+            _render_digest(env.name, path, bounded(os.path.relpath(path, here)))
+            for path in env.renders
+        ]
+        for env in declared
+    }
     # Every environment the workspace declares: what one takes in is its cluster's, never another's plan's.
     scopes = {
         env.name: kubernetes.Scope(
-            env.name, env.paths, frozenset(_render_digest(path) for path in env.renders)
+            env.name,
+            env.paths + tuple(glob for _, globs in env.mapped for glob in globs),
+            frozenset(digest[: rendered.SHOWN] for digest in digests[env.name]),
         )
-        for env in (workspace.load(args.workspace).environments if plans else ())
+        for env in declared
     }
     graphs = _graphs(args, plans, list(scopes))
     loaded: dict[str, dict] = {}
-    made: list[tuple[str, rotate_plan.Plan, list[str]]] = []
+    made: list[tuple[str, rotate_plan.Plan, list[str], workspace.Environment | None, str]] = []
+    chain: list[tuple[workspace.Environment | None, str]] = [*plans] or [(None, args.namespace)]
+    left_out: list[str] = []
     after = ""
-    last = plans[-1] if plans else None
-    for number, (env, namespace) in enumerate(plans or [(None, args.namespace)], 1):
+    for env, namespace in chain:
         path = graphs.get(env.name if env else "", graphs.get("", ""))
         if args.credential and path not in loaded:
             loaded[path] = _load_graph(path)
+            overlap = kubernetes.overlapping(loaded[path], list(scopes.values()))
+            if overlap:
+                raise ValueError(overlap)
         graph = loaded.get(path) if args.credential else None
+        if graph is not None and env:
+            scanned = {
+                str(item.get("sha256", ""))
+                for item in graph.get("stated", {}).get("rendered", [])
+                if isinstance(item, dict)
+            }
+            for render, digest in zip(env.renders, digests[env.name], strict=True):
+                if digest not in scanned:
+                    raise ValueError(
+                        f"environment {env.name} deploys {bounded(os.path.relpath(render, here))}, which {bounded(path)} was not "
+                        "scanned with: scan with --rendered CHART=FILE for that render, and plan from that graph"
+                    )
         context = env.context if env else args.context
         options = vars(args) | {
             "force_sync": force_sync,
@@ -937,36 +980,37 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
         above = [
             f"Manifests do not say which cluster they are deployed to: every command names the context {context or 'given'}."
         ]
-        if env:
-            above.insert(
-                0,
-                f"Environment {env.name}: context {context}, namespace {namespace}; plan {number} of {len(plans)}.",
-            )
         if after:
             above.append(
                 f"It runs after the plan {after}: `rotate apply` refuses it until an apply log beside it shows that plan "
                 "applied with every step ok. That is what the log says: not that the cluster is still as it left it."
             )
         if graph is not None:
-            synced, workloads, not_handled = kubernetes.from_graph(
-                graph,
-                args.credential,
-                namespace,
-                scopes[env.name] if env else None,
-                [scope for name, scope in scopes.items() if env and name != env.name],
-            )
-            if not synced and not args.external_secret:
-                # The usual cause, in a chain: a namespace the environment declares that the credential is not in.
-                cause = (
-                    f"; namespace {namespace} is declared in environment {env.name}: if the credential is not deployed "
-                    "there, remove it from the environment"
-                    + (", or plan the others with --namespace" if len(env.namespaces) > 1 else "")
-                    if env
-                    else ""
+            scope = None
+            if env:
+                scope = dataclasses.replace(
+                    scopes[env.name],
+                    own=env.globs(namespace),
+                    siblings=tuple(
+                        glob for name, globs in env.mapped if name != namespace for glob in globs
+                    ),
+                    several=len(env.namespaces) > 1,
                 )
+            others = [scope for name, scope in scopes.items() if env and name != env.name]
+            synced, workloads, not_handled = kubernetes.from_graph(
+                graph, args.credential, namespace, scope, others, env.namespaces if env else ()
+            )
+            if not synced and not args.external_secret and len(plans) > 1 and env:
+                # A namespace of a chain the credential is not in: the chain goes on without it.
+                left_out.append(
+                    f"Environment {env.name}, namespace {namespace}: the graph shows no ExternalSecret there that copies "
+                    f"{bounded(args.credential)}, so no plan is made for it."
+                )
+                continue
+            if not synced and not args.external_secret:
                 raise ValueError(
                     f"the graph shows no ExternalSecret in {f'environment {env.name}, ' if env else ''}namespace {namespace} "
-                    f"that copies {bounded(args.credential)}: nothing for this plan to refresh{cause}"
+                    f"that copies {bounded(args.credential)}: nothing for this plan to refresh"
                     + "".join(f"\n  not handled: {line}" for line in not_handled)
                 )
             options |= {
@@ -974,6 +1018,8 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                 "workload": [*args.workload, *workloads],
                 "not_handled": not_handled,
             }
+            if scope is not None:
+                above += kubernetes.shared(graph, scope, others)
             if not_handled:
                 above.append(
                     "What reads the credential another way is listed above as not_handled: bring the new key to each of those by hand."
@@ -983,41 +1029,82 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                 "Named by hand: what else reads the credential is not known here (--credential LABEL --graph FILE finds it)."
             )
         plan = recipes.build(args.recipe, args.phase or "sync", options)
-        # In a chain, a later cluster still holds the old key when this plan has run.
-        until = (
-            f"the last plan of the chain ({last[0].name}"
-            + (f", namespace {last[1]}" if len(last[0].namespaces) > 1 else "")
-            + ")"
-            if last and number < len(plans)
-            else "this plan"
-        )
-        above.append(
-            f"Retire the old key only once {until} has run to its end: until then, a pod may still hold it. "
-            "keylineage does not stop a retire plan that is run anyway."
-        )
         above.append(
             "It shows each ExternalSecret refreshed and wrote its Secret, not that the value is the new one: run it only after "
             "introduce succeeded against the store, server, namespace and region each SecretStore reads."
             if options["external_secret"]
             else "No ExternalSecret is refreshed: this plan only restarts. Run it only once a refresh has written the new key."
         )
-        made.append(
-            (
-                _env_out(args.out, env.name, namespace, len(env.namespaces) > 1)
-                if env and args.out
-                else args.out,
-                plan,
-                above,
-            )
+        out = (
+            _env_out(args.out, env.name, namespace, len(env.namespaces) > 1)
+            if env and args.out
+            else args.out
         )
+        made.append((out, plan, above, env, namespace))
         after = plan.hash if env else ""
-    # Every plan is made before any is written: a chain is written whole, or not at all.
-    for out, plan, above in made:
-        if out:
-            with open_to_write(out) as handle:
-                handle.write(to_json(plan.document()))
+    if not made:
+        raise ValueError(
+            f"the graph shows no ExternalSecret that copies {bounded(args.credential)} in any environment --env plans: "
+            "nothing to refresh"
+        )
+    for number, (_, _, above, made_env, namespace) in enumerate(made, 1):
+        if made_env:
+            above.insert(
+                0,
+                f"Environment {made_env.name}: context {made_env.context}, namespace {namespace}; plan {number} of {len(made)}.",
+            )
+        # In a chain, a later cluster still holds the old key when this plan has run.
+        last_env, last_namespace = made[-1][3], made[-1][4]
+        until = (
+            f"the last plan of the chain ({last_env.name}"
+            + (f", namespace {last_namespace}" if len(last_env.namespaces) > 1 else "")
+            + ")"
+            if last_env and number < len(made)
+            else "this plan"
+        )
+        above.insert(
+            len(above) - 1,
+            f"Retire the old key only once {until} has run to its end: until then, a pod may still hold it. "
+            "keylineage does not stop a retire plan that is run anyway.",
+        )
+    _write_whole([(out, to_json(plan.document())) for out, plan, *_ in made if out])
+    for line in left_out:
+        sys.stdout.write(f"{line}\n")
+    for _, plan, above, *_ in made:
         sys.stdout.write(rotate_plan.render(plan, above))
     return 0
+
+
+def _write_whole(files: list[tuple[str, str]]) -> None:
+    """Write each file, all or none: each is checked, then written beside itself, then each put in its place.
+
+    A link or a non-file where one goes is refused before any is written; a file written beside its place
+    and renamed over it is never seen half-written, and a link is replaced, not written through.
+    """
+    for out, _ in files:
+        try:
+            mode = os.lstat(out).st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError(
+                f"{bounded(out)} is there and is not a regular file: nothing is written"
+            )
+    written: list[tuple[str, str]] = []
+    try:
+        for out, text in files:
+            beside = os.path.join(
+                os.path.dirname(out) or ".", f".{os.path.basename(out)}.{secrets.token_hex(4)}.tmp"
+            )
+            with open_to_write(beside) as handle:
+                written.append((beside, out))
+                handle.write(text)
+    except BaseException:
+        for beside, _ in written:
+            os.unlink(beside)
+        raise
+    for beside, out in written:
+        os.replace(beside, out)
 
 
 def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
@@ -1025,6 +1112,22 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
     if args.rotate_command == "plan" and args.recipe == kubernetes.RECIPE:
         return _kubernetes_sync(args)
     if args.rotate_command == "plan":
+        given = [
+            option
+            for option, value in (
+                ("--env", args.env),
+                ("--workspace", args.workspace),
+                ("--context", args.context),
+                ("--namespace", args.namespace),
+                ("--external-secret", args.external_secret),
+                ("--workload", args.workload),
+            )
+            if value
+        ]
+        if given:
+            raise ValueError(
+                f"{given[0]} is {kubernetes.RECIPE}'s: {args.recipe} takes no {given[0]}"
+            )
         args.graph = _graphs(args, [], ()).get("", "")
         if args.credential and (args.store or not args.graph):
             raise ValueError(
@@ -1100,20 +1203,28 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
         raise ValueError(f"not approved: this plan's hash is {plan.hash}")
     after = dict(plan.inputs).get("after", "")
     here = os.path.dirname(os.path.abspath(args.plan))
-    if after and not reads_only and not rotate_run.applied(after, here):
-        raise ValueError(
-            f"this plan runs after the plan {after}, and no apply log in {bounded(here)} shows that plan applied with every "
-            "step ok: apply it first, here, and this one after it"
-        )
+    if after and not reads_only:
+        done, skipped = rotate_run.applied(after, here)
+        if not done:
+            unread = f" (not read: {'; '.join(skipped)})" if skipped else ""
+            raise ValueError(
+                f"this plan runs after the plan {after}, and no apply log in {bounded(here)} shows that plan applied with "
+                f"every step ok{unread}: apply it first, here, and this one after it"
+            )
     with Progress(sys.stderr) as progress:
         results = rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress)
     sys.stdout.write(rotate_run.render(results))
     # Each run is logged beside its plan, a line a step, so what ran and how it ended outlasts the terminal.
+    # A link planted where the log goes is refused, not written through: a later plan's order is read from it.
     log = f"{args.plan}.log"
-    with open(log, "a", encoding="utf-8") as handle:
+    with open_to_append(log) as handle:
         handle.write(
             rotate_run.log_lines(
-                plan, results, reads_only, datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                plan,
+                results,
+                reads_only,
+                datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                secrets.token_hex(8),
             )
         )
     sys.stderr.write(f"keylineage: logged to {log}\n")

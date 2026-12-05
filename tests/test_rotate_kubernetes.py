@@ -1382,9 +1382,13 @@ def test_a_not_handled_line_is_bounded_however_many_names_a_graph_gives():
             },
         ],
     }
+    # The first names, then a count of the rest: the place and the reason come after them, whole.
     (line,) = kubernetes.from_graph(document, "cred", "ml")[2]
-    assert len(line) == kubernetes.MAX_LINE and line.endswith("…")
-    assert line.startswith("the Secret s, made by the ExternalSecret es-0000, es-0001, ")
+    assert line == "the Secret s, made by the ExternalSecret es-0000, es-0001, es-0002, es-0003, es-0004 and 1995 more (m.yaml:3) in namespace other: plan it on its own (--namespace other); no workload in the graph reads it"  # fmt: skip
+    assert kubernetes.from_graph(document | {"edges": [document["edges"][0], document["edges"][1] | {"attrs": {"external_secret": "es-0000,es-0001,es-0002,es-0003,es-0004"}}]}, "cred", "ml")[2][0].startswith("the Secret s, made by the ExternalSecret es-0000, es-0001, es-0002, es-0003, es-0004 (m.yaml:3)")  # fmt: skip
+    # However long a line is made, it is cut.
+    (cut,) = kubernetes._capped(["x" * 3 * kubernetes.MAX_LINE])
+    assert len(cut) == kubernetes.MAX_LINE and cut.endswith("…")
 
 
 def test_a_namespace_a_graph_names_is_shown_on_one_plain_line():
