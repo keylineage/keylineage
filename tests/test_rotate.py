@@ -918,6 +918,30 @@ def test_a_program_that_hangs_is_stopped(monkeypatch):
     )
 
 
+def test_a_store_that_keeps_no_old_value_and_gave_no_answer_may_hold_the_new_one(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(rotate_run, "STEP_TIMEOUT_SECONDS", 0.3)
+    for name in ("gh", "databricks", "vault"):
+        (tmp_path / name).write_text("#!/bin/sh\ncat >/dev/null\nsleep 5\n")
+        (tmp_path / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    for writer in ("databricks secrets put-secret s k", "gh secret set N --repo github.com/o/r"):
+        command = tuple(writer.split())
+        assert run_pipeline((("true",), command), True) == (
+            False,
+            "",
+            f"{command[0]} gave no answer in 0.3 seconds: {rotate_run.MAYBE_STORED}",
+        )
+        # Not when it was not the last program: it wrote nothing yet.
+        assert run_pipeline((("true",), command, ("cat",)), True)[2] == (
+            f"{command[0]} gave no answer in 0.3 seconds"
+        )
+    # A store with an old value to go back to is undone as before.
+    vault = ("vault", "kv", "patch", "-mount=secret", "--", "k", "f=-")
+    assert run_pipeline((("true",), vault), True)[2] == "vault gave no answer in 0.3 seconds"
+
+
 def test_joined_programs_pass_data_along_and_nothing_they_print_comes_back(tmp_path, capfd):
     out = tmp_path / "received"
     producer = ("sh", "-c", "printf 'the-secret'; echo 'producer says the-secret' >&2")

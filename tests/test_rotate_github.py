@@ -105,11 +105,24 @@ def test_a_plan_reads_that_each_repository_holds_its_secret_before_anything_is_m
     other = "gh-secret:github.com/acme/web:PINECONE_API_KEY"
     plan = plan_for(VAULT, SECRET, other)
     # After the Vault secret's check: every store is checked before anything is made.
-    assert [step.id for step in plan.steps[:3]] == [
+    assert [step.id for step in plan.steps[:5]] == [
         "vault-secret-there-1",
         "github-secret-there-1",
+        "github-secret-written-before-1",
         "github-secret-there-2",
+        "github-secret-written-before-2",
     ]
+    # Each write is followed by a read that GitHub says it was written since: no value is read.
+    ids = [step.id for step in plan.steps]
+    for number, spec in ((1, SECRET), (2, other)):
+        written = ids.index(f"github-secret-written-{number}")
+        assert stores.parse(spec).put() in plan.steps[written - 1].pipeline
+        after = plan.steps[written]
+        assert after.pipeline == (stores.parse(spec).described(".updated_at"),)
+        assert after.differs == f"github_written_{number}"
+        before = plan.steps[ids.index(f"github-secret-written-before-{number}")]
+        assert before.capture == after.differs and before.matches == after.matches
+    assert plan.schema == "1.1"
     first = plan.steps[1]
     assert first.pipeline == (stores.parse(SECRET).described(),)
     assert first.expect == "PINECONE_API_KEY"
@@ -140,11 +153,14 @@ def test_a_github_secret_is_never_the_store_others_are_copied_from():
         lambda c: (*c[:8], "."),
         lambda c: ("gh", "secret", "list", "--repo", "github.com/acme/search-api"),
         lambda c: c[:8],
+        lambda c: (*c[:8], ".value"),
+        lambda c: (*c[:8], ".encrypted_value"),
     ],
 )
 def test_a_check_runs_only_the_one_gh_read_a_plan_makes(change):
     command = stores.parse(SECRET).described()
     assert rotate_run._unwritten(command, ("", None)) == ""
+    assert rotate_run._unwritten(stores.parse(SECRET).described(".updated_at"), ("", None)) == ""
     assert "a gh read is only of whether a repository holds one secret" in rotate_run._unwritten(
         change(command), ("", None)
     )
@@ -188,8 +204,13 @@ def test_a_secret_an_environment_or_an_organisation_holds_is_replaced_by_hand():
         )
     assert str(refused.value).splitlines()[1:3] == [
         f"  {organisation}: an organisation's GitHub Actions secret: a write names the repositories it is given to, which a plan does not change",
-        f"  {SECRET}: a GitHub Actions secret an environment holds too (environment production): a job there is given that one, which a plan does not write",
+        f"  {SECRET}: a GitHub Actions secret an environment holds (environment production): a job there is given that one, which a plan does not write",
     ]
+    at_repository = {**in_environment, "attrs": {"level": "repository"}}
+    with pytest.raises(PlanError, match=r"an environment holds too \(environment production\)"):
+        fanout.stores_of(
+            graph(SECRET, VAULT, edges=(in_environment, at_repository)), "pinecone-prod"
+        )
 
 
 # --- Through real pipes -----------------------------------------------------------------------------
@@ -513,3 +534,121 @@ def test_settings_that_cannot_be_read_stop_a_plan_and_list_no_host(monkeypatch):
     monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "planted")
     given = rotate_run._environment(("gh", "api", "--hostname", "ghe.example.com", "x"))
     assert "GH_ENTERPRISE_TOKEN" not in given
+
+
+def test_a_write_github_says_did_not_land_stops_the_plan(tools, tmp_path, capfd):
+    start(tools, {"github.com/acme/search-api": {"PINECONE_API_KEY": "old"}})
+    state = held(tools) | {"github_writes_nothing": True}
+    (tools / "state.json").write_text(json.dumps(state))
+    plan, approved = planned(tmp_path, capfd, VAULT, SECRET)
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
+    out = capfd.readouterr().out
+    assert "ok       copy-to-store-2 [write]\n" in out
+    assert "failed   github-secret-written-1 [read]" in out
+    assert "unchanged: it is still <<github_written_1>>" in out
+
+
+def test_a_github_write_that_gave_no_answer_is_not_undone(tools, tmp_path, capfd, monkeypatch):
+    start(tools, {"github.com/acme/search-api": {"PINECONE_API_KEY": "old"}})
+    (tools / "slow").write_text("")
+    monkeypatch.setattr(rotate_run, "STEP_TIMEOUT_SECONDS", 6)
+    plan, approved = planned(tmp_path, capfd, SECRET)
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
+    out = capfd.readouterr().out
+    assert (
+        f"gh gave no answer in 6 seconds: {rotate_run.MAYBE_STORED}; nothing is undone, as the store may hold "
+        "the new key: write the store again, or run introduce again"
+    ) in out
+    # The secret holds the new key, and the key is kept: no delete ran.
+    assert held(tools)["github"]["github.com/acme/search-api"]["PINECONE_API_KEY"] == NEW_VALUE
+    assert len(held(tools)["keys"]) == 2
+    assert not any(c[:3] == ["pc", "api-key", "delete"] for c in calls(tools))
+
+
+# --- What the graph says of a repository's secret (the logic and regression reviews of #16) ----------
+
+
+STORE = "gh-store:github.com/acme/search-api"
+
+
+def probed(environments: str = "listed") -> dict:
+    return {
+        "id": STORE,
+        "kind": "github-store",
+        "attrs": {"outcome": "listed", "environments": environments},
+    }
+
+
+def level(name: str) -> dict:
+    return {"src": SECRET, "dst": STORE, "kind": "in-store", "attrs": {"level": name}}
+
+
+def read_in(environment: str) -> dict:
+    return {
+        "src": "file:ci.yml",
+        "dst": SECRET,
+        "kind": "reads",
+        "attrs": {"environment": environment},
+    }
+
+
+def refused(document: dict) -> str:
+    with pytest.raises(PlanError) as said:
+        fanout.stores_of(document, "pinecone-prod")
+    return str(said.value).splitlines()[1]
+
+
+def test_a_secret_a_probe_did_not_find_in_its_repository_is_replaced_by_hand():
+    # An organisation's, behind a listing this login could not make; or a repository listing refused.
+    document = graph(SECRET, VAULT, edges=(level("organisation acme"),))
+    document["nodes"].append(probed())
+    assert refused(document) == (
+        f"  {SECRET}: the repository does not hold it: it is an organisation's, or one this login cannot list"
+    )
+    assert fanout.stores_of(document, "pinecone-prod", [SECRET]) == ([VAULT], [SECRET])
+    # Where the repository holds it, it is written; where no probe asked, the plan's own read finds out.
+    document["edges"].append(level("repository"))
+    assert fanout.stores_of(document, "pinecone-prod")[0] == [VAULT, SECRET]
+    assert fanout.stores_of(graph(SECRET, VAULT), "pinecone-prod")[0] == [VAULT, SECRET]
+
+
+@pytest.mark.parametrize("environments", [None, "not-listed", "names-not-plain"])
+def test_a_secret_a_job_reads_in_an_environment_no_probe_listed_is_replaced_by_hand(environments):
+    document = graph(
+        SECRET, VAULT, edges=(read_in("production"), read_in("staging"), level("repository"))
+    )
+    if environments is not None:
+        document["nodes"].append(probed(environments))
+    assert refused(document) == (
+        f"  {SECRET}: a GitHub Actions secret a job reads in the environment production, whose secrets no probe "
+        "listed: the job is given that environment's secret of the name, where it holds one"
+    )
+    assert fanout.stores_of(document, "pinecone-prod", [SECRET])[0] == [VAULT]
+
+
+def test_a_secret_a_job_reads_in_an_environment_a_probe_listed_without_it_is_written():
+    document = graph(SECRET, VAULT, edges=(read_in("production"), read_in(""), level("repository")))
+    document["nodes"].append(probed())
+    assert fanout.stores_of(document, "pinecone-prod")[0] == [VAULT, SECRET]
+
+
+@pytest.mark.parametrize(
+    "copies",
+    [
+        ("databricks:ml/pinecone", SECRET),
+        (SECRET, "gh-secret:github.com/acme/web:PINECONE_API_KEY"),
+    ],
+)
+def test_copies_none_of_which_gives_its_value_back_say_what_to_do(copies):
+    with pytest.raises(PlanError) as said:
+        fanout.stores_of(graph(*copies), "pinecone-prod")
+    assert str(said.value) == (
+        "no copy of pinecone-prod a plan writes to gives its value back, and each store after the first is copied "
+        f"from it: {', '.join(sorted(copies, key=lambda c: c.startswith('gh')))}; replace all but one of them another "
+        "way and name each with --by-hand ENTRY, or rotate with --store"
+    )
+    # Named by hand, the other is planned alone (as on main before #16).
+    assert fanout.stores_of(graph(*copies), "pinecone-prod", [copies[1]]) == (
+        [copies[0]],
+        [copies[1]],
+    )
