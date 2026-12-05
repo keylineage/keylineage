@@ -96,9 +96,9 @@ def _langsmith_api_key(phase: str, o: Mapping[str, object]) -> Plan:
         _text(o, "new_key"),
         _text(o, "name"),
         _policy(o),
-        _text(o, "role_id"),
-        _text(o, "org_role_id"),
-        _text(o, "region") or "us",
+        _text(o, "langsmith_role_id"),
+        _text(o, "langsmith_org_role_id"),
+        _text(o, "langsmith_region") or "us",
     )
 
 

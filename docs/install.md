@@ -95,8 +95,9 @@ commands that use each tool are:
 | `curl` | `rotate openai-api-key`, `rotate langsmith-api-key`: curl 8.3 or later, which reads the vendor's admin key from the environment (`OPENAI_ADMIN_KEY`, `LANGSMITH_ADMIN_KEY`) itself, so it is on no command line and keylineage never reads it. Usually installed already; `brew install curl` for a newer one |
 | `pc` | `rotate pinecone-api-key`, with a user login or a service account and a target organisation (`pc target -o ORG`): the plan is given that organisation's id, from `pc auth whoami --json`, and checks it. Installed with `brew tap pinecone-io/tap && brew install --cask pinecone-io/tap/pinecone` |
 
-Each tool is run with the login it already holds. keylineage does not read, ask for or store a
-credential. See [security and privacy](security.md).
+Each tool is run with the login it already holds. `curl` holds none: for a vendor with no tool of its own
+(OpenAI, LangSmith), it sends the admin key you put in an environment variable (`OPENAI_ADMIN_KEY`,
+`LANGSMITH_ADMIN_KEY`). keylineage does not read, ask for or store a credential. See [security and privacy](security.md).
 
 ## Next
 

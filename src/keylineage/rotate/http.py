@@ -33,7 +33,8 @@ _SEGMENT = r"(?:[A-Za-z0-9_-]+|<<[a-z][a-z0-9_]{0,31}>>)"
 _PATH = re.compile(
     rf"/{_SEGMENT}(?:/{_SEGMENT})*(?:\?[A-Za-z0-9_]+=[A-Za-z0-9_-]+(?:&[A-Za-z0-9_]+=[A-Za-z0-9_-]+)*)?"
 )
-_PLAIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .-]{0,127}")
+# A body's string: a key's name is the policy's (128 characters at most) and its generation (`__V` and 6 digits).
+_PLAIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .-]{0,199}")
 # The one value a vendor's scope header carries: a UUID, in lower case as the vendor writes it.
 SCOPE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _SCOPE = re.compile(SCOPE)

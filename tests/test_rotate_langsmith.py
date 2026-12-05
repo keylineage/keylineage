@@ -26,12 +26,13 @@ from fake_pinecone import (
     langsmith_key,
 )
 
-from keylineage.cli import main
+from keylineage.cli import build_parser, main
 from keylineage.rotate import http, langsmith, recipes
 from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import (
     JSON_KEY,
     JSON_VALUE,
+    ONE_LINE,
     Plan,
     PlanError,
     Step,
@@ -62,8 +63,8 @@ SHAPE = (
 OPTIONS = {
     "organization": LANGSMITH_ORG,
     "old_key": LANGSMITH_OLD,
-    "role_id": LANGSMITH_ROLE,
-    "org_role_id": LANGSMITH_ORG_ROLE,
+    "langsmith_role_id": LANGSMITH_ROLE,
+    "langsmith_org_role_id": LANGSMITH_ORG_ROLE,
     "name": NAME,
 }
 
@@ -102,7 +103,8 @@ def test_introduce_proves_the_old_key_s_scope_and_roles_then_makes_one_with_the_
     # A key of the whole organization: no workspaces, and the old key's roles, named.
     body = {"description": NAME, "role_id": LANGSMITH_ROLE, "org_role_id": LANGSMITH_ORG_ROLE}
     assert create.pipeline[0] == (*SHAPE, "--request", "POST", "--json", compact(body), KEYS)
-    assert create.pipeline[1] == JSON_KEY and create.pipeline[-1][:3] == ("vault", "kv", "patch")
+    assert create.pipeline[1:3] == (JSON_KEY, ONE_LINE)
+    assert create.pipeline[-1][:3] == ("vault", "kv", "patch")
     assert [undo.id for undo in create.undo] == ["find-the-new-key", "delete-the-new-key"]
     assert create.undo[0].select == ("", "description", NAME, "id")
     assert create.undo[1].pipeline == ((*SHAPE, "--request", "DELETE", f"{KEYS}/<<orphan_key>>"),)
@@ -137,7 +139,7 @@ def test_introduce_proves_the_old_key_s_scope_and_roles_then_makes_one_with_the_
 
 @pytest.mark.parametrize(("region", "host"), [("", "api.smith.langchain.com"), ("us", "api.smith.langchain.com"), ("eu", "eu.api.smith.langchain.com"), ("apac", "apac.api.smith.langchain.com"), ("aws-us", "aws.api.smith.langchain.com"), ("azure-us", "azure.api.smith.langchain.com")])  # fmt: skip
 def test_each_region_is_its_own_host_and_a_plan_names_one(region, host):
-    plan = plan_for(region=region)
+    plan = plan_for(langsmith_region=region)
     urls = {
         command[-1].split("/api/")[0]
         for step in plan.steps
@@ -149,27 +151,64 @@ def test_each_region_is_its_own_host_and_a_plan_names_one(region, host):
     rotate_run.checkable(plan, HERE)
 
 
-def test_retire_checks_the_new_key_is_there_and_deletes_the_old_one():
+def test_retire_checks_both_keys_are_alike_then_deletes_the_old_one():
     new = "0f0f0f0f-0000-4000-8000-000000000001"
     plan = plan_for(phase="retire", new_key=new)
-    assert [step.id for step in plan.steps] == ["organization", "old-key-is-in-the-organization", "new-key-is-there", "delete-the-old-key"]  # fmt: skip
-    assert plan.steps[2].select == ("", "id", new, "id") and plan.steps[2].expect == new
+    assert [step.id for step in plan.steps] == [
+        "organization",
+        "old-key-is-in-the-organization",
+        "old-key-scope",
+        "old-key-role",
+        "old-key-org-role",
+        "new-key-is-there",
+        "new-key-scope",
+        "new-key-role",
+        "new-key-org-role",
+        "delete-the-old-key",
+    ]
+    steps = {step.id: step for step in plan.steps}
+    assert steps["new-key-is-there"].select == ("", "id", new, "id")
+    assert steps["new-key-is-there"].expect == new
+    # The new key is read from the listing as the old one is, and must have what the old one has.
+    for which, key in (("old", LANGSMITH_OLD), ("new", new)):
+        assert steps[f"{which}-key-scope"].select == ("", "id", key, "access_scope")
+        assert steps[f"{which}-key-scope"].expect == "organization"
+        assert steps[f"{which}-key-role"].select == ("", "id", key, "role_id")
+        assert steps[f"{which}-key-role"].expect == LANGSMITH_ROLE
+        assert steps[f"{which}-key-org-role"].select == ("", "id", key, "org_role_id")
+        assert steps[f"{which}-key-org-role"].expect == LANGSMITH_ORG_ROLE
     assert plan.steps[-1].pipeline == ((*SHAPE, "--request", "DELETE", f"{KEYS}/{LANGSMITH_OLD}"),)
-    assert dict(plan.inputs) == {"new_key": new, "old_key": LANGSMITH_OLD, "organization": LANGSMITH_ORG, "region": "us"}  # fmt: skip
+    # Its text promises no time: how long LangSmith takes a deleted service key is not documented.
+    assert "minute" not in plan.steps[-1].says
+    assert "for service keys how long is not documented" in plan.steps[-1].says
+    assert dict(plan.inputs) == {"new_key": new, "old_key": LANGSMITH_OLD, "org_role": LANGSMITH_ORG_ROLE, "organization": LANGSMITH_ORG, "region": "us", "role": LANGSMITH_ROLE}  # fmt: skip
     rotate_run.checkable(plan, HERE)
+
+
+def test_the_longest_name_the_policy_allows_builds_both_phases():
+    # 128 characters before the generation, the policy's most, then the largest generation a name may have.
+    base = f"LANGSMITH__{'I' * 57}__{'R' * 58}"
+    assert len(base) == 128
+    for number in (1, 999999):
+        plan = plan_for(VAULT, "aws-sm:app/langsmith", name=f"{base}__V{number}")
+        assert dict(plan.inputs)["name"] == f"{base}__V{number}"
+        rotate_run.checkable(plan, HERE)
+    plan_for(phase="retire", new_key="0f0f0f0f-0000-4000-8000-000000000001", name=f"{base}__V1")
 
 
 @pytest.mark.parametrize(
     ("options", "said"),
     [
         ({"phase": "remove"}, "phase must be one of introduce, retire"),
-        ({"region": "mars"}, "region must be one of us, eu, apac, aws-us, azure-us"),
+        ({"langsmith_region": "mars"}, "langsmith-region must be one of us, eu, apac, aws-us, azure-us"),
         ({"organization": "acme"}, "organization must be the id of the organization the key is in"),
         ({"organization": LANGSMITH_ORG.upper()}, "organization must be the id"),
         ({"organization": ""}, "organization must be the id"),
         ({"old_key": "lsv2_sk_abc"}, "old-key must be the id of the service key being replaced"),
-        ({"role_id": ""}, "introduce needs role-id and org-role-id"),
-        ({"org_role_id": "Organization Admin"}, "introduce needs role-id and org-role-id"),
+        ({"langsmith_role_id": ""}, "langsmith-role-id and langsmith-org-role-id must be the ids"),
+        ({"langsmith_org_role_id": "Organization Admin"}, "langsmith-role-id and langsmith-org-role-id"),
+        ({"langsmith_role_id": LANGSMITH_ROLE.upper()}, "(lower-case UUIDs)"),
+        ({"phase": "retire", "new_key": "0f0f0f0f-0000-4000-8000-000000000001", "langsmith_role_id": ""}, "langsmith-role-id"),
         ({"name": "OPENAI__PROD__ADMIN__V1"}, "name must follow the naming policy's schema for langsmith"),
         ({"name": "LANGSMITH__PROD__TRACING"}, "then the key's generation"),
         ({"phase": "retire"}, "retire needs new-key"),
@@ -200,23 +239,69 @@ def sed(command: tuple[str, ...], text: str) -> str:
     return subprocess.run(command, input=text, capture_output=True, text=True, check=True).stdout
 
 
+def taken(text: str) -> tuple[int, str]:
+    """What the create step's filters pass on of an answer: `JSON_KEY`, then `ONE_LINE`. Its exit code, and its output."""
+    found = sed(JSON_KEY, text)
+    one = subprocess.run(ONE_LINE, input=found, capture_output=True, text=True)
+    return one.returncode, one.stdout
+
+
+def as_text(found: object, indent: int | None) -> str:
+    # An answer on one line may end with no newline, as curl passes on what the server sent.
+    return json.dumps(found, indent=indent) if indent else compact(found)
+
+
 @pytest.mark.parametrize("indent", [None, 2])
 @pytest.mark.parametrize("first", ["key", "short_key"])
 def test_the_filter_takes_the_key_and_never_its_short_key_indented_or_on_one_line(indent, first):
     made = langsmith_key("0f0f0f0f-0000-4000-8000-000000000001", NAME)
     made = {"key": LANGSMITH_VALUE, **made} if first == "key" else {**made, "key": LANGSMITH_VALUE}
-    text = json.dumps(made, indent=indent) if indent else compact(made)
-    # An answer on one line may end with no newline, and then so does the value: `tr -d` removes any that is there.
-    assert sed(JSON_KEY, text).removesuffix("\n") == LANGSMITH_VALUE
-    # A listing has a short key and no key: nothing is taken, and an empty value stops the pipe at `grep .`.
-    assert sed(JSON_KEY, json.dumps([langsmith_key(LANGSMITH_OLD, "prod")], indent=indent)) == ""
+    text = as_text(made, indent)
+    assert taken(text) == (0, LANGSMITH_VALUE + "\n")
     assert LANGSMITH_SHORT not in sed(JSON_KEY, text)
+    # A listing has a short key and no key: nothing is taken, and the step fails before a store.
+    assert taken(as_text([langsmith_key(LANGSMITH_OLD, "prod")], indent)) == (1, "")
     # A description a person wrote, quotes and all, is escaped inside its string: it cannot pass for the field.
     tricky = langsmith_key(LANGSMITH_OLD, 'x", "key": "not-the-key')
-    assert sed(JSON_KEY, json.dumps(tricky, indent=indent)) == ""
+    assert taken(as_text(tricky, indent)) == (1, "")
     # OpenAI's filter would take nothing of LangSmith's answer, and LangSmith's nothing of OpenAI's.
     assert sed(JSON_VALUE, text) == ""
     assert sed(JSON_KEY, compact({"id": "key_1", "value": "sk-x"})) == ""
+
+
+@pytest.mark.parametrize("indent", [None, 2])
+@pytest.mark.parametrize("nested", ["before", "after"])
+def test_an_answer_with_a_second_key_field_gives_nothing_rather_than_one_of_them(indent, nested):
+    # Neither the first match nor the last is sure to be the key: LangSmith writes `key` last, after any nested object.
+    inner = {"workspace": {"key": "OTHER"}}
+    made = (
+        {**inner, "key": LANGSMITH_VALUE}
+        if nested == "before"
+        else {"key": LANGSMITH_VALUE, **inner}
+    )
+    assert taken(as_text(made, indent)) == (1, "")
+
+
+@pytest.mark.parametrize(
+    ("text", "result"),
+    [
+        ('{"key":"lsv2_sk_a\\"b"}', (1, "")),  # an escaped quote: no part of the value is taken
+        (
+            '{"key" : "lsv2_sk_spaced"}',
+            (0, "lsv2_sk_spaced\n"),
+        ),  # a space before the colon is still JSON
+        ('{"key":{"id":"x"}}', (1, "")),  # an object, not a string
+        ("", (1, "")),
+    ],
+)
+def test_the_filter_takes_a_whole_plain_value_or_nothing(text, result):
+    assert taken(text) == result
+
+
+def test_one_line_passes_exactly_one_line_and_prints_nothing_otherwise():
+    for text, result in [("a\n", (0, "a\n")), ("a", (0, "a\n")), ("", (1, "")), ("a\nb\n", (1, "")), ("\n\n", (1, ""))]:  # fmt: skip
+        one = subprocess.run(ONE_LINE, input=text, capture_output=True, text=True)
+        assert (one.returncode, one.stdout) == result
 
 
 # --- curl, as keylineage writes it for LangSmith ---------------------------------------------------------
@@ -357,7 +442,7 @@ def asked(state: Path) -> list[list[str]]:
 
 
 BASE = ["rotate", "plan", "langsmith-api-key", f"--organization={LANGSMITH_ORG}", "--old-key", LANGSMITH_OLD, "--name", NAME]  # fmt: skip
-ROLES = ["--role-id", LANGSMITH_ROLE, "--org-role-id", LANGSMITH_ORG_ROLE]
+ROLES = ["--langsmith-role-id", LANGSMITH_ROLE, "--langsmith-org-role-id", LANGSMITH_ORG_ROLE]
 
 
 def planned(capfd, *args: str) -> str:
@@ -401,10 +486,12 @@ def test_introduce_stores_the_new_key_and_retire_deletes_the_old_one(
 
     retire = tmp_path / "retire.json"
     new = "0f0f0f0f-0000-4000-8000-000000000001"
-    assert main([*BASE, "--phase", "retire", "--new-key", new, "--out", str(retire)]) == 0
+    assert main([*BASE, *ROLES, "--phase", "retire", "--new-key", new, "--out", str(retire)]) == 0
     approved = capfd.readouterr().out.strip().splitlines()[-1].removeprefix("plan hash: ")
     assert main(["rotate", "apply", str(retire), "--approve", approved]) == 0
-    assert f"ok       new-key-is-there [read]: {new}\n" in capfd.readouterr().out
+    out = capfd.readouterr().out
+    assert f"ok       new-key-is-there [read]: {new}\n" in out
+    assert f"ok       new-key-role [read]: {LANGSMITH_ROLE}\n" in out
     assert [key["id"] for key in held(tools)["langsmith"]["keys"]] == [new]
 
 
@@ -415,9 +502,11 @@ def test_introduce_stores_the_new_key_and_retire_deletes_the_old_one(
         ([], [langsmith_key(LANGSMITH_OLD, "prod", [LANGSMITH_WORKSPACE])], "old-key-scope"),
         ([], [langsmith_key(LANGSMITH_OLD, "prod") | {"role_id": "0b0b0b0b-0000-4000-8000-000000000002"}], "old-key-role"),
         ([], [langsmith_key(LANGSMITH_OLD, "prod") | {"org_role_id": None}], "old-key-org-role"),
+        # A key that lists no workspace role (one LangSmith made before roles, say) is not given one it did not have.
+        ([], [langsmith_key(LANGSMITH_OLD, "prod") | {"role_id": None}], "old-key-role"),
         ([], [langsmith_key(LANGSMITH_OLD, "LANGSMITH__PROD__TRACING__V4")], "old-key-generation"),
         ([], [langsmith_key("0a0a0a0a-0000-4000-8000-000000000009", "prod")], "old-key-is-in-the-organization"),
-        (["--region", "eu"], None, "organization"),  # the organization is in another region
+        (["--langsmith-region", "eu"], None, "organization"),  # the organization is in another region
         # The admin key is another organization's: LangSmith refuses a request that names this one.
         (["--organization=0e0e0e0e-0000-4000-8000-000000000002"], None, "organization"),
     ],
@@ -471,7 +560,8 @@ def test_two_keys_of_one_description_stop_the_plan_before_a_key_is_made(tools, t
 
 
 def test_a_refused_create_makes_nothing_and_stores_nothing(tools, tmp_path, capfd):
-    # A 403: the admin key may not make keys, or the organization blocks keys from making keys. curl --fail exits 22.
+    # A 403: the admin key may not make keys, the organization blocks keys from making keys, or a workspace role is
+    # given a key outside an Enterprise plan. curl --fail exits 22.
     (tools / "fail").write_text("--request POST")
     approved = planned(capfd, *ROLES, "--store", VAULT, "--out", str(tmp_path / "p.json"))
     assert main(["rotate", "apply", str(tmp_path / "p.json"), "--approve", approved]) == 1
@@ -482,3 +572,59 @@ def test_a_refused_create_makes_nothing_and_stores_nothing(tools, tmp_path, capf
     assert "delete-the-new-key" not in out
     assert held(tools)["langsmith"]["keys"] == [langsmith_key(LANGSMITH_OLD, "prod")]
     assert held(tools)["vault"]["secret/ml/langsmith"]["api_key"] == "old"
+
+
+def test_retire_with_a_new_key_unlike_the_old_one_deletes_nothing(tools, tmp_path, capfd):
+    # --new-key mistyped, naming another live key: one of a workspace. Retire stops before the old key is deleted.
+    other = langsmith_key(
+        "0f0f0f0f-0000-4000-8000-000000000001", "someone else's", [LANGSMITH_WORKSPACE]
+    )
+    change(tools, keys=[langsmith_key(LANGSMITH_OLD, "prod"), other])
+    approved = planned(capfd, *ROLES, "--phase", "retire", "--new-key", other["id"], "--out", str(tmp_path / "r.json"))  # fmt: skip
+    assert main(["rotate", "apply", str(tmp_path / "r.json"), "--approve", approved]) == 1
+    out = capfd.readouterr().out
+    assert "ok       new-key-is-there [read]" in out
+    assert "failed   new-key-scope [read]: workspace (expected organization)" in out
+    assert [key["id"] for key in held(tools)["langsmith"]["keys"]] == [LANGSMITH_OLD, other["id"]]
+
+
+def test_an_answer_with_a_second_key_field_stores_nothing_and_the_key_made_is_deleted(
+    tools, tmp_path, capfd
+):
+    change(tools, nested=True)
+    approved = planned(capfd, *ROLES, "--store", VAULT, "--out", str(tmp_path / "p.json"))
+    assert main(["rotate", "apply", str(tmp_path / "p.json"), "--approve", approved]) == 1
+    out = capfd.readouterr().out
+    assert "failed   create-and-store [create]" in out
+    assert "ok       create-and-store/undo/delete-the-new-key [delete]" in out
+    assert held(tools)["vault"]["secret/ml/langsmith"]["api_key"] == "old"
+    assert [key["id"] for key in held(tools)["langsmith"]["keys"]] == [LANGSMITH_OLD]
+
+
+def test_no_abbreviation_that_named_an_option_names_another_now(capfd):
+    # `--org` for --organization (Pinecone's, written with `=`), `--re` for --resource-group: as before LangSmith's options.
+    assert main(["rotate", "plan", "pinecone-api-key", "--project", "pppppppp-0000-0000-0000-000000000001", "--old-key", "aaaaaaaa-0000-0000-0000-000000000001", "--org=-Org_00000000000001", "--name", "PINECONE__PROD__PROJECT_EDITOR__V2", "--store", "aws-sm:app/pinecone"]) == 0  # fmt: skip
+    assert "  organization = -Org_00000000000001\n" in capfd.readouterr().out
+    assert main(["rotate", "plan", "azure-storage-key", "--re", "rg", "--account", "mlprodstore", "--in-use", "key1", "--store", "azure-kv:kv-prod/a"]) == 0  # fmt: skip
+    assert main(["rotate", "plan", "azure-storage-key", "--r", "rg", "--account", "mlprodstore", "--in-use", "key1", "--store", "azure-kv:kv-prod/a"]) == 0  # fmt: skip
+    capfd.readouterr()
+    # LangSmith's options share a prefix no other option starts with.
+    options = [o for a in plan_parser()._actions for o in a.option_strings if o.startswith("--")]
+    langsmith_options = [o for o in options if o.startswith("--la")]
+    assert langsmith_options == [
+        "--langsmith-region",
+        "--langsmith-role-id",
+        "--langsmith-org-role-id",
+    ]
+
+
+def plan_parser():
+    commands = next(
+        a for a in build_parser()._actions if a.__class__.__name__ == "_SubParsersAction"
+    )
+    rotate = next(
+        a
+        for a in commands.choices["rotate"]._actions
+        if a.__class__.__name__ == "_SubParsersAction"
+    )
+    return rotate.choices["plan"]

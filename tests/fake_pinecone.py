@@ -383,7 +383,9 @@ def _langsmith(args: list[str], state: dict, save) -> int:
         keys.append(key)
         save()
         # The value before `short_key`: on one line, a filter that took the last field like `key` would take the wrong one.
-        return answer({"key": LANGSMITH_VALUE, **key})
+        # A nested object with a `key` of its own: what an answer LangSmith changed might hold.
+        nested = {"workspace": {"key": "OTHER"}} if held.get("nested") else {}
+        return answer({"key": LANGSMITH_VALUE, **key, **nested})
     if method == "DELETE" and path.startswith(f"{keys_path}/"):
         gone = [key for key in keys if key["id"] == path.removeprefix(f"{keys_path}/")]
         if not gone:

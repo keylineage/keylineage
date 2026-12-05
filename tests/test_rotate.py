@@ -1328,8 +1328,8 @@ NAMES = {
 # account's email are of their own forms, and LangSmith's organization is a UUID.
 GCP = {"project": "ml-prod-1", "service_account": "deploy@ml-prod-1.iam.gserviceaccount.com"}
 MORE = {"gcp-service-account-key": GCP,
-        "langsmith-api-key": {"organization": "0e0e0e0e-0000-4000-8000-000000000001", "role_id": "0b0b0b0b-0000-4000-8000-000000000001",
-                              "org_role_id": "0c0c0c0c-0000-4000-8000-000000000001"}}  # fmt: skip
+        "langsmith-api-key": {"organization": "0e0e0e0e-0000-4000-8000-000000000001", "langsmith_role_id": "0b0b0b0b-0000-4000-8000-000000000001",
+                              "langsmith_org_role_id": "0c0c0c0c-0000-4000-8000-000000000001"}}  # fmt: skip
 PLANNED = [
     (r, p)
     for r, p in [

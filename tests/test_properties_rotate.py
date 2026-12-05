@@ -147,9 +147,11 @@ def valid_case(draw) -> tuple[str, str, dict]:
             "organization": draw(key),
             "old_key": old,
             "new_key": draw(key.filter(lambda k: k != old)),
-            "role_id": draw(key),
-            "org_role_id": draw(key),
-            "region": draw(st.sampled_from(["", "us", "eu", "apac", "aws-us", "azure-us"])),
+            "langsmith_role_id": draw(key),
+            "langsmith_org_role_id": draw(key),
+            "langsmith_region": draw(
+                st.sampled_from(["", "us", "eu", "apac", "aws-us", "azure-us"])
+            ),
             "name": f"LANGSMITH__{draw(st.sampled_from(['PROD', 'EVALS']))}__{draw(st.sampled_from(['TRACING', 'ADMIN']))}__V{draw(st.integers(1, 9))}",
         }
     else:  # databricks-token
@@ -184,9 +186,9 @@ def any_options(draw) -> dict:
         "project": draw(PLAIN),
         "organization": draw(PLAIN),
         "name": draw(st.sampled_from(["", "PINECONE__X__PROJECT_EDITOR__V1", "bad"])),
-        "region": draw(st.sampled_from(["", "us", "eu", "mars"])),
-        "role_id": draw(PLAIN),
-        "org_role_id": draw(PLAIN),
+        "langsmith_region": draw(st.sampled_from(["", "us", "eu", "mars"])),
+        "langsmith_role_id": draw(PLAIN),
+        "langsmith_org_role_id": draw(PLAIN),
     }
 
 
