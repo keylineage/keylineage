@@ -49,6 +49,12 @@ tool's history (`cli_history`, which would keep every request and answer in
 whatever `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or the profile's `endpoint_url` say. A proxy that
 intercepts TLS, with its CA given to the tool through the profile's `ca_bundle`, can still read it.
 
+`gh` asks only github.com, or a GitHub Enterprise Server host you list in keylineage's own settings
+(`~/.config/keylineage/config.toml`, `[github] hosts`): a plan or graph that names another host is
+refused before any step runs, since `gh` would send `GH_ENTERPRISE_TOKEN` there and seal the value
+with whatever key that host gave. Only `gh` is given a GitHub token, the enterprise ones only for a
+listed host, and `gh` is given no CA of the shell's (`SSL_CERT_FILE`, `SSL_CERT_DIR`).
+
 ## What it asks
 
 - **Vendor tools, and `curl` for a vendor with none.** `keylineage` has no network code of its own. Remote
