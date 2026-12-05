@@ -66,8 +66,11 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
 from ..model import NOT_WRITTEN, bounded
+from ..rendered import MARK
+from ..walk import compile_glob
 from . import kubectl
 from .plan import MAX_STEPS, Plan, PlanError, Step
 
@@ -103,8 +106,15 @@ MANIFEST_READERS = ("k8s.", "eso.", "vso.", "csi.", "sealed-secrets.", "avp.", "
 UNREAD_KIND = "k8s.unread-kind"
 # At most this many of what the scan could not read are listed in a plan, then a count of the rest.
 MAX_UNREAD = 20
+# A not-handled line is at most this long: a graph is a file, and names in it may be many or long.
+MAX_LINE = 1000
+# The files a manifest may be: what the scan could not read in full in one of these is listed.
+MANIFEST_FILES = (".yaml", ".yml", ".json", ".tpl")
 _SECRET_ID = re.compile(r"k8s-secret:.*:([^:/]+)/([^:/#]+)(?:#.*)?")
 
+# An environment's name, as a workspace declares it; a plan's hash, which a plan that runs after it names.
+ENVIRONMENT = r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?"
+PLAN_HASH = r"[0-9a-f]{64}"
 _WORKLOAD = re.compile(r"(?i)(deployment|statefulset|daemonset)/(.+)")
 
 
@@ -143,6 +153,8 @@ def plan(
     credential: str = "",
     sync_seconds: int = DEFAULT_SYNC_SECONDS,
     rollout_seconds: int = DEFAULT_ROLLOUT_SECONDS,
+    env: str = "",
+    after: str = "",
 ) -> Plan:
     """Build a plan that refreshes ExternalSecrets, then restarts the workloads that read their Secrets.
 
@@ -157,6 +169,8 @@ def plan(
         credential: The credential's label, when the targets were found in a graph.
         sync_seconds: How long to wait for each refresh.
         rollout_seconds: How long to wait for each rollout.
+        env: The environment the plan is for, as a workspace declares it; "" for a plan by its context.
+        after: The hash of the plan this one runs after: `rotate apply` refuses it until that one has run.
 
     Returns:
         The plan, ready to print, check or run.
@@ -172,6 +186,12 @@ def plan(
         raise PlanError("namespace must be the name of a Kubernetes namespace")
     if not re.fullmatch(kubectl.FORCE_SYNC, force_sync):
         raise PlanError("force-sync must be keylineage-YYYYMMDDTHHMMSSZ, the time the plan is made")
+    if env and not re.fullmatch(ENVIRONMENT, env):
+        raise PlanError(f"{bounded(env)} is not an environment's name")
+    if after and not (env and re.fullmatch(PLAN_HASH, after)):
+        raise PlanError(
+            "a plan runs after another by its hash, and only in a plan of an environment"
+        )
     sync_seconds = _seconds(sync_seconds, "sync-timeout")
     rollout_seconds = _seconds(rollout_seconds, "rollout-timeout")
     secrets = list(dict.fromkeys(external_secrets))
@@ -191,7 +211,8 @@ def plan(
     count = 1 + 7 * len(secrets) + 6 * len(restarted)
     if count > MAX_STEPS:
         raise PlanError(
-            f"{len(secrets)} ExternalSecrets and {len(restarted)} workloads make {count} steps, more than {MAX_STEPS}: "
+            f"{_count(len(secrets), 'ExternalSecret', 'ExternalSecrets')} and {_count(len(restarted), 'workload', 'workloads')} "
+            f"make {count} steps, more than {MAX_STEPS}: "
             "make one plan for some of them, then another"
         )
     where = f"{context}/{namespace}"
@@ -210,6 +231,11 @@ def plan(
     }
     if credential:
         inputs["credential"] = credential
+    # Only in a plan of an environment: a plan by its context keeps its inputs, and its hash.
+    if env:
+        inputs["env"] = env
+    if after:
+        inputs["after"] = after
     inputs["proves"] = (
         "that each ExternalSecret was refreshed from its store and wrote its Secret, not that the value is the new one: "
         "run it only after introduce wrote the new key to the store, server, namespace and region each SecretStore reads"
@@ -398,8 +424,95 @@ def _overlaps(key: str, keys: set[str]) -> bool:
     return not key or "" in keys or key in keys
 
 
+@dataclass(frozen=True)
+class Scope:
+    """An environment, as a plan finds its objects in a graph: the globs of its manifests, its renders' digests.
+
+    `digests` are the first `SHOWN` hex digits of each render's SHA-256, as an evidence place gives them.
+    """
+
+    name: str
+    paths: tuple[str, ...]
+    digests: frozenset[str] = frozenset()
+
+    def takes(self, unit: str, files: Sequence[str]) -> bool:
+        """Whether an object read from `files`, in `unit`, is deployed to this environment.
+
+        A document of a render is told by its render alone: a chart's templates are the same files in
+        every environment. Any other is told by its file, or by its unit: a base an overlay takes in is
+        read in the overlay's unit.
+
+        Args:
+            unit: The unit the object was read in.
+            files: The files its evidence names.
+
+        Returns:
+            True when the object is deployed to this environment.
+        """
+        renders = [file.partition(MARK)[2] for file in files if MARK in file]
+        if renders:
+            return any(digest in self.digests for digest in renders)
+        globs = [compile_glob(path) for path in self.paths]
+        return any(glob.fullmatch(place) for glob in globs for place in (*files, unit, f"{unit}/"))
+
+
+def _scoped(document: dict, scope: Scope, others: Sequence[Scope]) -> tuple[dict, dict, list[dict]]:
+    """The graph as one environment sees it; as it sees it with what no environment takes in; and that.
+
+    An object of another environment is left out of all three: it is another cluster's. So is what the
+    scan could not read in a file only another environment takes in, judged by the units the graph
+    reads that file in, or by the file alone when it shows nothing of it.
+    """
+    nodes = {str(node.get("id", "")): node.get("attrs") or {} for node in document.get("nodes", [])}
+    common: list[dict] = []
+    mine: list[dict] = []
+    nowhere: list[dict] = []
+    for edge in document.get("edges", []):
+        ends = [
+            end
+            for end in (str(edge.get("src", "")), str(edge.get("dst", "")))
+            if end.split(":", 1)[0] in ("k8s-secret", "workload")
+        ]
+        if not ends:
+            common.append(edge)
+            continue
+        unit = str(nodes.get(ends[0], {}).get("unit", ""))
+        files = [str(found.get("file", "")) for found in edge.get("evidence", [])]
+        if scope.takes(unit, files):
+            mine.append(edge)
+        elif not any(other.takes(unit, files) for other in others):
+            nowhere.append(edge)
+    read_in: dict[str, set[str]] = defaultdict(set)
+    for edge in document.get("edges", []):
+        for end in (str(edge.get("src", "")), str(edge.get("dst", ""))):
+            if end.split(":", 1)[0] in ("k8s-secret", "workload"):
+                for found in edge.get("evidence", []):
+                    read_in[str(found.get("file", ""))].add(str(nodes.get(end, {}).get("unit", "")))
+
+    def anothers(entry: dict) -> bool:
+        file = str(entry.get("file", ""))
+        units = read_in.get(file) or {""}
+        return not any(scope.takes(unit, [file]) for unit in units) and any(
+            other.takes(unit, [file]) for other in others for unit in units
+        )
+
+    kept = {
+        key: [entry for entry in document.get(key, []) if not anothers(entry)]
+        for key in ("unresolved", "notes")
+    }
+    return (
+        document | kept | {"edges": common + mine},
+        document | kept | {"edges": common + mine + nowhere},
+        nowhere,
+    )
+
+
 def from_graph(
-    document: dict, label: str, namespace: str
+    document: dict,
+    label: str,
+    namespace: str,
+    scope: Scope | None = None,
+    others: Sequence[Scope] = (),
 ) -> tuple[list[str], list[str], list[str]]:
     """What a graph says reads a credential in a cluster: what a plan refreshes and restarts, and what it does not.
 
@@ -413,11 +526,62 @@ def from_graph(
         document: A graph document.
         label: The credential's label, as a statement of copies or a tag gives it.
         namespace: The namespace the plan is for; a manifest that states none is taken to be in it.
+        scope: The environment the plan is for: only what its manifests make is planned. None for all.
+        others: The other environments the workspace declares: what they take in is theirs, and left out.
 
     Returns:
         The ExternalSecrets to refresh; the workloads to restart, as `Kind/name`; and what reads the
         credential another way, or may, each with why it is not handled.
     """
+    if scope is not None:
+        mine, seen, nowhere = _scoped(document, scope, others)
+        synced, restarted, _ = _found(mine, label, namespace)
+        chosen: list[dict] = []
+        _, _, not_handled = _found(seen, label, namespace, chosen)
+        # What no environment takes in is never guessed into one: each such object the plan would
+        # have taken is listed, by the edge it was found by, so one of a name the plan has is listed too.
+        why = "no environment's paths take in its manifest, so no --env plan has it: add its path to the environment it is deployed to, or plan it with --context"
+        nodes = {str(n.get("id", "")): n.get("attrs") or {} for n in seen.get("nodes", [])}
+        lines = []
+        for edge in chosen:
+            if not any(edge is other for other in nowhere):
+                continue
+            source = nodes.get(str(edge.get("src", "")), {})
+            # A base is read once in each unit that takes it in: the unit says which copy.
+            where = f"{_where(edge)}, read in {bounded(str(source.get('unit', '?')))}"
+            if edge.get("kind") == "synced-from":
+                lines.append(
+                    f"the ExternalSecret {', '.join(_named(edge))} ({where}) copies the credential, but {why}"
+                )
+            else:
+                lines.append(
+                    f"the {bounded(source.get('workload_kind', ''))} {bounded(source.get('name', ''))} ({where}) "
+                    f"reads a Secret the credential fills, but {why}"
+                )
+        return synced, restarted, _capped([*lines, *not_handled])
+    synced, restarted, not_handled = _found(document, label, namespace)
+    return synced, restarted, _capped(not_handled)
+
+
+def _capped(lines: list[str]) -> list[str]:
+    """Each line once, and each at most `MAX_LINE` long."""
+    return list(
+        dict.fromkeys(
+            line if len(line) <= MAX_LINE else line[: MAX_LINE - 1] + "…" for line in lines
+        )
+    )
+
+
+def _count(number: int, one: str, many: str) -> str:
+    """A number and what it counts: `1 workload`, `2 workloads`."""
+    return f"{number} {one if number == 1 else many}"
+
+
+def _found(
+    document: dict, label: str, namespace: str, chosen: list[dict] | None = None
+) -> tuple[list[str], list[str], list[str]]:
+    """`from_graph` for the whole graph given; each edge planned is added to `chosen`, when given."""
+    chosen = [] if chosen is None else chosen
     credential = f"credential:{label}"
     copies = {
         str(edge.get("src", ""))
@@ -506,6 +670,7 @@ def from_graph(
                 )
             else:
                 synced += names
+                chosen.append(edge)
                 by_operator[at].add(str(secret.get("key", "")))
         elif kind == "csi-object":
             not_handled.append(
@@ -551,6 +716,7 @@ def from_graph(
             read.add(at)
             if kind in kubectl.WORKLOADS:
                 restarted.append(f"{kind}/{name}")
+                chosen.append(edge)
             else:
                 not_handled.append(
                     f"{kind} {name} ({_where(edge)}) reads the Secret {bounded(at[1])}: {NOT_RESTARTED.get(kind, 'not a workload rollout restart takes')}"
@@ -596,9 +762,10 @@ def _unread(
 ) -> list[str]:
     """What the scan of the cluster's manifests could not read: each may read or copy the credential, unseen.
 
-    Listed only when it may be in the plan's namespace: its file holds no object the graph shows in
-    another one alone. An object of a kind not read is listed only when it reads one of `secrets`, or a
-    Secret whose name is not plain. At most `MAX_UNREAD` are listed, then a count of the rest; what is
+    Listed only when it may be in the plan's namespace. An entry that names a Secret is judged by that
+    Secret's namespace, which its own document gives; any other by its file, which must hold no object
+    the graph shows in another namespace alone (a file the graph shows nothing of is listed). An object
+    of a kind not read is listed only when it reads one of `secrets`, or a Secret whose name is not plain. At most `MAX_UNREAD` are listed, then a count of the rest; what is
     left out is counted too, so nothing goes without a word.
     """
     spaces = _namespaces(document)
@@ -616,7 +783,9 @@ def _unread(
         where = bounded(f"{entry.get('file', '?')}:{entry.get('line', '?')}")
         text, reason = bounded(str(entry.get("text", ""))), bounded(str(entry.get("reason", "")))
         named = [_SECRET_ID.fullmatch(str(c)) for c in entry.get("candidates", [])]
-        if not here(str(entry.get("file", ""))) or (
+        own = {found[1] for found in named if found}
+        near = bool(own & {"", NOT_WRITTEN, namespace}) if own else here(str(entry.get("file", "")))
+        if not near or (
             reader == UNREAD_KIND
             and named
             and not any(
@@ -636,7 +805,8 @@ def _unread(
     # A manifest whose structure was not read in full may hold anything past the point it stopped.
     for note in document.get("notes", []):
         file = str(note.get("file", ""))
-        if not file.endswith((".yaml", ".yml")):
+        # A document keylineage wrote (a graph) is no manifest.
+        if not file.endswith(MANIFEST_FILES) or note.get("kind") == "keylineage-output":
             continue
         if not here(file):
             other += 1
@@ -648,11 +818,11 @@ def _unread(
     lines = list(dict.fromkeys(lines))
     if len(lines) > MAX_UNREAD:
         lines[MAX_UNREAD:] = [
-            f"{len(lines) - MAX_UNREAD} more entries the scan could not read, which may bear on namespace {namespace}: "
+            f"{_count(len(lines) - MAX_UNREAD, 'more entry', 'more entries')} the scan could not read, which may bear on namespace {namespace}: "
             "see `keylineage scan`, and check each by hand"
         ]
     if other:
         lines.append(
-            f"{other} more unresolved entries elsewhere in the graph, in another namespace or reading other Secrets: see `keylineage scan`"
+            f"{_count(other, 'more unresolved entry', 'more unresolved entries')} elsewhere in the graph, in another namespace or reading other Secrets: see `keylineage scan`"
         )
     return lines

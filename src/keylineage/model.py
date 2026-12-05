@@ -556,6 +556,8 @@ class Facts:
     cpp_reads: list[tuple[str, str, str, int, str]] = field(default_factory=list)
     # Kustomize: uncertain units mapped to (kustomization relpath, sorted reasons, whether remote/patches may add store refs).
     kustomize_uncertain: dict[str, tuple[str, tuple[str, ...], bool]] = field(default_factory=dict)
+    # Kustomize: the namespace a kustomization's `namespace:` gives each file's objects, by (unit, file).
+    kustomize_namespaces: dict[tuple[str, str], str] = field(default_factory=dict)
     # Python, JavaScript and TypeScript: the clients each file makes for others to import, the calls each makes on a
     # name it imports, and (by file, then name) what each file hands on from another module: the module as written,
     # and the name there (`*` for all of them). Joined in `crossfile.py` once every file is read.

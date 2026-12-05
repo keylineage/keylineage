@@ -93,7 +93,8 @@ intercepts TLS, with its CA given to the tool through the profile's `ca_bundle`,
   `list` and `watch` on the Deployments, StatefulSets and DaemonSets; and nothing on Secrets.** That
   is the ExternalSecrets it refreshes (`externalsecrets.external-secrets.io`) and the workloads it
   restarts, in the one namespace it names: `rollout status` lists and watches the workload it waits
-  on. The plan asks the cluster for each of these (`auth can-i`) before it changes anything. It never
+  on. Before it changes anything, the plan asks the cluster for `patch`, `list` and `watch`
+  (`auth can-i`), and its reads (`get`) need the rest. It never
   reads a Secret, so a Role without `secrets` in it is enough.
 - **Probe records are sensitive.** They list your secrets' names, their identifiers and their dates.
   Keep them with your internal configuration, not in a public repository.
