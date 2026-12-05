@@ -490,9 +490,32 @@ def _by_own_name(find: Step, step: Step, names: set[str]) -> bool:
     name = named(find)
     return (
         name in names
-        and any(name in argument for command in step.pipeline for argument in command)
+        and any(_gives(argument, name) for command in step.pipeline for argument in command)
         and _keeps_one(find)
     )
+
+
+def _gives(argument: str, name: str) -> bool:
+    """Whether a command's argument gives this name whole: as itself, as `--option=name`, or as a JSON body's value.
+
+    A part of a URL or of another value (`api_keys`, `V2`) is no name given.
+    """
+    if name in (argument, argument.partition("=")[2]):
+        return True
+    try:
+        body = json.loads(argument)
+    except ValueError:
+        return False
+    return isinstance(body, dict) and name in body.values()
+
+
+def _one_query(command: Sequence[str]) -> bool:
+    """Whether a command gives `--query` once, as the whole word, and no other word that could be one.
+
+    az and aws take the last query given, `--query=X` and an abbreviation (`--quer X`) among them, which need not be
+    the one read here.
+    """
+    return [word for word in command if word.startswith("--q")] == ["--query"]
 
 
 def _keeps_one(find: Step) -> bool:
@@ -515,8 +538,7 @@ def named(step: Step) -> str:
     if step.select:
         return step.select[2] if step.select[1] in NAME_FIELDS else ""
     command = step.pipeline[0]
-    # One `--query`: az takes the last of two, which need not be the one read here.
-    if command[:5] == ("az", "ad", "app", "credential", "list") and command.count("--query") == 1:
+    if command[:5] == ("az", "ad", "app", "credential", "list") and _one_query(command):
         found = _BY_DISPLAY_NAME.fullmatch(command[command.index("--query") + 1])
         return found[1] if found else ""
     return ""
@@ -532,8 +554,7 @@ def other_key(step: Step) -> str:
         The old key's id, or an empty string when the step is no such find.
     """
     command = step.pipeline[0]
-    # One `--query`: the aws CLI takes the last of two, which need not be the one read here.
-    if command[:3] != ("aws", "iam", "list-access-keys") or command.count("--query") != 1:
+    if command[:3] != ("aws", "iam", "list-access-keys") or not _one_query(command):
         return ""
     found = _OTHER_KEY.fullmatch(command[command.index("--query") + 1])
     return found[1] if found else ""

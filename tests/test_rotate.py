@@ -1578,17 +1578,15 @@ BY_NAME = {"databricks-token": True, "pinecone-api-key": True, "openai-api-key":
            "aws-iam-key": False, "gcp-service-account-key": False}  # fmt: skip
 
 
-def introduced(recipe: str) -> Plan:
-    old, new = KEYS[recipe]
+def introduced(recipe: str, phase: str = "introduce") -> Plan:
+    old, new = KEYS[recipe] if phase == "introduce" else ("", "")
     options = {
         "user": "ci", "old_key": old, "new_key": new, "app_id": "00000000-0000-0000-0000-000000000000", "years": 1,
         "lifetime_days": 90, "project": "pppppppp-0000-0000-0000-000000000000", "organization": "-Org_00000000000001",
         "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"), "service_account": "svc_acct_0001",
         "store": ["databricks:ml/key"] if recipe == "databricks-token" else ["aws-sm:app/key"],
     } | (GCP if recipe == "gcp-service-account-key" else {})  # fmt: skip
-    return recipes.build(
-        recipe, "introduce", options, {"VAULT_ADDR": "https://vault.example.com:8200"}
-    )
+    return recipes.build(recipe, phase, options, {"VAULT_ADDR": "https://vault.example.com:8200"})
 
 
 def listing(find: Step, *items: tuple[str, str]) -> str:
@@ -1776,6 +1774,100 @@ KEEPS = {"matches": "[a-z0-9]+", "capture": "found", "by_name": True}
 def test_by_name_is_refused_on_a_find_that_is_not_by_the_plan_s_own_name(look, inputs, made):
     with pytest.raises(PlanError, match="finds by name only by the name this plan gives its step"):
         Plan("r", "p", inputs, (change("break", made, undo=(look,)),))
+
+
+@pytest.mark.parametrize(
+    ("argument", "gives"),
+    [
+        ("NAME", True),  # the argument itself: databricks' comment, pc's --name, az's --display-name
+        ("--name=NAME", True),
+        ('{"name":"NAME","scopes":["x"]}', True),  # a JSON body's value: OpenAI's
+        ("https://api.example.com/v1/NAME", False),  # a part of a URL
+        ("SOMEONE_NAME__V2", False),  # a part of another value
+        ('{"name":"SOMEONE_NAME"}', False),
+        ('["NAME"]', False),  # JSON, but no body of fields
+        ('{"name":{"inner":"NAME"}}', False),  # not a value of the body itself
+    ],
+)  # fmt: skip
+def test_a_find_by_name_is_by_a_name_its_step_gives_whole(argument, gives):
+    look = Step(
+        "look",
+        "read look",
+        "read",
+        (("tool", "look"),),
+        select=("data", "name", "NAME", "id"),
+        **KEEPS,
+    )
+    make = Step("break", "change break", "delete", (("tool", argument),), undo=(look,))
+    if gives:
+        assert Plan("r", "p", (("name", "NAME"),), (make,)).steps[0].undo[0].by_name
+    else:
+        with pytest.raises(
+            PlanError, match="finds by name only by the name this plan gives its step"
+        ):
+            Plan("r", "p", (("name", "NAME"),), (make,))
+
+
+@pytest.mark.parametrize("name", ["api_keys", "V2", "keylineage", "PROD"])
+def test_a_find_by_name_is_refused_for_a_part_of_what_the_create_sends(name):
+    # The review of #17: OpenAI's create step holds `api_keys` in its URL, and a name holds `V2`. A plan whose name input
+    # and find were both edited to such a part names no key its step makes.
+    for recipe in [r for r, by_name in BY_NAME.items() if by_name]:
+        plan = introduced(recipe)
+        create = next(step for step in plan.steps if step.undo)
+        find = replace(
+            create.undo[0],
+            select=create.undo[0].select
+            and (*create.undo[0].select[:2], name, create.undo[0].select[3]),
+        )
+        if not find.select:  # Azure: by its --query
+            find = replace(find, pipeline=(tuple(f"[?displayName=='{name}'].keyId" if w.startswith("[?") else w for w in find.pipeline[0]),))  # fmt: skip
+        inputs = tuple(
+            (k, name if k in ("name", "comment", "display_name") else v) for k, v in plan.inputs
+        )
+        with pytest.raises(
+            PlanError, match="finds by name only by the name this plan gives its step"
+        ):
+            Plan(plan.recipe, plan.phase, inputs, (replace(create, undo=(find, *create.undo[1:])),))
+
+
+def test_the_five_plans_that_find_by_name_give_the_name_whole():
+    plans = [introduced(r) for r, by_name in BY_NAME.items() if by_name] + [
+        introduced("pinecone-api-key", "create")
+    ]
+    for plan in plans:
+        create = next(step for step in plan.steps if step.undo)
+        assert create.undo[0].by_name and from_document(plan.document()) == plan
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ("--query=[0].keyId",),
+        ("--quer", "[0].keyId"),
+        ("--q", "[0].keyId"),
+        ("--query", "[0].keyId"),
+    ],
+)
+def test_a_find_gives_one_query_and_nothing_az_or_aws_takes_for_another(extra):
+    # az and aws take the last query given, an `=` form and an abbreviation among them (the review of #17, run with aws).
+    azure = Step(
+        "look",
+        "read look",
+        "read",
+        ((*AZ_LIST, "--query", "[?displayName=='NAME'].keyId", *extra),),
+        **KEEPS,
+    )
+    assert (
+        named(replace(azure, pipeline=((*AZ_LIST, "--query", "[?displayName=='NAME'].keyId"),)))
+        == "NAME"
+    )
+    assert named(azure) == ""
+    aws = aws_find()
+    assert other_key(aws) == "AKIAOLD1234567890123"
+    assert other_key(replace(aws, pipeline=((*aws.pipeline[0], *extra),))) == ""
+    with pytest.raises(PlanError, match="is asked again only as the find of a user's other key"):
+        Plan("r", "p", (("old_key", "AKIAOLD1234567890123"),), (change("break", undo=(replace(aws, pipeline=((*aws.pipeline[0], *extra),)),)),))  # fmt: skip
 
 
 def test_only_an_undo_s_read_finds_by_name_and_a_plan_without_it_keeps_its_hash():
