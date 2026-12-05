@@ -267,18 +267,26 @@ keys enable` switches it back on), and `remove` deletes it once it is disabled. 
 have up to 10 keys, so the plan first checks the account has 9 user-managed keys or fewer.
 
 `rotate check` and `rotate apply` run gcloud as it is set up: its active configuration, with its
-account, any service account it impersonates, its proxy and any API endpoint it overrides. The plan
-shows the account (`who`) and the service account gcloud acts as instead, if it impersonates one
-(`acting-as`, empty when it does not): read both before you approve.
+account, any service account it impersonates, its proxy and any API endpoint it overrides, and any
+credential file or access token file that takes the account's place (`auth/credential_file_override`
+and `auth/access_token_file`, or `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` and
+`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`). The plan shows the account (`who`) and the service account gcloud
+acts as instead, if it impersonates one (`acting-as`, empty when it does not): read both before you
+approve. Neither shows a credential file or token file: check that none is set.
 
 The value stored is the whole JSON key file, what `GOOGLE_APPLICATION_CREDENTIALS` names. It goes from
 gcloud through a pipe into the first store, with the newlines between its lines taken out: it is the
 same JSON.
 
 A key has no name, so the plan goes by when keys were made. It reads when the old key was made, and
-checks that no key was made after it: so `introduce` refuses while any key is newer than the old one,
-a plan run once already among them. After the create, the new key is the one key made after the old
-one. If another key was made in between, the step that shows the new key's id fails; see below.
+checks that no user-managed key was made after it. After the create, the new key is the one key made
+after the old one. If another key was made in between, the step that shows the new key's id fails;
+see below.
+
+So `--old-key` must be the account's newest user-managed key: `introduce` stops before it makes
+anything while a newer one exists, and so does a plan run a second time. If the account holds a newer
+key, rotate that one first, or, if it is no longer needed, retire and remove it (`gcloud iam
+service-accounts keys disable`, then `delete`), and plan again.
 
 ```sh
 keylineage rotate plan gcp-service-account-key --service-account deploy@my-project.iam.gserviceaccount.com \
@@ -304,22 +312,28 @@ the source of Cloud SDK 594.0.1 does. Its check of the output file takes `-` as 
 write the key to a file named `-` in the directory keylineage runs in.
 
 **If the new key's id is not shown.** When `new-key-id` fails, the key file is in the first store
-and the copies were not made. Google says a new key may need 60 seconds or more to show; or someone
-made another key meanwhile. List the keys:
+and the copies were not made. Google says a new key may need 60 seconds or more before another
+operation with it, and keylineage takes listing to be one; or someone made another key meanwhile.
+List the keys:
 
 ```sh
 gcloud iam service-accounts keys list --iam-account=deploy@my-project.iam.gserviceaccount.com \
   --managed-by=user --project=my-project --format='table(name.scope(keys),validAfterTime)'
 ```
 
-The new key is the newest one made after the old key, made when the plan ran. Copy the key file to
-the other stores by hand, or delete the new key (`gcloud iam service-accounts keys delete NEW_KEY_ID
---iam-account=... --project=...`), and plan again.
+The new key is the newest one made after the old key, made when the plan ran. The safe way on is to
+copy the key file from the first store to the other stores by hand. If you delete the new key instead
+(`gcloud iam service-accounts keys delete NEW_KEY_ID --iam-account=... --project=...`), the first
+store still holds its key file, a key that no longer works: put the store's previous value back first
+(a Vault KV secret's previous version, `vault kv rollback`; Secrets Manager's `AWSPREVIOUS`; a Key
+Vault secret's previous version), then plan again.
 
-**If the key could not be stored.** The plan deletes the key it made, which it finds the same way. If
-it cannot find exactly one, it asks again for 90 seconds, then fails, saying the key may still be
-there and giving the `keys list` command that looks. If the create itself failed, nothing was made
-and nothing is deleted.
+**If the key could not be stored.** The plan deletes the key it made, which it finds the same way. It
+looks once: looked for again, the one key made after the old one could be someone else's. If it
+cannot find exactly one, it fails, saying the key may still be there and giving the `keys list`
+command that looks. If gcloud itself failed, the create is taken to have made nothing and nothing is
+deleted; gcloud can fail after Google made the key, though, so the step's message gives the same
+command to look with.
 
 A key id is what follows `keys/` in `gcloud iam service-accounts keys list`, and a key file's
 `private_key_id`. Google documents no form for it; its examples have 40 and 21 hexadecimal digits,

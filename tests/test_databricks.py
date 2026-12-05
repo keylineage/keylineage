@@ -23,7 +23,7 @@ from keylineage.probe import load, probe_scopes, run_tool, summary
 from keylineage.report import summary as graph_summary
 from keylineage.rotate import databricks, recipes
 from keylineage.rotate.plan import Plan, PlanError, Step, choose, from_document, render
-from keylineage.rotate.run import execute
+from keylineage.rotate.run import NOTHING_MADE, execute
 from keylineage.rotate.stores import Store, parse
 from keylineage.scan import scan, to_json
 from keylineage.ui import rotations
@@ -744,6 +744,21 @@ def test_a_token_that_could_not_be_stored_is_deleted_again(dbx, tmp_path, capfd)
     )
     assert "ok       create-and-store/undo/delete-the-new-token [delete]\n" in out
     assert tokens(dbx) == [{"token_id": OLD_TOKEN, "comment": "made by hand"}]
+
+
+def test_a_token_made_whose_answer_was_lost_is_found_by_its_comment_and_deleted(
+    dbx, tmp_path, capfd
+):
+    # databricks failed, so the step is taken to have made nothing; its undo finds by the comment the plan chose, which
+    # no other token has, so it runs, and finds and deletes the token that was made after all.
+    (dbx / "lost").write_text("")
+    code, out = applied(tmp_path, capfd, "--store", "databricks:ml-scope/workspace-token")
+
+    assert code == 1 and f"(databricks tokens failed (exit code 1): {NOTHING_MADE})\n" in out
+    assert f"ok       create-and-store/undo/find-the-new-token [read]: {NEW_TOKEN_ID}\n" in out
+    assert "ok       create-and-store/undo/delete-the-new-token [delete]\n" in out
+    assert tokens(dbx) == [{"token_id": OLD_TOKEN, "comment": "made by hand"}]
+    assert stored(dbx, "ml-scope__workspace-token") is None
 
 
 def test_the_same_plan_makes_no_second_token_and_an_unknown_old_token_stops_it(

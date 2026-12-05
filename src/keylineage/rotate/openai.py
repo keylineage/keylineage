@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 
 from ..naming.policy import Policy
 from . import http
@@ -198,13 +199,18 @@ def plan(
                 ),
                 carries_secret=True,
                 undo=(
-                    _listed(
-                        "find-the-new-key",
-                        "Find the key that was made but could not be stored",
-                        project,
-                        name,
-                        matches=ID,
-                        capture="orphan_key",
+                    # Found by the key's name, which no key had before (`not-already-made`): never another's, so
+                    # the undo runs even after a create taken to have made nothing.
+                    replace(
+                        _listed(
+                            "find-the-new-key",
+                            "Find the key that was made but could not be stored",
+                            project,
+                            name,
+                            matches=ID,
+                            capture="orphan_key",
+                        ),
+                        by_name=True,
                     ),
                     Step(
                         id="delete-the-new-key",

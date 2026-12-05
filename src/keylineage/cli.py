@@ -1693,7 +1693,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--old-key",
         default="",
-        help="the id of the key, secret or token being replaced (aws-iam-key, azure-app-secret, databricks-token, gcp-service-account-key, openai-api-key, pinecone-api-key)",
+        help="the id of the key, secret or token being replaced (aws-iam-key, azure-app-secret, databricks-token, gcp-service-account-key, openai-api-key, pinecone-api-key); for gcp-service-account-key, the account's newest user-managed key",
     )
     plan_parser.add_argument(
         "--new-key",

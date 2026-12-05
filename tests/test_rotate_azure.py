@@ -277,8 +277,11 @@ def test_a_secret_that_was_never_added_leaves_nothing_to_delete(clouds, tmp_path
     )
 
     assert code == 1
-    # The program that adds the secret failed, so it added none: the undo is not run.
-    assert f"(az ad failed (exit code 1): {rotate_run.NOTHING_MADE})\n" in out
+    # The program that adds the secret failed: the undo, which finds the secret as the one not there before, is not run.
+    assert (
+        f"(az ad failed (exit code 1): {rotate_run.NOTHING_MADE}; nothing is undone: look with az ad app credential list"
+        in out
+    )
     assert "add-and-store/undo/" not in out
     assert not any("delete" in call for call in clouds.calls())
     assert clouds.app() == [{"keyId": OLD_SECRET, "displayName": "made by hand"}]

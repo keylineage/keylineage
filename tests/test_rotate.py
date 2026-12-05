@@ -234,14 +234,16 @@ def test_a_key_that_could_not_be_made_is_never_stored_as_an_empty_value(aws, tmp
     assert main(["rotate", "apply", path, "--approve", plan_hash]) == 1
     captured = capfd.readouterr()
 
+    # Taken to have made nothing, and its undo finds "the other key", which could be another's: no undo, and the
+    # command that looks.
     assert (
-        f"failed   create-and-store [create] (aws iam failed (exit code 254): {rotate_run.NOTHING_MADE})\n"
-        in captured.out
-    )
+        f"failed   create-and-store [create] (aws iam failed (exit code 254): {rotate_run.NOTHING_MADE}; "
+        "nothing is undone: look with aws iam list-access-keys --user-name"
+    ) in captured.out
     # The storing program was never started, so the old value is still there.
     assert "secretsmanager put-secret-value" not in aws.commands()
     assert aws.store("prod/rag/aws").startswith('{"access_key_id": "old"')
-    # The program that makes the key failed, so it made none: the undo is not run, and finds nothing to delete.
+    # The program that makes the key failed: the undo is not run.
     assert "create-and-store/undo/" not in captured.out
     assert aws.commands()[-1] == "iam create-access-key"
     assert "iam delete-access-key" not in aws.commands()
@@ -945,7 +947,9 @@ def test_the_next_program_starts_only_if_the_one_before_succeeded(tmp_path):
     curl = tmp_path / "curl"
     curl.write_text('#!/bin/sh\nexit "$1"\n')
     curl.chmod(0o755)
-    for code, said in ((28, ""), (52, ""), (56, ""), (22, f": {rotate_run.NOTHING_MADE}")):
+    for code, said in [(code, "") for code in (16, 18, 28, 52, 55, 56, 92)] + [
+        (22, f": {rotate_run.NOTHING_MADE}")
+    ]:
         assert run_pipeline(((str(curl), str(code)), consumer), True) == (
             False,
             "",
@@ -1552,3 +1556,97 @@ def test_a_copy_from_a_secret_that_prints_no_value_stops_before_anything_is_writ
         ["sh", "-c", f"set -o pipefail; printf '\\n' | {shell} > {written}"], capture_output=True
     )
     assert done.returncode != 0 and written.read_bytes() == b""
+
+
+# --- How an undo finds what its step made ------------------------------------------------------------------
+
+# The recipes whose undo finds the new key by a name the plan chose, which nothing else has; the others find it by a
+# time or as "the other key", which could be another's.
+BY_NAME = {"databricks-token": True, "pinecone-api-key": True, "openai-api-key": True,
+           "aws-iam-key": False, "azure-app-secret": False, "gcp-service-account-key": False}  # fmt: skip
+
+
+@pytest.mark.parametrize(("recipe", "by_name"), sorted(BY_NAME.items()))
+def test_a_create_taken_to_have_made_nothing_is_undone_only_where_its_find_is_by_name(recipe, by_name, monkeypatch):  # fmt: skip
+    # A wait long enough to ask many times, were the find asked again.
+    monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.5)
+    monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
+    old, new = KEYS[recipe]
+    options = {
+        "user": "ci", "old_key": old, "new_key": new, "app_id": "00000000-0000-0000-0000-000000000000", "years": 1,
+        "lifetime_days": 90, "project": "pppppppp-0000-0000-0000-000000000000", "organization": "-Org_00000000000001",
+        "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"), "service_account": "svc_acct_0001",
+        "store": ["databricks:ml/key"] if recipe == "databricks-token" else ["aws-sm:app/key"],
+    } | (GCP if recipe == "gcp-service-account-key" else {})  # fmt: skip
+    built = recipes.build(
+        recipe, "introduce", options, {"VAULT_ADDR": "https://vault.example.com:8200"}
+    )
+    create = next(step for step in built.steps if step.undo)
+    assert [inner.by_name for inner in create.undo if inner.effect == "read"] == [by_name]
+    # The plan says so, and keeps saying so when read back.
+    assert from_document(json.loads(json.dumps(built.document()))) == built
+    asked: list = []
+
+    def answer(pipeline, secret):
+        asked.append(pipeline)
+        if secret:
+            return False, "", f"{pipeline[0][0]} failed (exit code 1): {rotate_run.NOTHING_MADE}"
+        return True, "", ""  # nothing found
+
+    results = execute(Plan(built.recipe, built.phase, (), (create,)), False, answer)
+    undone = [result.id for result in results if "/undo/" in result.id]
+    if by_name:
+        # Found by name, the undo runs, and finds nothing: asked once, since nothing was surely made.
+        assert undone == [f"{create.id}/undo/{create.undo[0].id}"] and len(asked) == 2
+        assert "what was made may still be there: look with" in results[-1].detail
+    else:
+        assert undone == [] and len(asked) == 1
+        # gcp's find needs the old key's time, which no step here gave: there is no command to show.
+        assert f"{rotate_run.NOTHING_MADE}; nothing is undone" in results[0].detail
+        assert ("look with" in results[0].detail) == (recipe != "gcp-service-account-key")
+
+
+@pytest.mark.parametrize("by_name", [True, False])
+def test_after_a_value_surely_made_only_a_find_by_name_is_asked_again(by_name, monkeypatch):
+    # Stored nowhere, the value was made; a listing may not show it yet. A find by name is asked again until it does.
+    # A find by time is asked once: asked again, it could find a value someone else made meanwhile.
+    monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 3600.0)
+    monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
+    plan = Plan("r", "p", (), (change("break", undo=(read("look", capture="found", by_name=by_name), change("clean", "<<found>>"))),))  # fmt: skip
+    asked: list[int] = []
+
+    def answer(pipeline, secret):
+        if pipeline[0][-1] == "break":
+            return False, "", "store failed (exit code 2)"
+        if pipeline[0][-1] == "look":
+            asked.append(1)
+            return True, "made" if len(asked) == 3 else "", ""
+        return True, "", ""
+
+    results = statuses(execute(plan, False, answer))
+    if by_name:
+        assert len(asked) == 3
+        assert results[1:] == [("break/undo/look", "ok", ""), ("break/undo/clean", "ok", "")]
+    else:
+        assert len(asked) == 1
+        assert results[1:] == [
+            (
+                "break/undo/look",
+                "failed",
+                "the output is not plain enough to use in a later step; what was made may still be there: look with tool look",
+            )
+        ]
+
+
+def test_only_a_read_finds_by_name_and_a_plan_without_it_keeps_its_hash():
+    with pytest.raises(PlanError, match="only a read step finds by name"):
+        change("clean", by_name=True)
+    plain = Plan("r", "p", (), (change("break", undo=(read("look"),)),))
+    # Not written when false: a plan made before the field keeps its hash.
+    assert "by_name" not in json.dumps(plain.document())
+    named = Plan("r", "p", (), (change("break", undo=(read("look", by_name=True),)),))
+    assert named.document()["steps"][0]["undo"][0]["by_name"] is True and named.hash != plain.hash
+    doctored = named.document()
+    doctored["steps"][0]["undo"][0]["by_name"] = "yes"
+    with pytest.raises(PlanError, match="a step's fields are not as keylineage writes them"):
+        from_document(doctored)

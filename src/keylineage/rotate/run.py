@@ -119,14 +119,20 @@ _VAULT_METADATA = re.compile(
 # a 100-byte write, Ubuntu 26.04), so within a page of its size counts as full there.
 TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when its value could not be carried
 # What a step's detail says when the first program of a secret step, the one that makes the value, failed. It is taken
-# to have made nothing, so the step's undo is not run: an undo finds what was made by a name or a time, and run after
-# nothing was made it could find a value another run made (the review of PR #11). A program the run stopped, for giving
-# no answer in time or printing too much, may have made its value, and its undo runs; so does curl when it sent its
-# request and no answer came back: its own time limit (28), or the connection lost (52, 56).
-NOTHING_MADE = "the first program failed, so nothing was passed on and nothing is undone"
-NO_ANSWER = {"curl": (28, 52, 56)}
-# An undo's read that fails is asked again until this many seconds have passed: a listing can lag the change it should
-# show (Google says a new key may need 60 seconds or more before another operation with it).
+# to have made nothing; it may have, if the vendor acted and its answer was lost, so this is a guess. What follows hangs
+# on how the undo finds what was made (`Step.by_name`):
+# - by a name the plan chose, which nothing else has: the undo runs, and finds the value or nothing.
+# - otherwise (by a time, or as "the other key"): the undo is not run, since what it found could be another's, and the
+#   detail gives the command that looks (the reviews of PR #11).
+# A program the run stopped, for giving no answer in time or printing too much, may have made its value, and the undo
+# runs whatever its find. So it does after curl sent its request and had no full answer: its own time limit (28), a
+# connection lost (52, 56), a partial answer (18), an HTTP/2 error (16, 92) or a failed send, which may come after
+# the request went out (55).
+NOTHING_MADE = "the first program failed, so it is taken to have made nothing"
+NO_ANSWER = {"curl": (16, 18, 28, 52, 55, 56, 92)}
+# An undo's find by name that fails, after a step that made its value, is asked again until this many seconds have
+# passed: a listing can lag the change it should show. A find by time is asked once, since asked again it could find a
+# value someone else made meanwhile.
 UNDO_WAIT_SECONDS = 90.0
 UNDO_POLL_SECONDS = 10.0
 FULL_PIPE_BYTES = 16 * 1024
@@ -441,22 +447,29 @@ def _one(
     return StepResult(name, step.effect, "ok", shown)
 
 
-def _undo(step: Step, inner: Step, captured: dict[str, str], run: Runner) -> StepResult:
-    """One of a failed step's undo steps. A read is asked again for a while; one that fails at last says where to look."""
-    deadline = time.monotonic() + UNDO_WAIT_SECONDS
+def _look(step: Step, captured: dict[str, str]) -> str:
+    """The undo's find, as this run filled it in, for a person to run: the first read of the undo finds what was made."""
+    look = next((u.pipeline[0] for u in step.undo if u.effect == "read"), None)
+    try:
+        return f": look with {shlex.join(fill(look, captured))}" if look else ""
+    except PlanError:
+        return ""
+
+
+def _undo(
+    step: Step, inner: Step, captured: dict[str, str], run: Runner, again: bool
+) -> StepResult:
+    """One of a failed step's undo steps: a find by name asked again for a while if `again`; a failure says where to look."""
+    deadline = time.monotonic() + (UNDO_WAIT_SECONDS if again and inner.by_name else 0.0)
     undone = _one(inner, captured, run, prefix=f"{step.id}/undo/")
     while undone.status == "failed" and inner.effect == "read" and time.monotonic() < deadline:
         time.sleep(UNDO_POLL_SECONDS)
         undone = _one(inner, captured, run, prefix=f"{step.id}/undo/")
     if undone.status == "ok":
         return undone
-    # The first read of the undo finds what was made: the command to run by hand, as this run filled it in.
-    look = next((u.pipeline[0] for u in step.undo if u.effect == "read"), None)
-    try:
-        shown = f": look with {shlex.join(fill(look, captured))}" if look else ""
-    except PlanError:
-        shown = ""
-    return replace(undone, detail=f"{undone.detail}; what was made may still be there{shown}")
+    return replace(
+        undone, detail=f"{undone.detail}; what was made may still be there{_look(step, captured)}"
+    )
 
 
 def execute(
@@ -504,8 +517,16 @@ def execute(
         results.append(result)
         if result.status == "failed" and not reads_only:
             undo_captured = dict(captured)
-            for inner in () if NOTHING_MADE in result.detail else step.undo:
-                undone = _undo(step, inner, undo_captured, run)
+            guessed = NOTHING_MADE in result.detail
+            by_name = any(inner.by_name for inner in step.undo)
+            if guessed and step.undo and not by_name:
+                results[-1] = replace(
+                    result, detail=f"{result.detail}; nothing is undone{_look(step, captured)}"
+                )
+            # A find by name is asked again only after a step that surely made its value, which a listing may not show
+            # yet: after one taken to have made nothing, it would wait the whole time for nothing.
+            for inner in step.undo if by_name or not guessed else ():
+                undone = _undo(step, inner, undo_captured, run, again=not guessed)
                 results.append(undone)
                 if undone.status == "failed":
                     break

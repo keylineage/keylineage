@@ -74,6 +74,7 @@ class Step:
         capture: Variable name to capture a `read` step's validated output under.
         select: Optional `(list_key, field, value, take)` JSON selector tuple.
         undo: Rollback steps executed in order if this step fails.
+        by_name: An undo's read that finds what was made by a name the plan chose, which nothing else has.
     """
 
     id: str
@@ -90,6 +91,11 @@ class Step:
     # when `field` is empty. It is applied before expect, matches and capture.
     select: tuple[str, ...] = ()
     undo: tuple[Step, ...] = ()  # run in order if this step fails
+    # An undo's read finds what its step made by a name the plan chose, which nothing else has: so it cannot find
+    # another's value, and the undo runs even when the step is taken to have made nothing (`run.NOTHING_MADE`). A find
+    # by a time, or as "the other key", leaves this false. Written in the plan only when true, so a plan without it keeps
+    # its hash.
+    by_name: bool = False
 
     def __post_init__(self) -> None:
         if not _NAME.fullmatch(self.id):
@@ -137,6 +143,8 @@ class Step:
                 re.compile(self.matches)
             except re.error:
                 raise PlanError(f"step {self.id}: matches is not a pattern") from None
+        if self.by_name and self.effect != "read":
+            raise PlanError(f"step {self.id}: only a read step finds by name")
         if any(inner.undo for inner in self.undo):
             raise PlanError(f"step {self.id}: an undo step has no undo of its own")
 
@@ -167,6 +175,8 @@ def step_document(step: Step) -> dict:
         document["select"] = list(step.select)
     if step.undo:
         document["undo"] = [step_document(inner) for inner in step.undo]
+    if step.by_name:
+        document["by_name"] = True
     return document
 
 
@@ -184,6 +194,7 @@ def _step_from(found: object) -> Step:
         "capture",
         "select",
         "undo",
+        "by_name",
     }
     if set(found) - known:
         raise PlanError(f"a step has an unknown field {sorted(set(found) - known)[0]!r}")
@@ -206,9 +217,11 @@ def _step_from(found: object) -> Step:
         )
     }
     expect, secret = found.get("expect"), found.get("carries_secret", False)
+    by_name = found.get("by_name", False)
     if (
         not all(isinstance(v, str) for v in text.values())
         or not isinstance(secret, bool)
+        or not isinstance(by_name, bool)
         or not isinstance(expect, str | None)
     ):
         raise PlanError("a step's fields are not as keylineage writes them")
@@ -223,6 +236,7 @@ def _step_from(found: object) -> Step:
         capture=text["capture"],
         select=tuple(select),
         undo=tuple(_step_from(inner) for inner in undo),
+        by_name=by_name,
     )
 
 

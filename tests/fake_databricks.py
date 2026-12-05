@@ -93,6 +93,10 @@ def main(argv: list[str]) -> int:
             }
         )
         (state / "tokens.json").write_text(json.dumps(tokens))
+        if (state / "lost").exists():
+            # The token is made, and the answer lost on its way back: the CLI fails, though the token is there.
+            sys.stderr.write("Error: unexpected EOF\n")
+            return 1
         shape = (state / "shape").read_text().strip() if (state / "shape").exists() else ""
         made = {
             "token_value" if shape != "other" else "value": SECRET,

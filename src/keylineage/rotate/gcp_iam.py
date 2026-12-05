@@ -26,18 +26,21 @@ passes every line of it, since none is empty.
 A key has no name to find it by, so the plan goes by when keys were made (`validAfterTime`, which
 gcloud's own `--created-before` compares, and which gcloud's `--filter` compares as times). It keeps
 when the old key was made, refusing an old key dated in the future (an uploaded key's certificate may
-be), and checks that no key was made after it: so a plan already run, or any newer key, stops
-introduce before anything is made. After the create, the new key is the one key made after the old
-one. A key someone else makes in between gives two, and the step fails with nothing deleted. Retire
-and remove take `--new-key` only for a key made after the old one.
+be), and checks that no user-managed key was made after it: so `--old-key` must be the account's
+newest user-managed key, and a plan already run stops before anything is made. After the create, the
+new key is the one key made after the old one. A key someone else makes in between gives two, and the
+step fails with nothing deleted. Retire and remove take `--new-key` only for a key made after the old
+one.
 
 That `validAfterTime` is when Google made the key is not documented: gcloud's `--created-before`
 reads it so, and nothing says Google dates it back. The first real run should confirm it, against
 the time of its `CreateServiceAccountKey` entry in the audit log.
 
-Google says a new key may need 60 seconds or more before another operation with it. If the list does
-not show it yet, the new key's id is not found after the key is stored, and `gcloud iam
-service-accounts keys list` gives it; the undo's search is asked again for a while (`run.py`).
+Google says a new key may need 60 seconds or more before another operation with it; that listing is
+such an operation is keylineage's inference. If the list does not show the new key yet, its id is not
+found after the key is stored, and `gcloud iam service-accounts keys list` gives it. The undo's search
+is by time, so it is asked once and never again (`run.py`): asked again, it could find a key someone
+made meanwhile. When it fails, it says the key may be there and gives the command that looks.
 
 Every command that asks the IAM API names the project (`--project`): `keys disable` and `keys enable`
 take the key as a resource of a project and fail without one, and the others do not use it. gcloud
@@ -48,9 +51,10 @@ Commands and what they print are as Google's reference gives them (read 2026-12-
 source of Cloud SDK 594.0.1 has them (`keys create`'s output file, `--filter`'s comparison of times);
 no key has yet been made through this recipe. Not checked before anything is made: an organisation
 policy that forbids new keys (`iam.disableServiceAccountKeyCreation`, enforced by default in an
-organisation made on or after 3 May 2024). The create step then fails (FAILED_PRECONDITION), the
-plan stops there with nothing made, and its undo is not run (`run.py`): nothing of this run is there
-to find, and a search by time could find another's key.
+organisation made on or after 3 May 2024). The create step then fails (FAILED_PRECONDITION) and the
+plan stops there. A create whose gcloud fails is taken to have made nothing, and its undo is not run
+(`run.py`): a search by time could find another's key. Its detail gives the command that looks, since
+gcloud can fail after Google made the key (an answer lost on its way back).
 """
 
 from __future__ import annotations

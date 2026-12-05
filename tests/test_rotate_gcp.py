@@ -301,17 +301,27 @@ def test_a_key_made_by_someone_else_meanwhile_is_never_deleted_by_the_undo(creat
     assert not [command for command in ran if "delete" in command]
 
 
-def test_an_undo_that_cannot_find_the_key_says_where_to_look_after_asking_again(monkeypatch):
-    # The listing may lag the create: the undo asks again, and in the end says the key may still be there, and how to look.
+@pytest.mark.parametrize(
+    ("create", "said"),
+    [
+        # Made but not stored: the undo's find is asked once, never again (asked again, it could find a key someone
+        # made meanwhile), and its failure says the key may be there and how to look.
+        ((False, "", "vault kv failed (exit code 2)"), "the output is not of the expected form; what was made may still be there"),
+        # gcloud failed: taken to have made nothing, no undo, and the same command to look with.
+        ((False, "", f"gcloud iam failed (exit code 1): {rotate_run.NOTHING_MADE}"), f"gcloud iam failed (exit code 1): {rotate_run.NOTHING_MADE}; nothing is undone"),
+    ],
+)  # fmt: skip
+def test_a_find_by_time_is_asked_once_and_says_where_to_look(monkeypatch, create, said):
     monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 3600.0)
     monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
     plan = plan_for()
+    assert not any(inner.by_name for step in plan.steps for inner in step.undo)
     asked: list[int] = []
 
     def answer(pipeline, secret):
         command = pipeline[0]
         if secret:
-            return False, "", "vault kv failed (exit code 2)"
+            return create
         if command[0] == "vault":
             return True, "3", ""
         if "describe" in command:
@@ -320,21 +330,15 @@ def test_an_undo_that_cannot_find_the_key_says_where_to_look_after_asking_again(
             return True, OLD_MADE, ""
         if f"--filter=validAfterTime>{OLD_MADE}" in command:
             asked.append(1)
-            return True, (NEW if len(asked) == 4 else ""), ""
+            return True, (OTHER if len(asked) > 2 else ""), ""
         return True, GCP_OLD, ""
 
-    results = {result.id: result for result in rotate_run.execute(plan, False, answer)}
-    assert len(asked) == 4  # not already made, then three asks of the undo
-    assert results["create-and-store/undo/find-the-new-key"].output == NEW
-    assert results["create-and-store/undo/delete-the-new-key"].status == "ok"
-
-    monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.0)
-    asked.clear()
-    results = {result.id: result for result in rotate_run.execute(plan, False, answer)}
+    results = rotate_run.execute(plan, False, answer)
     look = shlex.join((*LIST, f"--filter=validAfterTime>{OLD_MADE}", IDS))
-    assert results["create-and-store/undo/find-the-new-key"].detail == (
-        f"the output is not of the expected form; what was made may still be there: look with {look}"
-    )
+    failed = [result for result in results if result.status == "failed"][-1]
+    assert failed.detail == f"{said}: look with {look}"
+    assert len(asked) <= 2  # not already made, then the undo's one find at most
+    assert not [result for result in results if result.id.endswith("delete-the-new-key")]
 
 
 # --- The whole change, through real pipes ----------------------------------------------------------------
@@ -477,7 +481,8 @@ def test_a_key_an_organisation_policy_forbids_is_not_made_and_the_undo_is_not_ru
     assert main([*BASE, "--store", VAULT, "--out", str(tmp_path / "p.json")]) == 0
     assert main(["rotate", "apply", str(tmp_path / "p.json"), "--approve", approve(capfd)]) == 1
     out = capfd.readouterr().out
-    assert f"failed   create-and-store [create] (gcloud iam failed (exit code 1): {rotate_run.NOTHING_MADE})\n" in out  # fmt: skip
+    look = shlex.join((*LIST, f"--filter=validAfterTime>{OLD_MADE}", IDS))
+    assert f"failed   create-and-store [create] (gcloud iam failed (exit code 1): {rotate_run.NOTHING_MADE}; nothing is undone: look with {look})\n" in out  # fmt: skip
     assert "create-and-store/undo/" not in out
     assert [key["id"] for key in held(tools)["gcp"]["keys"]] == [GCP_OLD, OTHER]
     assert held(tools)["vault"]["secret/ml/gcp"]["key_file"] == "old"
