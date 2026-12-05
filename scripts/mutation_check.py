@@ -1473,7 +1473,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('avp evidence: modifiers are kept', W, '            shown = (\n                match.group(0).split("|", 1)[0].rstrip()\n                if reader.id == "avp.path-placeholder"\n                else match.group(0)\n            )\n', '            shown = match.group(0)\n'),
     ('check: a value may be a URL', RRUN, '        if name != "--query" and value and not PLAIN_VALUE.fullmatch(value):', '        if False:'),
     ('check: any query', RRUN, '        if name == "--query" and not QUERIES.fullmatch(value):', '        if False:'),
-    ('check: a URL is plain', RRUN, 'PLAIN_VALUE = re.compile(r"(?!.*://)(?!fileb?:)', 'PLAIN_VALUE = re.compile(r"('),
+    ('check: a URL is plain', RRUN, 'PLAIN_VALUE = re.compile(r"(?!.*://)(?!fileb?:)', 'PLAIN_VALUE = re.compile(r"'),
     ('check: no flag without a value', RRUN, '        if words[0] in READ_FLAGS.get(tool, set()) and words[0] not in options:', '        if False:'),
     ('check: a flag twice', RRUN, '        if words[0] in READ_FLAGS.get(tool, set()) and words[0] not in options:', '        if words[0] in READ_FLAGS.get(tool, set()):'),
     ('check: auth profiles is no read', RRUN, ', ("auth", "profiles")},', '},'),
