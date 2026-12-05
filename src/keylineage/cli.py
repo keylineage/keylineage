@@ -806,8 +806,16 @@ def _clean(args: argparse.Namespace) -> int:
     return 0
 
 
-def _render_digest(env: str, path: str, shown: str) -> str:
-    """A render's SHA-256, as a scan of it records it; no link is followed. `shown` is how it is named."""
+def _render_digest(env: str, path: str, shown: str, here: str) -> str:
+    """A render's SHA-256, as a scan of it records it; no link is followed. `shown` is how it is named.
+
+    A render is down from the workspace file's directory, `here`, and a linked folder may not lead out of it.
+    """
+    inside = os.path.realpath(here)
+    if os.path.commonpath([os.path.realpath(path), inside]) != inside:
+        raise ValueError(
+            f"environment {env}'s renders: {shown} is not down from the workspace file's directory: a linked folder leads out of it"
+        )
     try:
         with open_regular(path, follow=False) as handle:
             data = handle.read(rendered.MAX_BYTES + 1)
@@ -929,7 +937,7 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
     here = os.path.dirname(os.path.abspath(args.workspace)) if plans else ""
     digests = {
         env.name: [
-            _render_digest(env.name, path, bounded(os.path.relpath(path, here)))
+            _render_digest(env.name, path, bounded(os.path.relpath(path, here)), here)
             for path in env.renders
         ]
         for env in declared
@@ -1019,7 +1027,11 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                 "not_handled": not_handled,
             }
             if scope is not None:
-                above += kubernetes.shared(graph, scope, others)
+                options["shared"] = kubernetes.shared(graph, scope, others)
+            if options.get("shared"):
+                above.append(
+                    "What another environment's plan has too is listed above as shared: it is deployed to both clusters."
+                )
             if not_handled:
                 above.append(
                     "What reads the credential another way is listed above as not_handled: bring the new key to each of those by hand."
@@ -1211,13 +1223,25 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
                 f"this plan runs after the plan {after}, and no apply log in {bounded(here)} shows that plan applied with "
                 f"every step ok{unread}: apply it first, here, and this one after it"
             )
-    with Progress(sys.stderr) as progress:
-        results = rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress)
-    sys.stdout.write(rotate_run.render(results))
     # Each run is logged beside its plan, a line a step, so what ran and how it ended outlasts the terminal.
     # A link planted where the log goes is refused, not written through: a later plan's order is read from it.
+    # It is opened before anything runs: a run that could not be logged is not started.
     log = f"{args.plan}.log"
-    with open_to_append(log) as handle:
+    try:
+        logged = open_to_append(log)
+    except (OSError, ValueError) as error:
+        why = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+        raise ValueError(
+            f"the log {bounded(log)} cannot be opened ({why}): nothing was run"
+        ) from None
+    # What the plan leaves to be done by hand, or shares with another environment's, was sealed with it: said again here.
+    for name, value in plan.inputs:
+        if name.startswith(("not_handled_", "shared_")):
+            sys.stderr.write(f"keylineage: {name.rsplit('_', 1)[0].replace('_', ' ')}: {value}\n")
+    with logged as handle:
+        with Progress(sys.stderr) as progress:
+            results = rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress)
+        sys.stdout.write(rotate_run.render(results))
         handle.write(
             rotate_run.log_lines(
                 plan,

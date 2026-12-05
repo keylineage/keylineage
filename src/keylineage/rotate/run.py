@@ -893,7 +893,9 @@ def applied(plan_hash: str, directory: str) -> tuple[bool, list[str]]:
     skipped: list[str] = []
     read = 0
     for name in names:
-        steps = _steps_of(os.path.join(directory, name.removesuffix(".log")), plan_hash)
+        steps, unread = _steps_of(os.path.join(directory, name.removesuffix(".log")), plan_hash)
+        if unread:
+            skipped.append(unread)
         if steps is None:
             continue
         # Only the logs of that plan are read, and at most so many: a log may be large.
@@ -931,19 +933,32 @@ def applied(plan_hash: str, directory: str) -> tuple[bool, list[str]]:
     return False, skipped
 
 
-def _steps_of(path: str, plan_hash: str) -> set[object] | None:
-    """The ids of the steps of the plan at `path`, when it is the plan of `plan_hash`; else None."""
+def _steps_of(path: str, plan_hash: str) -> tuple[set[object] | None, str]:
+    """The ids of the steps of the plan at `path`, when it is the plan of `plan_hash`; and why it was not read.
+
+    A plan that is not there, or is another plan, is passed over without a word. One that cannot be
+    read, is too large, or holds that hash and no steps is named: it may be the plan that ran.
+    """
+    name = bounded(os.path.basename(path))
     try:
         with open_regular(path, follow=False) as handle:
-            document = json.loads(handle.read(MAX_PLAN_BYTES))
+            data = handle.read(MAX_PLAN_BYTES + 1)
+    except FileNotFoundError:
+        return None, ""
     except (OSError, ValueError):
-        return None
+        return None, f"{name}, which cannot be read"
+    if len(data) > MAX_PLAN_BYTES:
+        return None, f"{name}, which is larger than {MAX_PLAN_BYTES // (1024 * 1024)} MiB"
+    try:
+        document = json.loads(data)
+    except ValueError:
+        return None, f"{name}, which is not a plan"
     if not isinstance(document, dict) or document.get("hash") != plan_hash:
-        return None
+        return None, ""
     steps = document.get("steps")
     if not isinstance(steps, list) or not steps:
-        return None
-    return {step.get("id") if isinstance(step, dict) else None for step in steps}
+        return None, f"{name}, which holds that plan's hash and no steps"
+    return {step.get("id") if isinstance(step, dict) else None for step in steps}, ""
 
 
 def log_lines(

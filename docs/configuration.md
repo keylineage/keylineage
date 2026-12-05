@@ -761,10 +761,11 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   ```
 
   `paths` may stand beside the table, for manifests that state their namespace.
-- **Overlapping environments.** Two environments whose different globs both take in one overlay are
-  refused: `deploy/**` in dev takes in prod's overlay too. Two that declare the same globs deploy one
-  overlay to two clusters, and each plan has its objects; so does a plain file both take in. Each
-  plan says so, naming the other environment.
+- **Overlapping environments.** Two environments whose different globs both take in one object are
+  refused: `deploy/**` or `**/*.yaml` in prod takes in dev's overlay too, and so does a glob naming one
+  of dev's files. Two that declare the same globs deploy one overlay to two clusters, and each plan
+  has its objects; a render both declare is the same bytes deployed to both. Each such plan lists
+  them in its inputs as `shared`, naming the other environment, sealed with its hash.
 - **Which objects are an environment's.** An ExternalSecret or a workload is an environment's when
   its file matches one of its `paths`, or when it is read in a unit that does. Kustomize: the scan
   follows an overlay's `resources` and `bases` inside the tree, and reads a base once in the unit
@@ -783,7 +784,7 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   is listed, as before.
 - **A chart.** A chart's templates are the same files in every environment, so a chart is told apart
   by its render: name the render an environment deploys under `renders` (a file down from the
-  workspace file's folder; a link is not followed). A plan of an environment is refused unless its
+  workspace file's folder; a link is not followed, and a linked folder may not lead out of it). A plan of an environment is refused unless its
   graph was scanned with that render ("environment dev deploys renders/dev.yaml, which graph.json was
   not scanned with"). One scan reads one render of a chart, so scan each environment's render on its
   own and give each plan its graph: `--graph dev=graph.dev.json --graph prod=graph.prod.json`. A plain
@@ -815,8 +816,9 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   without `--env` works as before, and its plans keep their hash.
 
 **The order, and what it rests on.** `rotate apply` writes a log beside each plan it runs
-(`sync.dev.json.log`), a line for each step, each with the run's id; a link where the log goes is
-refused, not written through. A plan that records `after` is refused unless, in its own folder, the
+(`sync.dev.json.log`), a line for each step, each with the run's id. The log is opened before
+anything runs: a link, a FIFO or a folder where it goes is refused, not written through, and nothing
+is run. A plan that records `after` is refused unless, in its own folder, the
 log beside the plan of that hash shows a run with an `ok` line for every one of that plan's steps:
 every read, every change, and every wait passed. A run that failed, or was cut short, does not
 count; a later run that succeeded does. A check changes nothing and is not held back. The refusal

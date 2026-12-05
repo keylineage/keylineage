@@ -440,7 +440,7 @@ def test_a_chain_is_written_whole_or_not_at_all(tmp_path, capfd):
     # Alone, an environment with nothing to refresh is refused; so is a chain of such.
     code, _, err = _plan(capfd, graph, space, "--env", "prod")
     assert code == 1 and "the graph shows no ExternalSecret in environment prod, namespace ml that copies cred: nothing for this plan to refresh\n" in err  # fmt: skip
-    files = files | {"overlays/stage/kustomization.yaml": "resources:\n  - ../prod\n"}
+    files = files | {"overlays/stage/kustomization.yaml": "resources: []\n"}
     graph, space = _tree(tmp_path, files)
     code, _, err = _plan(capfd, graph, space, "--env", "stage,prod")
     assert code == 1 and "the graph shows no ExternalSecret that copies cred in any environment --env plans: nothing to refresh" in err  # fmt: skip
@@ -698,19 +698,24 @@ def test_what_an_apply_log_shows(tmp_path, monkeypatch):
     (tmp_path / "o.json.log").write_text(line())
     monkeypatch.setattr(rotate_run, "MAX_LOGS", 1)
     assert rotate_run.applied(plan, str(tmp_path)) == (False, ["its logs past the first 1"])
-    # A plan of no steps, or larger than keylineage writes one, is not read as one.
+    # A plan beside a log that cannot be read as one is named: it may be the plan that ran.
     monkeypatch.setattr(rotate_run, "MAX_LOGS", 256)
     for steps in ([], "s"):
         (tmp_path / "o.json").write_text(json.dumps({"hash": plan, "steps": steps}))
-        assert rotate_run.applied(plan, str(tmp_path)) == (True, [])
-        log.write_text(line())
-        assert rotate_run.applied(plan, str(tmp_path)) == (False, [])
-        log.write_text(run())
-    monkeypatch.setattr(rotate_run, "MAX_LOGS", 256)
-    (tmp_path / "o.json").write_text(json.dumps({"hash": plan, "steps": [{"id": "s"}], "pad": " " * rotate_run.MAX_PLAN_BYTES}))  # fmt: skip
-    (tmp_path / "o.json.log").write_text(line())
+        assert rotate_run.applied(plan, str(tmp_path)) == (True, ["o.json, which holds that plan's hash and no steps"])  # fmt: skip
     log.unlink()
+    for text, why in (
+        (json.dumps({"hash": plan, "steps": [{"id": "s"}], "pad": " " * rotate_run.MAX_PLAN_BYTES}), "o.json, which is larger than 1 MiB"),
+        ("{not json", "o.json, which is not a plan"),
+    ):  # fmt: skip
+        (tmp_path / "o.json").write_text(text)
+        assert rotate_run.applied(plan, str(tmp_path)) == (False, [why])
+    # Another plan beside a log is passed over without a word; a plan that is a link is named.
+    (tmp_path / "o.json").write_text(json.dumps({"hash": "b" * 64, "steps": [{"id": "s"}]}))
     assert rotate_run.applied(plan, str(tmp_path)) == (False, [])
+    (tmp_path / "o.json").unlink()
+    os.symlink(tmp_path / "p.json", tmp_path / "o.json")
+    assert rotate_run.applied(plan, str(tmp_path)) == (False, ["o.json, which cannot be read"])
 
 
 def test_env_and_after_are_inputs_of_a_plan_of_an_environment_only():
@@ -742,8 +747,26 @@ def test_two_environments_whose_different_globs_take_in_one_overlay_are_refused(
     broad = ENVIRONMENTS.replace('paths = ["overlays/dev/**"]', 'paths = ["overlays/**"]')
     graph, space = _tree(tmp_path, TREE, broad)
     code, _, err = _plan(capfd, graph, space, "--env", "dev", "--out", str(tmp_path / "sync.json"))
-    assert code == 1 and "environments dev and prod both take in overlays/prod by their paths, which differ: each overlay is deployed where one environment's paths say; narrow the broader glob" in err  # fmt: skip
+    assert code == 1 and "environments dev and prod both take in the ExternalSecret pinecone (base/es.yaml:10, read in overlays/prod) by their paths, which differ: each object is deployed where one environment's paths say; narrow the broader glob" in err  # fmt: skip
     assert not list(tmp_path.glob("sync*"))
+    # Globs that match files, not folders, and a glob naming another's file, are refused alike.
+    devonly = TREE | {"overlays/dev/devonly.yaml": _reader("dev-only"), "overlays/dev/kustomization.yaml": "resources:\n  - ../../base\n  - devonly.yaml\n"}  # fmt: skip
+    for prod in ('["**/*.yaml"]', '["overlays/prod/**", "overlays/dev/devonly.yaml"]'):
+        graph, space = _tree(tmp_path, devonly, ENVIRONMENTS.replace('paths = ["overlays/prod/**"]', f"paths = {prod}"))  # fmt: skip
+        code, _, err = _plan(capfd, graph, space, "--env", "prod")
+        assert code == 1 and "both take in " in err and "by their paths, which differ" in err, err
+    graph, space = _tree(tmp_path, devonly, ENVIRONMENTS.replace('paths = ["overlays/prod/**"]', 'paths = ["overlays/prod/**", "overlays/dev/devonly.yaml"]'))  # fmt: skip
+    code, _, err = _plan(capfd, graph, space, "--env", "prod")
+    assert "environments dev and prod both take in the Deployment dev-only (overlays/dev/devonly.yaml:11, read in overlays/dev)" in err  # fmt: skip
+
+
+def test_a_render_two_environments_declare_is_theirs_alike_whatever_their_paths():
+    edge = {"src": "k8s-secret:charts/x:_/s#k", "dst": "vault:[secret]a#b", "kind": "synced-from", "attrs": {"external_secret": "e"}, "evidence": [{"file": "charts/x/templates/es.yaml#rendered:0123456789ab", "line": 3}]}  # fmt: skip
+    document = {"nodes": [{"id": "k8s-secret:charts/x:_/s#k", "attrs": {"unit": "charts/x"}}], "edges": [edge]}  # fmt: skip
+    scopes = [kubernetes.Scope("a", ("a/**",), frozenset({"0123456789ab"})), kubernetes.Scope("b", (), frozenset({"0123456789ab"}))]  # fmt: skip
+    assert kubernetes.overlapping(document, scopes) == ""
+    plain = edge | {"evidence": [{"file": "charts/x/templates/es.yaml", "line": 3}]}
+    assert kubernetes.overlapping(document | {"edges": [plain]}, [kubernetes.Scope("a", ("charts/**",)), kubernetes.Scope("b", ("charts/x/**",))]).startswith("environments a and b both take in the ExternalSecret e")  # fmt: skip
 
 
 def test_an_overlay_two_environments_declare_alike_is_in_both_plans_and_each_says_so(
@@ -755,23 +778,44 @@ def test_an_overlay_two_environments_declare_alike_is_in_both_plans_and_each_say
     assert code == 0, err
     assert printed.count("the ExternalSecret pinecone (base/es.yaml:10) is in environment us's plan too: their paths both take it in\n") == 1  # fmt: skip
     assert printed.count("the StatefulSet index (overlays/prod/index.yaml:11) is in environment eu's plan too: their paths both take it in\n") == 1  # fmt: skip
+    assert printed.count("What another environment's plan has too is listed above as shared: it is deployed to both clusters.") == 2  # fmt: skip
 
 
-def test_a_plain_file_two_environments_take_in_is_named_in_both_plans_and_the_lines_are_bounded(tmp_path, capfd, monkeypatch):  # fmt: skip
+def test_what_another_environment_s_plan_has_too_is_sealed_with_the_plan_and_bounded(tmp_path, capfd, monkeypatch):  # fmt: skip
+    twins = '[environments.eu]\ncontext = "prod-eu"\nnamespaces = ["ml"]\npaths = ["overlays/prod/**"]\n[environments.us]\ncontext = "prod-us"\nnamespaces = ["ml"]\npaths = ["overlays/prod/**"]\n'  # fmt: skip
+    graph, space = _tree(tmp_path, TREE, twins)
+    code, _, err = _plan(
+        capfd, graph, space, "--env", "eu,us", "--out", str(tmp_path / "sync.json")
+    )
+    assert code == 0, err
+    eu = json.loads((tmp_path / "sync.eu.json").read_text())["inputs"]
+    assert [v for k, v in sorted(eu.items()) if k.startswith("shared_")] == [
+        "the ExternalSecret pinecone (base/es.yaml:10) is in environment us's plan too: their paths both take it in",
+        "the Deployment search (base/search.yaml:11) is in environment us's plan too: their paths both take it in",
+        "the StatefulSet index (overlays/prod/index.yaml:11) is in environment us's plan too: their paths both take it in",
+    ]
+    # Sealed, they are said again when the plan is checked or applied.
+    capfd.readouterr()
+    assert main(["rotate", "check", str(tmp_path / "sync.eu.json")]) in (0, 1)
+    err = capfd.readouterr().err
+    assert "keylineage: shared: the StatefulSet index (overlays/prod/index.yaml:11) is in environment us's plan too: their paths both take it in\n" in err  # fmt: skip
+    assert "keylineage: not handled: the ExternalSecret legacy (legacy/es.yaml:10, read in legacy) copies the credential" in err  # fmt: skip
+    monkeypatch.setattr(kubernetes, "MAX_UNREAD", 1)
+    code, _, err = _plan(capfd, graph, space, "--env", "eu,us", "--out", str(tmp_path / "cap.json"))
+    assert code == 0, err
+    eu = json.loads((tmp_path / "cap.eu.json").read_text())["inputs"]
+    assert [v for k, v in sorted(eu.items()) if k.startswith("shared_")] == ["the ExternalSecret pinecone (base/es.yaml:10) is in environment us's plan too: their paths both take it in", "2 more objects in another environment's plan too"]  # fmt: skip
+    # A plan no other environment shares with keeps its hash: it has no such input.
+    alone = recipes.build("kubernetes-sync", "sync", {"context": "prod", "namespace": "ml", "external_secret": ["x"], "force_sync": "keylineage-20261204T120000Z", "shared": []})  # fmt: skip
+    assert not any(k.startswith("shared") for k in dict(alone.inputs))
+
+
+def test_a_plain_file_two_environments_take_in_by_different_globs_is_refused(tmp_path, capfd):
     files = {"deploy/store.yaml": STORE, "deploy/es.yaml": _es("pinecone"), "deploy/search.yaml": _reader("search"), "deploy/index.yaml": _reader("index")}  # fmt: skip
     envs = '[environments.dev]\ncontext = "dev"\nnamespaces = ["ml"]\npaths = ["deploy/*.yaml"]\n[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["deploy/es.yaml", "deploy/s*.yaml"]\n'  # fmt: skip
     graph, space = _tree(tmp_path, files, envs)
-    code, printed, err = _plan(capfd, graph, space, "--env", "dev")
-    assert code == 0, err
-    assert "the ExternalSecret pinecone (deploy/es.yaml:10) is in environment prod's plan too: their paths both take it in\n" in printed  # fmt: skip
-    assert (
-        "the Deployment search (deploy/search.yaml:11) is in environment prod's plan too" in printed
-    )
-    assert "the Deployment index (deploy/index.yaml" not in printed
-    monkeypatch.setattr(kubernetes, "MAX_UNREAD", 1)
-    code, printed, err = _plan(capfd, graph, space, "--env", "dev")
-    assert code == 0 and "1 more object in another environment's plan too\n" in printed
-    assert "the Deployment search (deploy/search.yaml:11) is in" not in printed
+    code, _, err = _plan(capfd, graph, space, "--env", "dev")
+    assert code == 1 and "environments dev and prod both take in the ExternalSecret pinecone (deploy/es.yaml:10, read in deploy) by their paths, which differ" in err  # fmt: skip
 
 
 def test_what_a_plan_lists_is_at_most_so_many_lines_and_a_count(tmp_path, capfd, monkeypatch):
@@ -864,3 +908,29 @@ def test_a_chain_half_written_leaves_nothing_behind(tmp_path, capfd, monkeypatch
     code, _, err = _plan(capfd, graph, space, "--env", "dev,stage", "--out", str(tmp_path / "sync.json"))  # fmt: skip
     assert code == 1 and "disk full" in err
     assert not list(tmp_path.glob("*sync*"))
+
+
+def test_a_run_whose_log_cannot_be_opened_is_not_started(tools, tmp_path, capfd):  # noqa: F811
+    graph, space = _tree(tmp_path)
+    change(tools, _fresh)
+    assert _plan(capfd, graph, space, "--env", "dev", "--out", str(tmp_path / "sync.json"))[0] == 0
+    dev = tmp_path / "sync.dev.json"
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious\n")
+    os.symlink(victim, tmp_path / "sync.dev.json.log")
+    code, err = _apply(capfd, dev)
+    assert code == 1 and f"the log {tmp_path / 'sync.dev.json.log'} cannot be opened (" in err and "): nothing was run" in err  # fmt: skip
+    # Nothing was asked of the cluster: the ExternalSecret was not refreshed.
+    assert not held(tools)["k8s"]["external_secrets"]["pinecone"]["annotations"]
+    assert victim.read_text() == "precious\n" and not (tools / "log").exists()
+
+
+def test_a_render_under_a_folder_linked_out_of_the_workspace_s_is_refused(tmp_path, capfd):
+    graph, space = _tree(tmp_path)
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    (outside / "prod.yaml").write_text(STORE)
+    os.symlink(outside, tmp_path / "out")
+    space.write_text(HEAD + ENVIRONMENTS.replace('paths = ["overlays/prod/**"]', 'paths = ["overlays/prod/**"]\nrenders = ["out/prod.yaml"]'))  # fmt: skip
+    code, _, err = _plan(capfd, graph, space, "--env", "dev")
+    assert code == 1 and "environment prod's renders: out/prod.yaml is not down from the workspace file's directory: a linked folder leads out of it" in err  # fmt: skip
