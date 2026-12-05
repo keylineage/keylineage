@@ -30,6 +30,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 
 from .model import MARKER_KEY, PROBE_NAME, bounded, read_json
+from .rotate.http import unshared
 
 PROBE_SCHEMA = "1.0"  # the probes of other stores, which share it
 SCHEMA = "1.1"  # 1.1: the host, workspace id and profile of the workspace asked
@@ -64,7 +65,7 @@ def run_tool(argv: Sequence[str]) -> tuple[int, bytes, str]:
     """
     try:
         done = subprocess.run(
-            list(argv), stdin=subprocess.DEVNULL, capture_output=True, env={**os.environ, "NO_COLOR": "1"},
+            list(argv), stdin=subprocess.DEVNULL, capture_output=True, env={**unshared(os.environ), "NO_COLOR": "1"},
             timeout=TOOL_TIMEOUT_SECONDS, check=False,
         )  # fmt: skip
     except subprocess.TimeoutExpired:
