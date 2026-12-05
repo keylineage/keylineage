@@ -13,9 +13,8 @@ from ..model import MARKER_KEY, bounded
 from . import http
 
 PLAN_SCHEMA = "1.0"
-# A plan with a step field a 1.0 build does not know is 1.1: such a build refuses it by its schema ("this build reads
-# 1.0"), not by the field. Every other plan stays 1.0, and keeps its hash. The fields are named here, in one place:
-# kubernetes-sync's `waits` and `differs` join them when the two meet.
+# A plan with a step that has any of these fields is 1.1: a build that reads only 1.0 refuses it by its
+# schema, before it could ignore a field it does not know. Every other plan stays 1.0, and keeps its hash.
 PLAN_SCHEMA_1_1 = "1.1"
 FIELDS_1_1 = ("by_name", "retry")
 EFFECTS = ("read", "create", "write", "disable", "delete")
@@ -317,17 +316,14 @@ class Plan:
 
     @property
     def schema(self) -> str:
-        """The plan's schema: 1.1 when a step has a field of `FIELDS_1_1`, else 1.0.
+        """The plan's schema: 1.1 when a step, or an undo, has a field of `FIELDS_1_1`, else 1.0.
 
         Returns:
             The schema this plan's document names.
         """
-        steps = (*self.steps, *(inner for step in self.steps for inner in step.undo))
-        return (
-            PLAN_SCHEMA_1_1
-            if any(getattr(step, field) for step in steps for field in FIELDS_1_1)
-            else PLAN_SCHEMA
-        )
+        steps = (*self.steps, *(inner for s in self.steps for inner in s.undo))
+        newer = any(getattr(s, field) for s in steps for field in FIELDS_1_1)
+        return PLAN_SCHEMA_1_1 if newer else PLAN_SCHEMA
 
     def _body(self) -> dict:
         return {
