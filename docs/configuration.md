@@ -313,11 +313,20 @@ Before any step runs, in `rotate check` too, the plan asks the aws tool whether 
 passes through keeps the tool's history (`aws configure get cli_history`). With `cli_history =
 enabled` the tool keeps every request and answer, the new key's value in them, in
 `~/.aws/cli/history/history.db`, so the plan stops: turn it off with `aws configure set cli_history
-disabled`. `copies verify` reads no AWS copy under such a profile. Every `aws` command goes to AWS's
-own endpoint: `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_<SERVICE>` are not given to it, nor is
-`AWS_CA_BUNDLE`, and an `endpoint_url` in the profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`).
-A `ca_bundle` in the profile, and a proxy in `HTTPS_PROXY`, are still used: a proxy that intercepts
-TLS, with its CA given to the tool, can read what the tool sends.
+disabled`. `copies verify` and `copies find --read-values` read no AWS copy under such a profile.
+Every `aws` command keylineage runs is also given `AWS_CLI_HISTORY_FILE=/dev/null`, so it keeps no
+history whatever the profile says.
+
+**A plan is never run against a stand-in for AWS.** Every `aws` command a plan runs goes to AWS's
+own endpoint. So where `AWS_ENDPOINT_URL` or `AWS_ENDPOINT_URL_<SERVICE>` is set, or a profile a
+plan's `aws` commands run under has an `endpoint_url` (`aws configure get endpoint_url`), as for
+LocalStack or moto, `rotate check` and `rotate apply` stop before the first step: run it where
+neither is set, against the account you mean to change. `probe aws`, `copies verify` and
+`copies find` go to AWS's own endpoint too: `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` and
+`AWS_DATA_PATH` (whose endpoint rule sets may name any host) are not given to the tool, and an
+`endpoint_url` in the profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`). A `ca_bundle` in
+the profile, and a proxy in `HTTPS_PROXY`, are still used: a proxy that intercepts TLS, with its CA
+given to the tool, can read what the tool sends.
 
 #### A Parameter Store parameter
 
@@ -326,11 +335,13 @@ written in the account that owns it. Before it is written, the plan reads its ty
 tier, and none of its value (`aws ssm describe-parameters`, filtered to its exact name): a parameter
 that is not there, or is not a SecureString, stops the plan before any key is made, and the write
 names the key and tier it read, so that neither changes. What `put-parameter --overwrite` keeps,
-and what can make it fail once the key is made (the undo then deletes the key, as for any store
-written first):
+and what can make it fail once the key is made (the undo then deletes the key when the parameter
+is the first store; as a later store, the stores before it keep the new key):
 
 - **Its policies.** "All existing policies are preserved until you send new policies" (PutParameter),
   and the plan sends none: an `Expiration` policy deletes the parameter, the new key in it, on its date.
+- **A policy that denies `ssm:Overwrite`.** The read before cannot see it: the write is refused
+  after the key is made.
 - **Its history.** The old value stays as an earlier version until 100 newer versions push it out.
   If 100 versions are there and the oldest has a label, the write fails instead
   (`ParameterMaxVersionLimitExceeded`): move the label to a newer version first.

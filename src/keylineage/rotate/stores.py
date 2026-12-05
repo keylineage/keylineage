@@ -102,6 +102,8 @@ _GH_SECRET = re.compile(
     r"(?P<repo>(?P<host>[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)/(?P<owner>[A-Za-z0-9][A-Za-z0-9-]{0,38})"
     r"/(?P<name>(?!\.\.?:)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99})):(?P<secret>(?!GITHUB_)[A-Z_][A-Z0-9_]{0,254})"
 )
+# The most of a store's spec or name a step's text gives: two in one line, and the rest of the line, fit `MAX_TEXT`.
+SHOWN = 60
 KINDS = ("aws-sm", "aws-ssm", "azure-kv", "databricks", "gh-secret", "vault")
 
 
@@ -215,6 +217,15 @@ class Store:
             The store's canonical `kind:address` text.
         """
         return f"{self.kind}:{self.address}"
+
+    @property
+    def shown(self) -> str:
+        """The store's spec as a step's text names it: its start and its end, where it is too long for one line.
+
+        Returns:
+            The spec, or its first and last `SHOWN // 2` characters about an ellipsis: the command names it in full.
+        """
+        return shown(self.spec)
 
     def put(self) -> tuple[str, ...]:
         """The command that stores what it reads from standard input, and prints nothing of it.
@@ -330,6 +341,21 @@ def ssm_query(name: str) -> str:
         The query, for `--query`.
     """
     return f"Parameters[?Name=='{name}' && Type=='SecureString'].{{KeyId: KeyId, Tier: Tier}} | [0]"
+
+
+def shown(text: str) -> str:
+    """A name as a step's text gives it: whole, or its first and last `SHOWN // 2` characters about an ellipsis.
+
+    A step's text is one short line (`plan.Step`); a parameter's name may be 1011 characters. Its command names it whole.
+
+    Args:
+        text: A store's spec, or a name.
+
+    Returns:
+        The text, at most `SHOWN` characters long.
+    """
+    half = SHOWN // 2
+    return text if len(text) <= SHOWN else f"{text[:half]}…{text[-(SHOWN - half - 1) :]}"
 
 
 def parse(spec: str, default_kind: str = "") -> Store:

@@ -30,7 +30,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 
 from .model import MARKER_KEY, PROBE_NAME, bounded, read_json
-from .rotate.http import unshared
+from .rotate.http import aws_environment, unshared
 
 PROBE_SCHEMA = "1.0"  # the probes of other stores, which share it
 SCHEMA = "1.1"  # 1.1: the host, workspace id and profile of the workspace asked
@@ -54,6 +54,12 @@ _SLOW_DOWN = ("RESOURCE_EXHAUSTED", "Too Many Requests", "rate limit")
 Runner = Callable[[Sequence[str]], tuple[int, bytes, str]]
 
 
+def _environment(argv: Sequence[str]) -> dict[str, str]:
+    """A probe's tool's environment: no admin key; and of `aws`, AWS's own endpoint and CA, as a plan's (`aws_environment`)."""
+    plain = {**unshared(os.environ), "NO_COLOR": "1"}
+    return aws_environment(plain) if tuple(argv[:1]) == ("aws",) else plain
+
+
 def run_tool(argv: Sequence[str]) -> tuple[int, bytes, str]:
     """Run an external CLI tool with bounded stdout capture and timeout.
 
@@ -65,7 +71,7 @@ def run_tool(argv: Sequence[str]) -> tuple[int, bytes, str]:
     """
     try:
         done = subprocess.run(
-            list(argv), stdin=subprocess.DEVNULL, capture_output=True, env={**unshared(os.environ), "NO_COLOR": "1"},
+            list(argv), stdin=subprocess.DEVNULL, capture_output=True, env=_environment(argv),
             timeout=TOOL_TIMEOUT_SECONDS, check=False,
         )  # fmt: skip
     except subprocess.TimeoutExpired:

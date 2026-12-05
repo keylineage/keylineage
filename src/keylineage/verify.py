@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from .model import bounded, scrubbed
 from .readers.written import _SSM_NAME, GCP_PROJECT, GCP_SECRET
 from .rotate import stores
-from .rotate.http import unshared
+from .rotate.http import aws_environment, unshared
 from .rotate.plan import PlanError
 from .vault_probe import MOUNT
 
@@ -61,7 +61,6 @@ _TRACES = re.compile(r"(?i)DEBUG|TRACE|LOG_HTTP|HTTP_LOGGER")
 # the profile or the environment sets (`endpoint_url`, `AWS_ENDPOINT_URL_SSM`) is sent the value a write carries, and a
 # CA bundle given in the environment lets another host answer for AWS. The variable sets botocore's
 # `ignore_configured_endpoint_urls` over the profile's (AWS CLI 2.42, `botocore/configprovider.py` and `args.py`).
-AWS_PLACES = re.compile(r"AWS_ENDPOINT_URL(?:_[A-Z0-9_]+)?|AWS_CA_BUNDLE")
 # What says whether the aws tool keeps a history of what it sends and what it is answered, bodies and all, in
 # `~/.aws/cli/history/history.db`: the profile's `cli_history`, which turns it on when it is `enabled`, exactly
 # (`awscli/customizations/history`, AWS CLI 2.42; no variable turns it off). `configure get` reads the same setting
@@ -326,29 +325,17 @@ Reaches = Callable[[Options], str]
 Kept = Callable[[Options], str]
 
 
-def aws_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """The environment an `aws` command is run in: its endpoint and its CA are AWS's, whatever this shell sets.
-
-    Args:
-        environ: The environment it would otherwise be given.
-
-    Returns:
-        That environment, without the variables that move an endpoint or a CA, and with configured endpoints ignored.
-    """
-    kept = {name: value for name, value in environ.items() if not AWS_PLACES.fullmatch(name)}
-    return {**kept, "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true"}
-
-
-def history_command(profile: str = "") -> tuple[str, ...]:
-    """The command that prints whether a profile keeps the aws tool's history: no secret, and nothing sent.
+def history_command(profile: str = "", setting: str = "cli_history") -> tuple[str, ...]:
+    """The command that prints a profile's setting, whether it keeps the aws tool's history by default: no secret, and nothing sent.
 
     Args:
         profile: The profile asked; the one the environment selects when empty.
+        setting: The setting asked: `cli_history`, or `endpoint_url`.
 
     Returns:
         The command, for the `aws` tool.
     """
-    return ("aws", *(("--profile", profile) if profile else ()), "configure", "get", "cli_history")
+    return ("aws", *(("--profile", profile) if profile else ()), "configure", "get", setting)
 
 
 def account_command(options: Options) -> tuple[str, ...]:

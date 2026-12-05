@@ -1170,10 +1170,15 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
             else ([guard.NOT_CHECKED] if stores else [])
         )
         if args.credential:
+            # A copy left out though a plan could write it is said so: the approver sees what the plan does not do.
+            could = fanout.written_by_hand(graph, by_hand) if by_hand and graph is not None else []
             above += [
                 *(
                     [f"Copies of {args.credential} replaced by hand (not part of the plan):"]
-                    + [f"  {entry}" for entry in by_hand]
+                    + [
+                        f"  {entry}" + (", though a plan could write it" if entry in could else "")
+                        for entry in by_hand
+                    ]
                     if by_hand
                     else []
                 ),

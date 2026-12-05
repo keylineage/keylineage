@@ -17,6 +17,9 @@ PLAN_SCHEMA = "1.0"
 # schema, before it could ignore a field it does not know. Every other plan stays 1.0, and keeps its hash.
 PLAN_SCHEMA_1_1 = "1.1"
 FIELDS_1_1 = ("waits", "differs", "by_name", "retry")
+# The commands a plan of schema 1.1 alone runs: a Parameter Store's. A build before them (0.1.0) would apply such a
+# plan of 1.0 without asking about the aws tool's history or the endpoint (the contract re-check of PR #15, A).
+COMMANDS_1_1 = (("aws", "ssm"),)
 EFFECTS = ("read", "create", "write", "disable", "delete")
 # The tools a step may run, and the only other commands it may join to them: the filters the recipes
 # write (`stores.py`, `databricks.py`, `pinecone.py`, `openai.py`), each exactly so. `check` runs a plan's reads
@@ -388,13 +391,15 @@ class Plan:
 
     @property
     def schema(self) -> str:
-        """The plan's schema: 1.1 when a step, or an undo, has a field of `FIELDS_1_1`, else 1.0.
+        """The plan's schema: 1.1 when a step, or an undo, has a field of `FIELDS_1_1` or runs one of `COMMANDS_1_1`, else 1.0.
 
         Returns:
             The schema this plan's document names.
         """
         steps = (*self.steps, *(inner for s in self.steps for inner in s.undo))
-        newer = any(getattr(s, field) for s in steps for field in FIELDS_1_1)
+        newer = any(getattr(s, field) for s in steps for field in FIELDS_1_1) or any(
+            command[:2] in COMMANDS_1_1 for s in steps for command in s.pipeline
+        )
         return PLAN_SCHEMA_1_1 if newer else PLAN_SCHEMA
 
     def _body(self) -> dict:

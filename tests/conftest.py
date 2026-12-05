@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import textwrap
 from pathlib import Path
 
@@ -13,6 +14,14 @@ def _no_vault_address(monkeypatch: pytest.MonkeyPatch) -> None:
     """A probe of Vault records where the shell points it, and a cleanup compares: the same in every test whatever the shell sets."""
     for name in ("VAULT_ADDR", "VAULT_AGENT_ADDR", "VAULT_NAMESPACE"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No profile names an aws endpoint: a test of that asks through `run.ask_endpoint`, or its own stand-in."""
+    monkeypatch.setattr(rotate_run, "ASK_ENDPOINT", lambda profile: (False, "", "exit code 1"))
+    for name in [n for n in os.environ if n.startswith("AWS_ENDPOINT_URL")]:
+        monkeypatch.delenv(name)
 
 
 @pytest.fixture(autouse=True)

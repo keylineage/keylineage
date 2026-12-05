@@ -25,6 +25,7 @@ only if it is exactly that shape for a host listed here (`refusal`): a plan is a
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -48,6 +49,9 @@ _PLAIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .-]{0,199}")
 # The one value a vendor's scope header carries: a UUID, in lower case as the vendor writes it.
 SCOPE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _SCOPE = re.compile(SCOPE)
+# What moves where the aws tool sends a request, or whom it trusts: an endpoint, a CA, or a folder of its own data,
+# whose endpoint rule sets may name any host (`AWS_DATA_PATH`).
+AWS_PLACES = re.compile(r"AWS_ENDPOINT_URL(?:_[A-Z0-9_]+)?|AWS_CA_BUNDLE|AWS_DATA_PATH")
 
 
 @dataclass(frozen=True)
@@ -253,3 +257,22 @@ def read_refusal(command: tuple[str, ...]) -> str:
     if not any(re.fullmatch(pattern, path) for pattern in VENDORS[vendor].reads):
         return f"{bounded(path)} is not a path keylineage reads from {VENDORS[vendor].host}"
     return ""
+
+
+def aws_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    """The environment an `aws` command is run in: its endpoint and its CA are AWS's, whatever this shell sets.
+
+    Args:
+        environ: The environment it would otherwise be given.
+
+    Returns:
+        That environment, without the variables that move an endpoint or a CA, and with configured endpoints ignored.
+    """
+    kept = {name: value for name, value in environ.items() if not AWS_PLACES.fullmatch(name)}
+    # Whatever a profile says, the tool keeps no history of what it sends and is answered: a value read or written
+    # would be in it (`history_kept` asks too, and says so, for a profile that keeps one).
+    return {
+        **kept,
+        "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true",
+        "AWS_CLI_HISTORY_FILE": os.devnull,
+    }

@@ -381,12 +381,12 @@ def _ssm(args: list[str], state: dict, save) -> int:
         print(state.get("account", "123456789012"))
         return 0
     words = [a for a in args if a != "--profile" and a != arg("--profile")]
-    if words == ["configure", "get", "cli_history"]:
+    if words[:2] == ["configure", "get"] and words[2:] in (["cli_history"], ["endpoint_url"]):
         # As `configure get` answers: the setting of the profile asked, or nothing and 1 when it is not set.
-        histories = state.get("cli_history", {})
-        if arg("--profile") not in histories:
+        settings = state.get(words[2], {})
+        if arg("--profile") not in settings:
             return 1
-        print(histories[arg("--profile")])
+        print(settings[arg("--profile")])
         return 0
     if args[:2] == ["ssm", "describe-parameters"]:
         filters = arg("--parameter-filters")

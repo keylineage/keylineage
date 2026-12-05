@@ -18,12 +18,12 @@ from pathlib import Path
 import pytest
 from fake_pinecone import NEW_VALUE, OLD, ORGANIZATION, PROJECT
 
-from keylineage import verify
+from keylineage import copyfind, probe, verify
 from keylineage.cli import main
 from keylineage.model import SCHEMA
 from keylineage.rotate import fanout, guard, recipes, stores
 from keylineage.rotate import run as rotate_run
-from keylineage.rotate.plan import Plan, PlanError, Step, choose, fill
+from keylineage.rotate.plan import Plan, PlanError, Step, choose, fill, from_document
 
 PARAMETER = "aws-ssm:/ml/pinecone/api-key"
 SCOPED = "aws-ssm:[123456789012/eu-west-1]/ml/pinecone/api-key"
@@ -607,3 +607,238 @@ def test_a_kms_key_of_any_other_shape_is_never_filled_into_a_write(key):
     # Its shape is the read's that took it: a value another read took, or none, is a plain id.
     assert rotate_run._shape(name, takers).pattern == stores.SSM_KEY
     assert rotate_run._shape(name, {name: "[a-z/]+"}) is rotate_run._PLAIN_FILLED
+
+
+# --- The re-checks of #15: an endpoint named, the history file, copies find --------------------------
+
+
+def test_a_plan_with_aws_steps_is_not_run_where_this_shell_names_an_endpoint(
+    tools, tmp_path, capfd, monkeypatch
+):
+    start(tools, {"/ml/pinecone/api-key": parameter()})
+    plan, approved = planned(tmp_path, capfd, PARAMETER)
+    for name in ("AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSM"):
+        monkeypatch.setenv(name, "http://localhost:4566")
+        assert main(["rotate", "check", str(plan)]) == 1
+        assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
+        assert (
+            f"{name} is set: keylineage's aws steps go only to AWS's own endpoint, never to one this shell names "
+            "(a stand-in such as LocalStack is not asked); unset it to act on AWS"
+        ) in capfd.readouterr().err
+        monkeypatch.delenv(name)
+    # Nothing ran: not a question, not a step.
+    assert not (tools / "log").exists() or calls(tools) == []
+    # Set but empty, it names none.
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "")
+    assert main(["rotate", "check", str(plan)]) == 0
+
+
+def test_a_plan_with_aws_steps_is_not_run_where_the_profile_names_an_endpoint(
+    tools, tmp_path, capfd, monkeypatch
+):
+    monkeypatch.setattr(rotate_run, "ASK_ENDPOINT", None)
+    start(tools, {"/ml/pinecone/api-key": parameter()})
+    state = held(tools) | {"endpoint_url": {"": "http://localhost:4566"}}
+    (tools / "state.json").write_text(json.dumps(state))
+    plan, approved = planned(tmp_path, capfd, PARAMETER)
+    assert main(["rotate", "check", str(plan)]) == 1
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
+    assert (
+        "the aws profile this shell selects names an endpoint (endpoint_url): keylineage's aws steps go only to "
+        "AWS's own endpoint; use a profile that names none to act on AWS"
+    ) in capfd.readouterr().err
+    assert [c for c in calls(tools) if c[1] != "configure"] == []
+    # Not set (configure get ends with 1), it runs.
+    (tools / "state.json").write_text(json.dumps(held(tools) | {"endpoint_url": {}}))
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 0
+
+
+def test_the_endpoint_is_asked_of_every_profile_a_plan_s_aws_commands_run_under(monkeypatch):
+    read = Step("r", "x", "read", (("aws", "sts", "get-caller-identity", "--profile", "reads"),))
+    undo = Step("u", "x", "delete", (("aws", "iam", "delete-access-key", "--profile=undo"),))
+    made = Step("m", "x", "create", (("aws", "iam", "create-access-key"),), undo=(undo,))
+    filled = Step("f", "x", "read", (("aws", "sts", "get-caller-identity", "--profile", "<<x>>"),))
+    plan = Plan("r", "p", (), (read, made, filled))
+    asked: list[str] = []
+
+    def ask(profile):
+        asked.append(profile)
+        return (
+            (True, "http://localhost:4566\n", "")
+            if profile == "undo"
+            else (False, "", "exit code 1")
+        )
+
+    assert rotate_run.endpoint_refusal(plan, ask).startswith(
+        "the aws profile undo names an endpoint (endpoint_url)"
+    )
+    assert asked == ["", "reads", "undo"]
+    assert rotate_run.endpoint_refusal(plan, lambda p: (True, "", "")) == ""
+    assert rotate_run.endpoint_refusal(
+        plan, lambda p: (False, "", "aws: [ERROR]: no such profile")
+    ) == (
+        "whether the aws profile this shell selects names an endpoint could not be asked "
+        "(aws configure get endpoint_url): aws: [ERROR]: no such profile"
+    )
+    odd = Plan("r", "p", (), (Step("o", "x", "read", (("aws", "--profile", "-x", "sts"),)),))
+    assert rotate_run.endpoint_refusal(odd, ask) == "the aws profile '-x' is not a plain name"
+    # No aws command: nothing asked, whatever the shell sets.
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://localhost:4566")
+    vault = Plan("r", "p", (), (Step("v", "x", "read", (("vault", "kv", "get"),)),))
+    assert rotate_run.endpoint_refusal(vault, ask) == ""
+    assert rotate_run.ask_endpoint.__name__ == "ask_endpoint"
+
+
+def test_every_aws_command_keeps_no_history_and_loads_no_data_of_the_shell_s(monkeypatch):
+    monkeypatch.setenv("AWS_DATA_PATH", "/tmp/rules")
+    for given in (
+        rotate_run._environment(("aws", "ssm", "put-parameter")),
+        verify._aws_plain(),
+        probe._environment(("aws", "sts", "get-caller-identity")),
+    ):
+        assert given["AWS_CLI_HISTORY_FILE"] == os.devnull
+        assert "AWS_DATA_PATH" not in given
+        assert given["AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"] == "true"
+    # A probe's other tools are given theirs.
+    assert probe._environment(("az", "account", "show"))["AWS_DATA_PATH"] == "/tmp/rules"
+
+
+def test_copies_find_reads_no_aws_value_where_the_profile_keeps_the_aws_history():
+    found = [
+        copyfind.Candidate("aws-ssm:/ml/key", ("x",)),
+        copyfind.Candidate("aws-sm:app/key", ("x",)),
+        copyfind.Candidate("vault:[secret]ml/key#k", ("x",)),
+    ]
+    asked: list = []
+    read: list = []
+
+    def kept(options):
+        asked.append(options)
+        return "the aws profile keeps a history"
+
+    def run(how, key, show):
+        read.append(how.entry)
+        return [], "not here"
+
+    text, code = copyfind.find(found, verify.Options(), {}, run=run, kept=kept)
+    assert read == ["vault:[secret]ml/key#k"]
+    assert len(asked) == 1  # asked once
+    assert code == 3 and text.count("the aws profile keeps a history") == 2
+
+
+def _answers(**by_step: str):
+    sent: list[tuple] = []
+
+    def run(pipeline, secret):
+        sent.append(pipeline)
+        word = next((w for w in pipeline[0] if w in by_step), None)
+        return True, by_step.get(word or "", ""), ""
+
+    return run, sent
+
+
+def test_a_value_is_filled_in_by_the_shape_of_the_read_that_took_it_not_of_one_declared_later():
+    plain = Step("plain", "x", "read", (("aws", "sts", "get-caller-identity", "--query", "Account"),), capture="key")  # fmt: skip
+    write = Step("write", "x", "write", (("aws", "ssm", "put-parameter", "--name", "/p", "--key-id", "<<key>>"),))  # fmt: skip
+    kms = Step(
+        "kms",
+        "x",
+        "read",
+        (("aws", "ssm", "describe-parameters"),),
+        matches=stores.SSM_KEY,
+        capture="key",
+    )
+    run, sent = _answers(**{"get-caller-identity": "alias/x"})
+    results = rotate_run.execute(Plan("r", "p", (), (plain, write, kms)), False, run)
+    # A plain read took it: as a plain id, `alias/x` is not filled in, though a later read of the name takes KMS keys.
+    assert (results[1].id, results[1].status) == ("write", "failed")
+    assert "<<key>> is not a plain id" in results[1].detail
+    assert not any("put-parameter" in p[0] for p in sent)
+
+
+def test_a_kms_key_longer_than_a_plain_id_is_taken_and_filled_in_by_its_own_shape():
+    long_alias = "arn:aws:kms:eu-west-1:123456789012:alias/" + "a" * 210
+    assert len(long_alias) > 200 and re.fullmatch(stores.SSM_KEY, long_alias)
+    kms = Step(
+        "kms",
+        "x",
+        "read",
+        (("aws", "ssm", "describe-parameters"),),
+        matches=stores.SSM_KEY,
+        capture="key",
+    )
+    write = Step("write", "x", "write", (("aws", "ssm", "put-parameter", "--name", "/p", "--key-id", "<<key>>"),))  # fmt: skip
+    run, sent = _answers(**{"describe-parameters": long_alias})
+    results = rotate_run.execute(Plan("r", "p", (), (kms, write)), False, run)
+    assert [r.status for r in results] == ["ok", "ok"]
+    assert sent[-1][0][-1] == long_alias
+    # A plain read is still held to a plain id's length.
+    plain = Step("plain", "x", "read", (("aws", "sts", "get-caller-identity"),), capture="key")
+    run, _ = _answers(**{"get-caller-identity": "a" * 201})
+    (result,) = rotate_run.execute(Plan("r", "p", (), (plain,)), False, run)
+    assert result.detail == "the output is not plain enough to use in a later step"
+
+
+def test_a_parameter_of_the_longest_name_aws_allows_is_planned_and_written_end_to_end(
+    tools, tmp_path, capfd
+):
+    name = "/" + "p" * 1010
+    longest = f"aws-ssm:{name}"
+    start(tools, {name: parameter()})
+    plan, approved = planned(tmp_path, capfd, VAULT, longest)
+    document = json.loads(plan.read_text())
+    copy = next(step for step in document["steps"] if step["id"] == "copy-to-store-2")
+    # The text names it by its start and end; the command names it whole.
+    assert copy["says"] == f"Copy the new value from {VAULT} to aws-ssm:/{'p' * 21}…{'p' * 29}"
+    assert name in copy["pipeline"][-1]
+    assert all(len(step["says"]) <= 200 for step in document["steps"])
+    assert main(["rotate", "check", str(plan)]) == 0
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 0
+    capfd.readouterr()
+    assert held(tools)["ssm"][name]["Value"] == NEW_VALUE
+
+
+def test_a_name_is_shown_whole_up_to_its_bound_and_by_its_ends_past_it():
+    assert stores.shown("a" * stores.SHOWN) == "a" * stores.SHOWN
+    past = stores.shown("a" * 30 + "b" * 31)
+    assert past == "a" * 30 + "…" + "b" * 29 and len(past) == stores.SHOWN
+
+
+def test_a_copy_replaced_by_hand_that_a_plan_could_write_is_said_so_over_the_plan(tmp_path, capfd):
+    other = "aws-ssm:/ml/other"
+    graph = tmp_path / "graph.json"
+    graph.write_text(json.dumps(copies_of(VAULT, PARAMETER, other, types={other: "String"})))
+    assert main(["rotate", "plan", "pinecone-api-key", f"--organization={ORGANIZATION}", "--project", PROJECT, "--old-key", OLD, "--name", NAME, "--credential", "pinecone-prod", "--graph", str(graph), "--by-hand", PARAMETER, "--by-hand", other, "--out", str(tmp_path / "p.json")]) == 0  # fmt: skip
+    out = capfd.readouterr().out
+    assert (
+        "Copies of pinecone-prod replaced by hand (not part of the plan):\n"
+        f"  {PARAMETER}, though a plan could write it\n"
+        f"  {other}\n"
+    ) in out
+    assert fanout.written_by_hand(copies_of(VAULT), []) == []
+
+
+def test_a_plan_that_runs_aws_ssm_is_schema_1_1_and_a_1_0_document_of_one_is_refused():
+    plan = recipes.build(
+        "azure-storage-key",
+        "introduce",
+        {"account": "acct", "resource_group": "rg", "in_use": "key1", "store": [PARAMETER]},
+    )
+    assert plan.schema == "1.1"
+    assert not any(field for s in plan.steps for field in ("waits", "differs", "by_name", "retry") if getattr(s, field))  # fmt: skip
+    document = plan.document()
+    assert from_document(json.loads(json.dumps(document))).hash == plan.hash
+    with pytest.raises(PlanError, match=r"its steps are those of schema 1\.1"):
+        from_document(document | {"schema": "1.0"})
+    # A plan that runs no aws ssm command keeps 1.0, and its hash.
+    other = recipes.build(
+        "azure-storage-key",
+        "introduce",
+        {
+            "account": "acct",
+            "resource_group": "rg",
+            "in_use": "key1",
+            "store": ["aws-sm:app/key"],
+        },
+    )
+    assert other.schema == "1.0"

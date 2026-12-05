@@ -45,6 +45,11 @@ MAX_PLAN_BYTES = 1024 * 1024
 # command does not show. curl then checks the vendor's certificate against its default CA store only: a proxy that
 # intercepts TLS with a CA given through one of these is refused, one whose CA is in that store is not, and a proxy
 # named in HTTPS_PROXY is still used (docs/configuration.md).
+# What `execute` asks a profile's endpoint with, when set: the tests set a stand-in, as no test runs the real `aws`.
+# Unset, it is `ask_endpoint`.
+ASK_ENDPOINT: Callable[[str], tuple[bool, str, str]] | None = None
+# The variables that name an endpoint for the aws tool: set, a plan with aws steps is refused (`endpoint_refusal`).
+ENDPOINT_SET = re.compile(r"AWS_ENDPOINT_URL(?:_[A-Z0-9_]+)?")
 CURL_UNSET = ("CURL_HOME", "SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")
 # What a value filled into a step that changes something, or into `curl`, may be: a plain id, never `.`, `/`, `@` or `:`,
 # which can change where a command acts (`_filled`).
@@ -291,11 +296,14 @@ def checkable(plan: Plan, environ: dict[str, str] | None = None) -> None:
 Runner = Callable[[tuple[tuple[str, ...], ...], bool], tuple[bool, str, str]]
 
 
-def _aws_profiles(plan: Plan) -> list[str]:
-    """The aws profiles a plan's steps that carry a value run under: each `--profile` named, or the one the environment selects."""
+def _aws_profiles(plan: Plan, every: bool = False) -> list[str]:
+    """The aws profiles a plan's steps run under: each `--profile` named, or the one the environment selects.
+
+    Of the steps that carry a value; or, with `every`, of all its steps and their undo steps.
+    """
     profiles: set[str] = set()
-    for step in plan.steps:
-        for command in step.pipeline if step.carries_secret else ():
+    for step in (s for top in plan.steps for s in ((top, *top.undo) if every else (top,))):
+        for command in step.pipeline if step.carries_secret or every else ():
             if command[0] != "aws":
                 continue
             named_here = [
@@ -305,6 +313,60 @@ def _aws_profiles(plan: Plan) -> list[str]:
             ] + [command[at + 1] for at, word in enumerate(command[:-1]) if word == "--profile"]
             profiles.update(named_here or [""])
     return sorted(profiles)
+
+
+def ask_endpoint(profile: str) -> tuple[bool, str, str]:
+    """Ask a profile's `endpoint_url`, in the environment a plan's aws steps run in: no secret, and nothing sent.
+
+    Args:
+        profile: The profile asked; the one the environment selects when empty.
+
+    Returns:
+        Whether it was answered, what it printed, and what went wrong; `exit code 1` when it is not set.
+    """
+    return run_pipeline((history_command(profile, "endpoint_url"),), False)
+
+
+def endpoint_refusal(plan: Plan, ask: Callable[[str], tuple[bool, str, str]]) -> str:
+    """Why a plan is not run: this shell, or a profile its aws commands run under, names an endpoint; empty when none does.
+
+    Every `aws` command a plan runs goes to AWS's own endpoint (`verify.aws_environment`). Where an endpoint is named, as
+    for LocalStack or moto, that is not where its user means the plan to act: it is refused, not run against AWS
+    unawares (the regression review of PR #15, N2). Asked before any step runs, in a check too.
+
+    Args:
+        plan: The plan to run.
+        ask: Asks a profile's `endpoint_url` (`ask_endpoint`).
+
+    Returns:
+        Why the plan is not run, or an empty string.
+    """
+    profiles = _aws_profiles(plan, every=True)
+    if not profiles:
+        return ""
+    named = sorted(
+        name for name, value in os.environ.items() if value and ENDPOINT_SET.fullmatch(name)
+    )
+    if named:
+        return (
+            f"{named[0]} is set: keylineage's aws steps go only to AWS's own endpoint, never to one this shell names "
+            "(a stand-in such as LocalStack is not asked); unset it to act on AWS"
+        )
+    # A profile filled in from an earlier step's value is refused where it would be filled (`_filled`).
+    for profile in (p for p in profiles if "<<" not in p):
+        if profile and not PROFILE.fullmatch(profile):
+            return f"the aws profile {bounded(profile)!r} is not a plain name"
+        command = history_command(profile, "endpoint_url")
+        ok, said, detail = ask(profile)
+        which = f"the aws profile {profile}" if profile else "the aws profile this shell selects"
+        if ok and said.strip():
+            return (
+                f"{which} names an endpoint (endpoint_url): keylineage's aws steps go only to AWS's own endpoint; "
+                "use a profile that names none to act on AWS"
+            )
+        if not ok and detail != "exit code 1":
+            return f"whether {which} names an endpoint could not be asked ({shlex.join(command)}): {detail}"
+    return ""
 
 
 def history_refusal(plan: Plan, run: Runner) -> str:
@@ -590,7 +652,7 @@ def _one(
     run: Runner,
     prefix: str = "",
     here: tuple[str, str | None] | None = None,
-    takers: Mapping[str, str] | None = None,
+    takers: dict[str, str] | None = None,
 ) -> StepResult:
     """Execute one rotation step after substituting captured placeholders.
 
@@ -625,7 +687,7 @@ def _one(
     waits = step.waits if here is None else 0
     deadline = time.monotonic() + waits
     while True:
-        result = _checked(step, name, pipeline, captured, run)
+        result = _checked(step, name, pipeline, captured, run, {} if takers is None else takers)
         if result.status == "ok" or kubectl.lasting(result.detail):
             return result
         if time.monotonic() >= deadline:
@@ -654,8 +716,9 @@ def _checked(
     pipeline: tuple[tuple[str, ...], ...],
     captured: dict[str, str],
     run: Runner,
+    takers: dict[str, str],
 ) -> StepResult:
-    """Run a step's commands once, and check what they printed as the step says."""
+    """Run a step's commands once, and check what they printed as the step says; keep what it takes, and its shape."""
     ok, output, detail = run(pipeline, step.carries_secret)
     if not ok:
         return StepResult(name, step.effect, "failed", detail=detail)
@@ -674,7 +737,9 @@ def _checked(
             name, step.effect, "failed", shown, f"unchanged: it is still <<{step.differs}>>"
         )
     if step.capture:
-        if not capturable(output):
+        # A value of a shape in the table is judged by that shape (`matches`, checked above), not as a plain id: a KMS
+        # key's alias ARN may be longer than an id is (the logic re-check of PR #15, A).
+        if (step.matches or "") not in FILLED_SHAPES and not capturable(output):
             return StepResult(
                 name,
                 step.effect,
@@ -683,6 +748,7 @@ def _checked(
                 "the output is not plain enough to use in a later step",
             )
         captured[step.capture] = output
+        takers[step.capture] = step.matches or ""
     return StepResult(name, step.effect, "ok", shown)
 
 
@@ -705,7 +771,7 @@ def _undo(
     inner: Step,
     captured: dict[str, str],
     run: Runner,
-    takers: Mapping[str, str] | None = None,
+    takers: dict[str, str] | None = None,
 ) -> StepResult:
     """One of the undo steps of a step that made its value: a find by name, or one marked `retry`, is asked again."""
     deadline = time.monotonic() + (UNDO_WAIT_SECONDS if inner.by_name or inner.retry else 0.0)
@@ -729,7 +795,7 @@ def _reported(
     find: Step,
     captured: dict[str, str],
     run: Runner,
-    takers: Mapping[str, str] | None = None,
+    takers: dict[str, str] | None = None,
 ) -> StepResult:
     """After a step not known to have made its value, its find by name, asked once: what it finds is reported, not deleted.
 
@@ -797,16 +863,12 @@ def execute(
             f"{unset[0]} is not set (or is empty), and the plan's curl sends it: "
             f'read -rs {unset[0]}, then run {unset[0]}="${unset[0]}" keylineage ...'
         )
-    kept = history_refusal(plan, run)
+    kept = endpoint_refusal(plan, ASK_ENDPOINT or ask_endpoint) or history_refusal(plan, run)
     if kept:
         raise PlanError(kept)
-    # Which read took each value a later step is given: what the value may be filled in as hangs on it (`_shape`).
-    takers = {
-        taker.capture: taker.matches or ""
-        for top in plan.steps
-        for taker in (top, *top.undo)
-        if taker.capture
-    }
+    # By the name of each value taken, the `matches` of the read that took it, kept as it is taken: what the value
+    # may be filled in as hangs on it (`_shape`), and a later read of the same name takes it with its own.
+    takers: dict[str, str] = {}
     captured: dict[str, str] = {}
     results: list[StepResult] = []
     past_a_change = False
