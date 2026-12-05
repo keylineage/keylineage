@@ -156,9 +156,15 @@ def named(name: str, policy: Policy) -> tuple[str, int, str]:
     Returns:
         The name without its generation, the generation, and the Pinecone role it names.
     """
-    base, number, parts, schema = generation(name, policy, "pinecone")
-    if "role" not in schema.segments:
+    # The policy is checked before the name is read by it, in the order and words of before `names.py`: its separator,
+    # then whether its schema has a role.
+    if policy.separator != "__":
+        raise PlanError(
+            "a key's role and generation are read from its name, whose separator must be __"
+        )
+    if "role" not in schema_for(policy, "pinecone").segments:
         raise PlanError("the naming policy's schema for pinecone has no role segment")
+    base, number, parts, schema = generation(name, policy, "pinecone")
     role = parts[schema.segments.index("role")]
     if role not in ROLES:
         raise PlanError(
@@ -224,12 +230,8 @@ def _links(
     links: list[tuple[store_module.Store, store_module.Store]] = []
     unlinked: list[str] = []
     for target in targets:
-        try:
-            twin = store_module.standardized(target, base)
-        except PlanError:
-            raise PlanError(
-                f"--link-names: {base} cannot name a twin of {target.spec}: a Vault field or a Databricks key is at most 128 characters"
-            ) from None
+        # The name is the policy's, 128 characters at most (`names.generation`): a Vault field or a Databricks key holds it.
+        twin = store_module.standardized(target, base)
         if twin is None:
             unlinked.append(target.spec)
         elif twin.spec not in have:

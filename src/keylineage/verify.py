@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from .model import bounded, scrubbed
 from .readers.written import _SSM_NAME, GCP_PROJECT, GCP_SECRET
 from .rotate import stores
+from .rotate.http import unshared
 from .rotate.plan import PlanError
 from .vault_probe import MOUNT
 
@@ -337,6 +338,7 @@ def account_reached(options: Options) -> str:
             account_command(options),
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            env=unshared(os.environ),
             timeout=TIMEOUT_SECONDS,
             check=False,
         )
@@ -370,7 +372,7 @@ def piped(read: Read, key: bytes, *asked: str) -> tuple[str, int, str]:
     # `AZURE_CORE_ENABLE_HTTP_LOGGER`, `CLOUDSDK_CORE_LOG_HTTP` and their kin (the audit of 2026-11-29, SL2).
     plain = {
         name: value
-        for name, value in os.environ.items()
+        for name, value in unshared(os.environ).items()
         if name != "KEYLINEAGE_HMAC_KEY" and not _TRACES.search(name)
     }
     if read.command[0] == "databricks" and "--profile" in read.command:

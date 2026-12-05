@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 from ..model import bounded
 from ..progress import QUIET, Progress
+from ..rotate.http import unshared
 from .config import _HOST, Source
 from .discover import Repository, plain_branch, plain_path
 
@@ -52,7 +53,9 @@ def run_git(
     Returns:
         The exit code, standard output and standard error.
     """
-    inherited = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    inherited = {
+        name: value for name, value in unshared(os.environ).items() if not name.startswith("GIT_")
+    }
     try:
         done = subprocess.run(
             ["git", *argv],

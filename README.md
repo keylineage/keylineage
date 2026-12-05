@@ -18,7 +18,7 @@ keylineage --version
 
 Run it once without installing: `uvx keylineage audit .`. Requires **Python 3.11 or later**.
 
-The vendor command-line tools (`gh`, `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc`, `kubectl`, `curl`) are needed only by the commands that ask a service something. `keylineage tools` says which are installed and logged in.
+The vendor command-line tools (`gh`, `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc`, `kubectl`) are needed only by the commands that ask a service something; `curl` asks a vendor with no tool of its own (OpenAI), with an admin key you give it in an environment variable; only `curl` is given it. `keylineage tools` says which are installed and logged in.
 
 ## Quick start
 
@@ -64,7 +64,7 @@ Each probe asks the store for names, dates and counts. None asks for a value. Se
 - **Pull request check** (`pr-check`): comments on what a change adds (a read with no binding, a reference to an entry the store lacks, a binding nothing names). A [GitHub Action and a GitLab CI template](https://github.com/keylineage/keylineage/blob/main/docs/ci.md) run it on every pull request.
 - **Naming** (`naming check`, `plan`, `apply`): checks secret names against a policy, and plans and applies two-step renames as exact edits.
 - **Cleanup** (`clean plan`, `check`, `apply`, `bindings`): recoverable removal of dead store entries, and parse-checked YAML patches for unused bindings. Nothing runs until its hash is approved.
-- **Rotation** (`rotate plan`, `check`, `apply`): replaces a credential and its copies. Eight recipes: AWS IAM access keys, Azure Storage keys, Azure AI and Azure OpenAI keys, Microsoft Entra application secrets, Databricks tokens, Pinecone API keys, OpenAI API keys, and Google Cloud service account keys. A plan writes to Secrets Manager, Key Vault, Databricks scopes, Vault (KV version 2) and a repository's GitHub Actions secrets, and `--credential LABEL` writes to every copy the graph knows of one credential. Between `introduce` and `retire`, `kubernetes-sync` brings the new key into the Kubernetes clusters that read it: it refreshes their ExternalSecrets, then restarts the workloads that read their Secrets.
+- **Rotation** (`rotate plan`, `check`, `apply`): replaces a credential and its copies. Nine recipes: AWS IAM access keys, Azure Storage keys, Azure AI and Azure OpenAI keys, Microsoft Entra application secrets, Databricks tokens, Pinecone API keys, OpenAI API keys, Google Cloud service account keys, and LangSmith service keys. A plan writes to Secrets Manager, Key Vault, Databricks scopes, Vault (KV version 2) and a repository's GitHub Actions secrets, and `--credential LABEL` writes to every copy the graph knows of one credential. Between `introduce` and `retire`, `kubernetes-sync` brings the new key into the Kubernetes clusters that read it: it refreshes their ExternalSecrets, then restarts the workloads that read their Secrets.
 - **Copy verification** (`copies verify`): checks whether copies of one credential hold the same value, by keyed digests. No value passes through `keylineage`.
 - **Views** (`ui`, `diagram`): a self-contained HTML page that opens from disk, and a Mermaid chart for a Markdown file. On the page, tick two or more repositories to see what they share: store entries, copies of one credential, a name bound differently, and calls between them.
 

@@ -1754,7 +1754,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--old-key",
         default="",
-        help="the id of the key, secret or token being replaced (aws-iam-key, azure-app-secret, databricks-token, gcp-service-account-key, openai-api-key, pinecone-api-key); for gcp-service-account-key, the account's newest user-managed key",
+        help="the id of the key, secret or token being replaced (aws-iam-key, azure-app-secret, databricks-token, gcp-service-account-key, langsmith-api-key, openai-api-key, pinecone-api-key); for gcp-service-account-key, the account's newest user-managed key",
     )
     plan_parser.add_argument(
         "--new-key",
@@ -1800,18 +1800,39 @@ def build_parser() -> argparse.ArgumentParser:
         "--organization",
         default="",
         metavar="ORG_ID",
-        help="pinecone-api-key: the id of the organization the project is in (pc auth whoami --json); write --organization=ORG_ID, since an id may start with -",
+        help="pinecone-api-key: the id of the organization the project is in (pc auth whoami --json); write --organization=ORG_ID, since an id may start with -; "
+        "langsmith-api-key: the organization's id (a lower-case UUID), sent with every request as X-Organization-Id",
+    )
+    # LangSmith's own options share one prefix that no other option starts with, so that every abbreviation
+    # that named an option before (`--org` for --organization, `--re` for --resource-group) names the same one still.
+    plan_parser.add_argument(
+        "--langsmith-region",
+        default="",
+        metavar="REGION",
+        help="langsmith-api-key: the region whose API is asked, us (the default), eu, apac, aws-us or azure-us",
+    )
+    plan_parser.add_argument(
+        "--langsmith-role-id",
+        default="",
+        metavar="ID",
+        help="langsmith-api-key: the id of the old key's workspace role (role_id in the key listing); introduce gives it to the new key, retire finds it on both",
+    )
+    plan_parser.add_argument(
+        "--langsmith-org-role-id",
+        default="",
+        metavar="ID",
+        help="langsmith-api-key: the id of the old key's organization role (org_role_id in the key listing); introduce gives it to the new key, retire finds it on both",
     )
     plan_parser.add_argument(
         "--name",
         default="",
-        help="openai-api-key, pinecone-api-key: the new key's name, by the naming policy then its generation (PINECONE__PROJECT__PROJECT_EDITOR__V1)",
+        help="langsmith-api-key, openai-api-key, pinecone-api-key: the new key's name, by the naming policy then its generation (OPENAI__PROD__SEARCH__V1, PINECONE__PROJECT__PROJECT_EDITOR__V1, LANGSMITH__PROD__TRACING__V1)",
     )
     plan_parser.add_argument(
         "--policy",
         default="",
         metavar="FILE",
-        help="pinecone-api-key: the naming policy (TOML) --name follows; the default policy if not given",
+        help="langsmith-api-key, openai-api-key, pinecone-api-key: the naming policy (TOML) --name follows; the default policy if not given",
     )
     plan_parser.add_argument(
         "--years",

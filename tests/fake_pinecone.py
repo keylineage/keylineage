@@ -1,4 +1,4 @@
-"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's API), `gcloud` (a service account's keys), `gh` (a repository's Actions secrets) and `kubectl`, as one program told apart by the name it is run by.
+"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's and LangSmith's APIs), `gcloud` (a service account's keys) and `kubectl`, as one program told apart by the name it is run by.
 
 Each keeps its state in the directory `FAKE_STORES` names, and logs each call. They print what the
 real tools print where the plan reads it (`pc`'s JSON, as `pinecone-io/cli` v1.0.1 writes it; `vault
@@ -79,6 +79,37 @@ def gcp_state(*others: str) -> dict:
     return {"keys": keys, "now": "2021-01-04T12:00:00Z"}  # fmt: skip
 
 
+LANGSMITH_ORG = "0e0e0e0e-0000-4000-8000-000000000001"
+LANGSMITH_OLD = "0a0a0a0a-0000-4000-8000-000000000001"
+LANGSMITH_ROLE = "0b0b0b0b-0000-4000-8000-000000000001"
+LANGSMITH_ORG_ROLE = "0c0c0c0c-0000-4000-8000-000000000001"
+LANGSMITH_WORKSPACE = "0d0d0d0d-0000-4000-8000-000000000001"
+LANGSMITH_VALUE = "_".join(("lsv2", "sk", "NewLangSmith0123456789abcdef0123", "0a1b2c3d4e"))
+# What a listing shows of a key: a few of its characters, never the key.
+LANGSMITH_SHORT = "lsv2_sk_****2c3d"
+
+
+def langsmith_key(key_id: str, description: str, workspaces: list[str] | None = None) -> dict:
+    """A service key as LangSmith lists it (`APIKeyGetResponse`)."""
+    return {
+        "created_at": "2026-12-04T10:00:00.000000",
+        "id": key_id,
+        "short_key": LANGSMITH_SHORT,
+        "description": description,
+        "read_only": False,
+        "last_used_at": None,
+        "expires_at": None,
+        "revoked_at": None,
+        "workspace_names": ["prod"] if workspaces else None,
+        "role_id": LANGSMITH_ROLE,
+        "org_role_id": LANGSMITH_ORG_ROLE,
+        "access_scope": "workspace" if workspaces else "organization",
+        "workspace_ids": workspaces or [],
+        "is_tracing_key": False,
+        "can_delete": False,
+    }
+
+
 def _state(root: Path) -> dict:
     path = root / "state.json"
     if path.exists():
@@ -90,6 +121,7 @@ def _state(root: Path) -> dict:
         "databricks": {},
         "openai": {"keys": [{"id": OPENAI_OLD, "name": "prod", "status": "active"}]},
         "gcp": gcp_state(),
+        "langsmith": {"host": "api.smith.langchain.com", "indent": False, "keys": [langsmith_key(LANGSMITH_OLD, "prod")]},
     }  # fmt: skip
 
 
@@ -168,10 +200,12 @@ def main() -> int:
             sys.stdout.write("3")
             return 0
         return 2
-    if tool == "curl":
+    if tool == "curl" and args[-1].startswith("https://api.openai.com/"):
         return _openai(args, state, save)
     if tool == "gcloud":
         return _gcloud(args, state, save)
+    if tool == "curl":
+        return _langsmith(args, state, save)
     if tool == "gh":
         return _github(args, state, save)
     if tool == "kubectl":
@@ -346,11 +380,20 @@ def _openai(args: list[str], state: dict, save) -> int:
         return answer({"id": OPENAI_PROJECT, "name": "prod", "status": "active"})
     if method == "GET" and rest == f"service_accounts/{OPENAI_ACCOUNT}":
         return answer({"id": OPENAI_ACCOUNT, "name": "search", "role": "member"})
-    if method == "GET" and rest == "api_keys?limit=100":
+    if method == "GET" and rest.startswith("api_keys?limit="):
+        # Oldest first, one page of `limit`, and `has_more` when there are more: a key past the page is not seen.
+        limit = int(rest.removeprefix("api_keys?limit="))
         listed = [{**key, "redacted_value": "sk-...xyz"} for key in keys]
-        return answer({"object": "list", "data": listed, "has_more": False})
+        return answer({"object": "list", "data": listed[:limit], "has_more": len(listed) > limit})
     if method == "GET" and rest.startswith("api_keys/"):
-        found = [key for key in keys if key["id"] == rest.removeprefix("api_keys/")]
+        # A revoked key is described only with `include_disabled=true`; without it, a 404.
+        key_id, _, query = rest.removeprefix("api_keys/").partition("?")
+        found = [
+            key
+            for key in keys
+            if key["id"] == key_id
+            and (key["status"] == "active" or query == "include_disabled=true")
+        ]
         return answer({**found[0], "redacted_value": "sk-...xyz"}) if found else 22
     if method == "POST" and rest == f"service_accounts/{OPENAI_ACCOUNT}/api_keys":
         key = {
@@ -364,6 +407,8 @@ def _openai(args: list[str], state: dict, save) -> int:
             {"object": "organization.project.service_account.api_key", **key, "value": OPENAI_VALUE}
         )
     if method == "DELETE" and rest.startswith("api_keys/"):
+        if not any(key["id"] == rest.removeprefix("api_keys/") for key in keys):
+            return 22
         state["openai"]["keys"] = [
             key for key in keys if key["id"] != rest.removeprefix("api_keys/")
         ]
@@ -460,6 +505,65 @@ def _gcloud(args: list[str], state: dict, save) -> int:
         save()
         return 0
     return 2
+
+
+def _langsmith(args: list[str], state: dict, save) -> int:
+    """LangSmith's API behind `curl`, in the one region `state` names: on one line, or indented when `state` says."""
+    held = state["langsmith"]
+    if not os.environ.get("LANGSMITH_ADMIN_KEY") or "%LANGSMITH_ADMIN_KEY" not in args:
+        sys.stderr.write("curl: option --variable: variable expansion failure\n")
+        return 2
+    if f"X-Organization-Id: {LANGSMITH_ORG}" not in args:
+        return 22  # curl --fail on a 403: the admin key is not of the organization named
+    method, url = args[args.index("--request") + 1], args[-1]
+    host = f"https://{held['host']}"
+    if not url.startswith(f"{host}/"):
+        return 6  # curl: could not resolve host: the organization is in another region
+    path, keys = url.removeprefix(host), held["keys"]
+
+    def answer(found: object) -> int:
+        print(
+            json.dumps(found, indent=2)
+            if held["indent"]
+            else json.dumps(found, separators=(",", ":"))
+        )
+        return 0
+
+    if method == "GET" and path == "/api/v1/platform/orgs/current/info":
+        info = {
+            "id": LANGSMITH_ORG,
+            "display_name": "Acme",
+            "is_personal": False,
+            "permissions": [],
+        }
+        return answer(
+            info | {"api_key_creation_from_api_keys_enabled": held.get("keys_make_keys", True)}
+        )
+    keys_path = "/api/v1/orgs/current/service-keys"
+    if method == "GET" and path == keys_path:
+        return answer(keys)
+    if method == "POST" and path == keys_path:
+        asked = json.loads(args[args.index("--json") + 1])
+        key = langsmith_key(
+            f"0f0f0f0f-0000-4000-8000-{len(keys):012d}",
+            asked["description"],
+            asked.get("workspaces"),
+        )
+        key |= {"role_id": asked.get("role_id"), "org_role_id": asked.get("org_role_id")}
+        keys.append(key)
+        save()
+        # The value before `short_key`: on one line, a filter that took the last field like `key` would take the wrong one.
+        # A nested object with a `key` of its own: what an answer LangSmith changed might hold.
+        nested = {"workspace": {"key": "OTHER"}} if held.get("nested") else {}
+        return answer({"key": LANGSMITH_VALUE, **key, **nested})
+    if method == "DELETE" and path.startswith(f"{keys_path}/"):
+        gone = [key for key in keys if key["id"] == path.removeprefix(f"{keys_path}/")]
+        if not gone:
+            return 22
+        held["keys"] = [key for key in keys if key not in gone]
+        save()
+        return answer(gone[0])
+    return 22
 
 
 if __name__ == "__main__":

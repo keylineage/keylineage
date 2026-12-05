@@ -251,7 +251,7 @@ have made one of the same name at the same moment, and keylineage cannot tell wh
 **How is the key found?**
 
 - By the name the plan gave it (`databricks-token`'s comment, `openai-api-key`'s and
-  `pinecone-api-key`'s name, `azure-app-secret`'s display name). The plan shows this under the find:
+  `pinecone-api-key`'s name, `azure-app-secret`'s display name, `langsmith-api-key`'s description). The plan shows this under the find:
   "found by its name, ...". Two keys of that name fail the find. After a key surely made, the find is
   asked again for up to 90 seconds, as a listing can lag, and the key is deleted. After a step that
   may have made nothing, the find is asked once, and nothing is deleted: it reports "nothing to undo:
@@ -289,25 +289,53 @@ environment holds the name.
 
 ### An OpenAI API key (`rotate plan openai-api-key`)
 
-OpenAI has no command-line tool for its Administration API, so the recipe asks it with `curl`. The admin
-key (made in the dashboard's admin keys) stays in the environment as `OPENAI_ADMIN_KEY`: `curl` reads it
-there itself, so it is on no command line and in no plan, and keylineage never reads it. A plan holds a
-`curl` command only in the one shape keylineage writes, to `api.openai.com` over HTTPS, and a check runs
-only its `GET`s.
+OpenAI has no command-line tool for its Administration API, so the recipe asks it with `curl`, which
+holds no login of its own: it sends an admin key (made in the dashboard's admin keys) that you give
+keylineage's process as `OPENAI_ADMIN_KEY`. `curl` reads it there itself, so it is on no command line and
+in no plan. keylineage's process inherits it, as any program started with it does, but never reads it,
+and of every program keylineage starts (a plan's, a probe's, a fetch's), only a plan's `curl` is given it.
+A plan holds a `curl` command only in the one shape keylineage writes, to `api.openai.com` over HTTPS,
+reading no `.curlrc` of yours, and a check runs only its `GET`s.
 
 The new key is made for one of the project's service accounts, the only kind of key the API can make,
-and named by the policy then its generation, as Pinecone's is:
+and named by the policy then its generation, as Pinecone's is. A key keylineage did not make (any other
+name) is replaced by `__V1`; after that, each rotation is the next generation, and the old key must be
+named the generation before:
 
 ```sh
-export OPENAI_ADMIN_KEY=...   # never on the command line
+read -rs OPENAI_ADMIN_KEY   # typed, not shown, not in the history; a shell variable, not exported
 keylineage rotate plan openai-api-key --project proj_... --service-account svc_acct_... \
-  --old-key key_... --name OPENAI__PROD__SEARCH__V2 --store 'vault:[secret]ml/openai#api_key' --out openai.json
-keylineage rotate apply openai.json --approve HASH
+  --old-key key_... --name OPENAI__PROD__SEARCH__V1 --store 'vault:[secret]ml/openai#api_key' --out openai.json
+OPENAI_ADMIN_KEY="$OPENAI_ADMIN_KEY" keylineage rotate check openai.json
+OPENAI_ADMIN_KEY="$OPENAI_ADMIN_KEY" keylineage rotate apply openai.json --approve HASH
 keylineage rotate plan openai-api-key --phase retire --project proj_... --old-key key_... --new-key key_... --out retire.json
 ```
 
-A key a person made is replaced by one of the service account. Whether a key of the new name already
-exists is read from the project's first 100 keys.
+The key is given to the one keylineage command that needs it (`check`, `apply`, `tools --for`), never
+exported: an exported variable reaches every program the shell starts after it.
+
+- **What the new key may do.** It is made with its name alone: no scopes, no spend limit and no expiry.
+  OpenAI's description of a key shows no scopes, so the old key's cannot be carried over, and its
+  reference does not say what a key made without scopes may do. `introduce` stores the key and copies it
+  to every store in the same run, so restrict it in the dashboard right after `introduce`, before anything
+  reads the stores again (an ExternalSecret's refresh, a restart).
+- **A project of 100 keys or more is refused** before anything is made: the plan finds keys by name in
+  one listing of 100, and the new key must be in it. Keys someone else makes between that check and the
+  create can still push the new key past the listing; then `new-key-id` finds nothing, as below.
+- **If `new-key-id` finds nothing**, the key was made and stored in the first store only: the run stops
+  before the copies. Copy it to the other stores (or make and apply a plan with `--store` for each), and
+  give its id, from the dashboard, to retire. Retire before that would leave the other stores' readers
+  with a deleted key.
+- **`curl` is not given** `CURL_HOME`, `SSLKEYLOGFILE`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` or `SSL_CERT_DIR`,
+  so it checks the vendor's certificate against its default CA store only (on macOS's own curl, the
+  system keychain). A CA given only through one of those variables is not trusted by a plan's curl: put
+  it in the system store. So a TLS-intercepting proxy whose CA you gave that way stops the request; one
+  whose CA is in the system store does not, and sees the request. A proxy named in `HTTPS_PROXY` is still
+  used. A curl whose own CA store is empty or elsewhere (Nix, a minimal container) fails the same way.
+- **`check` and `apply` refuse at once** when `OPENAI_ADMIN_KEY` is not set, or is empty, in their
+  environment: nothing runs.
+- **Retire** deletes the old key even if it was revoked. Run again after a retire that deleted it, it stops
+  at the old key's read with a 404: the key is already gone.
 
 ### A Google Cloud service account key (`rotate plan gcp-service-account-key`)
 
@@ -401,6 +429,68 @@ the new key's included, to its log files.
 
 Never run `retire` straight after `introduce`: wait until every consumer is confirmed to use the new
 key, since retire disables the old one.
+
+### A LangSmith service key (`rotate plan langsmith-api-key`)
+
+LangSmith has no command-line tool for its API, so the recipe asks it with `curl`, as OpenAI's does. The
+admin key (a service key or token with the Organization Admin role) stays in the environment as
+`LANGSMITH_ADMIN_KEY`: `curl` reads it there and sends it as `X-API-Key`, so it is on no command line and in
+no plan, and keylineage never reads it. Every request also names the organization's id in
+`X-Organization-Id`, so an admin key that reaches several organizations acts on the one named.
+`--langsmith-region` names the region whose API is asked: `us` (the default, `api.smith.langchain.com`),
+`eu`, `apac`, `aws-us` or `azure-us`.
+
+The recipe rotates a service key of the whole organization, and gives the new key the old key's roles.
+Name them with `--langsmith-role-id` and `--langsmith-org-role-id`, as the key listing gives them; the plan
+checks that the old key has exactly those, and is the whole organization's, before anything is made, and
+retire checks the same of the new key before it deletes the old one. The listing is one request, the one
+keylineage sends (each id is a lower-case UUID; `role_id` and `org_role_id` are the key's):
+
+```sh
+read -rs LANGSMITH_ADMIN_KEY   # typed, not shown, not in the history; a shell variable, not exported
+LANGSMITH_ADMIN_KEY="$LANGSMITH_ADMIN_KEY" curl --disable --silent --show-error --fail --proto =https \
+  --max-time 60 --variable %LANGSMITH_ADMIN_KEY --expand-header 'X-API-Key: {{LANGSMITH_ADMIN_KEY}}' \
+  --header 'X-Organization-Id: ORG_ID' --request GET https://api.smith.langchain.com/api/v1/orgs/current/service-keys
+```
+
+The new key's description is its name, by the policy then its generation. A key keylineage did not make
+(any other description) is replaced by `__V1`; after that, each rotation is the next generation, and the old
+key must be described as the generation before. Retire is given the same `--name`: it checks the new key
+is described by it and the old key by the generation before, so a `--new-key` naming any other key, even
+one with the same roles, deletes nothing:
+
+```sh
+keylineage rotate plan langsmith-api-key --organization ORG_ID --old-key OLD_KEY_ID \
+  --langsmith-role-id ROLE_ID --langsmith-org-role-id ORG_ROLE_ID \
+  --name LANGSMITH__PROD__TRACING__V1 --store 'vault:[secret]ml/langsmith#api_key' --out langsmith.json
+LANGSMITH_ADMIN_KEY="$LANGSMITH_ADMIN_KEY" keylineage rotate check langsmith.json
+LANGSMITH_ADMIN_KEY="$LANGSMITH_ADMIN_KEY" keylineage rotate apply langsmith.json --approve HASH
+keylineage rotate plan langsmith-api-key --phase retire --organization ORG_ID --old-key OLD_KEY_ID \
+  --new-key NEW_KEY_ID --langsmith-role-id ROLE_ID --langsmith-org-role-id ORG_ROLE_ID \
+  --name LANGSMITH__PROD__TRACING__V1 --out retire.json
+```
+
+What to know before you run it:
+
+- **Whole-organization keys only.** A key of some workspaces is not rotated by this recipe: the plan stops
+  at `old-key-scope` before anything is made.
+- **An organization that does not let API keys make keys** stops introduce at `keys-may-make-keys`,
+  before anything is made: the plan reads `api_key_creation_from_api_keys_enabled` from the organization,
+  and goes on only if it is `true`.
+- **A create LangSmith refuses** makes nothing and stores nothing. LangSmith names two reasons: the admin
+  key lacks the permission (the Organization Admin role), or the organization does not let API keys make
+  keys (read first, above). A third is likely outside an Enterprise plan: LangSmith says only Enterprise
+  plans assign workspace roles to service keys, and the plan always sends the old key's role.
+- **The overlap is assumed.** LangSmith does not say that the old key keeps working once a new one is made,
+  though nothing it documents revokes it.
+- **A deleted key may work a little longer.** LangSmith caches keys for a short while: it says a deleted
+  personal token stops working within a minute, and for service keys how long is not documented.
+- **The new key has no expiry date**, whatever the old one had.
+- **Only LangSmith's cloud regions** are asked; a self-hosted LangSmith is not.
+- **Not yet run against LangSmith itself.** Every request was checked against LangSmith's API reference
+  and a stand-in, not against a live organization.
+
+The listing of keys has no pages, so every key is read.
 
 ### Between introduce and retire: Kubernetes (`rotate plan kubernetes-sync`)
 
