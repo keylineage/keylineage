@@ -523,12 +523,20 @@ def test_rotate_plan_rejects_control_chars_unknown_programs_and_shows_matches():
         ("tr", "-d", "\\n"),
     )
 
-    # 1.1 is a plan that waits (kubernetes-sync); a schema this build does not know is refused.
-    doc_19 = aws_iam.plan("svc", "AKIAOLDOLDOLDOLDOLD1", stores=["a"]).document() | {
-        "schema": "1.9"
+    # A schema this build does not read, and one that does not fit the plan's steps (introduce's find of the other key
+    # is asked again, a 1.1 field).
+    doc_12 = aws_iam.plan("svc", "AKIAOLDOLDOLDOLDOLD1", stores=["a"]).document() | {
+        "schema": "1.2"
     }
-    with pytest.raises(PlanError, match=r"schema '1\.9'"):
-        from_document(doc_19)
+    with pytest.raises(PlanError, match=r"schema '1\.2'; this build reads 1\.0 and 1\.1"):
+        from_document(doc_12)
+    doc_10 = aws_iam.plan("svc", "AKIAOLDOLDOLDOLDOLD1", stores=["a"]).document() | {
+        "schema": "1.0"
+    }
+    with pytest.raises(
+        PlanError, match=r"the plan has schema 1\.0, but its steps are those of schema 1\.1"
+    ):
+        from_document(doc_10)
 
     with pytest.raises(PlanError, match="IAM user"):
         aws_iam.plan("-bad-user", "AKIAOLDOLDOLDOLDOLD1", stores=["a"])

@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import os as system
+import re
 import shlex
 import stat
 import subprocess
@@ -391,39 +392,39 @@ def test_any_change_to_what_would_run_changes_the_hash():
         (dict(stores=["a", "aws-sm:a"]), "give one or more distinct stores"),
         (
             dict(stores=["--secret-binary"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD, written plainly",
         ),
         (
             dict(stores=["a b"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["a;rm"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=[""]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:vault-without-a-name"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:kv/under_score"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:-kv/name"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:kv-prod/-name"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:kv-prod/a/b"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (dict(id_field="a-b"), "id-field and secret-field must be two different plain field names"),
         (dict(id_field="x", secret_field="x"), "id-field and secret-field must be two different"),
@@ -970,8 +971,14 @@ def test_the_next_program_starts_only_if_the_one_before_succeeded(tmp_path):
         "",
         f"false failed (exit code 1): {rotate_run.NOTHING_MADE}",
     )
+    # A later program that cannot start: the first may have made the value, so nothing says it made none.
     ok, _, detail = run_pipeline((("true",), ("keylineage-no-such-program",)), True)
     assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
+    assert rotate_run.NOTHING_MADE not in detail and rotate_run.MAYBE_MADE not in detail
+    # The program that makes the value cannot start: it made nothing, and the undo only finds (the reviews of PR #11).
+    ok, _, detail = run_pipeline((("keylineage-no-such-program",), consumer), True)
+    assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
+    assert detail.endswith(f": {rotate_run.NOTHING_MADE}")
     assert not marker.exists()
 
 
@@ -1318,11 +1325,19 @@ def test_a_program_is_never_filled_in():
 
 KEYS = {"aws-iam-key": ("AKIAOLD1234567890123", "AKIANEW1234567890123"), "azure-app-secret": ("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"),
         "databricks-token": ("1" * 32, "2" * 32), "pinecone-api-key": ("aaaaaaaa-0000-0000-0000-000000000001", "aaaaaaaa-0000-0000-0000-000000000002"),
-        "openai-api-key": ("key_old0001", "key_new0001"), "gcp-service-account-key": ("1" * 40, "2" * 40)}  # fmt: skip
-NAMES = {"openai-api-key": "OPENAI__PROD__ADMIN__V1"}
+        "openai-api-key": ("key_old0001", "key_new0001"), "gcp-service-account-key": ("1" * 40, "2" * 40),
+        "langsmith-api-key": ("0a0a0a0a-0000-4000-8000-000000000001", "0a0a0a0a-0000-4000-8000-000000000002")}  # fmt: skip
+NAMES = {
+    "openai-api-key": "OPENAI__PROD__ADMIN__V1",
+    "langsmith-api-key": "LANGSMITH__PROD__TRACING__V1",
+}
 PROJECTS = {"openai-api-key": "proj_0001"}  # OpenAI's ids carry their kind's prefix
-# A Google Cloud project's id and a service account's email are of their own forms.
+# What a recipe needs that no other does, or needs in another shape: a Google Cloud project's id and a service
+# account's email are of their own forms, and LangSmith's organization is a UUID.
 GCP = {"project": "ml-prod-1", "service_account": "deploy@ml-prod-1.iam.gserviceaccount.com"}
+MORE = {"gcp-service-account-key": GCP,
+        "langsmith-api-key": {"organization": "0e0e0e0e-0000-4000-8000-000000000001", "langsmith_role_id": "0b0b0b0b-0000-4000-8000-000000000001",
+                              "langsmith_org_role_id": "0c0c0c0c-0000-4000-8000-000000000001"}}  # fmt: skip
 PLANNED = [
     (r, p)
     for r, p in [
@@ -1336,6 +1351,7 @@ PLANNED = [
             "pinecone-api-key",
             "openai-api-key",
             "gcp-service-account-key",
+            "langsmith-api-key",
         )
         for p in ("introduce", "retire", "remove")
     ]
@@ -1353,7 +1369,7 @@ def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
         "store": ["aws-sm:app/key", "azure-kv:kv-prod/key", "vault:[secret]app/key#api_key", "databricks:ml/key"] if recipe != "databricks-token" else ["databricks:ml/key"],
         "app_id": "00000000-0000-0000-0000-000000000000", "years": 1, "lifetime_days": 90, "project": PROJECTS.get(recipe, "pppppppp-0000-0000-0000-000000000000"), "organization": "-Org_00000000000001", "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
         "service_account": "svc_acct_0001",
-    } | (GCP if recipe == "gcp-service-account-key" else {})  # fmt: skip
+    } | MORE.get(recipe, {})  # fmt: skip
     if recipe == "kubernetes-sync":  # it writes no store, and reads a cluster
         options = {"context": "prod", "namespace": "ml", "external_secret": ["pinecone"], "workload": ["deployment/search", "statefulset/index", "daemonset/agent"], "force_sync": "keylineage-20261204T120000Z"}  # fmt: skip
     environ = {"VAULT_ADDR": "https://vault.example.com:8200"}
@@ -1371,6 +1387,7 @@ def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
         "pinecone-api-key",
         "openai-api-key",
         "gcp-service-account-key",
+        "langsmith-api-key",
     ],
 )
 def test_the_new_id_is_shown_before_any_copy_is_made(recipe):
@@ -1398,7 +1415,7 @@ def test_the_new_id_is_shown_before_any_copy_is_made(recipe):
             "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
             "service_account": "svc_acct_0001",
         }
-        | (GCP if recipe == "gcp-service-account-key" else {}),
+        | MORE.get(recipe, {}),
     )
     ids = [step.id for step in plan.steps]
     shown = next(i for i, step in enumerate(plan.steps) if step.capture in ("new_key", "new_token"))
@@ -1571,20 +1588,18 @@ def test_a_copy_from_a_secret_that_prints_no_value_stops_before_anything_is_writ
 # The recipes whose undo finds the new key by the name the plan gave it; the others find it by a time or as "the other
 # key", which could be another's.
 BY_NAME = {"databricks-token": True, "pinecone-api-key": True, "openai-api-key": True, "azure-app-secret": True,
-           "aws-iam-key": False, "gcp-service-account-key": False}  # fmt: skip
+           "langsmith-api-key": True, "aws-iam-key": False, "gcp-service-account-key": False}  # fmt: skip
 
 
-def introduced(recipe: str) -> Plan:
-    old, new = KEYS[recipe]
+def introduced(recipe: str, phase: str = "introduce") -> Plan:
+    old, new = KEYS[recipe] if phase == "introduce" else ("", "")
     options = {
         "user": "ci", "old_key": old, "new_key": new, "app_id": "00000000-0000-0000-0000-000000000000", "years": 1,
         "lifetime_days": 90, "project": PROJECTS.get(recipe, "pppppppp-0000-0000-0000-000000000000"), "organization": "-Org_00000000000001",
         "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"), "service_account": "svc_acct_0001",
         "store": ["databricks:ml/key"] if recipe == "databricks-token" else ["aws-sm:app/key"],
-    } | (GCP if recipe == "gcp-service-account-key" else {})  # fmt: skip
-    return recipes.build(
-        recipe, "introduce", options, {"VAULT_ADDR": "https://vault.example.com:8200"}
-    )
+    } | MORE.get(recipe, {})  # fmt: skip
+    return recipes.build(recipe, phase, options, {"VAULT_ADDR": "https://vault.example.com:8200"})
 
 
 def listing(find: Step, *items: tuple[str, str]) -> str:
@@ -1600,6 +1615,7 @@ def listing(find: Step, *items: tuple[str, str]) -> str:
 @pytest.mark.parametrize(("recipe", "by_name"), sorted(BY_NAME.items()))
 def test_after_a_create_that_may_have_made_nothing_a_find_by_name_reports_and_deletes_nothing(recipe, by_name, found, monkeypatch):  # fmt: skip
     monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")  # OpenAI's curl sends it
+    monkeypatch.setenv("LANGSMITH_ADMIN_KEY", "admin-key-for-the-stand-in")  # and LangSmith's
     # A wait long enough to ask many times, were the find asked again.
     monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.5)
     monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
@@ -1618,6 +1634,8 @@ def test_after_a_create_that_may_have_made_nothing_a_find_by_name_reports_and_de
     asked: list = []
 
     def answer(pipeline, secret):
+        if pipeline == (("aws", "configure", "get", "cli_history"),):
+            return False, "", "exit code 1"  # the aws tool keeps no history
         asked.append(pipeline)
         if secret:
             return False, "", f"{pipeline[0][0]} failed (exit code 1): {rotate_run.NOTHING_MADE}"
@@ -1637,10 +1655,16 @@ def test_after_a_create_that_may_have_made_nothing_a_find_by_name_reports_and_de
         return
     assert [result.id for result in undone] == [f"{create.id}/undo/{find.id}"] and len(asked) == 2
     if found == "nothing":
-        assert (undone[0].status, undone[0].detail) == ("ok", rotate_run.NOTHING_TO_UNDO)
+        # Nothing listed now, which may lag: ok, with the command to look again.
+        again = shlex.join(fill(find.pipeline[0], {}))
+        assert (undone[0].status, undone[0].detail) == (
+            "ok",
+            f"{rotate_run.NOTHING_TO_UNDO}; look again with {again} in a minute",
+        )
     elif found == "one":
         delete = shlex.join(fill(create.undo[1].pipeline[0], {find.capture: key}))
-        assert (undone[0].status, undone[0].output) == ("ok", key)
+        # A key that may be left: failed, so a scan of the log for failures sees it.
+        assert (undone[0].status, undone[0].output) == ("failed", key)
         assert undone[0].detail == f"a key named {named(find)} exists (id {key}): if this run made it, delete it with {delete}"  # fmt: skip
     else:
         assert undone[0].status == "failed" and undone[0].detail.startswith(
@@ -1673,7 +1697,7 @@ def test_a_create_stopped_without_an_answer_is_treated_as_one_that_may_have_made
     results = statuses(execute(plan, False, answer))
     if by_name:
         assert asked == ["break", "look"]
-        assert results[1] == ("break/undo/look", "ok", "a key named NAME exists (id k1): if this run made it, delete it with tool k1 clean")  # fmt: skip
+        assert results[1] == ("break/undo/look", "failed", "a key named NAME exists (id k1): if this run made it, delete it with tool k1 clean")  # fmt: skip
     else:
         assert asked == ["break"] and results == [
             ("break", "failed", f"{failure}; nothing is undone: look with tool look")
@@ -1684,7 +1708,10 @@ def named_plan(by_name: bool, *, delete: str = "<<found>>") -> Plan:
     """A step whose undo finds what it made, by the plan's name or not, then deletes it."""
     look = Step("look", "read look", "read", (("tool", "look"),), matches="[a-z0-9]+", capture="found", select=("data", "name", "NAME", "id"), by_name=by_name)  # fmt: skip
     return Plan(
-        "r", "p", (("name", "NAME"),), (change("break", undo=(look, change("clean", delete))),)
+        "r",
+        "p",
+        (("name", "NAME"),),
+        (change("break", "NAME", undo=(look, change("clean", delete))),),
     )
 
 
@@ -1736,23 +1763,128 @@ def test_a_find_by_name_that_lists_nothing_after_a_value_surely_made_is_no_proof
 def test_a_found_key_whose_delete_cannot_be_filled_in_is_named_without_a_command():
     plan = named_plan(True, delete="<<never>>")
     answers = {"break": (False, "", f"tool failed (exit code 1): {rotate_run.NOTHING_MADE}"), "look": (True, listing(plan.steps[0].undo[0], ("NAME", "k1")), "")}  # fmt: skip
-    assert statuses(execute(plan, False, scripted(answers)))[1] == ("break/undo/look", "ok", "a key named NAME exists (id k1)")  # fmt: skip
+    assert statuses(execute(plan, False, scripted(answers)))[1] == ("break/undo/look", "failed", "a key named NAME exists (id k1)")  # fmt: skip
+
+
+AZ_LIST = ("az", "ad", "app", "credential", "list")
+# A find that keeps the one id it finds: each refusal below differs from it in one thing.
+KEEPS = {"matches": "[a-z0-9]+", "capture": "found", "by_name": True}
 
 
 @pytest.mark.parametrize(
-    ("look", "inputs"),
+    ("look", "inputs", "made"),
     [
-        (Step("look", "read look", "read", (("tool", "look"),), by_name=True), (("name", "NAME"),)),  # no select: by time
-        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "created", "NAME", "id"), by_name=True), (("name", "NAME"),)),  # not a name field
-        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "OTHER", "id"), by_name=True), (("name", "NAME"),)),  # not the plan's name
-        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "NAME", "id"), by_name=True), (("project", "NAME"),)),  # not a name input
-        (Step("look", "read look", "read", (("az", "ad", "app", "credential", "list", "--query", "[?displayName=='NAME'].keyId | [0]"),), matches="x", by_name=True), (("display_name", "NAME"),)),  # takes the first of two
-        (Step("look", "read look", "read", (("az", "ad", "app", "credential", "list", "--query", "[?displayName=='NAME'].keyId"),), by_name=True), (("display_name", "NAME"),)),  # no pattern to fail two
+        (Step("look", "read look", "read", (("tool", "look"),), **KEEPS), (("name", "NAME"),), "NAME"),  # no select: by time
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "created", "NAME", "id"), **KEEPS), (("name", "NAME"),), "NAME"),  # not a name field
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "OTHER", "id"), **KEEPS), (("name", "NAME"),), "NAME"),  # not the plan's name
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "NAME", "id"), **KEEPS), (("project", "NAME"),), "NAME"),  # not a name input
+        # The plan's name, and the find's, are another's: the step makes OWN. An input and a select edited together.
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "NAME", "id"), **KEEPS), (("name", "NAME"),), "OWN"),  # another's name
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "NAME", "id"), matches="[a-z0-9]+", by_name=True), (("name", "NAME"),), "NAME"),  # keeps nothing
+        (Step("look", "read look", "read", (("tool", "look"),), select=("data", "name", "NAME", "id"), matches="[a-z0-9]*", capture="found", by_name=True), (("name", "NAME"),), "NAME"),  # takes "" for an id
+        (Step("look", "read look", "read", ((*AZ_LIST, "--query", "[?displayName=='NAME'].keyId | [0]"),), **KEEPS), (("display_name", "NAME"),), "NAME"),  # takes the first of two
+        (Step("look", "read look", "read", ((*AZ_LIST, "--query", "[?displayName=='NAME'].keyId"),), capture="found", by_name=True), (("display_name", "NAME"),), "NAME"),  # no pattern to fail two
+        # az takes the last of two `--query`s: "the first secret of any name".
+        (Step("look", "read look", "read", ((*AZ_LIST, "--query", "[?displayName=='NAME'].keyId", "--query", "[0].keyId"),), **KEEPS), (("display_name", "NAME"),), "NAME"),  # two queries
     ],
 )  # fmt: skip
-def test_by_name_is_refused_on_a_find_that_is_not_by_the_plan_s_own_name(look, inputs):
-    with pytest.raises(PlanError, match="finds by name only by the name this plan gives"):
-        Plan("r", "p", inputs, (change("break", undo=(look,)),))
+def test_by_name_is_refused_on_a_find_that_is_not_by_the_plan_s_own_name(look, inputs, made):
+    with pytest.raises(PlanError, match="finds by name only by the name this plan gives its step"):
+        Plan("r", "p", inputs, (change("break", made, undo=(look,)),))
+
+
+@pytest.mark.parametrize(
+    ("argument", "gives"),
+    [
+        ("NAME", True),  # the argument itself: databricks' comment, pc's --name, az's --display-name
+        ("--name=NAME", True),
+        ('{"name":"NAME","scopes":["x"]}', True),  # a JSON body's value: OpenAI's
+        ("https://api.example.com/v1/NAME", False),  # a part of a URL
+        ("SOMEONE_NAME__V2", False),  # a part of another value
+        ('{"name":"SOMEONE_NAME"}', False),
+        ('["NAME"]', False),  # JSON, but no body of fields
+        ('{"name":{"inner":"NAME"}}', False),  # not a value of the body itself
+    ],
+)  # fmt: skip
+def test_a_find_by_name_is_by_a_name_its_step_gives_whole(argument, gives):
+    look = Step(
+        "look",
+        "read look",
+        "read",
+        (("tool", "look"),),
+        select=("data", "name", "NAME", "id"),
+        **KEEPS,
+    )
+    make = Step("break", "change break", "delete", (("tool", argument),), undo=(look,))
+    if gives:
+        assert Plan("r", "p", (("name", "NAME"),), (make,)).steps[0].undo[0].by_name
+    else:
+        with pytest.raises(
+            PlanError, match="finds by name only by the name this plan gives its step"
+        ):
+            Plan("r", "p", (("name", "NAME"),), (make,))
+
+
+@pytest.mark.parametrize("name", ["api_keys", "V2", "keylineage", "PROD"])
+def test_a_find_by_name_is_refused_for_a_part_of_what_the_create_sends(name):
+    # The review of #17: OpenAI's create step holds `api_keys` in its URL, and a name holds `V2`. A plan whose name input
+    # and find were both edited to such a part names no key its step makes.
+    for recipe in [r for r, by_name in BY_NAME.items() if by_name]:
+        plan = introduced(recipe)
+        create = next(step for step in plan.steps if step.undo)
+        find = replace(
+            create.undo[0],
+            select=create.undo[0].select
+            and (*create.undo[0].select[:2], name, create.undo[0].select[3]),
+        )
+        if not find.select:  # Azure: by its --query
+            find = replace(find, pipeline=(tuple(f"[?displayName=='{name}'].keyId" if w.startswith("[?") else w for w in find.pipeline[0]),))  # fmt: skip
+        inputs = tuple(
+            (k, name if k in ("name", "comment", "display_name") else v) for k, v in plan.inputs
+        )
+        with pytest.raises(
+            PlanError, match="finds by name only by the name this plan gives its step"
+        ):
+            Plan(plan.recipe, plan.phase, inputs, (replace(create, undo=(find, *create.undo[1:])),))
+
+
+def test_the_five_plans_that_find_by_name_give_the_name_whole():
+    plans = [introduced(r) for r, by_name in BY_NAME.items() if by_name] + [
+        introduced("pinecone-api-key", "create")
+    ]
+    for plan in plans:
+        create = next(step for step in plan.steps if step.undo)
+        assert create.undo[0].by_name and from_document(plan.document()) == plan
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ("--query=[0].keyId",),
+        ("--quer", "[0].keyId"),
+        ("--q", "[0].keyId"),
+        ("--query", "[0].keyId"),
+    ],
+)
+def test_a_find_gives_one_query_and_nothing_az_or_aws_takes_for_another(extra):
+    # az and aws take the last query given, an `=` form and an abbreviation among them (the review of #17, run with aws).
+    azure = Step(
+        "look",
+        "read look",
+        "read",
+        ((*AZ_LIST, "--query", "[?displayName=='NAME'].keyId", *extra),),
+        **KEEPS,
+    )
+    assert (
+        named(replace(azure, pipeline=((*AZ_LIST, "--query", "[?displayName=='NAME'].keyId"),)))
+        == "NAME"
+    )
+    assert named(azure) == ""
+    aws = aws_find()
+    assert other_key(aws) == "AKIAOLD1234567890123"
+    assert other_key(replace(aws, pipeline=((*aws.pipeline[0], *extra),))) == ""
+    with pytest.raises(PlanError, match="is asked again only as the find of a user's other key"):
+        Plan("r", "p", (("old_key", "AKIAOLD1234567890123"),), (change("break", undo=(replace(aws, pipeline=((*aws.pipeline[0], *extra),)),)),))  # fmt: skip
 
 
 def test_only_an_undo_s_read_finds_by_name_and_a_plan_without_it_keeps_its_hash():
@@ -1766,12 +1898,28 @@ def test_only_an_undo_s_read_finds_by_name_and_a_plan_without_it_keeps_its_hash(
     assert (
         by_name.document()["steps"][0]["undo"][0]["by_name"] is True and by_name.hash != plain.hash
     )
-    # A find by name, in an undo alone, makes the plan schema 1.1: a build that reads only 1.0 refuses it by its schema.
-    assert (plain.schema, by_name.schema, by_name.document()["schema"]) == ("1.0", "1.1", "1.1")
-    az_find = Step("look", "read look", "read", (("az", "ad", "app", "credential", "list", "--query", "[?displayName=='N1'].keyId"),), matches="x", by_name=True)  # fmt: skip
+    az_find = Step("look", "read look", "read", ((*AZ_LIST, "--query", "[?displayName=='N1'].keyId"),), **KEEPS)  # fmt: skip
+    # The step gives the name as an option's value (`--display-name=N1`): whole, after the `=`.
     assert named(az_find) == "N1" and Plan(
-        "r", "p", (("display_name", "N1"),), (change("break", undo=(az_find,)),)
+        "r",
+        "p",
+        (("display_name", "N1"),),
+        (change("break", "--display-name=N1", undo=(az_find,)),),
     )
+    # A plan with a find by name is 1.1, so a build that reads only 1.0 refuses it by its schema; others stay 1.0.
+    assert (plain.document()["schema"], by_name.document()["schema"]) == ("1.0", "1.1")
+    # aws-iam-key's find is asked again (`retry`): 1.1 too. Only GCP's plan, with neither, stays 1.0.
+    for recipe in BY_NAME:
+        plan = introduced(recipe)
+        assert from_document(plan.document()) == plan
+        assert plan.schema == ("1.0" if recipe == "gcp-service-account-key" else "1.1")
+    for plan, other in ((by_name, "1.0"), (plain, "1.1")):
+        claimed = plan.document() | {"schema": other}
+        with pytest.raises(
+            PlanError,
+            match=f"the plan has schema {re.escape(other)}, but its steps are those of schema",
+        ):
+            from_document(claimed)
     doctored = by_name.document()
     doctored["steps"][0]["undo"][0]["by_name"] = "yes"
     with pytest.raises(PlanError, match="a step's fields are not as keylineage writes them"):
@@ -1822,13 +1970,17 @@ def test_aws_s_find_of_the_other_key_is_asked_again_once_the_key_is_surely_made(
         ((aws_find(old="AKIAOTHER123456789012"),), (("old_key", "AKIAOLD1234567890123"),)),  # leaves out another key
         ((aws_find(),), ()),  # no old key in the plan
         ((aws_find(matches=""),), (("old_key", "AKIAOLD1234567890123"),)),  # no pattern to fail on other output
+        ((aws_find(matches="[A-Z0-9]*"),), (("old_key", "AKIAOLD1234567890123"),)),  # takes "" for an id
+        ((aws_find(capture=""),), (("old_key", "AKIAOLD1234567890123"),)),  # keeps nothing
+        # The aws CLI takes the last of two `--query`s: any key of the user.
+        ((replace(aws_find(), pipeline=((*aws_find().pipeline[0], "--query", "AccessKeyMetadata[0].AccessKeyId"),)),), (("old_key", "AKIAOLD1234567890123"),)),  # two queries
         ((Step("look", "read look", "read", (("tool", "look"),), retry=True),), (("old_key", "AKIAOLD1234567890123"),)),  # not that find
         ((replace(named_plan(True).steps[0].undo[0], retry=True),), (("name", "NAME"), ("old_key", "AKIAOLD1234567890123"))),  # a find by name is not that find
     ],
 )  # fmt: skip
 def test_retry_is_refused_on_any_find_but_aws_s_other_key_of_the_plan_s_old_one(undo, inputs):
     with pytest.raises(PlanError, match="is asked again only as the find of a user's other key"):
-        Plan("r", "p", inputs, (change("break", undo=undo),))
+        Plan("r", "p", inputs, (change("break", "NAME", undo=undo),))
 
 
 def test_retry_is_only_an_undo_s_read_written_when_set_and_read_back_as_a_bool():
@@ -1857,19 +2009,27 @@ def test_retry_is_only_an_undo_s_read_written_when_set_and_read_back_as_a_bool()
         ("databricks-token", "ok"),
         # OpenAI always sends its list: `{}` is no listing, so the find fails and says where to look.
         ("openai-api-key", "failed"),
+        # LangSmith's listing is a bare array: an object, `{}` included, is no listing.
+        ("langsmith-api-key", "failed"),
     ],
 )
 def test_an_empty_object_after_a_create_that_may_have_made_its_key_is_nothing_only_where_the_listing_leaves_it_out(recipe, status, monkeypatch):  # fmt: skip
     monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
+    monkeypatch.setenv("LANGSMITH_ADMIN_KEY", "admin-key-for-the-stand-in")
     built = introduced(recipe)
     create = next(step for step in built.steps if step.undo)
     answers = iter(
         [(False, "", f"{recipe} failed (exit code 1): {rotate_run.NOTHING_MADE}"), (True, "{}", "")]
     )
-    results = execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, lambda pipeline, secret: next(answers))  # fmt: skip
+
+    def answer(pipeline, secret):
+        # The aws tool, asked whether it keeps a history, has no such setting.
+        return (False, "", "exit code 1") if "cli_history" in pipeline[0] else next(answers)
+
+    results = execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, answer)
     undone = [result for result in results if "/undo/" in result.id]
     assert [result.status for result in undone] == [status]
-    assert (undone[0].detail == rotate_run.NOTHING_TO_UNDO) == (status == "ok")
+    assert undone[0].detail.startswith(rotate_run.NOTHING_TO_UNDO) == (status == "ok")
     if status == "failed":
         assert undone[0].detail.startswith("the output holds no list to choose from; what was made may still be there: look with ")  # fmt: skip
 
@@ -1887,7 +2047,10 @@ def test_a_step_refused_before_its_first_program_made_nothing_and_its_undo_delet
         refused = replace(create, pipeline=((*create.pipeline[0], "<<x>>"), *create.pipeline[1:]))
         taken = "a/b"
     else:  # a read given a value its own shape refuses
-        refused = Step("read-it", "Read", "read", (("aws", "secretsmanager", "describe-secret", "--secret-id", "<<x>>"),), undo=create.undo)  # fmt: skip
+        # A find by name is accepted only under a step that gives the name whole (the review of #17): this read names it,
+        # in a shape keylineage does not write, so it is refused whatever it is given.
+        gives = ("--name", named(create.undo[0])) if create.undo[0].by_name else ()
+        refused = Step("read-it", "Read", "read", (("aws", "secretsmanager", "describe-secret", "--secret-id", "<<x>>", *gives),), undo=create.undo)  # fmt: skip
         taken = "file://.env"
     find = refused.undo[0]
     asked: list = []

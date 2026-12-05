@@ -92,13 +92,13 @@ commands that use each tool are:
 | `vault` | `probe vault-kv`, Vault as a `rotate` store, Vault's `clean`, `copies verify`, `copies find` |
 | `databricks` | `probe databricks-secret-scopes`, `rotate databricks-token`, `copies verify`, `copies find` |
 | `gcloud` | `probe gcp-secrets`, `rotate gcp-service-account-key` (checked against Cloud SDK 594.0.1's source, whose `keys create -` writes the key file to standard output), `copies verify`, `copies find` |
-| `curl` | `rotate openai-api-key`: curl 8.3 or later, which reads the vendor's admin key from the environment (`OPENAI_ADMIN_KEY`) itself, so it is on no command line and keylineage never reads it. Usually installed already. Homebrew's is keg-only, so a newer one is `brew install curl && export PATH="$(brew --prefix curl)/bin:$PATH"` (add the `export` line to your shell's profile to keep it); on Linux, your distribution's backports may have one |
+| `curl` | `rotate openai-api-key`, `rotate langsmith-api-key`: curl 8.3 or later, which reads the vendor's admin key from the environment (`OPENAI_ADMIN_KEY`, `LANGSMITH_ADMIN_KEY`) itself, so it is on no command line and keylineage never reads it. Usually installed already. Homebrew's is keg-only, so a newer one is `brew install curl && export PATH="$(brew --prefix curl)/bin:$PATH"` (add the `export` line to your shell's profile to keep it); on Linux, your distribution's backports may have one |
 | `kubectl` | `rotate kubernetes-sync`, with the login in your kubeconfig: every command names the context the plan was given (`--context`), never the one selected. Installed with `brew install kubectl` |
 | `pc` | `rotate pinecone-api-key`, with a user login or a service account and a target organisation (`pc target -o ORG`): the plan is given that organisation's id, from `pc auth whoami --json`, and checks it. Installed with `brew tap pinecone-io/tap && brew install --cask pinecone-io/tap/pinecone` |
 
 Each tool is run with the login it already holds. `curl` holds none: for a vendor with no tool of its own
-(OpenAI), it sends the admin key you give keylineage in an environment variable (`OPENAI_ADMIN_KEY`), and only a plan's `curl`
-is given that variable. keylineage does not read, ask for or store a credential. See [security and privacy](security.md).
+(OpenAI, LangSmith), it sends the admin key you give keylineage in an environment variable (`OPENAI_ADMIN_KEY`,
+`LANGSMITH_ADMIN_KEY`), and only a plan's `curl` for that vendor is given that variable. keylineage does not read, ask for or store a credential. See [security and privacy](security.md).
 
 ## Next
 

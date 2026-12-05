@@ -216,6 +216,7 @@ def test_a_provider_a_recipe_names_keys_after_is_known_without_being_declared():
     bare = load_policy_bytes(b"[naming]\n")
     assert provider_id_for_segment(bare, "PINECONE") == "pinecone"
     assert provider_id_for_segment(bare, "OPENAI") == "openai"
+    assert provider_id_for_segment(bare, "LANGSMITH") == "langsmith"
     assert provider_id_for_segment(bare, "STRIPE") is None  # no recipe names keys after it
     # Renamed by the policy, it is known by its new segment, and the old one names nothing.
     renamed = load_policy_bytes(b'[naming]\n[naming.providers]\npinecone = "PC"\n')
@@ -228,3 +229,4 @@ def test_a_provider_a_recipe_names_keys_after_is_known_without_being_declared():
     single = load_policy_bytes(b'[naming]\nseparator = "_"\n')
     assert provider_id_for_segment(single, "OPENAI") is None
     assert provider_id_for_segment(single, "PINECONE") is None
+    assert provider_id_for_segment(single, "LANGSMITH") is None

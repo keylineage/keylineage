@@ -1,4 +1,4 @@
-"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's API), `gcloud` (a service account's keys) and `kubectl`, as one program told apart by the name it is run by.
+"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's and LangSmith's APIs), `gcloud` (a service account's keys) and `kubectl`, as one program told apart by the name it is run by.
 
 Each keeps its state in the directory `FAKE_STORES` names, and logs each call. They print what the
 real tools print where the plan reads it (`pc`'s JSON, as `pinecone-io/cli` v1.0.1 writes it; `vault
@@ -79,6 +79,37 @@ def gcp_state(*others: str) -> dict:
     return {"keys": keys, "now": "2021-01-04T12:00:00Z"}  # fmt: skip
 
 
+LANGSMITH_ORG = "0e0e0e0e-0000-4000-8000-000000000001"
+LANGSMITH_OLD = "0a0a0a0a-0000-4000-8000-000000000001"
+LANGSMITH_ROLE = "0b0b0b0b-0000-4000-8000-000000000001"
+LANGSMITH_ORG_ROLE = "0c0c0c0c-0000-4000-8000-000000000001"
+LANGSMITH_WORKSPACE = "0d0d0d0d-0000-4000-8000-000000000001"
+LANGSMITH_VALUE = "_".join(("lsv2", "sk", "NewLangSmith0123456789abcdef0123", "0a1b2c3d4e"))
+# What a listing shows of a key: a few of its characters, never the key.
+LANGSMITH_SHORT = "lsv2_sk_****2c3d"
+
+
+def langsmith_key(key_id: str, description: str, workspaces: list[str] | None = None) -> dict:
+    """A service key as LangSmith lists it (`APIKeyGetResponse`)."""
+    return {
+        "created_at": "2026-12-04T10:00:00.000000",
+        "id": key_id,
+        "short_key": LANGSMITH_SHORT,
+        "description": description,
+        "read_only": False,
+        "last_used_at": None,
+        "expires_at": None,
+        "revoked_at": None,
+        "workspace_names": ["prod"] if workspaces else None,
+        "role_id": LANGSMITH_ROLE,
+        "org_role_id": LANGSMITH_ORG_ROLE,
+        "access_scope": "workspace" if workspaces else "organization",
+        "workspace_ids": workspaces or [],
+        "is_tracing_key": False,
+        "can_delete": False,
+    }
+
+
 def _state(root: Path) -> dict:
     path = root / "state.json"
     if path.exists():
@@ -90,6 +121,7 @@ def _state(root: Path) -> dict:
         "databricks": {},
         "openai": {"keys": [{"id": OPENAI_OLD, "name": "prod", "status": "active"}]},
         "gcp": gcp_state(),
+        "langsmith": {"host": "api.smith.langchain.com", "indent": False, "keys": [langsmith_key(LANGSMITH_OLD, "prod")]},
     }  # fmt: skip
 
 
@@ -168,15 +200,53 @@ def main() -> int:
             sys.stdout.write("3")
             return 0
         return 2
-    if tool == "curl":
+    if tool == "curl" and args[-1].startswith("https://api.openai.com/"):
         return _openai(args, state, save)
     if tool == "gcloud":
         return _gcloud(args, state, save)
+    if tool == "curl":
+        return _langsmith(args, state, save)
+    if tool == "gh":
+        return _github(args, state, save)
+    if tool == "aws":
+        return _ssm(args, state, save)
     if tool == "kubectl":
         return _kubectl(args, state, save)
     if tool == "databricks" and args[:2] == ["secrets", "put-secret"]:
         state["databricks"][f"{args[2]}/{args[3]}"] = sys.stdin.read()
         save()
+        return 0
+    return 2
+
+
+def _github(args: list[str], state: dict, save) -> int:
+    """A repository's Actions secrets behind `gh`, as gh 2.105.0 asks for them.
+
+    `secret set` reads the value from standard input with no `--body` and takes the newlines off its
+    end, as gh does; `api` answers the one read of a secret's name, and 404 for one not there.
+    """
+    held = state.setdefault("github", {})
+    if args[:2] == ["secret", "set"]:
+        if "--body" in args or args[args.index("--app") + 1] != "actions":
+            return 2
+        repository = args[args.index("--repo") + 1]
+        if repository not in held:
+            sys.stderr.write("HTTP 404: Not Found\n")
+            return 1
+        held[repository][args[2]] = sys.stdin.read().rstrip("\r\n")
+        save()
+        return 0
+    if (
+        args[:2] == ["api", "--hostname"]
+        and args[3:5] == ["--method", "GET"]
+        and args[6:] == ["--jq", ".name"]
+    ):
+        _, owner, repository, _, _, name = args[5].split("/")
+        secrets = held.get(f"{args[2]}/{owner}/{repository}", {})
+        if name not in secrets:
+            sys.stderr.write("gh: Not Found (HTTP 404)\n")
+            return 1
+        print(name)
         return 0
     return 2
 
@@ -289,6 +359,85 @@ def _kubectl(args: list[str], state: dict, save) -> int:
         print(f'{kind} "{name}" successfully rolled out')
         return 0
     sys.stderr.write(f"error: the stand-in does not know {' '.join(words)}\n")
+    return 2
+
+
+def ssm_query(name: str) -> str:
+    return f"Parameters[?Name=='{name}' && Type=='SecureString'].{{KeyId: KeyId, Tier: Tier}} | [0]"
+
+
+def _ssm(args: list[str], state: dict, save) -> int:
+    """Parameter Store behind `aws ssm`, as the PutParameter and DescribeParameters references describe it.
+
+    A `file://` value is loaded from the file, as the aws tool does; any other is stored as written. A write that
+    names no KMS key takes `alias/aws/ssm`, and one that names no tier the default, `Standard`.
+    """
+
+    def arg(flag: str) -> str:
+        return args[args.index(flag) + 1] if flag in args else ""
+
+    parameters = state.setdefault("ssm", {})
+    if args[:2] == ["sts", "get-caller-identity"]:
+        print(state.get("account", "123456789012"))
+        return 0
+    words = [a for a in args if a != "--profile" and a != arg("--profile")]
+    if words == ["configure", "get", "cli_history"]:
+        # As `configure get` answers: the setting of the profile asked, or nothing and 1 when it is not set.
+        histories = state.get("cli_history", {})
+        if arg("--profile") not in histories:
+            return 1
+        print(histories[arg("--profile")])
+        return 0
+    if args[:2] == ["ssm", "describe-parameters"]:
+        filters = arg("--parameter-filters")
+        asked = filters.removeprefix("Key=Name,Option=Equals,Values=")
+        if not filters.startswith("Key=Name,Option=Equals,Values=") or arg("--query") != ssm_query(
+            asked
+        ):
+            return 2  # this stand-in answers only the one read a plan makes
+        found = parameters.get(asked)
+        held = (
+            {"KeyId": found["KeyId"], "Tier": found["Tier"]}
+            if found and found["Type"] == "SecureString"
+            else None
+        )
+        print(json.dumps(held, indent=4))
+        return 0
+    name = arg("--name")
+    if args[:2] == ["ssm", "get-parameter"]:
+        if name not in parameters:
+            sys.stderr.write("An error occurred (ParameterNotFound)\n")
+            return 254
+        found = parameters[name]
+        decrypted = found["Type"] != "SecureString" or "--with-decryption" in args
+        print(found["Value"] if decrypted else "AQICAHciphertext")
+        return 0
+    if args[:2] == ["ssm", "put-parameter"]:
+        given = arg("--value")
+        if given.startswith("file://"):
+            given = Path(given.removeprefix("file://")).read_text()
+        old = parameters.get(name)
+        if old is not None and "--overwrite" not in args:
+            sys.stderr.write("An error occurred (ParameterAlreadyExists)\n")
+            return 254
+        kind = arg("--type") or (old["Type"] if old else "")
+        tier = arg("--tier") or "Standard"
+        if not kind or (
+            old and (old["Type"] != kind or (old["Tier"], tier) == ("Advanced", "Standard"))
+        ):
+            sys.stderr.write("An error occurred (ValidationException)\n")
+            return 254
+        parameters[name] = {
+            "Type": kind,
+            "KeyId": arg("--key-id") or "alias/aws/ssm",
+            "Tier": tier,
+            "Value": given,
+            "Version": old["Version"] + 1 if old else 1,
+            "History": [*old["History"], old["Value"]] if old else [],
+        }
+        save()
+        print(json.dumps({"Version": parameters[name]["Version"], "Tier": tier}, indent=4))
+        return 0
     return 2
 
 
@@ -437,6 +586,65 @@ def _gcloud(args: list[str], state: dict, save) -> int:
         save()
         return 0
     return 2
+
+
+def _langsmith(args: list[str], state: dict, save) -> int:
+    """LangSmith's API behind `curl`, in the one region `state` names: on one line, or indented when `state` says."""
+    held = state["langsmith"]
+    if not os.environ.get("LANGSMITH_ADMIN_KEY") or "%LANGSMITH_ADMIN_KEY" not in args:
+        sys.stderr.write("curl: option --variable: variable expansion failure\n")
+        return 2
+    if f"X-Organization-Id: {LANGSMITH_ORG}" not in args:
+        return 22  # curl --fail on a 403: the admin key is not of the organization named
+    method, url = args[args.index("--request") + 1], args[-1]
+    host = f"https://{held['host']}"
+    if not url.startswith(f"{host}/"):
+        return 6  # curl: could not resolve host: the organization is in another region
+    path, keys = url.removeprefix(host), held["keys"]
+
+    def answer(found: object) -> int:
+        print(
+            json.dumps(found, indent=2)
+            if held["indent"]
+            else json.dumps(found, separators=(",", ":"))
+        )
+        return 0
+
+    if method == "GET" and path == "/api/v1/platform/orgs/current/info":
+        info = {
+            "id": LANGSMITH_ORG,
+            "display_name": "Acme",
+            "is_personal": False,
+            "permissions": [],
+        }
+        return answer(
+            info | {"api_key_creation_from_api_keys_enabled": held.get("keys_make_keys", True)}
+        )
+    keys_path = "/api/v1/orgs/current/service-keys"
+    if method == "GET" and path == keys_path:
+        return answer(keys)
+    if method == "POST" and path == keys_path:
+        asked = json.loads(args[args.index("--json") + 1])
+        key = langsmith_key(
+            f"0f0f0f0f-0000-4000-8000-{len(keys):012d}",
+            asked["description"],
+            asked.get("workspaces"),
+        )
+        key |= {"role_id": asked.get("role_id"), "org_role_id": asked.get("org_role_id")}
+        keys.append(key)
+        save()
+        # The value before `short_key`: on one line, a filter that took the last field like `key` would take the wrong one.
+        # A nested object with a `key` of its own: what an answer LangSmith changed might hold.
+        nested = {"workspace": {"key": "OTHER"}} if held.get("nested") else {}
+        return answer({"key": LANGSMITH_VALUE, **key, **nested})
+    if method == "DELETE" and path.startswith(f"{keys_path}/"):
+        gone = [key for key in keys if key["id"] == path.removeprefix(f"{keys_path}/")]
+        if not gone:
+            return 22
+        held["keys"] = [key for key in keys if key not in gone]
+        save()
+        return answer(gone[0])
+    return 22
 
 
 if __name__ == "__main__":

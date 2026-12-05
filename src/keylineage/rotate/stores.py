@@ -1,9 +1,13 @@
 r"""Where a rotation writes a new secret: one command that reads the value from its input, per kind of store.
 
-A store is named as the graph names it: `aws-sm:SECRET_ID`, `azure-kv:VAULT/NAME`,
+A store is named as the graph names it: `aws-sm:SECRET_ID`, `aws-ssm:NAME`, `azure-kv:VAULT/NAME`,
 `databricks:SCOPE/KEY` or `vault:[MOUNT]KEY#FIELD`; a key a probe listed is
 `databricks:[HOST]SCOPE/KEY`, of the workspace at that host, and the plan then names the profile
-that asks it (`recipes.build`). A Vault secret is written one field at a time, so its field is named,
+that asks it (`recipes.build`). An AWS secret or parameter one of several probes listed is
+`aws-sm:[ACCOUNT/REGION]NAME` or `aws-ssm:[ACCOUNT/REGION]NAME`, and is written in that region. A
+repository's GitHub Actions secret is `gh-secret:HOST/OWNER/REPO:NAME`, as the graph names one in
+a repository cloned as `HOST/OWNER/REPO`. A Vault secret is written one field at a time, so its
+field is named,
 and the plan pins every `vault` command to the server and namespace this shell asks (`recipes.build`).
 Every writer takes the value on standard input, so it is never an argument. Between the program
 that makes a value and the one that stores it sit two filters:
@@ -18,10 +22,45 @@ A Databricks scope gives a value back only encoded, so it can be written to and 
 Vault's `kv patch FIELD=-` reads the one field from standard input and leaves the secret's other
 fields as they are; it is KV version 2's alone, and the plan checks the mount is one before
 anything is made. `kv get -field` prints the one field with no newline of its own.
+
+A GitHub Actions secret is written with `gh secret set NAME --repo HOST/OWNER/REPO --app actions`
+(gh 2.105.0). With no `--body`, gh reads the value from standard input when it cannot prompt, which
+it can only with a terminal on both standard input and output (`pkg/cmd/secret/set/set.go`
+`getBody`, `iostreams.CanPrompt`), and takes the newlines off its end. It seals the value with the
+repository's public key before it sends it, so the request carries only the sealed box; `GH_DEBUG`
+logs requests to standard error, which a secret step throws away, and is not passed on anyway
+(`run._environment`). GitHub never gives a secret's value back, so a GitHub secret can be written to
+and not copied from. Only a repository's own secret is written: an organisation's is written with
+the repositories it is given to (`--visibility`, which gh sets to `private` when it is not named),
+and an environment's is not told apart from the repository's in the graph's name. GitHub gives a job
+the secret at the lowest level, an environment's before the repository's ("Secrets reference",
+docs.github.com), so the plan first reads that the repository holds a secret of that name
+(`gh api repos/OWNER/REPO/actions/secrets/NAME`: its name and dates, never its value, and only to a
+login that may also write it), and a copy the graph says an environment holds too is refused
+(`fanout.stores_of`).
+
+A Parameter Store parameter is written with `put-parameter --overwrite --value file:///dev/stdin`.
+The aws tool loads a `file://` value itself, for every parameter but a few its source sets aside,
+and `ssm put-parameter --value` is not one of them: in AWS CLI 2.42 `awscli/paramfile.py` loads
+`file://` and `fileb://` with no setting to turn it off, and in 1.46 `cli_follow_urlparam` turns
+off only `http://` and `https://` (its `PARAMFILE_DISABLED` does not name this parameter). So the value is never the
+literal text `file:///dev/stdin`. A parameter is written only where it is already a SecureString,
+and with the KMS key and tier it has: the plan reads both first (`describe-parameters`, which
+gives no value; `recipes.build`), since a write that names no key is encrypted under the account's
+`aws/ssm` key ("If you don't specify a key ID, the system uses the default key", PutParameter,
+SSM API reference), and one that names no tier takes the account's default tier. Its policies are
+kept ("All existing policies are preserved until you send new policies"). The old value stays in
+the parameter's history, as Secrets Manager keeps the old one as `AWSPREVIOUS`, until 100 newer
+versions push it out; with 100 there and a label on the oldest, the write fails
+(`ParameterMaxVersionLimitExceeded`, "Parameter Store versions"). A standard parameter holds 4 KB,
+an advanced one 8 KB. A parameter is never named by its ARN, and a shared one is written in the
+account that owns it. A reader of a label or a version keeps the old value: a write moves neither
+(`guard.pinned` lists such readers).
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -31,9 +70,19 @@ from .plan import NOT_EMPTY, STRIP_NEWLINES, PlanError
 
 _AWS_ID = re.compile(r"[A-Za-z0-9/_+=.@:][A-Za-z0-9/_+=.@:-]{0,2047}")
 # A secret one of several AWS probes listed, named by its account and region (`aws-sm:[ACCOUNT/REGION]NAME`).
-_AWS_SCOPED = re.compile(
-    r"\[(?P<account>[0-9]{12})/(?P<region>[a-z]{2}(?:-[a-z]{1,12}){1,3}-[0-9])\](?P<name>[A-Za-z0-9/_+=.@-]{1,512})"
-)
+_AWS_PLACE = r"\[(?P<account>[0-9]{12})/(?P<region>[a-z]{2}(?:-[a-z]{1,12}){1,3}-[0-9])\]"
+_AWS_SCOPED = re.compile(_AWS_PLACE + r"(?P<name>[A-Za-z0-9/_+=.@-]{1,512})")
+# A parameter's name, as AWS allows one (`a-zA-Z0-9_.-` and `/`, at most 1011 characters). It is never an option to the
+# tool, and has no colon, so it is never a file or a URL the tool would follow. A parameter is never named by its ARN.
+_SSM_NAME = r"(?P<name>(?!-)[A-Za-z0-9_./-]{1,1011})"
+_SSM = re.compile(_SSM_NAME)
+_SSM_SCOPED = re.compile(_AWS_PLACE + _SSM_NAME)
+# One parameter, by its exact name: unfiltered, `describe-parameters` lists them all.
+SSM_FILTER = re.compile("Key=Name,Option=Equals,Values=" + _SSM_NAME)
+# A KMS key as a parameter names it (`^([a-zA-Z0-9:/_-]+)$`, 1 to 256 characters, PutParameter): a key id, a key ARN,
+# an alias or an alias ARN. Never an option, a file or a URL.
+SSM_KEY = r"(?!.*://)[A-Za-z0-9:/_][A-Za-z0-9:/_-]{0,255}"
+SSM_TIERS = r"Standard|Advanced"
 _KV = re.compile(
     r"(?P<vault>[A-Za-z0-9][A-Za-z0-9-]{2,23})/(?P<name>[0-9A-Za-z][0-9A-Za-z-]{0,126})"
 )
@@ -47,12 +96,18 @@ _VAULT = re.compile(
     r"(?P<key>(?:(?!\.\.?/)[A-Za-z0-9_.@][A-Za-z0-9_.@-]*/)*(?!\.\.?(?:#|\Z))[A-Za-z0-9_@][A-Za-z0-9_.@-]*)"
     r"#(?P<field>[A-Za-z0-9_.][A-Za-z0-9_.-]{0,127})"
 )
-KINDS = ("aws-sm", "azure-kv", "databricks", "vault")
+# A repository's GitHub Actions secret: the host, owner and repository as `gh --repo` takes them, then the name as
+# GitHub stores it, in capitals (`[A-Z0-9_]`, never starting with a digit or `GITHUB_`).
+_GH_SECRET = re.compile(
+    r"(?P<repo>(?P<host>[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)/(?P<owner>[A-Za-z0-9][A-Za-z0-9-]{0,38})"
+    r"/(?P<name>(?!\.\.?:)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99})):(?P<secret>(?!GITHUB_)[A-Z_][A-Z0-9_]{0,254})"
+)
+KINDS = ("aws-sm", "aws-ssm", "azure-kv", "databricks", "gh-secret", "vault")
 
 
 @dataclass(frozen=True)
 class Store:
-    """Validated target secret store descriptor (`aws-sm`, `azure-kv`, or `databricks`).
+    """Validated target secret store descriptor (`aws-sm`, `aws-ssm`, `azure-kv`, `databricks`, `gh-secret` or `vault`).
 
     Attributes:
         kind: Store kind identifier.
@@ -64,12 +119,13 @@ class Store:
 
     @property
     def scope(self) -> tuple[str, str]:
-        """An AWS secret's account and region where its name says them; empty for any other.
+        """An AWS secret's or parameter's account and region where its name says them; empty for any other.
 
         Returns:
             The account and region, or ("", "").
         """
-        found = _AWS_SCOPED.fullmatch(self.address) if self.kind == "aws-sm" else None
+        pattern = {"aws-sm": _AWS_SCOPED, "aws-ssm": _SSM_SCOPED}.get(self.kind)
+        found = pattern.fullmatch(self.address) if pattern else None
         return (found["account"], found["region"]) if found else ("", "")
 
     @property
@@ -90,6 +146,66 @@ class Store:
             if found
             else ("--secret-id", self.address)
         )
+
+    @property
+    def github(self) -> tuple[str, str, str, str]:
+        """A GitHub secret's host, owner, repository and name; empty for any other store.
+
+        Returns:
+            The host, the owner, the repository and the secret's name, or four empty strings.
+        """
+        found = _GH_SECRET.fullmatch(self.address) if self.kind == "gh-secret" else None
+        return (
+            (found["host"], found["owner"], found["name"], found["secret"])
+            if found
+            else ("", "", "", "")
+        )
+
+    @property
+    def parameter(self) -> tuple[str, str]:
+        """A parameter's region, where its name says it, and its name; empty for any other store.
+
+        Returns:
+            The region (empty when the name does not say it) and the parameter's name, or two empty strings.
+        """
+        if self.kind != "aws-ssm":
+            return ("", "")
+        found = _SSM_SCOPED.fullmatch(self.address)
+        return (found["region"], found["name"]) if found else ("", self.address)
+
+    @property
+    def held_as(self) -> tuple[str, str]:
+        """The names a plan keeps a parameter's KMS key and tier under, read before it is written; one pair per parameter.
+
+        Returns:
+            The names of the KMS key and of the tier, as `<<name>>` placeholders take them.
+        """
+        tag = hashlib.sha256(self.address.encode()).hexdigest()[:12]
+        return (f"ssm_key_{tag}", f"ssm_tier_{tag}")
+
+    def _ssm(self) -> tuple[str, ...]:
+        """The parameter's name and, where its name says it, the region it is asked in."""
+        region, name = self.parameter
+        return (*(("--region", region) if region else ()), "--name", name)
+
+    def described(self) -> tuple[str, ...]:
+        """The read of a parameter's KMS key and tier, or of whether a GitHub repository holds a secret; never a value.
+
+        Returns:
+            The command that prints a parameter's KMS key and tier as JSON, or a GitHub secret's name.
+        """
+        if self.kind == "gh-secret":
+            host, owner, repository, name = self.github
+            return (
+                "gh", "api", "--hostname", host, "--method", "GET",
+                f"repos/{owner}/{repository}/actions/secrets/{name}", "--jq", ".name",
+            )  # fmt: skip
+        region, name = self.parameter
+        return (
+            "aws", "ssm", "describe-parameters", *(("--region", region) if region else ()),
+            "--parameter-filters", f"Key=Name,Option=Equals,Values={name}",
+            "--query", ssm_query(name), "--output", "json",
+        )  # fmt: skip
 
     @property
     def spec(self) -> str:
@@ -115,9 +231,29 @@ class Store:
                 "--secret-string",
                 "file:///dev/stdin",
             )
+        if self.kind == "aws-ssm":
+            # Its type, KMS key and tier, as read before (`described`): so the write keeps them.
+            key, tier = self.held_as
+            return (
+                "aws", "ssm", "put-parameter", *self._ssm(), "--type", "SecureString",
+                "--key-id", f"<<{key}>>", "--tier", f"<<{tier}>>", "--overwrite",
+                "--value", "file:///dev/stdin",
+            )  # fmt: skip
         if self.kind == "databricks":
             scope, key = self.address.split("]")[-1].split("/")
             return ("databricks", "secrets", "put-secret", scope, key)
+        if self.kind == "gh-secret":
+            host, owner, repository, name = self.github
+            return (
+                "gh",
+                "secret",
+                "set",
+                name,
+                "--repo",
+                f"{host}/{owner}/{repository}",
+                "--app",
+                "actions",
+            )
         if self.kind == "vault":
             # `--` ends the options: what follows is the secret's path and `FIELD=-`, the one field, from standard input.
             mount, key, field = self.secret
@@ -147,8 +283,18 @@ class Store:
                 "--output",
                 "text",
             )
+        if self.kind == "aws-ssm":
+            # `--output text` prints the value and a newline, which the step's `tr` takes off (as `copies verify` reads it).
+            return (
+                "aws", "ssm", "get-parameter", *self._ssm(), "--with-decryption",
+                "--query", "Parameter.Value", "--output", "text",
+            )  # fmt: skip
         if self.kind == "databricks":
             raise PlanError("a Databricks scope cannot be copied from: name another store first")
+        if self.kind == "gh-secret":
+            raise PlanError(
+                "GitHub never gives a secret's value back, so it cannot be copied from: name another store first"
+            )
         if self.kind == "vault":
             mount, key, field = self.secret
             return ("vault", "kv", "get", f"-mount={mount}", f"-field={field}", "--", key)
@@ -167,6 +313,23 @@ class Store:
             "--output",
             "tsv",
         )
+
+
+def ssm_query(name: str) -> str:
+    """The query of the one read of a parameter a plan makes: its KMS key and tier, if it is a SecureString of that name.
+
+    No value is in what `describe-parameters` gives back. The item kept is the one of the name asked, whatever else the
+    filter let through, and the name holds no quote. As JSON, which the tool makes of every page: as text, each page
+    would be printed on its own, and a page may hold nothing ("between zero and the value of MaxResults",
+    DescribeParameters).
+
+    Args:
+        name: The parameter's name.
+
+    Returns:
+        The query, for `--query`.
+    """
+    return f"Parameters[?Name=='{name}' && Type=='SecureString'].{{KeyId: KeyId, Tier: Tier}} | [0]"
 
 
 def parse(spec: str, default_kind: str = "") -> Store:
@@ -189,20 +352,48 @@ def parse(spec: str, default_kind: str = "") -> Store:
         or (_AWS_ID.fullmatch(address) and (":" not in address or address.startswith("arn:aws")))
     ):
         return Store(kind, address)
+    if kind == "aws-ssm" and (_SSM.fullmatch(address) or _SSM_SCOPED.fullmatch(address)):
+        return Store(kind, address)
     if kind == "azure-kv" and _KV.fullmatch(address):
         return Store(kind, address)
     if kind == "databricks" and _DATABRICKS.fullmatch(address):
         return Store(kind, address)
     if kind == "vault" and _VAULT.fullmatch(address):
         return Store(kind, address)
+    if kind == "gh-secret" and _GH_SECRET.fullmatch(address):
+        return Store(kind, address)
     raise PlanError(
-        "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly; an AWS secret may name its account and region, aws-sm:[ACCOUNT/REGION]NAME, and a Databricks key its workspace's host, databricks:[HOST]SCOPE/KEY"
+        "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD, written plainly; an AWS secret may name its account and region, aws-sm:[ACCOUNT/REGION]NAME, and a Databricks key its workspace's host, databricks:[HOST]SCOPE/KEY"
         + (
             "; a Vault secret is written one field at a time, vault:[MOUNT]KEY#FIELD"
             if kind == "vault"
+            else "; a GitHub Actions secret is a repository's, named as GitHub stores it (A-Z, 0-9 and _, not starting with a digit or GITHUB_)"
+            if kind == "gh-secret"
             else ""
         )
+        if kind != "aws-ssm"
+        else "a parameter is aws-ssm:NAME, or aws-ssm:[ACCOUNT/REGION]NAME where several accounts are probed: by its name (letters, digits and _ . / -, not starting with -), never its ARN or a version; a shared parameter is written in the account that owns it"
     )
+
+
+def github_read_refusal(command: tuple[str, ...]) -> str:
+    """Why a `gh` read is not the one a plan makes (`Store.described`); empty when it is.
+
+    Args:
+        command: A read step's command, starting with `gh`.
+
+    Returns:
+        Why a check may not run it unapproved; empty when it may.
+    """
+    if len(command) == 9 and command[6].count("/") == 5:
+        _, owner, repository, _, _, name = command[6].split("/")
+        try:
+            store = parse(f"gh-secret:{command[3]}/{owner}/{repository}:{name}")
+        except PlanError:
+            store = None
+        if store is not None and store.described() == tuple(command):
+            return ""
+    return "a gh read is only of whether a repository holds one secret, by its name, as a plan writes it"
 
 
 def parse_all(specs: Sequence[str], default_kind: str = "") -> tuple[Store, ...]:

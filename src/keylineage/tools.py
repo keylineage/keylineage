@@ -1,7 +1,7 @@
 """The vendor tools keylineage asks through: whether each is installed, at what version, and as whom it is logged in.
 
 Every store and host with a command-line tool of its own is asked through it, and that tool holds the
-login; keylineage holds none. A vendor with no tool of its own (OpenAI) is asked with `curl`, which
+login; keylineage holds none. A vendor with no tool of its own (OpenAI, LangSmith) is asked with `curl`, which
 holds no login: it sends an admin key the operator gives keylineage in an environment variable
 (`rotate/http.py`), and of the programs keylineage starts only a plan's `curl` is given it
 (`http.unshared`). This says, for each tool, what is ready: its version, and who it is logged in as,
@@ -48,13 +48,18 @@ NEEDS = {
     "rotate pinecone-api-key": ("pc",),
     "rotate openai-api-key": ("curl",),
     "rotate gcp-service-account-key": ("gcloud",),
+    "rotate langsmith-api-key": ("curl",),
     "rotate kubernetes-sync": ("kubectl",),
     "naming apply --pr": ("git", "gh", "glab"),
     "pr-check": ("git",),
 }
 # What a command needs set in the environment beside its tools: the admin key `curl` sends (`rotate/http.py`).
 # Only whether it is set is asked; its value is never read.
-VARIABLES = {"rotate openai-api-key": (http.VENDORS["openai"].variable,)}
+VARIABLES = {
+    "rotate openai-api-key": (http.VENDORS["openai"].variable,),
+    # One variable for every region: each region's vendor sends the same admin key.
+    "rotate langsmith-api-key": (http.VENDORS["langsmith-us"].variable,),
+}
 # commands that need only one of the source hosts' tools they list, each host asked through its own; and of the rest, all
 EITHER = {
     "repos list": frozenset({"gh", "glab"}),

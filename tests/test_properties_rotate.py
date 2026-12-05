@@ -27,7 +27,7 @@ SETTINGS = settings(
     suppress_health_check=[HealthCheck.too_slow],
 )
 PLAIN = st.text(alphabet="abcXYZ0123456789-_./:", min_size=1, max_size=12)
-AWS_STORES = ["aws-sm:app/key", "aws-sm:app/other"]
+AWS_STORES = ["aws-sm:app/key", "aws-sm:app/other", "aws-ssm:/app/key"]
 AZURE_STORES = ["azure-kv:kv-prod/key", "azure-kv:kv-prod/other"]
 STORES_BY_RECIPE = {
     "aws-iam-key": AWS_STORES,
@@ -38,9 +38,16 @@ STORES_BY_RECIPE = {
     "pinecone-api-key": ["vault:[secret]app/key#api_key", "azure-kv:kv-prod/key"],
     "openai-api-key": ["vault:[secret]app/key#api_key", "aws-sm:app/key"],
     "gcp-service-account-key": ["vault:[secret]app/key#key_file", "azure-kv:kv-prod/key"],
+    "langsmith-api-key": ["vault:[secret]app/key#api_key", "azure-kv:kv-prod/key"],
     "kubernetes-sync": [],  # it writes no store
 }
-ALL_STORES = [*AWS_STORES, *AZURE_STORES, "databricks:ml/key", "vault:[secret]app/key#api_key"]
+ALL_STORES = [
+    *AWS_STORES,
+    *AZURE_STORES,
+    "databricks:ml/key",
+    "vault:[secret]app/key#api_key",
+    "gh-secret:github.com/acme/app:API_KEY",
+]
 PHASES_BY_RECIPE = {
     "aws-iam-key": ("introduce", "retire", "remove"),
     "azure-storage-key": ("introduce", "retire"),
@@ -50,6 +57,7 @@ PHASES_BY_RECIPE = {
     "pinecone-api-key": ("introduce", "retire"),
     "openai-api-key": ("introduce", "retire"),
     "gcp-service-account-key": ("introduce", "retire", "remove"),
+    "langsmith-api-key": ("introduce", "retire"),
     "kubernetes-sync": ("sync",),
 }
 
@@ -161,6 +169,20 @@ def valid_case(draw) -> tuple[str, str, dict]:
             "old_key": old,
             "new_key": draw(key.filter(lambda k: k != old)),
         }
+    elif recipe == "langsmith-api-key":
+        key = st.uuids().map(str)
+        old = draw(key)
+        options |= {
+            "organization": draw(key),
+            "old_key": old,
+            "new_key": draw(key.filter(lambda k: k != old)),
+            "langsmith_role_id": draw(key),
+            "langsmith_org_role_id": draw(key),
+            "langsmith_region": draw(
+                st.sampled_from(["", "us", "eu", "apac", "aws-us", "azure-us"])
+            ),
+            "name": f"LANGSMITH__{draw(st.sampled_from(['PROD', 'EVALS']))}__{draw(st.sampled_from(['TRACING', 'ADMIN']))}__V{draw(st.integers(1, 9))}",
+        }
     else:  # databricks-token
         old = draw(st.from_regex(r"[0-9a-f]{32}", fullmatch=True))
         options |= {
@@ -193,6 +215,9 @@ def any_options(draw) -> dict:
         "project": draw(PLAIN),
         "organization": draw(PLAIN),
         "name": draw(st.sampled_from(["", "PINECONE__X__PROJECT_EDITOR__V1", "bad"])),
+        "langsmith_region": draw(st.sampled_from(["", "us", "eu", "mars"])),
+        "langsmith_role_id": draw(PLAIN),
+        "langsmith_org_role_id": draw(PLAIN),
         "context": draw(PLAIN),
         "namespace": draw(PLAIN),
         "external_secret": draw(st.lists(PLAIN, max_size=2)),

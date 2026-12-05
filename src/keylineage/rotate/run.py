@@ -25,9 +25,11 @@ from dataclasses import dataclass, replace
 from ..model import bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
-from ..verify import _TRACES
+from ..verify import _TRACES, HISTORY_ENABLED, PROFILE, aws_environment, history_command
 from . import gcp_iam, http, kubectl
+from . import stores as store_module
 from .plan import FLAGS, Plan, PlanError, Step, capturable, choose, fill, named, placeholders
+from .stores import SSM_FILTER, SSM_KEY, ssm_query
 
 STEP_TIMEOUT_SECONDS = 120
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -45,10 +47,11 @@ CURL_UNSET = ("CURL_HOME", "SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "
 # What a value filled into a step that changes something, or into `curl`, may be: a plain id, never `.`, `/`, `@` or `:`,
 # which can change where a command acts (`_filled`).
 _PLAIN_FILLED = re.compile(r"[A-Za-z0-9_-]{1,200}")
-# What a value an earlier step took may be instead, by the `matches` of the read that took it: a closed table, empty
-# now, so every such value must be a plain id. A store whose ids are not plain (a KMS key's alias or ARN, with `/` and
-# `:`) adds its read's pattern here, with the shape its value may be filled in as (`_filled`).
-FILLED_SHAPES: dict[str, re.Pattern[str]] = {}
+# What a value an earlier step took may be instead, by the `matches` of the read that took it: a closed table, so every
+# other such value must be a plain id. A parameter's KMS key is an alias or an ARN, with `/` and `:` (`alias/aws/ssm`,
+# `arn:aws:kms:...:key/...`), and is filled into `put-parameter --key-id`: never an option, a file or a URL
+# (`stores.SSM_KEY`, which the read that takes it `matches`).
+FILLED_SHAPES: dict[str, re.Pattern[str]] = {SSM_KEY: re.compile(SSM_KEY)}
 # The options that name where a step acts (a tool's profile, region, subscription, vault, project or account): no recipe
 # fills them, since they are written into the plan when it is made, so a value an earlier step took may not either.
 _WHERE = ("--profile", "--region", "--subscription", "--vault-name", "--project", "--account")
@@ -62,6 +65,7 @@ READS: dict[str, set[tuple[str, ...]]] = {
         ("iam", "list-access-keys"),
         ("iam", "get-access-key-last-used"),
         ("secretsmanager", "describe-secret"),
+        ("ssm", "describe-parameters"),
     },
     "az": {
         ("account", "show"),
@@ -91,6 +95,7 @@ READ_OPTIONS = {
         "--user-name",
         "--access-key-id",
         "--secret-id",
+        "--parameter-filters",
     },
     "az": {
         "--query",
@@ -152,7 +157,7 @@ TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when i
 # - otherwise (by a time, or as "the other key"): the undo is not run, and the detail gives the command that looks.
 # After a later program failed, or the first printed too much, the value was made: the undo runs (the reviews of
 # PR #11).
-NOTHING_MADE = "the first program failed, so it is taken to have made nothing"
+NOTHING_MADE = "the first program failed or could not be run, so it is taken to have made nothing"
 # What a step's detail says when it was refused before its first program started (a value not filled in, a filled read
 # not as keylineage writes it): nothing ran, so nothing was made. `execute` takes it as NOTHING_MADE (the review of
 # PR #15): the undo of a step that surely made nothing must not delete what another run of the plan made.
@@ -161,9 +166,10 @@ MAYBE_MADE = "it may have made its value"
 NO_ANSWER = {"curl": (16, 18, 28, 52, 55, 56, 92)}
 NOT_OF_FORM = "the output is not of the expected form"
 # What a find by name says when, after a step not known to have made its value, it answered and listed no value of that
-# name: there is nothing to undo, which is not a failed undo. A find that could not answer (its tool failed, or printed
-# what is not a list) still fails, and says where to look.
-NOTHING_TO_UNDO = "nothing to undo: no key of that name was made"
+# name: there is nothing to undo now, which is not a failed undo (status ok). The listing may lag, or not reach the key
+# (OpenAI's lists 100), so it gives the command to look again. A find that finds a key, or could not answer (its tool
+# failed, or printed what is not a list), fails: a key may be left (the reviews of PR #11).
+NOTHING_TO_UNDO = "nothing to undo: no key of that name is listed now (a listing can lag)"
 # A find by name that fails, after a step that made its value, is asked again until this many seconds have passed: a
 # listing can lag the change it should show, and two of the name fail the find. A find by time is asked once, since
 # asked again it could find a value someone else made meanwhile. AWS's find of "the other key" is asked again too
@@ -202,6 +208,8 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
         return gcp_iam.read_refusal(command)
     if tool == kubectl.PROGRAM:
         return kubectl.read_refusal(command)
+    if tool == "gh":
+        return store_module.github_read_refusal(command)
     if tool not in READS:
         return f"{bounded(tool)} runs no read keylineage writes"
     options: dict[str, str] = {}
@@ -222,14 +230,29 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
             return f"{bounded(words[0])} is not an option keylineage gives this read"
         options[words[0]] = words[1]
         words = words[2:]
+    # One parameter, by its exact name: unfiltered, `describe-parameters` lists them all. The filter is given no other read.
+    parameters = path == ["ssm", "describe-parameters"]
+    if "--parameter-filters" in options and not parameters:
+        return "--parameter-filters is not an option keylineage gives this read"
+    if parameters and (
+        (asked := SSM_FILTER.fullmatch(options.get("--parameter-filters", ""))) is None
+        or options.get("--query") != ssm_query(asked["name"])
+        or options.get("--output") != "json"
+    ):
+        return "a read of Parameter Store is of one parameter, by its exact name, for its KMS key and tier as JSON"
     if path[-2:] == ["keys", "list"] and options.get("--query") not in KEY_QUERIES:
         return (
             "a list of keys without the query that keeps only their names or number prints the keys"
         )
     for name, value in options.items():
-        if name == "--query" and not QUERIES.fullmatch(value):
+        # A parameter's query was checked above, whole: it is given no other read.
+        if name == "--query" and not parameters and not QUERIES.fullmatch(value):
             return f"its query {bounded(value)!r} is not one a recipe writes"
-        if name != "--query" and value and not PLAIN_VALUE.fullmatch(value):
+        if (
+            name not in ("--query", "--parameter-filters")
+            and value
+            and not PLAIN_VALUE.fullmatch(value)
+        ):
             return f"its {bounded(name)} {bounded(value)!r} is not a plain value: a URL or a file would be followed"
     return ""
 
@@ -266,6 +289,54 @@ def checkable(plan: Plan, environ: dict[str, str] | None = None) -> None:
 Runner = Callable[[tuple[tuple[str, ...], ...], bool], tuple[bool, str, str]]
 
 
+def _aws_profiles(plan: Plan) -> list[str]:
+    """The aws profiles a plan's steps that carry a value run under: each `--profile` named, or the one the environment selects."""
+    profiles: set[str] = set()
+    for step in plan.steps:
+        for command in step.pipeline if step.carries_secret else ():
+            if command[0] != "aws":
+                continue
+            named_here = [
+                word.removeprefix("--profile=")
+                for at, word in enumerate(command)
+                if word.startswith("--profile=")
+            ] + [command[at + 1] for at, word in enumerate(command[:-1]) if word == "--profile"]
+            profiles.update(named_here or [""])
+    return sorted(profiles)
+
+
+def history_refusal(plan: Plan, run: Runner) -> str:
+    """Why a plan is not run: an aws profile its values pass through keeps the tool's history; empty when none does.
+
+    The aws tool keeps every request and answer, a key's value in them, in `~/.aws/cli/history/history.db` when the
+    profile says `cli_history = enabled`: outside every store, and after the rotation. Each profile is asked before any
+    step runs, in a check too, in the environment the steps are run in (`verify.history_command`).
+
+    Args:
+        plan: The plan to run.
+        run: Runs one pipeline, as `execute` is given it.
+
+    Returns:
+        Why the plan is not run, or an empty string.
+    """
+    for profile in _aws_profiles(plan):
+        if profile and not PROFILE.fullmatch(profile):
+            return f"the aws profile {bounded(profile)!r} is not a plain name"
+        command = history_command(profile)
+        ok, said, detail = run((command,), False)
+        which = f"the aws profile {profile}" if profile else "the aws profile this shell selects"
+        if ok and said.strip() == HISTORY_ENABLED:
+            return (
+                f"{which} keeps a history of what the aws tool sends and is answered (cli_history = enabled), "
+                f"which would keep the new key's value in ~/.aws/cli/history: turn it off "
+                f"(aws {'--profile ' + profile + ' ' if profile else ''}configure set cli_history disabled) and run this again"
+            )
+        # Not set: `configure get` prints nothing and ends with 1, which is all `_read_step` then says.
+        if not ok and detail != "exit code 1":
+            return f"whether {which} keeps the aws tool's history could not be asked ({shlex.join(command)}): {detail}"
+    return ""
+
+
 def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     """Build the subprocess environment for a rotation step command.
 
@@ -296,6 +367,8 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
         # A user's kuberc can set a command's options or name aliases: it is left unread, so the command runs as written
         # (kubernetes.io/docs/reference/kubectl/kuberc: `KUBERC=off`, or the feature gate `KUBECTL_KUBERC=false`).
         environ |= {"KUBERC": "off", "KUBECTL_KUBERC": "false"}
+    if command[:1] == ("aws",):
+        environ = aws_environment(environ)
     # gcloud with `core/log_http` set in its configuration writes every HTTP answer to its log files: a new key's, made
     # by `keys create`, too. The variable comes before the configuration.
     return {
@@ -390,7 +463,9 @@ def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]
                     env=_environment(command),
                 )
             except OSError as err:
-                return False, "", f"{command[0]} could not be run: {err.strerror or err}"
+                # The program that makes the value never started: it made nothing.
+                unrun = f"{command[0]} could not be run: {err.strerror or err}"
+                return False, "", f"{unrun}: {NOTHING_MADE}" if position == 0 else unrun
             if upstream is not None:
                 upstream.close()  # this process's copy of the pipe: the data is never read here
             upstream = process.stdout
@@ -609,13 +684,18 @@ def _checked(
     return StepResult(name, step.effect, "ok", shown)
 
 
-def _look(step: Step, captured: dict[str, str]) -> str:
+def _find(step: Step, captured: dict[str, str]) -> str:
     """The undo's find, as this run filled it in, for a person to run: the first read of the undo finds what was made."""
     look = next((u.pipeline[0] for u in step.undo if u.effect == "read"), None)
     try:
-        return f": look with {shlex.join(fill(look, captured))}" if look else ""
+        return shlex.join(fill(look, captured)) if look else ""
     except PlanError:
         return ""
+
+
+def _look(step: Step, captured: dict[str, str]) -> str:
+    find = _find(step, captured)
+    return f": look with {find}" if find else ""
 
 
 def _undo(
@@ -661,11 +741,16 @@ def _reported(
         except PlanError:  # a later undo step needs what no step gave: nothing to show
             shown = ""
         delete = f": if this run made it, delete it with {shown}" if shown else ""
+        # Failed, though the find did as asked: a key may be left, which a scan of the log for failures must see.
         return replace(
-            found, detail=f"a key named {named(find)} exists (id {found.output}){delete}"
+            found,
+            status="failed",
+            detail=f"a key named {named(find)} exists (id {found.output}){delete}",
         )
     if not found.output and found.detail == NOT_OF_FORM:
-        return replace(found, status="ok", detail=NOTHING_TO_UNDO)
+        # The find just ran, filled in from what this run captured: it fills in again.
+        again = f"; look again with {_find(step, captured)} in a minute"
+        return replace(found, status="ok", detail=f"{NOTHING_TO_UNDO}{again}")
     return _may_remain(step, found, captured)
 
 
@@ -710,6 +795,9 @@ def execute(
             f"{unset[0]} is not set (or is empty), and the plan's curl sends it: "
             f'read -rs {unset[0]}, then run {unset[0]}="${unset[0]}" keylineage ...'
         )
+    kept = history_refusal(plan, run)
+    if kept:
+        raise PlanError(kept)
     # Which read took each value a later step is given: what the value may be filled in as hangs on it (`_shape`).
     takers = {
         taker.capture: taker.matches or ""

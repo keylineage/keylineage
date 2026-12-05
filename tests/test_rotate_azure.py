@@ -280,7 +280,7 @@ def test_a_secret_that_was_never_added_leaves_nothing_to_delete(clouds, tmp_path
     # The program that adds the secret failed. The undo's find, by the plan's display name, is asked and lists none.
     assert f"(az ad failed (exit code 1): {rotate_run.NOTHING_MADE})\n" in out
     assert (
-        f"ok       add-and-store/undo/find-the-new-secret [read] ({rotate_run.NOTHING_TO_UNDO})\n"
+        f"ok       add-and-store/undo/find-the-new-secret [read] ({rotate_run.NOTHING_TO_UNDO}; look again with az ad app credential list"
         in out
     )
     assert not any("delete" in call for call in clouds.calls())
@@ -463,7 +463,7 @@ def test_the_name_given_to_a_new_application_secret_depends_on_what_it_replaces(
         ),
         (
             lambda: azure.storage_key(GROUP, STORAGE_ACCOUNT, "key1", stores=["no-kind-given"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             lambda: azure.app_secret("not-a-guid", OLD_SECRET, stores=["azure-kv:kv-prod/a"]),
@@ -558,6 +558,7 @@ def test_every_recipe_is_offered_by_name_and_made_from_loose_options():
         "databricks-token",
         "gcp-service-account-key",
         "kubernetes-sync",
+        "langsmith-api-key",
         "openai-api-key",
         "pinecone-api-key",
     ]
@@ -626,7 +627,7 @@ def test_a_store_of_no_known_kind_or_not_plainly_written_is_refused(spec):
     with pytest.raises(
         PlanError,
         match=re.escape(
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly"
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD, written plainly"
         ),
     ):
         parse(spec)
