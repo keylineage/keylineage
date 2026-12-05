@@ -121,6 +121,16 @@ GITHUB_TOKENS = frozenset(
     {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
 )
 ENTERPRISE_TOKENS = frozenset({"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"})
+# What a read of a GitHub secret prints: its name, or when it was last written (`updated_at`), never more.
+GITHUB_FIELDS = (".name", ".updated_at")
+# When a GitHub secret was last written, as GitHub's REST API gives it.
+GITHUB_WRITTEN = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
+# The kinds of store that keep no old value to go back to, and the command each is written with: a write of one that
+# timed out may have landed, so the key it was given is not deleted (`run.execute`). Neither can be copied from.
+NO_HISTORY = {
+    "databricks": ("databricks", "secrets", "put-secret"),
+    "gh-secret": ("gh", "secret", "set"),
+}
 
 
 @dataclass(frozen=True)
@@ -206,17 +216,20 @@ class Store:
         region, name = self.parameter
         return (*(("--region", region) if region else ()), "--name", name)
 
-    def described(self) -> tuple[str, ...]:
+    def described(self, field: str = ".name") -> tuple[str, ...]:
         """The read of a parameter's KMS key and tier, or of whether a GitHub repository holds a secret; never a value.
 
+        Args:
+            field: Of a GitHub secret, what is printed: its name, or when it was last written (`GITHUB_FIELDS`).
+
         Returns:
-            The command that prints a parameter's KMS key and tier as JSON, or a GitHub secret's name.
+            The command that prints a parameter's KMS key and tier as JSON, or a GitHub secret's name or time.
         """
         if self.kind == "gh-secret":
             host, owner, repository, name = self.github
             return (
                 "gh", "api", "--hostname", host, "--method", "GET",
-                f"repos/{owner}/{repository}/actions/secrets/{name}", "--jq", ".name",
+                f"repos/{owner}/{repository}/actions/secrets/{name}", "--jq", field,
             )  # fmt: skip
         region, name = self.parameter
         return (
@@ -446,9 +459,9 @@ def github_read_refusal(command: tuple[str, ...]) -> str:
             store = parse(f"gh-secret:{command[3]}/{owner}/{repository}:{name}")
         except PlanError:
             store = None
-        if store is not None and store.described() == tuple(command):
+        if store is not None and any(store.described(f) == tuple(command) for f in GITHUB_FIELDS):
             return ""
-    return "a gh read is only of whether a repository holds one secret, by its name, as a plan writes it"
+    return "a gh read is only of whether a repository holds one secret, by its name or when it was written, as a plan writes it"
 
 
 def parse_all(specs: Sequence[str], default_kind: str = "") -> tuple[Store, ...]:

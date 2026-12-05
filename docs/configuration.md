@@ -302,8 +302,21 @@ secret of that name (`gh api repos/OWNER/REPO/actions/secrets/NAME`, which gives
 and never its value), so a write never adds one. GitHub gives a job an environment's secret before
 the repository's, and the graph's name does not say which a workflow reads: a copy a probe listed
 in an environment is refused, to be replaced `--by-hand`, as is an organisation's secret, whose
-write would name the repositories it is given to. Where no probe listed all the repository's
-environments, the plan names the secret above its hash: check that no environment holds the name.
+write would name the repositories it is given to. So is a copy a workflow reads in a job of an
+environment whose secrets no probe listed, and a copy a probe of the repository did not find in
+the repository's own listing (an organisation's, or one the login could not list). Where no probe
+listed all the repository's environments, the plan names the secret above its hash: check that no
+environment holds the name.
+
+The plan also keeps when the secret was last written (`updated_at`), and reads it again after the
+write: a write GitHub does not say landed stops the plan there, with the new key in the stores
+before it. Such plans are schema 1.1. If `gh` gives no answer in time to the write, the write may
+have landed, and GitHub keeps no old value to go back to: the new key is not deleted, and the run
+says to write the secret again, or run `introduce` again. A Databricks scope is handled the same.
+
+A credential whose writable copies are only Databricks scopes and GitHub secrets cannot be planned
+whole, since neither gives its value back to copy from: name all but one `--by-hand`, or rotate with
+`--store`.
 
 `gh` takes the value from standard input and takes newlines and carriage returns off its end. A
 secret holds at most 48 KB. A run that Dependabot starts is given Dependabot's secrets, not Actions

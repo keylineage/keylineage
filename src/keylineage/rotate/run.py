@@ -168,6 +168,10 @@ NOTHING_MADE = "the first program failed or could not be run, so it is taken to 
 # PR #15): the undo of a step that surely made nothing must not delete what another run of the plan made.
 NOTHING_RUN = "nothing was run, so it made nothing"
 MAYBE_MADE = "it may have made its value"
+# What a step's detail says when the write to a store that keeps no old value (`stores.NO_HISTORY`) gave no answer in
+# time: the write may have landed, so the store may hold the new value and nothing else. The value is then not undone,
+# since deleting it could leave the store holding a key that no longer works (the logic review of PR #16).
+MAYBE_STORED = "the store may now hold the new value, and keeps no old one"
 NO_ANSWER = {"curl": (16, 18, 28, 52, 55, 56, 92)}
 NOT_OF_FORM = "the output is not of the expected form"
 # What a find by name says when, after a step not known to have made its value, it answered and listed no value of that
@@ -527,7 +531,11 @@ def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]
                 process.kill()
                 process.wait()
                 stopped = f"{command[0]} gave no answer in {STEP_TIMEOUT_SECONDS} seconds"
-                return False, "", f"{stopped}: {MAYBE_MADE}" if position == 0 else stopped
+                if position == 0:
+                    return False, "", f"{stopped}: {MAYBE_MADE}"
+                if last and command[:3] in store_module.NO_HISTORY.values():
+                    return False, "", f"{stopped}: {MAYBE_STORED}"
+                return False, "", stopped
             if code is None:
                 process.kill()
                 process.wait()
@@ -888,7 +896,12 @@ def execute(
             unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN))
             # The find the undo starts with: what it captures is what the later undo steps act on.
             find = next((inner for inner in step.undo if inner.effect == "read"), None)
-            if unsure and find is not None and find.by_name:
+            if MAYBE_STORED in result.detail and step.undo:
+                results[-1] = replace(
+                    result,
+                    detail=f"{result.detail}; nothing is undone, as the store may hold the new key: write the store again, or run introduce again",
+                )
+            elif unsure and find is not None and find.by_name:
                 results.append(_reported(step, find, undo_captured, run, takers))
             elif unsure and step.undo:
                 results[-1] = replace(

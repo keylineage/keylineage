@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -250,19 +251,28 @@ def _github(args: list[str], state: dict, save) -> int:
             sys.stderr.write("HTTP 404: Not Found\n")
             return 1
         held[repository][args[2]] = sys.stdin.read().rstrip("\r\n")
+        # When each was written: a second later at each write, unless the state says writes land and change nothing.
+        if not state.get("github_writes_nothing"):
+            written = state.setdefault("github_written", {})
+            written[f"{repository}:{args[2]}"] = written.get(f"{repository}:{args[2]}", 0) + 1
         save()
+        # A write that lands, and whose answer never comes.
+        if (Path(os.environ["FAKE_STORES"]) / "slow").exists():
+            time.sleep(30)
         return 0
     if (
         args[:2] == ["api", "--hostname"]
         and args[3:5] == ["--method", "GET"]
-        and args[6:] == ["--jq", ".name"]
+        and args[6] == "--jq"
+        and args[7:] in ([".name"], [".updated_at"])
     ):
         _, owner, repository, _, _, name = args[5].split("/")
         secrets = held.get(f"{args[2]}/{owner}/{repository}", {})
         if name not in secrets:
             sys.stderr.write("gh: Not Found (HTTP 404)\n")
             return 1
-        print(name)
+        times = state.get("github_written", {}).get(f"{args[2]}/{owner}/{repository}:{name}", 0)
+        print(name if args[7] == ".name" else f"2026-12-05T10:00:{times:02d}Z")
         return 0
     return 2
 
