@@ -4,7 +4,8 @@ Every canonical name is POSIX-safe (`UPPER_SNAKE_CASE` segments joined by `separ
 to `__`) and round-trip parseable. Nothing is guessed: schemas, provider overrides, instance/workspace
 aliases, repo-level project defaults, and explicit per-key metadata all come from `naming.toml`.
 The one provider known without being declared is one a keylineage recipe names its keys after
-(`RECIPE_PROVIDERS`): a name `rotate plan` gives a key is then a compliant name to every command.
+(`RECIPE_PROVIDERS`), under a policy whose separator is `__`, the only one the recipes take: a name
+`rotate plan` gives a key is then a compliant name to every command.
 """
 
 from __future__ import annotations
@@ -18,8 +19,11 @@ from ..model import bounded, open_regular
 
 MAX_POLICY_BYTES = 1 * 1024 * 1024
 # The providers a rotation recipe names its new keys after (`rotate plan --name`, `--link-names`):
-# a name it gives is the policy's, so its leading segment is a provider even where none is declared.
+# a name it gives is the policy's, so its leading segment is a provider even where none is declared. Only
+# under the separator `__`: a recipe refuses any other (`rotate/names.py`), so under `_` it gives no name,
+# and `OPENAI_API_KEY` there is a name like any other, not one a recipe gave.
 RECIPE_PROVIDERS = ("langsmith", "openai", "pinecone")
+RECIPE_SEPARATOR = "__"
 MAX_NAME_LENGTH = 128
 VALID_SEPARATORS = ("__", "_")
 VALID_CASES = ("upper",)
@@ -196,7 +200,7 @@ def provider_id_for_segment(policy: Policy, segment: str) -> str | None:
     for raw_id, _ in policy.schemas:
         if provider_segment(policy, raw_id) == segment:
             return raw_id
-    for raw_id in RECIPE_PROVIDERS:
+    for raw_id in RECIPE_PROVIDERS if policy.separator == RECIPE_SEPARATOR else ():
         if provider_segment(policy, raw_id) == segment:
             return raw_id
     return None

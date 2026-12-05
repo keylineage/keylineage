@@ -159,10 +159,12 @@ def test_retire_checks_both_keys_are_alike_then_deletes_the_old_one():
     assert [step.id for step in plan.steps] == [
         "organization",
         "old-key-is-in-the-organization",
+        "old-key-generation",
         "old-key-scope",
         "old-key-role",
         "old-key-org-role",
         "new-key-is-there",
+        "new-key-name",
         "new-key-scope",
         "new-key-role",
         "new-key-org-role",
@@ -171,6 +173,13 @@ def test_retire_checks_both_keys_are_alike_then_deletes_the_old_one():
     steps = {step.id: step for step in plan.steps}
     assert steps["new-key-is-there"].select == ("", "id", new, "id")
     assert steps["new-key-is-there"].expect == new
+    # The new key is the one introduce made: described by the plan's name, the generation after the old key.
+    assert steps["new-key-name"].select == ("", "id", new, "description")
+    assert steps["new-key-name"].expect == NAME
+    assert steps["old-key-generation"].matches == "(?!LANGSMITH__PROD__TRACING__V[0-9]+$).*"
+    third = {s.id: s for s in plan_for(phase="retire", new_key=new, name="LANGSMITH__PROD__TRACING__V3").steps}  # fmt: skip
+    assert third["old-key-generation"].expect == "LANGSMITH__PROD__TRACING__V2"
+    assert third["new-key-name"].expect == "LANGSMITH__PROD__TRACING__V3"
     # The new key is read from the listing as the old one is, and must have what the old one has.
     for which, key in (("old", LANGSMITH_OLD), ("new", new)):
         assert steps[f"{which}-key-scope"].select == ("", "id", key, "access_scope")
@@ -183,7 +192,7 @@ def test_retire_checks_both_keys_are_alike_then_deletes_the_old_one():
     # Its text promises no time: how long LangSmith takes a deleted service key is not documented.
     assert "minute" not in plan.steps[-1].says
     assert "for service keys how long is not documented" in plan.steps[-1].says
-    assert dict(plan.inputs) == {"new_key": new, "old_key": LANGSMITH_OLD, "org_role": LANGSMITH_ORG_ROLE, "organization": LANGSMITH_ORG, "region": "us", "role": LANGSMITH_ROLE}  # fmt: skip
+    assert dict(plan.inputs) == {"name": NAME, "new_key": new, "old_key": LANGSMITH_OLD, "org_role": LANGSMITH_ORG_ROLE, "organization": LANGSMITH_ORG, "region": "us", "role": LANGSMITH_ROLE}  # fmt: skip
     rotate_run.checkable(plan, HERE)
 
 
@@ -215,6 +224,8 @@ def test_the_longest_name_the_policy_allows_builds_both_phases():
         ({"name": "LANGSMITH__PROD__TRACING"}, "then the key's generation"),
         ({"phase": "retire"}, "retire needs new-key"),
         ({"phase": "retire", "new_key": LANGSMITH_OLD}, "retire needs new-key"),
+        # Retire finds the new key by its name too: without one, it has nothing to bind --new-key to.
+        ({"phase": "retire", "new_key": "0f0f0f0f-0000-4000-8000-000000000001", "name": ""}, "name must follow the naming policy's schema for langsmith"),
         ({"store": []}, "give one or more distinct stores"),
     ],
 )  # fmt: skip
@@ -228,6 +239,16 @@ def test_what_is_not_an_id_a_region_or_a_name_of_the_policy_is_refused(options, 
             LANGSMITH_ORG,
             LANGSMITH_OLD,
             stores=[VAULT],
+            name=NAME,
+            role=LANGSMITH_ROLE,
+            org_role=LANGSMITH_ORG_ROLE,
+        )
+    with pytest.raises(PlanError, match="retire needs the naming policy"):
+        langsmith.plan(
+            LANGSMITH_ORG,
+            LANGSMITH_OLD,
+            "retire",
+            new_key="0f0f0f0f-0000-4000-8000-000000000001",
             name=NAME,
             role=LANGSMITH_ROLE,
             org_role=LANGSMITH_ORG_ROLE,
@@ -576,18 +597,51 @@ def test_a_refused_create_makes_nothing_and_stores_nothing(tools, tmp_path, capf
     assert held(tools)["vault"]["secret/ml/langsmith"]["api_key"] == "old"
 
 
-def test_retire_with_a_new_key_unlike_the_old_one_deletes_nothing(tools, tmp_path, capfd):
-    # --new-key mistyped, naming another live key: one of a workspace. Retire stops before the old key is deleted.
-    other = langsmith_key(
-        "0f0f0f0f-0000-4000-8000-000000000001", "someone else's", [LANGSMITH_WORKSPACE]
-    )
+NEW = "0f0f0f0f-0000-4000-8000-000000000001"
+
+
+@pytest.mark.parametrize(
+    ("other", "failed"),
+    [
+        # Another key of the whole organization, with the same roles: only its description tells it apart.
+        (
+            langsmith_key(NEW, "SOME_OTHER_APP"),
+            "new-key-name [read]: SOME_OTHER_APP (expected LANGSMITH__PROD__TRACING__V1)",
+        ),
+        # Named as the plan names the new key, but a workspace's: not like the old key.
+        (
+            langsmith_key(NEW, NAME, [LANGSMITH_WORKSPACE]),
+            "new-key-scope [read]: workspace (expected organization)",
+        ),
+        (
+            langsmith_key(NEW, NAME) | {"org_role_id": "0c0c0c0c-0000-4000-8000-000000000002"},
+            "new-key-org-role [read]",
+        ),
+    ],
+)
+def test_retire_with_a_new_key_not_the_one_introduce_made_deletes_nothing(
+    tools, tmp_path, capfd, other, failed
+):
+    # --new-key mistyped, naming another live key: retire stops before the old key is deleted.
     change(tools, keys=[langsmith_key(LANGSMITH_OLD, "prod"), other])
-    approved = planned(capfd, *ROLES, "--phase", "retire", "--new-key", other["id"], "--out", str(tmp_path / "r.json"))  # fmt: skip
+    approved = planned(capfd, *ROLES, "--phase", "retire", "--new-key", NEW, "--out", str(tmp_path / "r.json"))  # fmt: skip
     assert main(["rotate", "apply", str(tmp_path / "r.json"), "--approve", approved]) == 1
     out = capfd.readouterr().out
     assert "ok       new-key-is-there [read]" in out
-    assert "failed   new-key-scope [read]: workspace (expected organization)" in out
-    assert [key["id"] for key in held(tools)["langsmith"]["keys"]] == [LANGSMITH_OLD, other["id"]]
+    assert f"failed   {failed}" in out
+    assert [key["id"] for key in held(tools)["langsmith"]["keys"]] == [LANGSMITH_OLD, NEW]
+    assert {line[line.index("--request") + 1] for line in asked(tools)} == {"GET"}
+
+
+def test_retire_stops_when_the_old_key_is_not_the_generation_before(tools, tmp_path, capfd):
+    # The plan names __V3, so the old key must be __V2; it is __V1, and nothing is deleted.
+    change(tools, keys=[langsmith_key(LANGSMITH_OLD, NAME), langsmith_key(NEW, "LANGSMITH__PROD__TRACING__V3")])  # fmt: skip
+    argv = [*BASE[:-1], "LANGSMITH__PROD__TRACING__V3", *ROLES, "--phase", "retire", "--new-key", NEW, "--out", str(tmp_path / "r.json")]  # fmt: skip
+    assert main(argv) == 0
+    approved = capfd.readouterr().out.strip().splitlines()[-1].removeprefix("plan hash: ")
+    assert main(["rotate", "apply", str(tmp_path / "r.json"), "--approve", approved]) == 1
+    assert f"failed   old-key-generation [read]: {NAME} (expected LANGSMITH__PROD__TRACING__V2)" in capfd.readouterr().out  # fmt: skip
+    assert len(held(tools)["langsmith"]["keys"]) == 2
 
 
 def test_an_answer_with_a_second_key_field_stores_nothing_and_the_key_made_is_deleted(

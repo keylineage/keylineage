@@ -394,8 +394,8 @@ no plan, and keylineage never reads it. Every request also names the organizatio
 The recipe rotates a service key of the whole organization, and gives the new key the old key's roles.
 Name them with `--langsmith-role-id` and `--langsmith-org-role-id`, as the key listing gives them; the plan
 checks that the old key has exactly those, and is the whole organization's, before anything is made, and
-retire checks the same of the new key before it deletes the old one. The listing is one request, made
-the way keylineage makes it (each id is a lower-case UUID; `role_id` and `org_role_id` are the key's):
+retire checks the same of the new key before it deletes the old one. The listing is one request, here in
+the shape keylineage uses (each id is a lower-case UUID; `role_id` and `org_role_id` are the key's):
 
 ```sh
 read -rs LANGSMITH_ADMIN_KEY && export LANGSMITH_ADMIN_KEY   # typed, not shown, and not in the shell's history
@@ -406,7 +406,9 @@ curl --disable --silent --show-error --fail --proto =https --variable %LANGSMITH
 
 The new key's description is its name, by the policy then its generation. A key keylineage did not make
 (any other description) is replaced by `__V1`; after that, each rotation is the next generation, and the old
-key must be described as the generation before:
+key must be described as the generation before. Retire is given the same `--name`: it checks the new key
+is described by it and the old key by the generation before, so a `--new-key` naming any other key, even
+one with the same roles, deletes nothing:
 
 ```sh
 keylineage rotate plan langsmith-api-key --organization ORG_ID --old-key OLD_KEY_ID \
@@ -414,7 +416,8 @@ keylineage rotate plan langsmith-api-key --organization ORG_ID --old-key OLD_KEY
   --name LANGSMITH__PROD__TRACING__V1 --store 'vault:[secret]ml/langsmith#api_key' --out langsmith.json
 keylineage rotate apply langsmith.json --approve HASH
 keylineage rotate plan langsmith-api-key --phase retire --organization ORG_ID --old-key OLD_KEY_ID \
-  --new-key NEW_KEY_ID --langsmith-role-id ROLE_ID --langsmith-org-role-id ORG_ROLE_ID --out retire.json
+  --new-key NEW_KEY_ID --langsmith-role-id ROLE_ID --langsmith-org-role-id ORG_ROLE_ID \
+  --name LANGSMITH__PROD__TRACING__V1 --out retire.json
 ```
 
 What to know before you run it:

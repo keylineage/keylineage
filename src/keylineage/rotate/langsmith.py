@@ -1,7 +1,7 @@
 """Rotating a LangSmith service key through LangSmith's API, asked with `curl` (`http.py`).
 
 `introduce` makes a new service key for the organization and stores it; `retire` deletes the old key.
-Both work during the change, which gives the overlap. A service key is the kind LangSmith asks code to
+Both are expected to work during the change (LangSmith documents nothing that revokes the old key). A service key is the kind LangSmith asks code to
 use; a person's own key (a personal access token) is made only as that person, and is not rotated here.
 
 The admin key (`LANGSMITH_ADMIN_KEY`: a service key or a token with the Organization Admin role, which
@@ -26,12 +26,13 @@ Only a key of the whole organization is rotated: a key of some workspaces would 
 request, and a body here is plain strings. The plan proves the old key is the whole organization's, and
 that its roles are the ones named (`--langsmith-role-id`, `--langsmith-org-role-id`, as the listing gives
 them), and makes the new key with those roles; retire proves the same of the new key before it deletes the
-old one, so a mistyped `--new-key` naming another key deletes nothing. Left to LangSmith, a key's
-workspace role is Admin: a rotation that did not name it could widen what the key may do.
+old one. Left to LangSmith, a key's workspace role is Admin: a rotation that did not name it could widen
+what the key may do.
 
 The new key is named as OpenAI's is (`names.py`): its `description` is the policy's name for the key, then
-its generation, `LANGSMITH__PROD__TRACING__V2`. The plan proves the old key is the generation before, or,
-for `V1`, no generation of this name.
+its generation, `LANGSMITH__PROD__TRACING__V2`. Both phases prove the old key is the generation before, or,
+for `V1`, no generation of this name, and retire proves the new key is described by the name itself: a
+`--new-key` naming any other key, even one of the same scope and roles, deletes nothing.
 
 Not checked against a live organization: that every key lists a `role_id` and an `org_role_id`. One that
 lists none stops the plan at its check of that role, before anything is made. A key's expiry is not
@@ -115,8 +116,8 @@ def plan(
         phase: Rotation phase (`introduce` or `retire`).
         stores: The stores the new key is written to during `introduce`; the first is written from the API.
         new_key: The id of the key made in `introduce`, for `retire`.
-        name: The new key's description, for `introduce`: the naming policy's name, then `__V<n>`.
-        policy: The naming policy the name follows; for `introduce`.
+        name: The new key's description: the naming policy's name, then `__V<n>`. Retire finds it on the new key.
+        policy: The naming policy the name follows.
         role: The id of the old key's workspace role, which the new key is given, and retire finds on both.
         org_role: The id of the old key's organization role, which the new key is given, and retire finds on both.
         region: The LangSmith region whose API is asked (`REGIONS`).
@@ -224,17 +225,30 @@ def plan(
         expect=old_key,
     )
 
+    if policy is None:
+        raise PlanError(f"{phase} needs the naming policy the new key's name follows")
+    base, number, _, _ = generation(name, policy, "langsmith")
+    inputs["name"] = name
+    before = (
+        {"expect": f"{base}__V{number - 1}"}
+        if number > 1
+        else {"matches": f"(?!{re.escape(base)}__V[0-9]+$).*"}
+    )
+    # Both phases: the old key is the generation before the new key's name, or, for `V1`, none of that name's.
+    old_generation = listed(
+        "old-key-generation",
+        f"Check that the old key is generation {number - 1} of {base}"
+        if number > 1
+        else f"Check that the old key is no generation of {base}: the new key is its first",
+        "id",
+        old_key,
+        "description",
+        **before,
+    )
+
     if phase == "introduce":
-        if policy is None:
-            raise PlanError("introduce needs the naming policy the new key's name follows")
-        base, number, _, _ = generation(name, policy, "langsmith")
         targets = store_module.parse_all(stores)
-        inputs |= {"name": name, "stores": ", ".join(t.spec for t in targets)}
-        before = (
-            {"expect": f"{base}__V{number - 1}"}
-            if number > 1
-            else {"matches": f"(?!{re.escape(base)}__V[0-9]+$).*"}
-        )
+        inputs["stores"] = ", ".join(t.spec for t in targets)
         # No `workspaces`: the new key is the whole organization's, as the old one is proven to be.
         body = {"description": name, "role_id": role, "org_role_id": org_role}
         # The texts that hold the name are short: a name of the policy's longest (128 characters, then `__V` and six
@@ -242,16 +256,7 @@ def plan(
         steps = [
             reached,
             in_organization,
-            listed(
-                "old-key-generation",
-                f"Check that the old key is generation {number - 1} of {base}"
-                if number > 1
-                else f"Check that the old key is no generation of {base}: the new key is its first",
-                "id",
-                old_key,
-                "description",
-                **before,
-            ),
+            old_generation,
             *scoped("old", old_key),
             listed(
                 "not-already-made",
@@ -274,8 +279,8 @@ def plan(
                 ),
                 carries_secret=True,
                 undo=(
-                    # Found by the key's description, its name, which no key had before (`not-already-made`): never
-                    # another's, so the undo runs even after a create taken to have made nothing.
+                    # Found by the key's description, its name, which no key had before (`not-already-made`). After a
+                    # create taken to have made nothing, the find runs and reports what it finds, and deletes nothing.
                     replace(
                         listed(
                             "find-the-new-key",
@@ -317,10 +322,12 @@ def plan(
     if not _ID.fullmatch(new_key) or new_key == old_key:
         raise PlanError("retire needs new-key, the id of the key made in the introduce phase")
     inputs["new_key"] = new_key
-    # The new key must be one like the old: a mistyped id naming another key, of some workspaces or other roles, stops here.
+    # The new key must be the one introduce made: described by the plan's name, the generation after the old key, and
+    # like the old key in scope and roles. A mistyped id naming any other key stops here, before the delete.
     steps = [
         reached,
         in_organization,
+        old_generation,
         *scoped("old", old_key),
         listed(
             "new-key-is-there",
@@ -329,6 +336,14 @@ def plan(
             new_key,
             "id",
             expect=new_key,
+        ),
+        listed(
+            "new-key-name",
+            f"Check that the new key is named {name}",
+            "id",
+            new_key,
+            "description",
+            expect=name,
         ),
         *scoped("new", new_key),
         Step(
