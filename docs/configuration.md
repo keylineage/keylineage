@@ -74,6 +74,13 @@ as = "github.com/acme/api"
 - Refused: a repository or file that two roots provide, and a root whose `as` lies inside another's.
   The error names both roots.
 
+### Environments
+
+An `[environments.NAME]` table declares a cluster a rotation reaches: its context, its namespaces,
+and the manifests deployed to it. `rotate plan kubernetes-sync --env NAME --workspace FILE` reads
+these tables; a scan does not, so they change no graph. See
+[several environments](#several-environments-env).
+
 `suggest` reads every root too, naming repositories as the graph does.
 
 ### Several probes of a kind
@@ -503,6 +510,114 @@ keylineage rotate plan pinecone-api-key --phase retire ...   # only once sync ha
 each wait. A plan holds at most 64 steps: one, then seven for each ExternalSecret and six for each
 workload. That is seven ExternalSecrets and two workloads, eight and one, one and nine, or none and
 ten. Make several plans for more, each for some of them.
+
+### Several environments (`--env`)
+
+Most keys reach more than one cluster: dev, stage and prod. Each is declared once, in the workspace
+file, and `--env` makes one plan for each, in the order given. Each plan is approved and applied on its
+own, and a later one is not applied until the one before it has been.
+
+A tree with a base and three overlays, each deployed to a cluster of its own:
+
+```text
+deploy/
+  base/            kustomization.yaml, external-secret.yaml, search.yaml
+  overlays/dev/    kustomization.yaml (resources: [../../base])
+  overlays/stage/  kustomization.yaml (resources: [../../base])
+  overlays/prod/   kustomization.yaml (resources: [../../base, index.yaml]), index.yaml
+```
+
+```toml
+keylineage = "workspace"
+version = 1
+root = "."
+copies = "statements/copies.toml"
+
+[environments.dev]
+context = "kind-dev"
+namespaces = ["ml"]
+paths = ["deploy/overlays/dev/**"]
+
+[environments.stage]
+context = "stage-eu"
+namespaces = ["ml"]
+paths = ["deploy/overlays/stage/**"]
+
+[environments.prod]
+context = "prod-eu"
+namespaces = ["ml"]
+paths = ["deploy/overlays/prod/**"]
+```
+
+```sh
+keylineage scan keylineage.toml --json graph.json
+keylineage rotate plan kubernetes-sync --env dev,stage,prod --workspace keylineage.toml \
+  --credential pinecone-prod --graph graph.json --out sync.json
+# writes sync.dev.json, sync.stage.json and sync.prod.json, each with its own hash
+keylineage rotate apply sync.dev.json --approve DEV_HASH
+keylineage rotate apply sync.stage.json --approve STAGE_HASH   # refused until dev has run
+keylineage rotate apply sync.prod.json --approve PROD_HASH     # refused until stage has run
+```
+
+- **An environment.** `context` is one context of your kubeconfig. `namespaces` are one or more, one
+  plan each; `--namespace` narrows that to one. `paths` are globs over the tree's files as the graph
+  names them (`*` inside one name, `**` across directories). Two environments may share a context
+  only with no namespace in common. A table keylineage cannot take is refused, saying why.
+- **Which objects are an environment's.** An ExternalSecret or a workload is an environment's when
+  its file matches one of its `paths`, or when it is read in a unit that does. Kustomize: the scan
+  follows an overlay's `resources` and `bases` inside the tree, and reads a base once in the unit
+  of each overlay that takes it in. So `deploy/overlays/prod/**` takes in the base as prod deploys
+  it, and the same base is dev's too, as dev deploys it. An object two environments take in is in both
+  plans.
+- **What the scan cannot place.** A remote base (`git::`, `github.com/...`) is not followed. A
+  transform it does not apply (`patches`, `components`, `replacements` and the rest) is listed as not
+  handled, as before; `namespace`, `namePrefix` and `nameSuffix` rename all of a unit's objects
+  together, so the join still holds, but the names a plan uses are those the files give. A chart's
+  templates are the same files in every environment, so a chart is told apart by its render: name the
+  render an environment deploys under `renders` (from the workspace file's folder), and give the
+  same render to the scan with `rendered`.
+- **What no environment takes in** is never guessed into one. Each such object the plan would have
+  taken is listed as not handled, with its file and line and the unit it was read in. Add its path
+  to the environment it is deployed to, or plan it with `--context`. What another environment takes in
+  is that environment's cluster, and left out of this plan.
+- **Files.** `--out sync.json` writes `sync.ENV.json`, or `sync.ENV.NAMESPACE.json` for an environment
+  of several namespaces. Every plan is made before any is written: if one cannot be made, none is.
+- **The plan says which environment.** Its inputs record `env`, and each after the first records
+  `after`, the hash of the plan before it. The text above the hash names the environment, its
+  context and namespace, and the plan it runs after.
+- **`--context` with `--env`** is refused unless it is that environment's context. `--context`
+  without `--env` works as before, and its plans keep their hash.
+
+**The order, and what it rests on.** `rotate apply` writes a log beside each plan it runs
+(`sync.dev.json.log`), a line for each step. A plan that records `after` is refused unless a log in its
+own folder shows an apply of the plan of that hash in which every step was `ok`: every read, every
+change, and every wait passed. A run that failed does not count; a later run that succeeded does. A
+check changes nothing and is not held back.
+
+What it proves is what the log says, and no more:
+
+- the log is a file: anyone who can write that folder can write one, and a log copied from elsewhere
+  counts;
+- the cluster may have changed since: by hand, by another tool, or by a GitOps controller;
+- the context's name is what was checked, not the server it points to;
+- only plans made together, by one `--env A,B,C`, are ordered. A plan made alone with `--env prod`
+  records no `after`, and runs whenever it is approved.
+
+**One key for every environment, or one each.** When dev, stage and prod read the same store entry, it
+is one credential, and `--env dev,stage,prod` orders its refresh across the three. When each reads its
+own entry (`ml/pinecone-dev`, `ml/pinecone-prod`), each entry is a credential of its own in the
+statement of copies, rotated by its own `introduce`, and synced by its own plan:
+
+```sh
+keylineage rotate plan kubernetes-sync --env dev --credential pinecone-dev \
+  --workspace keylineage.toml --graph graph.json --out dev.json
+keylineage rotate plan kubernetes-sync --env prod --credential pinecone-prod \
+  --workspace keylineage.toml --graph graph.json --out prod.json
+```
+
+Each plan finds only what reads its own credential in its own environment's manifests: prod's plan
+never refreshes dev's ExternalSecret. One `--env` list takes one credential, so plans of different
+keys are not ordered by keylineage: apply them in the order you choose.
 
 ### A Pinecone key's first generation (`rotate plan --phase create`)
 

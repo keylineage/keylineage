@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from ..model import bounded, scrubbed
+from ..model import bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
 from ..verify import _TRACES
@@ -33,6 +33,9 @@ STEP_TIMEOUT_SECONDS = 120
 MAX_OUTPUT_BYTES = 64 * 1024
 # How long a read that waits (`Step.waits`) rests before it is run again.
 WAIT_SECONDS = 5.0
+# The apply logs read for a plan that runs after another: at most this many, each at most this large.
+MAX_LOGS = 256
+MAX_LOG_BYTES = 16 * 1024 * 1024
 
 # What a check runs unapproved. A plan read back is a file like any other, and that a step is a "read"
 # is only what the file says: so a check runs a read step only when it is one keylineage writes. Each is
@@ -640,6 +643,47 @@ def succeeded(results: list[StepResult], reads_only: bool) -> bool:
         True when every step that ran succeeded; in a check, steps not run are allowed.
     """
     return all(r.status == "ok" or (reads_only and r.status == "not-run") for r in results)
+
+
+def applied(plan_hash: str, directory: str) -> bool:
+    """Whether an apply log in `directory` shows the plan of `plan_hash` applied, every step ok.
+
+    `rotate apply` writes a line for each step of a run beside the plan it ran (`PLAN.log`), the
+    steps not run and the undo steps included, so a run whose every line is `ok` ran every step, and
+    each wait passed. Any one such run will do: a rerun of a plan that changes nothing may fail and
+    leaves the first one as it was. Runs are told apart by their log and their time.
+
+    What it shows is what the log says, and no more: a log is a file, which anyone who can write the
+    directory can write, and the cluster may have been changed by hand since.
+
+    Args:
+        plan_hash: The hash of the plan that must have run.
+        directory: Where the plans and their logs are.
+
+    Returns:
+        True when some apply run of that plan logged every step ok.
+    """
+    runs: dict[tuple[str, str], list[object]] = {}
+    for name in sorted(n for n in os.listdir(directory) if n.endswith(".log"))[:MAX_LOGS]:
+        try:
+            with open_regular(os.path.join(directory, name)) as handle:
+                data = handle.read(MAX_LOG_BYTES + 1)
+        except (OSError, ValueError):
+            continue
+        if len(data) > MAX_LOG_BYTES:
+            continue
+        for line in data.decode("utf-8", "replace").splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if (
+                isinstance(entry, dict)
+                and entry.get("plan") == plan_hash
+                and entry.get("run") == "apply"
+            ):
+                runs.setdefault((name, str(entry.get("at"))), []).append(entry.get("status"))
+    return any(all(status == "ok" for status in statuses) for statuses in runs.values())
 
 
 def log_lines(plan: Plan, results: list[StepResult], reads_only: bool, at: str) -> str:

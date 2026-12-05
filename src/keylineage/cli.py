@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import posixpath
@@ -39,7 +40,7 @@ from . import probe as probe_module
 from .audit import audit
 from .diagram import markdown
 from .diff import PR_KINDS, diff
-from .model import MARKER_KEY, SCHEMA, bounded, open_to_write, read_json
+from .model import MARKER_KEY, SCHEMA, bounded, open_regular, open_to_write, read_json
 from .naming import purge
 from .progress import Progress
 from .readers import terraform as terraform_reader
@@ -794,8 +795,75 @@ def _clean(args: argparse.Namespace) -> int:
     return 0
 
 
+def _render_digest(path: str) -> str:
+    """The first digits of a render's SHA-256, as an evidence place names a document of it."""
+    with open_regular(path) as handle:
+        data = handle.read(rendered.MAX_BYTES + 1)
+    if len(data) > rendered.MAX_BYTES:
+        raise ValueError(f"{bounded(os.path.basename(path))} is larger than a render can be")
+    return hashlib.sha256(data).hexdigest()[: rendered.SHOWN]
+
+
+def _environments(args: argparse.Namespace) -> list[tuple[workspace.Environment, str]]:
+    """The environments `--env` names, in its order, each with the namespace of each of its plans."""
+    if not args.env:
+        if args.workspace:
+            raise ValueError(
+                "--workspace is read for the environments it declares: give --env NAME"
+            )
+        return []
+    if not args.workspace:
+        raise ValueError(
+            "--env names environments a workspace file declares: give --workspace FILE"
+        )
+    declared = {env.name: env for env in workspace.load(args.workspace).environments}
+    names = args.env.split(",")
+    unknown = [name for name in names if name not in declared]
+    if unknown:
+        raise ValueError(
+            f"the workspace declares no environment {bounded(unknown[0])!r}; it declares "
+            + (", ".join(declared) or "none")
+        )
+    if len(set(names)) != len(names):
+        raise ValueError("--env names each environment once, in the order its plans run")
+    chosen = [declared[name] for name in names]
+    differs = [env for env in chosen if args.context and env.context != args.context]
+    if differs:
+        raise ValueError(
+            f"--context {bounded(args.context)} is not environment {differs[0].name}'s context, {differs[0].context}: "
+            "give one of the two, or both the same"
+        )
+    lacking = [env for env in chosen if args.namespace and args.namespace not in env.namespaces]
+    if lacking:
+        raise ValueError(
+            f"environment {lacking[0].name} has no namespace {bounded(args.namespace)}: "
+            f"it has {', '.join(lacking[0].namespaces)}"
+        )
+    plans = [
+        (env, namespace)
+        for env in chosen
+        for namespace in env.namespaces
+        if not args.namespace or namespace == args.namespace
+    ]
+    if len(plans) > 1 and (args.external_secret or args.workload):
+        raise ValueError(
+            "named targets are one cluster's: with --external-secret or --workload, give one environment and one namespace"
+        )
+    return plans
+
+
+def _env_out(out: str, env: str, namespace: str, several: bool) -> str:
+    """Where a plan of an environment is written: `sync.json` gives `sync.prod.json`, or `sync.prod.ml.json`."""
+    stem = out.removesuffix(".json")
+    return f"{stem}.{env}.{namespace}.json" if several else f"{stem}.{env}.json"
+
+
 def _kubernetes_sync(args: argparse.Namespace) -> int:
-    """Plan the refresh of ExternalSecrets and the restart of what reads their Secrets, found by name or in a graph."""
+    """Plan the refresh of ExternalSecrets and the restart of what reads their Secrets, found by name or in a graph.
+
+    With `--env`, one plan for each environment and namespace, in order: each after the first names the
+    one before it, and is not applied until that one has been.
+    """
     if args.store or args.by_hand:
         raise ValueError(
             f"{kubernetes.RECIPE} writes to no store: it brings what a rotation wrote into a cluster; give no --store or --by-hand"
@@ -804,48 +872,95 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
         raise ValueError(
             "--credential finds the ExternalSecrets and workloads that read it in a graph: give --graph"
         )
+    plans = _environments(args)
     # The plan's own force-sync value: an ExternalSecret refreshes only when its annotations change.
-    options = vars(args) | {"force_sync": datetime.now(UTC).strftime("keylineage-%Y%m%dT%H%M%SZ")}
-    above = [
-        f"Manifests do not say which cluster they are deployed to: every command names the context {args.context or 'given'}."
-    ]
-    if args.credential:
-        synced, workloads, not_handled = kubernetes.from_graph(
-            _load_graph(args.graph), args.credential, args.namespace
+    force_sync = datetime.now(UTC).strftime("keylineage-%Y%m%dT%H%M%SZ")
+    graph = _load_graph(args.graph) if args.credential else None
+    # Every environment the workspace declares: what one takes in is its cluster's, never another's plan's.
+    scopes = {
+        env.name: kubernetes.Scope(
+            env.name, env.paths, frozenset(_render_digest(path) for path in env.renders)
         )
-        if not synced and not args.external_secret:
-            raise ValueError(
-                f"the graph shows no ExternalSecret in namespace {args.namespace} that copies {bounded(args.credential)}: nothing for this plan "
-                "to refresh" + "".join(f"\n  not handled: {line}" for line in not_handled)
-            )
-        options |= {
-            "external_secret": [*args.external_secret, *synced],
-            "workload": [*args.workload, *workloads],
-            "not_handled": not_handled,
+        for env in (workspace.load(args.workspace).environments if plans else ())
+    }
+    made: list[tuple[str, rotate_plan.Plan, list[str]]] = []
+    after = ""
+    for number, (env, namespace) in enumerate(plans or [(None, args.namespace)], 1):
+        context = env.context if env else args.context
+        options = vars(args) | {
+            "force_sync": force_sync,
+            "context": context,
+            "namespace": namespace,
+            "env": env.name if env else "",
+            "after": after,
         }
-        if not_handled:
-            above.append(
-                "What reads the credential another way is listed above as not_handled: bring the new key to each of those by hand."
+        above = [
+            f"Manifests do not say which cluster they are deployed to: every command names the context {context or 'given'}."
+        ]
+        if env:
+            above.insert(
+                0,
+                f"Environment {env.name}: context {context}, namespace {namespace}; plan {number} of {len(plans)}.",
             )
-    else:
+        if after:
+            above.append(
+                f"It runs after the plan {after}: `rotate apply` refuses it until an apply log beside it shows that plan "
+                "applied with every step ok. That is what the log says: not that the cluster is still as it left it."
+            )
+        if graph is not None:
+            synced, workloads, not_handled = kubernetes.from_graph(
+                graph,
+                args.credential,
+                namespace,
+                scopes[env.name] if env else None,
+                [scope for name, scope in scopes.items() if env and name != env.name],
+            )
+            if not synced and not args.external_secret:
+                raise ValueError(
+                    f"the graph shows no ExternalSecret in {f'environment {env.name}, ' if env else ''}namespace {namespace} "
+                    f"that copies {bounded(args.credential)}: nothing for this plan to refresh"
+                    + "".join(f"\n  not handled: {line}" for line in not_handled)
+                )
+            options |= {
+                "external_secret": [*args.external_secret, *synced],
+                "workload": [*args.workload, *workloads],
+                "not_handled": not_handled,
+            }
+            if not_handled:
+                above.append(
+                    "What reads the credential another way is listed above as not_handled: bring the new key to each of those by hand."
+                )
+        else:
+            above.append(
+                "Named by hand: what else reads the credential is not known here (--credential LABEL --graph FILE finds it)."
+            )
+        plan = recipes.build(args.recipe, args.phase or "sync", options)
         above.append(
-            "Named by hand: what else reads the credential is not known here (--credential LABEL --graph FILE finds it)."
+            "Retire the old key only once this plan has run to its end: until then, a pod may still hold it. "
+            "keylineage does not stop a retire plan that is run anyway."
         )
-    plan = recipes.build(args.recipe, args.phase or "sync", options)
-    above.append(
-        "Retire the old key only once this plan has run to its end: until then, a pod may still hold it. "
-        "keylineage does not stop a retire plan that is run anyway."
-    )
-    above.append(
-        "It shows each ExternalSecret refreshed and wrote its Secret, not that the value is the new one: run it only after "
-        "introduce succeeded against the store, server, namespace and region each SecretStore reads."
-        if options["external_secret"]
-        else "No ExternalSecret is refreshed: this plan only restarts. Run it only once a refresh has written the new key."
-    )
-    if args.out:
-        with open_to_write(args.out) as handle:
-            handle.write(to_json(plan.document()))
-    sys.stdout.write(rotate_plan.render(plan, above))
+        above.append(
+            "It shows each ExternalSecret refreshed and wrote its Secret, not that the value is the new one: run it only after "
+            "introduce succeeded against the store, server, namespace and region each SecretStore reads."
+            if options["external_secret"]
+            else "No ExternalSecret is refreshed: this plan only restarts. Run it only once a refresh has written the new key."
+        )
+        made.append(
+            (
+                _env_out(args.out, env.name, namespace, len(env.namespaces) > 1)
+                if env and args.out
+                else args.out,
+                plan,
+                above,
+            )
+        )
+        after = plan.hash if env else ""
+    # Every plan is made before any is written: a chain is written whole, or not at all.
+    for out, plan, above in made:
+        if out:
+            with open_to_write(out) as handle:
+                handle.write(to_json(plan.document()))
+        sys.stdout.write(rotate_plan.render(plan, above))
     return 0
 
 
@@ -926,6 +1041,13 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
     reads_only = args.rotate_command == "check"
     if not reads_only and args.approve != plan.hash:
         raise ValueError(f"not approved: this plan's hash is {plan.hash}")
+    after = dict(plan.inputs).get("after", "")
+    here = os.path.dirname(os.path.abspath(args.plan))
+    if after and not reads_only and not rotate_run.applied(after, here):
+        raise ValueError(
+            f"this plan runs after the plan {after}, and no apply log in {bounded(here)} shows that plan applied with every "
+            "step ok: apply it first, here, and this one after it"
+        )
     with Progress(sys.stderr) as progress:
         results = rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress)
     sys.stdout.write(rotate_run.render(results))
@@ -1835,13 +1957,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--context",
         default="",
         metavar="NAME",
-        help="kubernetes-sync: the context in your kubeconfig every command names; always given, since manifests do not say which cluster they are deployed to",
+        help="kubernetes-sync: the context in your kubeconfig every command names; given, or taken from --env, since manifests do not say which cluster they are deployed to",
     )
     plan_parser.add_argument(
         "--namespace",
         default="",
         metavar="NAME",
-        help="kubernetes-sync: the namespace every command names; a manifest that states none is taken to be in it",
+        help="kubernetes-sync: the namespace every command names; a manifest that states none is taken to be in it. With --env, one of its namespaces, for one plan",
+    )
+    plan_parser.add_argument(
+        "--env",
+        default="",
+        metavar="NAME[,NAME...]",
+        help="kubernetes-sync: the environments --workspace declares, in the order their plans run: one plan for each "
+        "environment and namespace, each after the first not applied until the one before it has been",
+    )
+    plan_parser.add_argument(
+        "--workspace",
+        default="",
+        metavar="FILE",
+        help="kubernetes-sync: the workspace file whose [environments.NAME] tables --env names",
     )
     plan_parser.add_argument(
         "--external-secret",
