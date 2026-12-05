@@ -194,6 +194,38 @@ def _pinned(step: Step, where: tuple[str, ...]) -> Step:
     )
 
 
+def _parameter_checks(parameters: list[store_module.Store]) -> tuple[Step, ...]:
+    """For each parameter, two reads of the one command that describes it: its KMS key, and its tier, each kept."""
+    checks: list[Step] = []
+    for number, parameter in enumerate(parameters, 1):
+        region, name = parameter.parameter
+        where = f" in {region}" if region else ""
+        key, tier = parameter.held_as
+        checks += [
+            Step(
+                id=f"aws-parameter-key-{number}",
+                says=bounded(
+                    f"Check that the parameter {name}{where} is a SecureString, and keep its KMS key"
+                ),
+                effect="read",
+                pipeline=(parameter.described(),),
+                select=("", "", "", "KeyId"),
+                matches=store_module.SSM_KEY,
+                capture=key,
+            ),
+            Step(
+                id=f"aws-parameter-tier-{number}",
+                says=bounded(f"Keep the tier of the parameter {name}{where}"),
+                effect="read",
+                pipeline=(parameter.described(),),
+                select=("", "", "", "Tier"),
+                matches=store_module.SSM_TIERS,
+                capture=tier,
+            ),
+        ]
+    return tuple(checks)
+
+
 def _namespace(namespace: str) -> str:
     return f"namespace {namespace}" if namespace else "the root namespace"
 
@@ -221,6 +253,10 @@ def build(
     A GitHub Actions secret (`gh-secret:HOST/OWNER/REPO:NAME`) is written only where the repository
     already holds a secret of that name: the plan reads its name first (GitHub gives no value back),
     which also shows the login may read the repository's secrets, as writing them needs.
+
+    A Parameter Store parameter (`aws-ssm:NAME`) is written only where it is already a SecureString:
+    before anything is made, the plan reads its KMS key and tier (no value), and the write names
+    both, so that it keeps them (`stores.py`).
 
     Args:
         recipe: The recipe's name, such as `aws-iam-key`.
@@ -255,7 +291,7 @@ def build(
         {
             found[1]
             for spec in _stores(options)
-            if (found := re.match(r"aws-sm:\[([0-9]{12})/", spec))
+            if (found := re.match(r"aws-(?:sm|ssm):\[([0-9]{12})/", spec))
         }
     )
     if len(accounts) > 1:
@@ -292,6 +328,16 @@ def build(
                 ),
                 *made.steps,
             ),
+        )
+    # Of the stores the recipe took, its parameters, each read for the KMS key and tier its write keeps.
+    parameters = [
+        store_module.parse(spec)
+        for spec in _stores(options)
+        if spec.startswith("aws-ssm:") and phase not in ("retire", "remove")
+    ]
+    if parameters:
+        made = Plan(
+            made.recipe, made.phase, made.inputs, (*_parameter_checks(parameters), *made.steps)
         )
     if accounts:
         made = Plan(
