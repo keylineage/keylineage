@@ -56,12 +56,9 @@ _SSM = re.compile(_SSM_NAME)
 _SSM_SCOPED = re.compile(_AWS_PLACE + _SSM_NAME)
 # One parameter, by its exact name: unfiltered, `describe-parameters` lists them all.
 SSM_FILTER = re.compile("Key=Name,Option=Equals,Values=" + _SSM_NAME)
-# The one read of a parameter a plan makes: its KMS key and tier, if it is a SecureString. No value is in what
-# `describe-parameters` gives back. As JSON, which the tool makes of every page: as text, each page would be printed
-# on its own, and a page may hold nothing ("between zero and the value of MaxResults", DescribeParameters).
-SSM_QUERY = "Parameters[?Type=='SecureString'].{KeyId: KeyId, Tier: Tier} | [0]"
-# A KMS key as a parameter names it (`^([a-zA-Z0-9:/_-]+)$`): never an option, a file or a URL.
-SSM_KEY = r"(?!.*://)[A-Za-z0-9:/_][A-Za-z0-9:/_-]{0,199}"
+# A KMS key as a parameter names it (`^([a-zA-Z0-9:/_-]+)$`, 1 to 256 characters, PutParameter): a key id, a key ARN,
+# an alias or an alias ARN. Never an option, a file or a URL.
+SSM_KEY = r"(?!.*://)[A-Za-z0-9:/_][A-Za-z0-9:/_-]{0,255}"
 SSM_TIERS = r"Standard|Advanced"
 _KV = re.compile(
     r"(?P<vault>[A-Za-z0-9][A-Za-z0-9-]{2,23})/(?P<name>[0-9A-Za-z][0-9A-Za-z-]{0,126})"
@@ -158,7 +155,7 @@ class Store:
         return (
             "aws", "ssm", "describe-parameters", *(("--region", region) if region else ()),
             "--parameter-filters", f"Key=Name,Option=Equals,Values={name}",
-            "--query", SSM_QUERY, "--output", "json",
+            "--query", ssm_query(name), "--output", "json",
         )  # fmt: skip
 
     @property
@@ -253,6 +250,23 @@ class Store:
         )
 
 
+def ssm_query(name: str) -> str:
+    """The query of the one read of a parameter a plan makes: its KMS key and tier, if it is a SecureString of that name.
+
+    No value is in what `describe-parameters` gives back. The item kept is the one of the name asked, whatever else the
+    filter let through, and the name holds no quote. As JSON, which the tool makes of every page: as text, each page
+    would be printed on its own, and a page may hold nothing ("between zero and the value of MaxResults",
+    DescribeParameters).
+
+    Args:
+        name: The parameter's name.
+
+    Returns:
+        The query, for `--query`.
+    """
+    return f"Parameters[?Name=='{name}' && Type=='SecureString'].{{KeyId: KeyId, Tier: Tier}} | [0]"
+
+
 def parse(spec: str, default_kind: str = "") -> Store:
     """A store from its name. A name with no kind in front takes `default_kind`, if the recipe has one.
 
@@ -282,12 +296,14 @@ def parse(spec: str, default_kind: str = "") -> Store:
     if kind == "vault" and _VAULT.fullmatch(address):
         return Store(kind, address)
     raise PlanError(
-        "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly; an AWS secret may name its account and region, aws-sm:[ACCOUNT/REGION]NAME, as may a parameter, aws-ssm:[ACCOUNT/REGION]NAME, and a Databricks key its workspace's host, databricks:[HOST]SCOPE/KEY"
+        "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly; an AWS secret may name its account and region, aws-sm:[ACCOUNT/REGION]NAME, and a Databricks key its workspace's host, databricks:[HOST]SCOPE/KEY"
         + (
             "; a Vault secret is written one field at a time, vault:[MOUNT]KEY#FIELD"
             if kind == "vault"
             else ""
         )
+        if kind != "aws-ssm"
+        else "a parameter is aws-ssm:NAME, or aws-ssm:[ACCOUNT/REGION]NAME where several accounts are probed: by its name (letters, digits and _ . / -, not starting with -), never its ARN or a version; a shared parameter is written in the account that owns it"
     )
 
 

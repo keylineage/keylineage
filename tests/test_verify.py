@@ -19,6 +19,11 @@ VALUE = "PLANTED-VALUE-7f3a"
 KEY = bytes(range(32))
 
 
+def no_history(options: verify.Options) -> str:
+    """The aws profile keeps no history of the tool's answers."""
+    return ""
+
+
 @pytest.fixture
 def tools(tmp_path: Path, monkeypatch) -> Path:
     """Stand-in store tools, each printing the value as its real one does: `TOOL.out` is what it prints, `TOOL.code` its exit code."""
@@ -353,6 +358,7 @@ def test_copies_are_said_the_same_or_grouped_by_the_value_each_holds():
             }
         ),
         KEY,
+        kept=no_history,
     )
     assert (text, code) == (
         "one: 2 copies hold the same value\ntwo: the copies hold 2 different values\n  value 1: azure-kv:kv-1/b, gcp-sm:b\n  value 2: aws-sm:b\n",
@@ -364,6 +370,7 @@ def test_copies_are_said_the_same_or_grouped_by_the_value_each_holds():
         run_with(
             {"aws-sm:a": same, "azure-kv:kv-1/a": "aws failed (exit code 1)", "aws-sm:c": same}
         ),
+        kept=no_history,
     )
     assert (text, code) == (
         "one: fewer than two copies could be compared\n  not compared: azure-kv:kv-1/a: aws failed (exit code 1)\n"
@@ -374,6 +381,7 @@ def test_copies_are_said_the_same_or_grouped_by_the_value_each_holds():
         [*stated[:2], ("one", "gh-secret:r:A", 8)],
         verify.Options(),
         run_with({"aws-sm:a": same, "azure-kv:kv-1/a": same}),
+        kept=no_history,
     )
     assert (text, code) == (
         "one: 2 copies hold the same value; 1 not compared\n  not compared: gh-secret:r:A: GitHub never gives a secret's value back\n",
@@ -464,8 +472,8 @@ def test_each_run_makes_a_key_of_its_own():
         return "a" * 64 + " " + "a" * 64, ""
 
     stated = [("one", "aws-sm:a", 1), ("one", "aws-sm:b", 2)]
-    verify.verify(stated, verify.Options(), run)
-    verify.verify(stated, verify.Options(), run)
+    verify.verify(stated, verify.Options(), run, kept=no_history)
+    verify.verify(stated, verify.Options(), run, kept=no_history)
     assert len(keys) == 4 and keys[0] == keys[1] and keys[2] == keys[3] and keys[0] != keys[2]
     assert len(keys[0]) == 32 and keys[0] != bytes(32)
 

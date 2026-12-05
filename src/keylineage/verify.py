@@ -52,6 +52,16 @@ MAX_VALUE_BYTES = 1024 * 1024
 SHOWN_FROM = 20
 # Two digests: of the value, and of the value with white space trimmed from its ends.
 _TRACES = re.compile(r"(?i)DEBUG|TRACE|LOG_HTTP|HTTP_LOGGER")
+# Where the aws tool sends a request, and whom it trusts to answer: AWS's own endpoint, as the command says. An endpoint
+# the profile or the environment sets (`endpoint_url`, `AWS_ENDPOINT_URL_SSM`) is sent the value a write carries, and a
+# CA bundle given in the environment lets another host answer for AWS. The variable sets botocore's
+# `ignore_configured_endpoint_urls` over the profile's (AWS CLI 2.42, `botocore/configprovider.py` and `args.py`).
+AWS_PLACES = re.compile(r"AWS_ENDPOINT_URL(?:_[A-Z0-9_]+)?|AWS_CA_BUNDLE")
+# What says whether the aws tool keeps a history of what it sends and what it is answered, bodies and all, in
+# `~/.aws/cli/history/history.db`: the profile's `cli_history`, which turns it on when it is `enabled`, exactly
+# (`awscli/customizations/history`, AWS CLI 2.42; no variable turns it off). `configure get` reads the same setting
+# of the same profile, and prints nothing and ends with 1 when it is not set.
+HISTORY_ENABLED = "enabled"
 DIGEST = re.compile(r"[0-9a-f]{64} [0-9a-f]{64}")
 PROFILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@+-]{0,127}")  # never an option
 HOST = re.compile(r"[a-z0-9][a-z0-9.-]{0,252}")
@@ -308,6 +318,32 @@ def how_to_read(entry: str, options: Options) -> Read | str:
 
 Runner = Callable[[Read, bytes], tuple[str, str]]
 Reaches = Callable[[Options], str]
+Kept = Callable[[Options], str]
+
+
+def aws_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    """The environment an `aws` command is run in: its endpoint and its CA are AWS's, whatever this shell sets.
+
+    Args:
+        environ: The environment it would otherwise be given.
+
+    Returns:
+        That environment, without the variables that move an endpoint or a CA, and with configured endpoints ignored.
+    """
+    kept = {name: value for name, value in environ.items() if not AWS_PLACES.fullmatch(name)}
+    return {**kept, "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true"}
+
+
+def history_command(profile: str = "") -> tuple[str, ...]:
+    """The command that prints whether a profile keeps the aws tool's history: no secret, and nothing sent.
+
+    Args:
+        profile: The profile asked; the one the environment selects when empty.
+
+    Returns:
+        The command, for the `aws` tool.
+    """
+    return ("aws", *(("--profile", profile) if profile else ()), "configure", "get", "cli_history")
 
 
 def account_command(options: Options) -> tuple[str, ...]:
@@ -339,11 +375,54 @@ def account_reached(options: Options) -> str:
             capture_output=True,
             timeout=TIMEOUT_SECONDS,
             check=False,
+            env=_aws_plain(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return ""
     said = done.stdout.decode("ascii", "replace").strip()
     return said if done.returncode == 0 and ACCOUNT.fullmatch(said) else ""
+
+
+def _aws_plain() -> dict[str, str]:
+    """The environment of an `aws` command `copies verify` runs: no trace of its traffic, and AWS's own endpoint."""
+    return aws_environment(
+        {name: value for name, value in os.environ.items() if not _TRACES.search(name)}
+    )
+
+
+def history_kept(options: Options) -> str:
+    """Why no AWS copy is read: the profile keeps the aws tool's history, or whether it does could not be asked; empty when it does not.
+
+    The history would keep each value read (`get-secret-value`, `get-parameter --with-decryption`), in its answer.
+
+    Args:
+        options: The options of the comparison.
+
+    Returns:
+        Why AWS copies are not read, or an empty string.
+    """
+    command = history_command(options.aws_profile)
+    asked = (
+        f"whether the aws profile keeps the tool's history could not be asked ({' '.join(command)})"
+    )
+    try:
+        done = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=TIMEOUT_SECONDS,
+            check=False,
+            env=_aws_plain(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return asked
+    said = done.stdout.decode("utf-8", "replace").strip()
+    if done.returncode == 0 and said == HISTORY_ENABLED:
+        return "the aws profile keeps a history of what the tool is answered (cli_history = enabled), which would keep the value in ~/.aws/cli/history: turn it off to compare it"
+    # Not set: it prints nothing and ends with 1.
+    if done.returncode == 0 or (done.returncode == 1 and not said and not done.stderr.strip()):
+        return ""
+    return asked
 
 
 def _elsewhere(read: Read, reached: str) -> str:
@@ -387,7 +466,10 @@ def piped(read: Read, key: bytes, *asked: str) -> tuple[str, int, str]:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=said,
-                env={**plain, "NO_COLOR": "1"},
+                env={
+                    **(aws_environment(plain) if read.command[0] == "aws" else plain),
+                    "NO_COLOR": "1",
+                },
             )
         except OSError as err:
             return (
@@ -460,6 +542,7 @@ def verify(
     run: Runner = run_pair,
     key: bytes | None = None,
     reaches: Reaches = account_reached,
+    kept: Kept | None = None,
 ) -> tuple[str, int]:
     """Each credential's copies compared, as text, and the exit code: 0 all agree, 1 one differs, 3 one could not be compared.
 
@@ -469,12 +552,17 @@ def verify(
         run: Compares one copy: runs its command and digests the value.
         key: The key the digests are made with; one is made when None.
         reaches: Says which AWS account the profile reaches; asked once, and only when a copy names its account.
+        kept: Says why the aws tool may not read a value, its history being kept (`history_kept` when None); asked once,
+            and only when an AWS copy is read.
 
     Returns:
         The report as text, and the exit code: 0 when all copies agree, 1 when one differs, 3 when one could not be compared.
     """
     key = secrets.token_bytes(32) if key is None else key
     reached: str | None = None  # the account the profile reaches, once it was asked
+    history: str | None = (
+        None  # why the aws tool reads no value, once it was asked; empty when it may
+    )
     by_label: dict[str, list[str]] = {}
     for label, entry, _ in stated:
         by_label.setdefault(label, []).append(entry)
@@ -490,6 +578,9 @@ def verify(
                 # In another account the same name is another secret: its value says nothing of this copy.
                 reached = reaches(options) if reached is None else reached
                 how = how if reached == how.account else _elsewhere(how, reached)
+            if not isinstance(how, str) and how.command[0] == "aws":
+                history = (kept or history_kept)(options) if history is None else history
+                how = history or how
             digest, why = ("", how) if isinstance(how, str) else run(how, key)
             if digest:
                 exact, trimmed = digest.split()
@@ -544,6 +635,11 @@ def plan(stated: Sequence[tuple[str, str, int]], options: Options) -> str:
                 + (
                     f"\n    only where the profile reaches account {how.account}: {' '.join(account_command(options))}"
                     if how.account
+                    else ""
+                )
+                + (
+                    f"\n    only where the profile keeps no history of the tool's answers: {' '.join(history_command(options.aws_profile))}"
+                    if how.command[0] == "aws"
                     else ""
                 )
             )

@@ -294,7 +294,8 @@ def _kubectl(args: list[str], state: dict, save) -> int:
     return 2
 
 
-SSM_QUERY = "Parameters[?Type=='SecureString'].{KeyId: KeyId, Tier: Tier} | [0]"
+def ssm_query(name: str) -> str:
+    return f"Parameters[?Name=='{name}' && Type=='SecureString'].{{KeyId: KeyId, Tier: Tier}} | [0]"
 
 
 def _ssm(args: list[str], state: dict, save) -> int:
@@ -311,11 +312,22 @@ def _ssm(args: list[str], state: dict, save) -> int:
     if args[:2] == ["sts", "get-caller-identity"]:
         print(state.get("account", "123456789012"))
         return 0
+    words = [a for a in args if a != "--profile" and a != arg("--profile")]
+    if words == ["configure", "get", "cli_history"]:
+        # As `configure get` answers: the setting of the profile asked, or nothing and 1 when it is not set.
+        histories = state.get("cli_history", {})
+        if arg("--profile") not in histories:
+            return 1
+        print(histories[arg("--profile")])
+        return 0
     if args[:2] == ["ssm", "describe-parameters"]:
         filters = arg("--parameter-filters")
-        if not filters.startswith("Key=Name,Option=Equals,Values=") or arg("--query") != SSM_QUERY:
+        asked = filters.removeprefix("Key=Name,Option=Equals,Values=")
+        if not filters.startswith("Key=Name,Option=Equals,Values=") or arg("--query") != ssm_query(
+            asked
+        ):
             return 2  # this stand-in answers only the one read a plan makes
-        found = parameters.get(filters.removeprefix("Key=Name,Option=Equals,Values="))
+        found = parameters.get(asked)
         held = (
             {"KeyId": found["KeyId"], "Tier": found["Tier"]}
             if found and found["Type"] == "SecureString"

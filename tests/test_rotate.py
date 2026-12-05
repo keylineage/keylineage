@@ -1616,6 +1616,8 @@ def test_after_a_create_that_may_have_made_nothing_a_find_by_name_reports_and_de
     asked: list = []
 
     def answer(pipeline, secret):
+        if pipeline == (("aws", "configure", "get", "cli_history"),):
+            return False, "", "exit code 1"  # the aws tool keeps no history
         asked.append(pipeline)
         if secret:
             return False, "", f"{pipeline[0][0]} failed (exit code 1): {rotate_run.NOTHING_MADE}"

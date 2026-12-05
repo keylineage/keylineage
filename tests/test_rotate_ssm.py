@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -17,11 +18,12 @@ from pathlib import Path
 import pytest
 from fake_pinecone import NEW_VALUE, OLD, ORGANIZATION, PROJECT
 
+from keylineage import verify
 from keylineage.cli import main
 from keylineage.model import SCHEMA
-from keylineage.rotate import fanout, recipes, stores
+from keylineage.rotate import fanout, guard, recipes, stores
 from keylineage.rotate import run as rotate_run
-from keylineage.rotate.plan import PlanError, choose
+from keylineage.rotate.plan import Plan, PlanError, Step, choose
 
 PARAMETER = "aws-ssm:/ml/pinecone/api-key"
 SCOPED = "aws-ssm:[123456789012/eu-west-1]/ml/pinecone/api-key"
@@ -60,7 +62,8 @@ def test_a_parameter_is_written_from_standard_input_with_the_key_and_tier_read_b
     assert store.described() == (
         "aws", "ssm", "describe-parameters",
         "--parameter-filters", "Key=Name,Option=Equals,Values=/ml/pinecone/api-key",
-        "--query", "Parameters[?Type=='SecureString'].{KeyId: KeyId, Tier: Tier} | [0]", "--output", "json",
+        "--query", "Parameters[?Name=='/ml/pinecone/api-key' && Type=='SecureString'].{KeyId: KeyId, Tier: Tier} | [0]",
+        "--output", "json",
     )  # fmt: skip
     assert store.scope == ("", "")
     # Each parameter keeps its own: two parameters never share a placeholder.
@@ -93,7 +96,11 @@ def test_a_parameter_one_of_several_probes_listed_is_written_in_its_region():
     ],
 )
 def test_a_parameter_not_named_plainly_is_refused(spec):
-    with pytest.raises(PlanError, match="a store is aws-sm:SECRET_ID, aws-ssm:NAME"):
+    # Said for a parameter alone: how one is named, and why not by its ARN.
+    with pytest.raises(
+        PlanError,
+        match=r"^a parameter is aws-ssm:NAME, or aws-ssm:\[ACCOUNT/REGION\]NAME .*never its ARN",
+    ):
         stores.parse(spec)
 
 
@@ -168,9 +175,16 @@ def test_the_key_and_tier_are_taken_from_the_one_parameter(output, take, kept):
         (lambda c: (*c[:6], "Parameters", *c[7:]), "of one parameter"),
         (lambda c: (*c[:8], "text"), "of one parameter"),
         (lambda c: c[:7], "of one parameter"),  # no output named: the shell's own default
+        # The query of another parameter than the one filtered for: what it keeps is that one's, or nothing.
+        (lambda c: (*c[:6], stores.ssm_query("/ml/other"), *c[7:]), "of one parameter"),
         (
             lambda c: ("aws", "secretsmanager", "describe-secret", "--secret-id", "x", *c[3:5]),
-            "of one parameter",
+            "--parameter-filters is not an option keylineage gives this read",
+        ),
+        # The parameter's query is given no other read.
+        (
+            lambda c: ("aws", "sts", "get-caller-identity", "--query", c[6], "--output", "text"),
+            "is not one a recipe writes",
         ),
         (
             lambda c: ("aws", "ssm", "get-parameter", "--name", "x"),
@@ -284,8 +298,8 @@ def test_a_parameter_in_its_region_is_written_there_from_its_account(tools, tmp_
     capfd.readouterr()
     assert held(tools)["ssm"]["/ml/pinecone/api-key"]["Value"] == NEW_VALUE
     asked = [c for c in calls(tools) if c[0] == "aws"]
-    assert [c[1:3] for c in asked] == [["sts", "get-caller-identity"], ["ssm", "describe-parameters"], ["ssm", "describe-parameters"], ["ssm", "put-parameter"]]  # fmt: skip
-    assert all(c[3:5] == ["--region", "eu-west-1"] for c in asked[1:])
+    assert [c[1:3] for c in asked] == [["configure", "get"], ["sts", "get-caller-identity"], ["ssm", "describe-parameters"], ["ssm", "describe-parameters"], ["ssm", "put-parameter"]]  # fmt: skip
+    assert all(c[3:5] == ["--region", "eu-west-1"] for c in asked[2:])
     assert asked[-1][-7:-3] == ["--key-id", "alias/ml-keys", "--tier", "Standard"]
 
 
@@ -319,3 +333,235 @@ def test_a_key_made_that_could_not_be_written_to_a_parameter_is_deleted_again(
     assert "ok       create-and-store/undo/delete-the-new-key [delete]" in capfd.readouterr().out
     assert [key["id"] for key in held(tools)["keys"]] == [OLD]
     assert held(tools)["ssm"]["/ml/pinecone/api-key"]["Value"] == "old"
+
+
+# --- The KMS key a parameter names -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "alias/aws/ssm",
+        "1234abcd-12ab-34cd-56ef-1234567890ab",
+        "arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "arn:aws:kms:eu-west-1:123456789012:alias/ml-keys",  # an alias's ARN
+        "alias/" + "k" * 250,  # 256 characters, as many as PutParameter takes
+    ],
+)
+def test_a_kms_key_in_any_form_aws_gives_is_kept(key):
+    assert re.fullmatch(stores.SSM_KEY, key)
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["alias/" + "k" * 251, "file:///etc/passwd", "-x", "alias/a b", "a=b", "'x'", "https://x", ""],
+)
+def test_a_kms_key_that_is_too_long_or_not_plain_is_not(key):
+    assert not re.fullmatch(stores.SSM_KEY, key)
+
+
+# --- The aws tool's history and its endpoint ---------------------------------------------------------
+
+
+def test_a_profile_that_keeps_the_aws_history_stops_the_plan_before_any_step_check_or_apply(
+    tools, tmp_path, capfd
+):
+    start(tools, {"/ml/pinecone/api-key": parameter()})
+    state = held(tools) | {"cli_history": {"": "enabled"}}
+    (tools / "state.json").write_text(json.dumps(state))
+    plan, approved = planned(tmp_path, capfd, PARAMETER)
+    assert main(["rotate", "check", str(plan)]) == 1
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
+    err = capfd.readouterr().err
+    assert (
+        "the aws profile this shell selects keeps a history of what the aws tool sends and is answered "
+        "(cli_history = enabled), which would keep the new key's value in ~/.aws/cli/history: "
+        "turn it off (aws configure set cli_history disabled)"
+    ) in err
+    # Nothing ran but the question.
+    assert [c for c in calls(tools) if c[0] != "aws" or c[1] != "configure"] == []
+    # Set otherwise, it runs.
+    (tools / "state.json").write_text(json.dumps(state | {"cli_history": {"": "disabled"}}))
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 0
+
+
+def test_the_history_is_asked_of_each_profile_a_plan_s_values_pass_through():
+    def step(command: tuple[str, ...], secret: bool = True) -> Step:
+        if not secret:
+            return Step(f"s{len(command)}-read", "x", "read", (command,))
+        return Step(
+            f"s{len(command)}-{len(command[-1])}",
+            "x",
+            "write",
+            (("grep", "."), command),
+            carries_secret=True,
+        )
+
+    plan = Plan("r", "p", (), (
+        step(("aws", "--profile", "ops", "ssm", "put-parameter")),
+        step(("aws", "ssm", "put-parameter", "--profile=dev")),
+        step(("aws", "sts", "get-caller-identity", "--profile", "reads-only"), secret=False),
+        step(("vault", "kv", "patch")),
+    ))  # fmt: skip
+    asked: list = []
+
+    def run(pipeline, secret):
+        asked.append(pipeline)
+        return (True, "enabled", "") if "dev" in pipeline[0] else (False, "", "exit code 1")
+
+    assert rotate_run.history_refusal(plan, run) == (
+        "the aws profile dev keeps a history of what the aws tool sends and is answered (cli_history = enabled), "
+        "which would keep the new key's value in ~/.aws/cli/history: turn it off "
+        "(aws --profile dev configure set cli_history disabled) and run this again"
+    )
+    assert asked == [(("aws", "--profile", "dev", "configure", "get", "cli_history"),)]
+    asked.clear()
+    assert rotate_run.history_refusal(plan, lambda pipeline, secret: (asked.append(pipeline), (False, "", "exit code 1"))[1]) == ""  # fmt: skip
+    # Each profile a value passes through, once; a read's is not asked.
+    assert [p[0][2] for p in asked] == ["dev", "ops"]
+    # A question that could not be answered stops the plan: whether the history is kept is not known.
+    assert rotate_run.history_refusal(
+        plan,
+        lambda pipeline, secret: (
+            False,
+            "",
+            "aws: [ERROR]: The config profile (dev) could not be found",
+        ),
+    ) == (
+        "whether the aws profile dev keeps the aws tool's history could not be asked "
+        "(aws --profile dev configure get cli_history): aws: [ERROR]: The config profile (dev) could not be found"
+    )
+    odd = Plan("r", "p", (), (step(("aws", "--profile", "-x", "ssm", "put-parameter")),))
+    assert rotate_run.history_refusal(odd, run) == "the aws profile '-x' is not a plain name"
+    # A plan with no aws program carrying a value asks nothing.
+    assert (
+        rotate_run.history_refusal(Plan("r", "p", (), (step(("vault", "kv", "patch")),)), run) == ""
+    )
+
+
+def test_an_aws_command_is_sent_to_aws_s_own_endpoint_whatever_the_shell_sets(monkeypatch):
+    for name in ("AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSM", "AWS_CA_BUNDLE"):
+        monkeypatch.setenv(name, "https://127.0.0.1:9")
+    monkeypatch.setenv("AWS_PROFILE", "ops")
+    given = rotate_run._environment(("aws", "ssm", "put-parameter"))
+    assert not {"AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSM", "AWS_CA_BUNDLE"} & set(given)
+    assert (given["AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"], given["AWS_PROFILE"]) == ("true", "ops")
+    # Another tool's environment is its own.
+    assert (
+        rotate_run._environment(("vault", "kv", "patch"))["AWS_CA_BUNDLE"] == "https://127.0.0.1:9"
+    )
+
+
+# --- A credential's parameters ----------------------------------------------------------------------
+
+
+def copies_of(*entries: str, types: dict[str, str] | None = None) -> dict:
+    return {
+        "$keylineage": "graph",
+        "schema": SCHEMA,
+        "nodes": [{"id": entry, "kind": "x", "attrs": {}} for entry in entries],
+        "edges": [
+            *({"src": e, "dst": "credential:pinecone-prod", "kind": "copy-of"} for e in entries),
+            *({"src": e, "dst": "aws-store:1/eu-west-1", "kind": "in-store", "attrs": {"type": t}} for e, t in (types or {}).items()),
+        ],
+        "gaps": [],
+    }  # fmt: skip
+
+
+def test_a_parameter_comes_after_the_stores_a_plan_wrote_before_it():
+    # The first store, which every other copy is copied from, is the one it was before parameters were written.
+    found = fanout.stores_of(copies_of(PARAMETER, VAULT, "azure-kv:kv-prod/p", "aws-sm:p", "databricks:ml/p"), "pinecone-prod")  # fmt: skip
+    assert found[0] == ["aws-sm:p", "azure-kv:kv-prod/p", VAULT, PARAMETER, "databricks:ml/p"]
+    assert fanout.stores_of(copies_of(PARAMETER, SCOPED), "pinecone-prod")[0] == [PARAMETER, SCOPED]
+
+
+def test_a_parameter_listed_as_no_securestring_is_named_until_it_is_replaced_by_hand():
+    other = "aws-ssm:/ml/plain"
+    document = copies_of(PARAMETER, other, types={PARAMETER: "SecureString", other: "String"})
+    with pytest.raises(PlanError) as refused:
+        fanout.stores_of(document, "pinecone-prod")
+    assert f"  {other}: a String parameter: a plan writes only a SecureString, keeping its key\n" in str(refused.value)  # fmt: skip
+    assert fanout.stores_of(document, "pinecone-prod", [other]) == ([PARAMETER], [other])
+    # One a plan could write may be named too: left out, and listed with what is replaced by hand.
+    assert fanout.stores_of(copies_of(PARAMETER, VAULT), "pinecone-prod", [PARAMETER]) == ([VAULT], [PARAMETER])  # fmt: skip
+
+
+def test_a_reader_of_one_version_of_a_parameter_is_listed_over_the_plan():
+    document = copies_of(PARAMETER) | {
+        "edges": [
+            {"src": "file:stack.yaml", "dst": "aws-ssm:/ml/pinecone/api-key", "kind": "mentions", "attrs": {"version": "3"},
+             "evidence": [{"file": "stack.yaml", "line": 4}]},
+            {"src": "file:other.yaml", "dst": "aws-ssm:/ml/pinecone/api-key", "kind": "mentions", "attrs": {"version": ""}},
+            {"src": "file:x.yaml", "dst": "aws-sm:x", "kind": "mentions", "attrs": {"version": "3"}},
+        ],
+    }  # fmt: skip
+    expected = [
+        "Read at one version, so kept on the old value until the reference is changed by hand (not part of the plan):",
+        f"  file:stack.yaml (stack.yaml:4) reads {SCOPED} at version 3",
+    ]
+    # A scoped parameter is the one a template names without its scope.
+    assert guard.pinned(document, [SCOPED, "aws-sm:x"]) == expected
+    assert guard.pinned(document, [VAULT]) == []
+
+
+def test_the_plan_shows_the_readers_of_one_version(tools, tmp_path, capfd):
+    graph = tmp_path / "graph.json"
+    graph.write_text(json.dumps(copies_of(PARAMETER) | {"edges": [
+        {"src": "file:stack.yaml", "dst": PARAMETER, "kind": "mentions", "attrs": {"version": "3"}, "evidence": []},
+    ]}))  # fmt: skip
+    assert main(["rotate", "plan", "pinecone-api-key", f"--organization={ORGANIZATION}", "--project", PROJECT, "--old-key", OLD, "--name", NAME, "--store", PARAMETER, "--graph", str(graph)]) == 0  # fmt: skip
+    assert f"  file:stack.yaml reads {PARAMETER} at version 3\n" in capfd.readouterr().out
+
+
+# --- copies verify ----------------------------------------------------------------------------------
+
+
+def test_copies_verify_reads_no_aws_copy_where_the_profile_keeps_the_aws_history(
+    tmp_path, monkeypatch
+):
+    programs = tmp_path / "bin"
+    programs.mkdir()
+    said = tmp_path / "said"
+    program = programs / "aws"
+    program.write_text(f"#!{sys.executable}\nimport json, os, sys\nopen({str(tmp_path / 'env')!r}, 'w').write(json.dumps(sorted(os.environ)))\nopen({str(tmp_path / 'argv')!r}, 'w').write(json.dumps(sys.argv[1:]))\nsys.stdout.write(open({str(said)!r}).read())\nsys.exit(int(os.environ.get('CODE', '0')))\n")  # fmt: skip
+    program.chmod(program.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{programs}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    monkeypatch.setenv("AWS_ENDPOINT_URL_SSM", "https://127.0.0.1:9")
+    said.write_text("enabled\n")
+    why = verify.history_kept(verify.Options("ops"))
+    assert why.startswith(
+        "the aws profile keeps a history of what the tool is answered (cli_history = enabled)"
+    )
+    assert json.loads((tmp_path / "argv").read_text()) == [
+        "--profile",
+        "ops",
+        "configure",
+        "get",
+        "cli_history",
+    ]
+    assert "AWS_ENDPOINT_URL_SSM" not in json.loads((tmp_path / "env").read_text())
+    ran: list = []
+
+    def run(read, key):
+        ran.append(read.entry)
+        return "a" * 64 + " " + "c" * 64, ""
+
+    stated = [("p", PARAMETER, 1), ("p", "aws-sm:p", 2), ("p", "azure-kv:kv-prod/p", 3)]
+    text, code = verify.verify(stated, verify.Options(), run, b"k" * 32, kept=verify.history_kept)
+    assert ran == ["azure-kv:kv-prod/p"] and code == 3
+    assert f"  not compared: {PARAMETER}: the aws profile keeps a history" in text
+    # Not set: nothing printed, and 1. Set otherwise: read.
+    said.write_text("")
+    monkeypatch.setenv("CODE", "1")
+    assert verify.history_kept(verify.Options()) == ""
+    monkeypatch.setenv("CODE", "0")
+    said.write_text("disabled\n")
+    assert verify.history_kept(verify.Options()) == ""
+    # Any other answer, or none, is not taken for one.
+    monkeypatch.setenv("CODE", "255")
+    assert "could not be asked (aws configure get cli_history)" in verify.history_kept(
+        verify.Options()
+    )
+    monkeypatch.setenv("PATH", str(tmp_path / "nowhere"))
+    assert "could not be asked" in verify.history_kept(verify.Options())
+    assert "only where the profile keeps no history of the tool's answers: aws configure get cli_history" in verify.plan(stated, verify.Options())  # fmt: skip

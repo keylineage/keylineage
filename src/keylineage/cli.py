@@ -890,7 +890,7 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
         if refused:
             raise ValueError("not rotated in place:\n  " + "\n  ".join(refused))
         above = (
-            _who_uses(graph, stores)
+            [*_who_uses(graph, stores), *guard.pinned(graph, stores)]
             if graph is not None
             else ([guard.NOT_CHECKED] if stores else [])
         )
@@ -1749,7 +1749,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="ENTRY",
-        help="with --credential: a copy no recipe writes to, replaced another way; each such copy must be named; may be repeated",
+        help="with --credential: a copy replaced another way, and left out of the plan; each copy no recipe writes to must be named; may be repeated",
     )
     plan_parser.add_argument(
         "--old-key",

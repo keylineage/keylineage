@@ -25,10 +25,10 @@ from dataclasses import dataclass, replace
 from ..model import bounded, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
-from ..verify import _TRACES
+from ..verify import _TRACES, HISTORY_ENABLED, PROFILE, aws_environment, history_command
 from . import gcp_iam, http, kubectl
 from .plan import Plan, PlanError, Step, capturable, choose, fill, named
-from .stores import SSM_FILTER, SSM_QUERY
+from .stores import SSM_FILTER, ssm_query
 
 STEP_TIMEOUT_SECONDS = 120
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -105,7 +105,6 @@ QUERIES = re.compile(
     rf"|length\(\[\?keyId=={_ID}(?: \|\| keyId=={_ID})*\]\)"
     r"|join\(' in ', \[user\.name, name\]\)|join\(',', sort\(\[\]\.keyName\)\)|length\(@\)"
     rf"|\[\?name=={_ID}\]\.name \| \[0\]"
-    rf"|{re.escape(SSM_QUERY)}"
 )
 # Any other value a read is given: a name, an id, an ARN, a region. Never a URL or a file, which the aws tool would follow
 # and send (the audit of 2026-11-29, S1): `file://`, `fileb://`, `http://`, `https://`.
@@ -205,13 +204,12 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
         words = words[2:]
     # One parameter, by its exact name: unfiltered, `describe-parameters` lists them all. The filter is given no other read.
     parameters = path == ["ssm", "describe-parameters"]
-    if parameters != ("--parameter-filters" in options) or (
-        parameters
-        and (
-            not SSM_FILTER.fullmatch(options["--parameter-filters"])
-            or options.get("--query") != SSM_QUERY
-            or options.get("--output") != "json"
-        )
+    if "--parameter-filters" in options and not parameters:
+        return "--parameter-filters is not an option keylineage gives this read"
+    if parameters and (
+        (asked := SSM_FILTER.fullmatch(options.get("--parameter-filters", ""))) is None
+        or options.get("--query") != ssm_query(asked["name"])
+        or options.get("--output") != "json"
     ):
         return "a read of Parameter Store is of one parameter, by its exact name, for its KMS key and tier as JSON"
     if path[-2:] == ["keys", "list"] and options.get("--query") not in KEY_QUERIES:
@@ -219,7 +217,8 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
             "a list of keys without the query that keeps only their names or number prints the keys"
         )
     for name, value in options.items():
-        if name == "--query" and not QUERIES.fullmatch(value):
+        # A parameter's query was checked above, whole: it is given no other read.
+        if name == "--query" and not parameters and not QUERIES.fullmatch(value):
             return f"its query {bounded(value)!r} is not one a recipe writes"
         if (
             name not in ("--query", "--parameter-filters")
@@ -262,6 +261,54 @@ def checkable(plan: Plan, environ: dict[str, str] | None = None) -> None:
 Runner = Callable[[tuple[tuple[str, ...], ...], bool], tuple[bool, str, str]]
 
 
+def _aws_profiles(plan: Plan) -> list[str]:
+    """The aws profiles a plan's steps that carry a value run under: each `--profile` named, or the one the environment selects."""
+    profiles: set[str] = set()
+    for step in plan.steps:
+        for command in step.pipeline if step.carries_secret else ():
+            if command[0] != "aws":
+                continue
+            named_here = [
+                word.removeprefix("--profile=")
+                for at, word in enumerate(command)
+                if word.startswith("--profile=")
+            ] + [command[at + 1] for at, word in enumerate(command[:-1]) if word == "--profile"]
+            profiles.update(named_here or [""])
+    return sorted(profiles)
+
+
+def history_refusal(plan: Plan, run: Runner) -> str:
+    """Why a plan is not run: an aws profile its values pass through keeps the tool's history; empty when none does.
+
+    The aws tool keeps every request and answer, a key's value in them, in `~/.aws/cli/history/history.db` when the
+    profile says `cli_history = enabled`: outside every store, and after the rotation. Each profile is asked before any
+    step runs, in a check too, in the environment the steps are run in (`verify.history_command`).
+
+    Args:
+        plan: The plan to run.
+        run: Runs one pipeline, as `execute` is given it.
+
+    Returns:
+        Why the plan is not run, or an empty string.
+    """
+    for profile in _aws_profiles(plan):
+        if profile and not PROFILE.fullmatch(profile):
+            return f"the aws profile {bounded(profile)!r} is not a plain name"
+        command = history_command(profile)
+        ok, said, detail = run((command,), False)
+        which = f"the aws profile {profile}" if profile else "the aws profile this shell selects"
+        if ok and said.strip() == HISTORY_ENABLED:
+            return (
+                f"{which} keeps a history of what the aws tool sends and is answered (cli_history = enabled), "
+                f"which would keep the new key's value in ~/.aws/cli/history: turn it off "
+                f"(aws {'--profile ' + profile + ' ' if profile else ''}configure set cli_history disabled) and run this again"
+            )
+        # Not set: `configure get` prints nothing and ends with 1, which is all `_read_step` then says.
+        if not ok and detail != "exit code 1":
+            return f"whether {which} keeps the aws tool's history could not be asked ({shlex.join(command)}): {detail}"
+    return ""
+
+
 def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     """Build the subprocess environment for a rotation step command.
 
@@ -280,6 +327,8 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
         # A user's kuberc can set a command's options or name aliases: it is left unread, so the command runs as written
         # (kubernetes.io/docs/reference/kubectl/kuberc: `KUBERC=off`, or the feature gate `KUBECTL_KUBERC=false`).
         environ |= {"KUBERC": "off", "KUBECTL_KUBERC": "false"}
+    if command[:1] == ("aws",):
+        environ = aws_environment(environ)
     # gcloud with `core/log_http` set in its configuration writes every HTTP answer to its log files: a new key's, made
     # by `keys create`, too. The variable comes before the configuration.
     return {
@@ -599,6 +648,9 @@ def execute(
     here = vault_asked(None) if reads_only else None
     if reads_only:
         checkable(plan)
+    kept = history_refusal(plan, run)
+    if kept:
+        raise PlanError(kept)
     captured: dict[str, str] = {}
     results: list[StepResult] = []
     past_a_change = False

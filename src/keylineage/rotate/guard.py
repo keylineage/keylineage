@@ -18,7 +18,9 @@ Two rules of item 12 (decision ai, 2026-12-01), checked when a plan is given a g
   A Vault secret a probe listed is written only from a shell that asks the server and namespace
   that probe asked (`vault_probe.elsewhere`): the same path on another server is another secret.
 
-Without a graph neither can be told, and the plan says so over its hash.
+Without a graph neither can be told, and the plan says so over its hash. With one, the reads of a
+parameter the plan writes that name one version of it are listed over the plan, not refused
+(`pinned`): each keeps the old value until its reference is changed.
 """
 
 from __future__ import annotations
@@ -128,3 +130,39 @@ def refusals(
                 + "; a plan writes with the profile it is run under"
             )
     return found
+
+
+def pinned(document: dict, stores: Sequence[str]) -> list[str]:
+    """The reads of a parameter the plan writes that name one version of it: each keeps the old value. No part of the plan.
+
+    A write makes a new version, and a reader of `NAME:VERSION` (`{{resolve:ssm-secure:NAME:3}}`) keeps the one it
+    names; what moves it on is a change to the reference, by hand. A label does not move with a write either, and no
+    reader the graph has names one.
+
+    Args:
+        document: A graph document.
+        stores: The stores the plan writes to, as their specs.
+
+    Returns:
+        Lines to print over the plan: a heading and each read, or none.
+    """
+    lines: list[str] = []
+    for store in dict.fromkeys(stores):
+        if not store.startswith("aws-ssm:"):
+            continue
+        named = {store, _bare(store)}
+        for edge in document.get("edges", []):
+            version = (edge.get("attrs") or {}).get("version")
+            if edge.get("dst") not in named or not isinstance(version, str) or not version:
+                continue
+            places = sorted({_place(evidence) for evidence in edge.get("evidence", [])}) or [""]
+            lines += [
+                f"  {bounded(str(edge.get('src', '')))}{bounded(place)} reads {bounded(store)} at version {bounded(version)}"
+                for place in places
+            ]
+    if not lines:
+        return []
+    return [
+        "Read at one version, so kept on the old value until the reference is changed by hand (not part of the plan):",
+        *lines,
+    ]

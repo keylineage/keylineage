@@ -136,7 +136,9 @@ def stub_path(tmp_path: Path, monkeypatch) -> Path:
     bin_dir.mkdir()
     for name in ("aws", "az", "vault", "gh", "glab", "git", "databricks", "gcloud"):
         tool = bin_dir / name
-        tool.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        # Asked whether it keeps a history, aws says it has no such setting, as with none set: a run gets as far as its steps.
+        asked = 'if [ "$1" = configure ]; then exit 1; fi\n' if name == "aws" else ""
+        tool.write_text(f"#!/bin/sh\n{asked}exit 99\n", encoding="utf-8")
         tool.chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir))
     return bin_dir

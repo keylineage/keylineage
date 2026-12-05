@@ -27,7 +27,7 @@ from test_naming_policy import SAMPLE_TOML
 from test_rendered import RENDER, WORKER, chart
 from test_scoped_entries import kinds, probed, reads, scan_of
 from test_several_probes import DEV, PROD, READ, aws, run, vault_probes
-from test_verify import KEY, VALUE, tools  # noqa: F401  (a fixture)
+from test_verify import KEY, VALUE, no_history, tools  # noqa: F401  (a fixture)
 
 from keylineage import verify
 from keylineage.cli import main
@@ -87,7 +87,7 @@ def test_a_copy_in_an_account_the_profile_does_not_reach_is_not_compared():
         return "a" * 64 + " " + "c" * 64, ""
 
     stated = [("db", IN_PROD, 1), ("db", IN_DEV, 2), ("db", "aws-sm:plain", 3)]
-    text, code = verify.verify(stated, verify.Options("ops"), run, KEY, reaches)
+    text, code = verify.verify(stated, verify.Options("ops"), run, KEY, reaches, no_history)
     # The same name in the other account is another secret: it is never read, and the comparison is not whole.
     assert ran == [IN_PROD, "aws-sm:plain"] and code == 3
     assert len(asked) == 1  # the account is asked once, however many copies name one
@@ -97,7 +97,7 @@ def test_a_copy_in_an_account_the_profile_does_not_reach_is_not_compared():
     ) in text
 
     ran.clear()
-    text, code = verify.verify(stated, verify.Options(), run, KEY, lambda options: "")
+    text, code = verify.verify(stated, verify.Options(), run, KEY, lambda options: "", no_history)
     assert ran == ["aws-sm:plain"] and code == 3
     assert (
         f"{IN_PROD}: which account the aws profile reaches could not be asked "
@@ -113,7 +113,7 @@ def test_no_account_is_asked_where_no_copy_names_one():
         return "a" * 64 + " " + "c" * 64, ""
 
     stated = [("db", "aws-sm:a", 1), ("db", "gh-secret:app:DB", 2), ("db", "aws-ssm:/a", 3)]
-    assert verify.verify(stated, verify.Options(), run, KEY, reaches)[1] == 3
+    assert verify.verify(stated, verify.Options(), run, KEY, reaches, no_history)[1] == 3
 
 
 def test_the_account_is_asked_of_the_tool_with_the_profile_and_is_twelve_digits(tools):  # noqa: F811
