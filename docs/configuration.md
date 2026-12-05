@@ -806,12 +806,17 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   takes in is in every plan. A plan lists at most 20 lines of each kind, then a count of the rest,
   and names at most 5 ExternalSecrets in one line.
 - **Files.** `--out sync.json` writes `sync.ENV.json`, or `sync.ENV.NAMESPACE.json` for an environment
-  of several namespaces. In a chain, a namespace where nothing of the credential is at all is left
-  out, with a line that says so; if none has anything, the plan is refused. An environment that holds
-  objects of the credential keylineage lists rather than plans (renamed, stating no namespace, written
-  another way) and nothing it plans refuses the chain, with those objects: "environment stage holds
-  objects of pinecone-prod keylineage does not plan (listed above): refresh them by hand, or leave
-  stage out with --env dev,prod". A chain never leaves out an environment that still holds the old key. Every plan is made, and
+  of several namespaces. A chain never leaves out an environment `--env` names: one that gets no plan
+  at all refuses the chain, with what it lists: "environment prod gets no plan: the graph shows no
+  ExternalSecret that copies pinecone-prod in namespace ml: check that its paths take in its
+  manifests, or refresh it by hand, or leave prod out with --env dev,stage". A typo in its `paths` is
+  the usual cause. A namespace of an environment that has another plan is left out, with a line that
+  says so, only when nothing of the credential is there at all. A namespace that holds objects of the
+  credential keylineage lists rather than plans (renamed, or written another way), and nothing it
+  plans, refuses the chain with them: "environment stage holds objects of pinecone-prod keylineage
+  does not plan (listed above): refresh them by hand, or leave stage out with --env dev,prod". When
+  those objects state no namespace in an environment of several, the refusal names the mapping:
+  "map their manifests under [environments.prod.namespaces], or state their namespace". Every plan is made, and
   every place it goes checked, before any is written: if one cannot be made, or a link or anything
   but a file is where one goes, none is. Each is written beside its place and then renamed into it.
 - **The plan says which environment.** Its inputs record `env`, and each after the first records
@@ -839,7 +844,8 @@ the log says, and no more:
 - only plans made together, by one `--env A,B,C`, are ordered. A plan made alone with `--env prod`
   records no `after`, and runs whenever it is approved;
 - only logs named `PLAN.json.log` beside a plan of that hash are read, no link followed: at most 256
-  of them, each at most 16 MiB.
+  of them, each at most 16 MiB. Keep each plan beside its log: when logs are there and no plan beside
+  one has the hash, as when a plan was moved, renamed or remade after it ran, the refusal says so.
 
 **One key for every environment, or one each.** When dev, stage and prod read the same store entry, it
 is one credential, and `--env dev,stage,prod` orders its refresh across the three. When each reads its

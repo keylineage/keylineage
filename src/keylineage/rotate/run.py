@@ -880,7 +880,8 @@ def applied(plan_hash: str, directory: str) -> tuple[bool, list[str]]:
 
     What it shows is what the log says, and no more. It is a guard against applying plans out of
     order by mistake, not a control: anyone who can write the directory can write a log, and the
-    cluster may have been changed by hand since. No link is followed.
+    cluster may have been changed by hand since. No link is followed. When logs are there and no plan
+    beside one is that plan, that is said: a plan moved, renamed or remade after it ran.
 
     Args:
         plan_hash: The hash of the plan that must have run.
@@ -889,7 +890,8 @@ def applied(plan_hash: str, directory: str) -> tuple[bool, list[str]]:
     Returns:
         Whether some apply run of that plan logged every step ok; and what was not read, and why.
     """
-    names = sorted(name for name in os.listdir(directory) if name.endswith(".json.log"))
+    found = os.listdir(directory)
+    names = sorted(name for name in found if name.endswith(".json.log"))
     skipped: list[str] = []
     read = 0
     for name in names:
@@ -930,7 +932,18 @@ def applied(plan_hash: str, directory: str) -> tuple[bool, list[str]]:
         for lines in runs.values():
             if all(status == "ok" for _, status in lines) and steps <= {step for step, _ in lines}:
                 return True, skipped
+    if not read and not skipped and any(name.endswith(".log") for name in found):
+        # A log whose plan was moved away cannot show that plan ran: say so, not just no.
+        skipped.append(moved(plan_hash))
     return False, skipped
+
+
+def moved(plan_hash: str) -> str:
+    """What `applied` says when logs are there and no plan beside one is the plan of `plan_hash`."""
+    return (
+        f"no plan file with hash {bounded(plan_hash)} sits beside a log here (moved, renamed or remade?): "
+        "keep each plan beside its log"
+    )
 
 
 def _steps_of(path: str, plan_hash: str) -> tuple[set[object] | None, str]:

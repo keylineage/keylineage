@@ -996,6 +996,11 @@ def test_a_file_taken_in_under_two_namespaces_is_given_neither_and_said(tmp_path
     assert unread == [
         "kustomize namespace is not applied: the file is taken in under two namespaces"
     ]
+    # The unit is uncertain for it: what the scan cannot settle there says why.
+    gaps = scan(str(tmp_path))["gaps"]
+    assert [(g["kind"], g["reasons"]) for g in gaps] == [
+        ("kustomization-not-applied", ["unapplied: namespace"])
+    ]
 
 
 def test_a_namespace_that_is_not_plain_is_not_applied_but_listed(tmp_path: Path):

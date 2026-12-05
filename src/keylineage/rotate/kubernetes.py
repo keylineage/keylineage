@@ -113,6 +113,10 @@ MAX_LINE = 1000
 # At most this many ExternalSecrets are named in one line, then a count of the rest.
 MAX_NAMES = 5
 # Why an object no environment takes in is in no plan: it is listed in every one.
+UNPLACED = (
+    "states no namespace, and environment {name} has several: map its manifest under "
+    "[environments.{name}.namespaces], or state its namespace"
+)
 NOWHERE = "no environment's paths take in its manifest, so no --env plan has it: add its path to the environment it is deployed to, or plan it with --context"
 # The files a manifest may be: what the scan could not read in full in one of these is listed.
 MANIFEST_FILES = (".yaml", ".yml", ".json", ".tpl")
@@ -578,10 +582,7 @@ def _scoped(
     common: list[dict] = []
     mine: list[dict] = []
     listed: dict[int, str] = {}
-    unplaced = (
-        f"states no namespace, and environment {scope.name} has several: map its manifest under "
-        f"[environments.{scope.name}.namespaces], or state its namespace"
-    )
+    unplaced = UNPLACED.format(name=scope.name)
     nowhere = NOWHERE
     for edge in document.get("edges", []):
         ends = [
@@ -640,6 +641,7 @@ def from_graph(
     others: Sequence[Scope] = (),
     covered: Sequence[str] = (),
     held: set[tuple[str, str]] | None = None,
+    unmapped: list[str] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """What a graph says reads a credential in a cluster: what a plan refreshes and restarts, and what it does not.
 
@@ -659,6 +661,8 @@ def from_graph(
         held: Given, each Secret of the credential the plan's environment holds in its namespace (or in
             one it does not declare) is added, planned or not: one renamed, or stating no namespace,
             is held too. What no environment takes in is not.
+        unmapped: Given, the place of each object of the credential that states no namespace, in an
+            environment of several, that no namespace's globs place, is added.
 
     Returns:
         The ExternalSecrets to refresh; the workloads to restart, as `Kind/name`; and what reads the
@@ -686,6 +690,8 @@ def from_graph(
         source = nodes.get(str(edge.get("src", "")), {})
         # A base is read once in each unit that takes it in: the unit says which copy.
         where = f"{_where(edge)}, read in {bounded(str(source.get('unit', '?')))}"
+        if unmapped is not None and why == UNPLACED.format(name=scope.name):
+            unmapped.append(where)
         if edge.get("kind") == "synced-from":
             lines.append(
                 f"the ExternalSecret {_names(_named(edge))} ({where}) copies the credential, but {why}"

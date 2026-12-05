@@ -966,7 +966,9 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
     loaded: dict[str, dict] = {}
     made: list[tuple[str, rotate_plan.Plan, list[str], workspace.Environment | None, str]] = []
     chain: list[tuple[workspace.Environment | None, str]] = [*plans] or [(None, args.namespace)]
-    left_out: list[str] = []
+    # Each namespace of an environment with nothing of the credential in it, and what it lists.
+    empty: list[tuple[workspace.Environment, str, list[str]]] = []
+    names = list(dict.fromkeys(env.name for env, _ in plans))
     after = ""
     for env, namespace in chain:
         path = graphs.get(env.name if env else "", graphs.get("", ""))
@@ -1017,6 +1019,7 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                 )
             others = [scope for name, scope in scopes.items() if env and name != env.name]
             held: set[tuple[str, str]] = set()
+            unmapped: list[str] = []
             synced, workloads, not_handled = kubernetes.from_graph(
                 graph,
                 args.credential,
@@ -1025,25 +1028,22 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                 others,
                 env.namespaces if env else (),
                 held,
+                unmapped,
             )
             if not synced and not args.external_secret and env and held:
                 # What it holds is renamed, states no namespace, or is written another way: never left out unsaid.
-                for line in not_handled:
-                    sys.stderr.write(f"keylineage: not handled in environment {env.name}: {line}\n")
-                rest = [
-                    name for name in dict.fromkeys(e.name for e, _ in plans) if name != env.name
-                ]
+                _not_handled(env.name, not_handled)
                 raise ValueError(
-                    f"environment {env.name} holds objects of {bounded(args.credential)} keylineage does not plan (listed above): "
-                    "refresh them by hand"
-                    + (f", or leave {env.name} out with --env {','.join(rest)}" if rest else "")
+                    f"environment {env.name} has namespaces {', '.join(env.namespaces)}, and objects of "
+                    f"{bounded(args.credential)} that state none (listed above): map their manifests under "
+                    f"[environments.{env.name}.namespaces], or state their namespace"
+                    if unmapped
+                    else f"environment {env.name} holds objects of {bounded(args.credential)} keylineage does not plan "
+                    "(listed above): refresh them by hand" + _leave_out(env.name, names)
                 )
-            if not synced and not args.external_secret and len(plans) > 1 and env:
-                # A namespace of a chain the credential is not in: the chain goes on without it.
-                left_out.append(
-                    f"Environment {env.name}, namespace {namespace}: the graph shows no ExternalSecret there that copies "
-                    f"{bounded(args.credential)}, so no plan is made for it."
-                )
+            if not synced and not args.external_secret and env:
+                # Nothing of the credential is there: left out only if its environment has another plan.
+                empty.append((env, namespace, not_handled))
                 continue
             if not synced and not args.external_secret:
                 raise ValueError(
@@ -1084,11 +1084,24 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
         )
         made.append((out, plan, above, env, namespace))
         after = plan.hash if env else ""
-    if not made:
+    planned = {made_env.name for _, _, _, made_env, _ in made if made_env}
+    for name in names:
+        if name in planned:
+            continue
+        # An environment the chain would skip whole still holds the old key: the chain is refused.
+        nothing = [namespace for env, namespace, _ in empty if env.name == name]
+        lines = [line for env, _, listed in empty if env.name == name for line in listed]
+        _not_handled(name, lines)
         raise ValueError(
-            f"the graph shows no ExternalSecret that copies {bounded(args.credential)} in any environment --env plans: "
-            "nothing to refresh"
+            f"environment {name} gets no plan: the graph shows no ExternalSecret that copies {bounded(args.credential)} "
+            f"in {_namespaces(nothing)}{' (what it does not plan is listed above)' if lines else ''}: check that its paths "
+            "take in its manifests, or refresh it by hand" + _leave_out(name, names)
         )
+    left_out = [
+        f"Environment {env.name}, namespace {namespace}: the graph shows nothing there that copies "
+        f"{bounded(args.credential)}, so no plan is made for it."
+        for env, namespace, _ in empty
+    ]
     for number, (_, _, above, made_env, namespace) in enumerate(made, 1):
         if made_env:
             above.insert(
@@ -1115,6 +1128,23 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
     for _, plan, above, *_ in made:
         sys.stdout.write(rotate_plan.render(plan, above))
     return 0
+
+
+def _not_handled(env: str, lines: list[str]) -> None:
+    """Say what an environment holds that no plan of a refused chain will list."""
+    for line in lines:
+        sys.stderr.write(f"keylineage: not handled in environment {env}: {line}\n")
+
+
+def _leave_out(env: str, names: list[str]) -> str:
+    """How to make the chain without an environment, when others are in it."""
+    rest = [name for name in names if name != env]
+    return f", or leave {env} out with --env {','.join(rest)}" if rest else ""
+
+
+def _namespaces(names: list[str]) -> str:
+    """`namespace a`, or `namespaces a, b`."""
+    return f"namespace{'s' if len(names) > 1 else ''} {', '.join(names)}"
 
 
 def _write_whole(files: list[tuple[str, str]]) -> None:
@@ -1163,6 +1193,8 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
                 ("--namespace", args.namespace),
                 ("--external-secret", args.external_secret),
                 ("--workload", args.workload),
+                ("--sync-timeout", args.sync_timeout is not None),
+                ("--rollout-timeout", args.rollout_timeout is not None),
             )
             if value
         ]
@@ -1249,9 +1281,14 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
         done, skipped = rotate_run.applied(after, here)
         if not done:
             unread = f" (not read: {'; '.join(skipped)})" if skipped else ""
+            moved = rotate_run.moved(after)
             raise ValueError(
                 f"this plan runs after the plan {after}, and no apply log in {bounded(here)} shows that plan applied with "
-                f"every step ok{unread}: apply it first, here, and this one after it"
+                + (
+                    f"every step ok: {moved}"
+                    if moved in skipped
+                    else f"every step ok{unread}: apply it first, here, and this one after it"
+                )
             )
     # Each run is logged beside its plan, a line a step, so what ran and how it ended outlasts the terminal.
     # A link planted where the log goes is refused, not written through: a later plan's order is read from it.
@@ -2240,14 +2277,15 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--sync-timeout",
         type=int,
-        default=kubernetes.DEFAULT_SYNC_SECONDS,
+        # None when not given: another recipe refuses it given; the plan's default is the recipe's.
+        default=None,
         metavar="SECONDS",
         help="kubernetes-sync: how long to wait for each ExternalSecret to refresh, 1 to 3600 seconds (default 120)",
     )
     plan_parser.add_argument(
         "--rollout-timeout",
         type=int,
-        default=kubernetes.DEFAULT_ROLLOUT_SECONDS,
+        default=None,
         metavar="SECONDS",
         help="kubernetes-sync: how long to wait for each workload's rollout, 1 to 3600 seconds (default 600)",
     )
