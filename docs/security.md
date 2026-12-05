@@ -42,9 +42,9 @@ never holds the new value: that moves between the vendor tools through an operat
 
 ## What it asks
 
-- **Vendor tools only.** `keylineage` has no network code of its own. Remote requests are made by `gh`,
-  `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc` or `git`, each with the login its owner already
-  set up. keylineage never holds a token, never reads a credential file, and never asks for a scope.
+- **Vendor tools only.** `keylineage` has no network code of its own. Remote requests are made by
+  `gh`, `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc`, `kubectl`, `curl` or `git`, each
+  with the login its owner already set up. keylineage never holds a token, never reads a credential file, and never asks for a scope.
 - **No shell.** Each tool is run with an argument list, never through a shell, and only five modules
   start a process. The test suite checks both.
 - **Read-only, unless you approve a change.** Probes and scans only read. A cleanup or rotation runs
@@ -74,6 +74,10 @@ never holds the new value: that moves between the vendor tools through an operat
   stores](probes.md#the-probes).
 - **Cleanup and rotation need write access.** Run `clean plan` or `rotate plan` first, read the steps,
   check the read steps with `check`, then approve the hash it printed.
+- **`rotate plan kubernetes-sync` needs `get` and `patch` on what it names, and nothing on Secrets.**
+  That is the ExternalSecrets it refreshes (`externalsecrets.external-secrets.io`) and the
+  Deployments, StatefulSets and DaemonSets it restarts, in the one namespace it names. It never reads
+  a Secret, so a Role without `secrets` in it is enough.
 - **Probe records are sensitive.** They list your secrets' names, their identifiers and their dates.
   Keep them with your internal configuration, not in a public repository.
 - **Reports are names too.** A graph, audit or page shows which code uses which name. Treat them as

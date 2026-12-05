@@ -42,6 +42,7 @@ NEEDS = {
     "rotate pinecone-api-key": ("pc",),
     "rotate openai-api-key": ("curl",),
     "rotate gcp-service-account-key": ("gcloud",),
+    "rotate kubernetes-sync": ("kubectl",),
     "naming apply --pr": ("git", "gh", "glab"),
     "pr-check": ("git",),
 }
@@ -121,6 +122,9 @@ TOOLS = (
     ),
     # The vendors with no tool of their own are asked over HTTPS (`rotate/http.py`): curl 8.3 or later, for `--variable`.
     Tool("curl", ("curl", "--version"), (), "", "brew install curl", "", minimum="8.3"),
+    # No login is asked: a plan names its own context, and its first step checks the kubeconfig has it. The
+    # context selected now is not the one a plan uses, and none selected does not stop a plan.
+    Tool("kubectl", ("kubectl", "version", "--client"), (), "", "brew install kubectl", ""),
     Tool(
         "gcloud",
         ("gcloud", "--version"),

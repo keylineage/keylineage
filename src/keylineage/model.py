@@ -403,6 +403,8 @@ class RemoteRef:
     property: str
     version: str
     evidence: Evidence
+    # The ExternalSecret's own name: what `rotate plan kubernetes-sync` asks the cluster to refresh.
+    external_secret: str = ""
 
 
 @dataclass(frozen=True, order=True)

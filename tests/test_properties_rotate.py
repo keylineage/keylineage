@@ -17,7 +17,7 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
-from keylineage.rotate import http, recipes
+from keylineage.rotate import http, kubectl, recipes
 from keylineage.rotate.plan import FILTERS, TOOLS, Plan, PlanError, Step, from_document
 
 EXAMPLES = int(os.environ.get("KEYLINEAGE_ROTATE_EXAMPLES", "300"))
@@ -38,6 +38,7 @@ STORES_BY_RECIPE = {
     "pinecone-api-key": ["vault:[secret]app/key#api_key", "azure-kv:kv-prod/key"],
     "openai-api-key": ["vault:[secret]app/key#api_key", "aws-sm:app/key"],
     "gcp-service-account-key": ["vault:[secret]app/key#key_file", "azure-kv:kv-prod/key"],
+    "kubernetes-sync": [],  # it writes no store
 }
 ALL_STORES = [*AWS_STORES, *AZURE_STORES, "databricks:ml/key", "vault:[secret]app/key#api_key"]
 PHASES_BY_RECIPE = {
@@ -49,6 +50,7 @@ PHASES_BY_RECIPE = {
     "pinecone-api-key": ("introduce", "retire"),
     "openai-api-key": ("introduce", "retire"),
     "gcp-service-account-key": ("introduce", "retire", "remove"),
+    "kubernetes-sync": ("sync",),
 }
 
 
@@ -58,6 +60,27 @@ def valid_case(draw) -> tuple[str, str, dict]:
     recipe = draw(st.sampled_from(sorted(recipes.RECIPES)))
     phase = draw(st.sampled_from(PHASES_BY_RECIPE[recipe]))
     stores = STORES_BY_RECIPE[recipe]
+    if recipe == "kubernetes-sync":
+        name = st.from_regex(r"[a-z0-9](?:[a-z0-9.-]{0,20}[a-z0-9])?", fullmatch=True)
+        kind = st.sampled_from(["deployment", "StatefulSet", "DaemonSet"])
+        return (
+            recipe,
+            phase,
+            {
+                "context": draw(st.from_regex(kubectl.CONTEXT, fullmatch=True)),
+                "namespace": draw(st.from_regex(kubectl.NAMESPACE, fullmatch=True)),
+                "external_secret": draw(st.lists(name, min_size=1, max_size=3)),
+                "workload": [
+                    f"{k}/{n}" for k, n in draw(st.lists(st.tuples(kind, name), max_size=4))
+                ],
+                "force_sync": draw(st.from_regex(kubectl.FORCE_SYNC, fullmatch=True)),
+                "not_handled": draw(
+                    st.lists(st.text(alphabet="abc XYZ:/()", min_size=1, max_size=40), max_size=2)
+                ),
+                "sync_timeout": draw(st.integers(1, 3600)),
+                "rollout_timeout": draw(st.integers(1, 3600)),
+            },
+        )
     options: dict = {
         "store": draw(
             st.lists(
@@ -170,13 +193,21 @@ def any_options(draw) -> dict:
         "project": draw(PLAIN),
         "organization": draw(PLAIN),
         "name": draw(st.sampled_from(["", "PINECONE__X__PROJECT_EDITOR__V1", "bad"])),
+        "context": draw(PLAIN),
+        "namespace": draw(PLAIN),
+        "external_secret": draw(st.lists(PLAIN, max_size=2)),
+        "workload": draw(
+            st.lists(st.sampled_from(["deployment/a", "job/b", "x", "daemonset/-c"]), max_size=2)
+        ),
+        "force_sync": draw(st.sampled_from(["", "keylineage-20261204T120000Z", "now"])),
+        "sync_timeout": draw(st.integers(min_value=-1, max_value=4000)),
     }
 
 
 @SETTINGS
 @given(
     recipe=st.sampled_from(sorted(recipes.RECIPES)),
-    phase=st.sampled_from(["introduce", "retire", "remove", "bogus"]),
+    phase=st.sampled_from(["introduce", "retire", "remove", "sync", "bogus"]),
     options=any_options(),
 )
 def test_building_from_any_options_either_succeeds_or_refuses_with_a_plan_error(
@@ -204,7 +235,9 @@ def test_every_command_in_a_built_plan_is_one_keylineage_runs(case):
     for step in plan.steps:
         for command in (*step.pipeline, *(c for inner in step.undo for c in inner.pipeline)):
             # `curl` only as `http.request` writes it, to a vendor's own host.
-            allowed = command[0] == "curl" and http.refusal(command) == ""
+            allowed = (command[0] == "curl" and http.refusal(command) == "") or (
+                command[0] == "kubectl" and kubectl.refusal(command) == ""
+            )
             assert command[0] in TOOLS or command in FILTERS or allowed, command
 
 

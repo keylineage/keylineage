@@ -517,12 +517,12 @@ def test_both_forms_of_data_from_are_read_and_a_pattern_is_unresolved(tmp_path):
     )
 
     assert sorted((e["src"], e["dst"], e["attrs"]) for e in edges(document, "synced-from")) == [
-        ("k8s-secret:.:_/es", "external:.:SecretStore/backend:new/form", {}),
-        ("k8s-secret:.:_/es", "external:.:SecretStore/backend:old/form", {}),
+        ("k8s-secret:.:_/es", "external:.:SecretStore/backend:new/form", {"external_secret": "es"}),
+        ("k8s-secret:.:_/es", "external:.:SecretStore/backend:old/form", {"external_secret": "es"}),
         (
             "k8s-secret:.:_/es#other",
             "external:.:ClusterSecretStore/second:from/second",
-            {"version": "3"},
+            {"external_secret": "es", "version": "3"},
         ),
     ]
     assert [(u["line"], u["reason"]) for u in document["unresolved"]] == [
@@ -659,7 +659,7 @@ spec:
 
     (edge,) = edges(document, "synced-from")
     # No mount is written, so the key stands alone; the templated server and unknown version are not recorded.
-    assert (edge["dst"], edge["attrs"]) == ("vault:[]ml/app", {})
+    assert (edge["dst"], edge["attrs"]) == ("vault:[]ml/app", {"external_secret": "es"})
 
 
 # --- The walk ---------------------------------------------------------------------------------
