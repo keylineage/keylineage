@@ -2964,6 +2964,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('langsmith: a role that is no id is taken', 'src/keylineage/rotate/langsmith.py', '    if not _ID.fullmatch(role) or not _ID.fullmatch(org_role):', '    if not role or not org_role:'),
     ("langsmith: the key filter is not the key's", 'src/keylineage/rotate/langsmith.py', '                    JSON_KEY,\n', '                    ("sed", "-n", \'s/.*"value": *"\\\\([^"]*\\\\)".*/\\\\1/p\'),\n'),
     ('langsmith: the key is stored with no one-line check', 'src/keylineage/rotate/langsmith.py', '                    ONE_LINE,\n', ''),
+    ("langsmith: its undo's find is not by name", 'src/keylineage/rotate/langsmith.py', '                        by_name=True,\n', '                        by_name=False,\n'),
     ('tools: a tool too old is ready', 'src/keylineage/tools.py', '        and version < tuple(int(p) for p in tool.minimum.split("."))', '        and version < (0,)'),
     ('pinecone create: an old key is taken', 'src/keylineage/rotate/pinecone.py', '        if old_key:\n            raise PlanError("create makes', '        if old_key == \'-\':\n            raise PlanError("create makes'),
     ("pinecone create: an old key's id is not checked in introduce", 'src/keylineage/rotate/pinecone.py', '    elif not _ID.fullmatch(old_key):', '    elif not old_key:'),

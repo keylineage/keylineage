@@ -106,6 +106,8 @@ def test_introduce_proves_the_old_key_s_scope_and_roles_then_makes_one_with_the_
     assert create.pipeline[1:3] == (JSON_KEY, ONE_LINE)
     assert create.pipeline[-1][:3] == ("vault", "kv", "patch")
     assert [undo.id for undo in create.undo] == ["find-the-new-key", "delete-the-new-key"]
+    # Found by the name only this plan gives a key: after a create that may have made nothing, it is still asked.
+    assert create.undo[0].by_name and not create.undo[0].retry
     assert create.undo[0].select == ("", "description", NAME, "id")
     assert create.undo[1].pipeline == ((*SHAPE, "--request", "DELETE", f"{KEYS}/<<orphan_key>>"),)
     assert steps["organization"].pipeline == ((*SHAPE, "--request", "GET", f"{HOST}/api/v1/platform/orgs/current/info"),)  # fmt: skip
@@ -567,8 +569,8 @@ def test_a_refused_create_makes_nothing_and_stores_nothing(tools, tmp_path, capf
     assert main(["rotate", "apply", str(tmp_path / "p.json"), "--approve", approved]) == 1
     out = capfd.readouterr().out
     assert "failed   create-and-store [create]" in out
-    # The undo looks for a key of the new name, finds none, and so deletes nothing.
-    assert "failed   create-and-store/undo/find-the-new-key [read]" in out
+    # curl failed, so nothing is taken to be made; the find by the key's name looks once, finds none, and says so.
+    assert "ok       create-and-store/undo/find-the-new-key [read] (nothing to undo: no key of that name was made)" in out  # fmt: skip
     assert "delete-the-new-key" not in out
     assert held(tools)["langsmith"]["keys"] == [langsmith_key(LANGSMITH_OLD, "prod")]
     assert held(tools)["vault"]["secret/ml/langsmith"]["api_key"] == "old"

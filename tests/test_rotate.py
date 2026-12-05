@@ -1578,7 +1578,7 @@ def test_a_copy_from_a_secret_that_prints_no_value_stops_before_anything_is_writ
 # The recipes whose undo finds the new key by the name the plan gave it; the others find it by a time or as "the other
 # key", which could be another's.
 BY_NAME = {"databricks-token": True, "pinecone-api-key": True, "openai-api-key": True, "azure-app-secret": True,
-           "aws-iam-key": False, "gcp-service-account-key": False}  # fmt: skip
+           "langsmith-api-key": True, "aws-iam-key": False, "gcp-service-account-key": False}  # fmt: skip
 
 
 def introduced(recipe: str) -> Plan:
@@ -1588,7 +1588,7 @@ def introduced(recipe: str) -> Plan:
         "lifetime_days": 90, "project": "pppppppp-0000-0000-0000-000000000000", "organization": "-Org_00000000000001",
         "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"), "service_account": "svc_acct_0001",
         "store": ["databricks:ml/key"] if recipe == "databricks-token" else ["aws-sm:app/key"],
-    } | (GCP if recipe == "gcp-service-account-key" else {})  # fmt: skip
+    } | MORE.get(recipe, {})  # fmt: skip
     return recipes.build(
         recipe, "introduce", options, {"VAULT_ADDR": "https://vault.example.com:8200"}
     )

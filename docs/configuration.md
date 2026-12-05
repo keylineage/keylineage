@@ -251,7 +251,7 @@ have made one of the same name at the same moment, and keylineage cannot tell wh
 **How is the key found?**
 
 - By the name the plan gave it (`databricks-token`'s comment, `openai-api-key`'s and
-  `pinecone-api-key`'s name, `azure-app-secret`'s display name). The plan shows this under the find:
+  `pinecone-api-key`'s name, `azure-app-secret`'s display name, `langsmith-api-key`'s description). The plan shows this under the find:
   "found by its name, ...". Two keys of that name fail the find. After a key surely made, the find is
   asked again for up to 90 seconds, as a listing can lag, and the key is deleted. After a step that
   may have made nothing, the find is asked once, and nothing is deleted: it reports "nothing to undo:

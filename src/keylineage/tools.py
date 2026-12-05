@@ -2,10 +2,11 @@
 
 Every store and host is asked through its own command-line tool, which holds the login; keylineage
 holds none. A vendor with no tool of its own (OpenAI, LangSmith) is asked with `curl`, which holds no
-login: it sends an admin key the operator puts in an environment variable (`rotate/http.py`). This says, for each tool, what is ready: its version, and who it is logged in as,
-asked by a command that prints no secret (a name, an ARN, an email; never a token). It says how
-to install a missing one, and never installs it: an install that needs a Homebrew tap of the
-vendor's says so, since trusting a tap is the operator's to decide.
+login: it sends an admin key the operator puts in an environment variable (`rotate/http.py`). This
+says, for each tool, what is ready: its version, and who it is logged in as, asked by a command that
+prints no secret (a name, an ARN, an email; never a token). It says how to install a missing one, and
+never installs it: an install that needs a Homebrew tap of the vendor's says so, since trusting a tap
+is the operator's to decide.
 
 What each probe, recipe and remote walk needs is listed, so `keylineage tools --for "probe vault-kv"`
 can say whether that command can run, and exit non-zero when it cannot.
