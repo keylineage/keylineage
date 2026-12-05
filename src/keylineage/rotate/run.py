@@ -133,7 +133,7 @@ TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when i
 # - otherwise (by a time, or as "the other key"): the undo is not run, and the detail gives the command that looks.
 # After a later program failed, or the first printed too much, the value was made: the undo runs (the reviews of
 # PR #11).
-NOTHING_MADE = "the first program failed, so it is taken to have made nothing"
+NOTHING_MADE = "the first program failed or could not be run, so it is taken to have made nothing"
 MAYBE_MADE = "it may have made its value"
 NO_ANSWER = {"curl": (16, 18, 28, 52, 55, 56, 92)}
 NOT_OF_FORM = "the output is not of the expected form"

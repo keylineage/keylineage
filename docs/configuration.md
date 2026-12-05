@@ -269,10 +269,11 @@ have made one of the same name at the same moment, and keylineage cannot tell wh
   so once this run's key is made the other key is it. The plan shows this under the find ("the user's
   key other than ...").
 
-A plan with a find by name, or with AWS's find of the other key, has schema 1.1; the others keep 1.0,
-and their hashes. A plan made before is read as before, but its finds are taken as not by name: after
-a step that may have made nothing, its undo is not run, and the step's message gives the command that
-looks.
+A plan with a find by name, or with AWS's find of the other key, has schema 1.1, as does one that
+waits (`kubernetes-sync`); the others keep 1.0, and their hashes. A plan made by keylineage 0.1.0 is
+read as before, but its finds are taken as not by name: after a step that may have made nothing, its
+undo is not run, and the step's message gives the command that looks. A plan of schema 1.0 with a find
+by name or AWS's find of the other key, which only an unreleased build made, is refused: plan again.
 
 ### An OpenAI API key (`rotate plan openai-api-key`)
 
