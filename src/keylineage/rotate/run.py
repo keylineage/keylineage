@@ -39,6 +39,9 @@ CURL_UNSET = ("CURL_HOME", "SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "
 # What a value filled into a step that changes something, or into `curl`, may be: a plain id, never `.`, `/`, `@` or `:`,
 # which can change where a command acts (`_filled`).
 _PLAIN_FILLED = re.compile(r"[A-Za-z0-9_-]{1,200}")
+# The options that name where a step acts (a tool's profile, region, subscription, vault, project or account): no recipe
+# fills them, since they are written into the plan when it is made, so a value an earlier step took may not either.
+_WHERE = ("--profile", "--region", "--subscription", "--vault-name", "--project", "--account")
 
 # What a check runs unapproved. A plan read back is a file like any other, and that a step is a "read"
 # is only what the file says: so a check runs a read step only when it is one keylineage writes. Each is
@@ -248,8 +251,8 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     """
     curl = command[:1] == (http.PROGRAM,)
     given = {name for name in http.ADMIN_KEYS if curl and f"%{name}" in command}
-    # No program a run starts writes TLS session keys: the Python tools (aws, az) do so too, when it is set.
-    unset = (http.ADMIN_KEYS - given) | {"SSLKEYLOGFILE"} | (set(CURL_UNSET) if curl else set())
+    # No program a run starts writes TLS session keys (`http.KEY_LOG`).
+    unset = (http.ADMIN_KEYS - given) | {http.KEY_LOG} | (set(CURL_UNSET) if curl else set())
     # No trace of a tool's HTTP traffic, which would hold the value it carries, as `copies verify` runs its tools.
     environ = {
         name: value
@@ -432,9 +435,22 @@ def _filled(step: Step, filled: tuple[tuple[str, ...], ...], captured: dict[str,
     step that changes something, and in any `curl` command, a value filled in must be a plain id. A `curl` command,
     filled in, is checked again too, at a check and at apply, whatever the step does. A read of another tool given
     a value is checked by `_unwritten` instead, at apply as at a check (`_one`): its shape decides what the value may
-    be (an aws value is never `file://`), so it may be given one that is not an id, such as a time.
+    be (an aws value is never `file://`), so it may be given one that is not an id, such as a time. In no step is an
+    option that names where it acts (`_WHERE`: a profile, a region, a vault, ...) filled in.
     """
     for before, after in zip(step.pipeline, filled, strict=True):
+        where = next(
+            (
+                arg.split("=", 1)[0]
+                for arg, value in zip(before, (*before[1:], ""), strict=True)
+                if arg.split("=", 1)[0] in _WHERE and placeholders((arg if "=" in arg else value,))
+            ),
+            "",
+        )
+        if where:
+            return (
+                f"{where} names where the step acts: it is written into the plan, never filled in"
+            )
         curl = after[0] == http.PROGRAM
         if step.effect != "read" or curl:
             unplain = [

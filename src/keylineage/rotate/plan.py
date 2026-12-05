@@ -35,16 +35,17 @@ KEY_VALUE = (
 )
 # From a vendor's JSON answer, indented or on one line: the first field named `value` that holds a secret key
 # (`sk-...`, as OpenAI's new key does, the reference's example included), and no later one, nested or not; an earlier
-# `value` of another shape is passed over, so the order of OpenAI's fields does not matter. That one is marked `""=`, which no JSON holds (of two quotes in a row, one closes a
-# string, and what follows that is `,`, `:`, `}`, `]` or a space), and the line is cut to what follows the mark;
-# then sed stops. A value holding an
-# escaped quote gives nothing, so the step fails at `grep .`, never storing part of it. A key's listing names its
+# `value` of another shape is passed over, so the order of OpenAI's fields does not matter. That one is marked `""=`,
+# which no JSON holds (of two quotes in a row, one closes a string, and what follows that is `,`, `:`, `}`, `]` or a
+# space), and the line is cut to what follows the mark; then sed stops. Only a key is taken: `sk-` then 20 or more
+# letters, digits, `_` and `-`. Anything else (`sk-` alone, an escaped quote, a backslash) gives nothing, so the step
+# fails at `grep .`, never storing part of it, and the undo deletes the key. A key's listing names its
 # value `redacted_value`, which this does not take: the quote must come straight before `value`. BSD's and GNU's sed
 # both run it as written.
 JSON_VALUE = (
     "sed",
     "-n",
-    's/"value" *: *"sk-/""=sk-/;/""=/{s/^.*""=\\([^"\\\\]*\\)".*$/\\1/p;q;}',
+    's/"value" *: *"sk-/""=sk-/;/""=/{s/^.*""=\\(sk-[A-Za-z0-9_-]\\{20,\\}\\)".*$/\\1/p;q;}',
 )
 # What a step that expects one of these takes a JSON true or false as (`choose`).
 FLAGS = ("true", "false")

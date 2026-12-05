@@ -31,6 +31,9 @@ from ..model import bounded
 PROGRAM = "curl"
 MAX_SECONDS = "60"
 METHODS = ("GET", "POST", "DELETE")
+# Where a program would write its TLS session keys, with which a capture of its traffic is read: curl, and the Python
+# tools (aws-cli's botocore, az) too. No program keylineage starts is given it: some carry a secret's value.
+KEY_LOG = "SSLKEYLOGFILE"
 # What a path may hold: the recipes write ids and fixed words, a value a run fills in (`<<orphan_key>>`, a plain
 # id once filled), and a query of plain pairs. No `..`, no `%`, no space.
 _SEGMENT = r"(?:[A-Za-z0-9_-]+|<<[a-z][a-z0-9_]{0,31}>>)"
@@ -78,15 +81,19 @@ ADMIN_KEYS = frozenset(vendor.variable for vendor in VENDORS.values())
 
 
 def unshared(environ: Mapping[str, str]) -> dict[str, str]:
-    """An environment without any vendor's admin key, for a program keylineage starts that is not `curl` sending it.
+    """An environment without any vendor's admin key or a TLS key log, for a program keylineage starts.
+
+    Only the `curl` command that sends an admin key is given it, by `run._environment`.
 
     Args:
         environ: The environment the program would be given.
 
     Returns:
-        The environment without the variables in `ADMIN_KEYS`.
+        The environment without the variables in `ADMIN_KEYS` and `KEY_LOG`.
     """
-    return {name: value for name, value in environ.items() if name not in ADMIN_KEYS}
+    return {
+        name: value for name, value in environ.items() if name not in ADMIN_KEYS and name != KEY_LOG
+    }
 
 
 def request(

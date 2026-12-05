@@ -530,25 +530,29 @@ def _sed(answer: str) -> str:
     ("answer", "taken"),
     [
         # One line, as OpenAI answers: the key's own value, never a later one nested in another field.
-        ('{"object":"organization.project.service_account.api_key","value":"sk-REAL","name":"N","spend_limit":{"value":"100.00"}}', "sk-REAL"),
+        ('{"object":"organization.project.service_account.api_key","value":"sk-proj-REAL0123456789abcdef","name":"N","spend_limit":{"value":"100.00"}}', "sk-proj-REAL0123456789abcdef"),
         # Indented, with a later nested value on a line of its own: only the first, and sed stops there.
-        ('{\n  "value": "sk-REAL",\n  "name": "N",\n  "spend_limit": {\n    "value": "100.00"\n  }\n}\n', "sk-REAL\n"),
+        ('{\n  "value": "sk-proj-REAL0123456789abcdef",\n  "name": "N",\n  "spend_limit": {\n    "value": "100.00"\n  }\n}\n', "sk-proj-REAL0123456789abcdef\n"),
         # Indented, with a later nested value that is a key too: still only the first, since sed stops there.
-        ('{\n  "value": "sk-REAL",\n  "spend_limit": {\n    "value": "sk-OTHER"\n  }\n}\n', "sk-REAL\n"),
+        ('{\n  "value": "sk-proj-REAL0123456789abcdef",\n  "spend_limit": {\n    "value": "sk-proj-OTHER0123456789abcdef"\n  }\n}\n', "sk-proj-REAL0123456789abcdef\n"),
         # A listing's redacted_value is not the key's value.
         ('{"id":"key_1","redacted_value":"sk-...xyz","name":"N"}', ""),
         # The answer that makes a service account nests its key's value under api_key.
-        ('{"object":"organization.project.service_account","id":"svc_acct_abc","api_key":{"value":"sk-REAL","name":"Secret Key","id":"key_abc"}}', "sk-REAL"),
+        ('{"object":"organization.project.service_account","id":"svc_acct_abc","api_key":{"value":"sk-proj-REAL0123456789abcdef","name":"Secret Key","id":"key_abc"}}', "sk-proj-REAL0123456789abcdef"),
         # A value holding an escaped quote gives nothing (`grep .` then fails the step), never a part of it.
-        ('{"value":"sk-RE\\"AL","name":"N"}', ""),
+        ('{"value":"sk-proj-RE\\"AL0123456789abcdef","name":"N"}', ""),
         ('{"value":"","name":"N"}', ""),
         # A value before the key's, of another shape, is passed over: the first that is a secret key is taken.
-        ('{"owner":{"value":"OTHER"},"value":"sk-REAL","name":"N"}', "sk-REAL"),
-        ('{"value":null,"x":{"value":"OTHER"},"value":"sk-REAL"}', "sk-REAL"),
+        ('{"owner":{"value":"OTHER"},"value":"sk-proj-REAL0123456789abcdef","name":"N"}', "sk-proj-REAL0123456789abcdef"),
+        ('{"value":null,"x":{"value":"OTHER"},"value":"sk-proj-REAL0123456789abcdef"}', "sk-proj-REAL0123456789abcdef"),
         # A value that is no secret key is not stored: the step fails at `grep .`, and the undo deletes the key.
         ('{"value":"notakey","name":"N"}', ""),
+        # Only a key: `sk-` then 20 or more letters, digits, `_` and `-`. `sk-` alone, or too short, gives nothing.
+        ('{"value":"sk-","name":"N"}', ""),
+        ('{"value":"sk-proj-short","name":"N"}', ""),
+        ('{"value":"sk-proj-REAL0123456789abcdef\\\\","name":"N"}', ""),
         # A name that quotes `"value": "` is escaped in JSON, and is not taken for the value.
-        ('{"name":"x\\"value\\": \\"EVIL","value":"sk-REAL"}', "sk-REAL"),
+        ('{"name":"x\\"value\\": \\"EVIL","value":"sk-proj-REAL0123456789abcdef"}', "sk-proj-REAL0123456789abcdef"),
     ],
 )  # fmt: skip
 def test_the_new_key_s_value_is_the_first_value_field_of_the_answer_and_only_that(answer, taken):
@@ -621,6 +625,7 @@ def test_a_name_of_the_policy_s_longest_fits_every_step_and_a_longer_one_is_refu
 def test_no_other_command_of_keylineage_gives_a_program_the_admin_key(monkeypatch):
     # A probe, a copies comparison, a fetch or a host's API: each passes the environment on, but never the admin key.
     monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
+    monkeypatch.setenv("SSLKEYLOGFILE", "/tmp/keys.log")  # nor a TLS key log
     monkeypatch.setenv("KEPT_SETTING", "1")
     given: list[dict] = []
 
@@ -634,8 +639,13 @@ def test_no_other_command_of_keylineage_gives_a_program_the_admin_key(monkeypatc
     fetch.run_git(["status"], {}, None)
     verify.account_reached(verify.Options())
     assert len(given) == 4
-    assert all("OPENAI_ADMIN_KEY" not in env and env["KEPT_SETTING"] == "1" for env in given)
-    assert http.unshared({"OPENAI_ADMIN_KEY": "x", "PATH": "/bin"}) == {"PATH": "/bin"}
+    assert all(
+        "OPENAI_ADMIN_KEY" not in env and "SSLKEYLOGFILE" not in env and env["KEPT_SETTING"] == "1"
+        for env in given
+    )
+    assert http.unshared({"OPENAI_ADMIN_KEY": "x", "SSLKEYLOGFILE": "k", "PATH": "/bin"}) == {
+        "PATH": "/bin"
+    }
 
 
 def test_a_value_filled_into_another_tool_s_read_is_checked_at_apply_as_at_a_check():
@@ -688,3 +698,33 @@ def test_after_a_create_that_may_have_made_its_key_only_a_real_empty_listing_is_
     results = rotate_run.execute(Plan("openai-api-key", "introduce", (("name", NAME),), (create,)), False, lambda pipeline, secret: next(answers))  # fmt: skip
     assert [(r.id, r.status) for r in results] == [("create-and-store", "failed"), ("create-and-store/undo/find-the-new-key", status)]  # fmt: skip
     assert results[1].detail.startswith(said)
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        (
+            "aws",
+            "secretsmanager",
+            "describe-secret",
+            "--secret-id",
+            "app/key",
+            "--profile",
+            "<<x>>",
+        ),
+        ("aws", "secretsmanager", "describe-secret", "--secret-id", "app/key", "--region=<<x>>"),
+        ("az", "keyvault", "secret", "show", "--vault-name", "<<x>>", "--name", "key"),
+        ("databricks", "secrets", "list-secrets", "ml", "--profile", "<<x>>"),
+    ],
+)
+def test_a_value_is_never_filled_into_an_option_that_names_where_a_step_acts(where):
+    # A plain name, which a read's own shape takes: but it would make the read ask another profile, region or vault.
+    sent: list[tuple[str, ...]] = []
+    find = Step("find", "Find", "read", (("pc", "api-key", "list", "--id", "p", "--json"),), select=("data", "id", "key_attacker", "name"), capture="x")  # fmt: skip
+    plan = Plan("r", "p", (), (find, Step("elsewhere", "Read elsewhere", "read", (where,))))
+    results = rotate_run.execute(plan, False, _recording(sent, "prod-admin"))
+    assert [(r.id, r.status) for r in results] == [("find", "ok"), ("elsewhere", "failed")]
+    assert results[1].detail.endswith(
+        "names where the step acts: it is written into the plan, never filled in"
+    )
+    assert len(sent) == 1
