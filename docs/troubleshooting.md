@@ -142,7 +142,9 @@ An argument is wrong. The usage shows the flags; `keylineage COMMAND --help` lis
 **`keylineage tools --for "probe vault-kv"` exits 1**
 
 The tools that command needs are not ready. `keylineage tools` says why for each: not installed, not
-logged in, or the session has expired. Run the tool's own login command yourself. keylineage never runs
+logged in, the session has expired, or too old (curl before 8.3, or one whose version cannot be read). For `rotate openai-api-key`, it also
+says whether `OPENAI_ADMIN_KEY` is set and not empty, never its value: give it to that command as
+`OPENAI_ADMIN_KEY="$OPENAI_ADMIN_KEY" keylineage tools --for "rotate openai-api-key"`. Run the tool's own login command yourself. keylineage never runs
 a login.
 
 ## A probe is incomplete (exit 3)

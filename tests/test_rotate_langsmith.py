@@ -46,6 +46,7 @@ HOST = "https://api.smith.langchain.com"
 KEYS = f"{HOST}/api/v1/orgs/current/service-keys"
 SHAPE = (
     "curl",
+    "--disable",
     "--silent",
     "--show-error",
     "--fail",
@@ -87,6 +88,7 @@ def test_introduce_proves_the_old_key_s_scope_and_roles_then_makes_one_with_the_
     assert [step.id for step in plan.steps] == [
         "vault-secret-there-1",
         "organization",
+        "keys-may-make-keys",
         "old-key-is-in-the-organization",
         "old-key-generation",
         "old-key-scope",
@@ -114,6 +116,9 @@ def test_introduce_proves_the_old_key_s_scope_and_roles_then_makes_one_with_the_
     assert create.undo[1].pipeline == ((*SHAPE, "--request", "DELETE", f"{KEYS}/<<orphan_key>>"),)
     assert steps["organization"].pipeline == ((*SHAPE, "--request", "GET", f"{HOST}/api/v1/platform/orgs/current/info"),)  # fmt: skip
     assert steps["organization"].expect == LANGSMITH_ORG
+    may = steps["keys-may-make-keys"]
+    assert may.pipeline == steps["organization"].pipeline and may.expect == "true"
+    assert may.select == ("", "", "", "api_key_creation_from_api_keys_enabled")
     assert steps["old-key-scope"].select == ("", "id", LANGSMITH_OLD, "access_scope")
     assert steps["old-key-scope"].expect == "organization"
     assert steps["old-key-role"].expect == LANGSMITH_ROLE
@@ -403,8 +408,9 @@ def test_an_openai_request_given_langsmith_s_header_is_refused():
 
 def test_a_check_sends_only_a_get_to_a_path_the_recipe_reads():
     built = plan_for()
-    post = built.steps[8].pipeline[0]
-    delete = built.steps[8].undo[1].pipeline[0]
+    create = next(step for step in built.steps if step.id == "create-and-store")
+    post = create.pipeline[0]
+    delete = create.undo[1].pipeline[0]
     assert http.refusal(post) == "" and http.refusal(delete) == ""
     assert (
         http.read_refusal(post) == "a POST changes what the vendor holds: a check sends only a GET"
@@ -561,14 +567,42 @@ def test_a_key_made_that_could_not_be_stored_is_deleted_again(tools, tmp_path, c
     assert LANGSMITH_VALUE not in out + Path(f"{tmp_path / 'p.json'}.log").read_text()
 
 
-def test_without_the_admin_key_nothing_is_sent_and_the_plan_stops_at_its_first_read(
-    tools, tmp_path, capfd, monkeypatch
+@pytest.mark.parametrize("unset", ["gone", "empty"])
+def test_without_the_admin_key_nothing_is_run_and_the_message_names_langsmith_s_variable(
+    tools, tmp_path, capfd, monkeypatch, unset
 ):
-    monkeypatch.delenv("LANGSMITH_ADMIN_KEY")
-    planned(capfd, *ROLES, "--store", VAULT, "--out", str(tmp_path / "p.json"))
-    assert main(["rotate", "check", str(tmp_path / "p.json")]) == 1
-    assert "failed   organization [read]" in capfd.readouterr().out
+    if unset == "gone":
+        monkeypatch.delenv("LANGSMITH_ADMIN_KEY")
+    else:
+        monkeypatch.setenv("LANGSMITH_ADMIN_KEY", "")
+    # OpenAI's variable set changes nothing: each vendor's curl is given its own key only.
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "openai-admin-key-for-the-stand-in")
+    approved = planned(capfd, *ROLES, "--store", VAULT, "--out", str(tmp_path / "p.json"))
+    for command in (["check"], ["apply", "--approve", approved]):
+        assert main(["rotate", command[0], str(tmp_path / "p.json"), *command[1:]]) == 1
+        err = capfd.readouterr().err
+        assert "LANGSMITH_ADMIN_KEY is not set (or is empty), and the plan's curl sends it" in err
+        assert 'run LANGSMITH_ADMIN_KEY="$LANGSMITH_ADMIN_KEY" keylineage' in err
+    assert not (tools / "log").exists()  # no program was started: not a store's tool, not curl
     assert held(tools)["langsmith"]["keys"] == [langsmith_key(LANGSMITH_OLD, "prod")]
+
+
+def test_each_vendor_s_curl_is_given_only_its_own_admin_key(monkeypatch):
+    monkeypatch.setenv("LANGSMITH_ADMIN_KEY", "ls")
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "oa")
+    langsmith_get = http.request(
+        "langsmith-us", "GET", KEYS.removeprefix(HOST), scope=LANGSMITH_ORG
+    )
+    openai_get = http.request("openai", "GET", "/v1/organization/projects/proj_1")
+    given = rotate_run._environment(langsmith_get)
+    assert given["LANGSMITH_ADMIN_KEY"] == "ls" and "OPENAI_ADMIN_KEY" not in given
+    given = rotate_run._environment(openai_get)
+    assert given["OPENAI_ADMIN_KEY"] == "oa" and "LANGSMITH_ADMIN_KEY" not in given
+    # No other program a plan runs is given either: sed, awk, a store's tool.
+    for command in (JSON_KEY, ONE_LINE, ("vault", "kv", "get", "secret/x")):
+        given = rotate_run._environment(command)
+        assert "LANGSMITH_ADMIN_KEY" not in given and "OPENAI_ADMIN_KEY" not in given
+    assert http.unshared({"LANGSMITH_ADMIN_KEY": "ls", "PATH": "/bin"}) == {"PATH": "/bin"}
 
 
 def test_two_keys_of_one_description_stop_the_plan_before_a_key_is_made(tools, tmp_path, capfd):
@@ -687,3 +721,40 @@ def plan_parser():
         if a.__class__.__name__ == "_SubParsersAction"
     )
     return rotate.choices["plan"]
+
+
+@pytest.mark.parametrize("setting", [False, None, "true"])
+def test_an_organization_that_does_not_let_keys_make_keys_stops_introduce_before_a_key_is_made(
+    tools, tmp_path, capfd, setting
+):
+    # Only a JSON true passes: false, a field left out (null here) or the string "true" stop the plan.
+    change(tools, keys_make_keys=setting)
+    approved = planned(capfd, *ROLES, "--store", VAULT, "--out", str(tmp_path / "p.json"))
+    assert main(["rotate", "apply", str(tmp_path / "p.json"), "--approve", approved]) == 1
+    assert "failed   keys-may-make-keys [read]" in capfd.readouterr().out
+    assert held(tools)["langsmith"]["keys"] == [langsmith_key(LANGSMITH_OLD, "prod")]
+    assert {line[line.index("--request") + 1] for line in asked(tools)} == {"GET"}
+
+
+PASTED = (LANGSMITH_VALUE, "_".join(("lsv2", "pt", "Pasted0123456789abcdef0123", "0a1b2c3d4e")))
+
+
+@pytest.mark.parametrize("pasted", PASTED)
+@pytest.mark.parametrize(
+    "option", ["name", "old_key", "organization", "new_key", "langsmith_role_id"]
+)
+def test_a_langsmith_key_given_by_mistake_is_refused_and_printed_nowhere(option, pasted):
+    # A service key or a personal token pasted where a name or an id goes: refused, and not quoted back.
+    phase = "retire" if option == "new_key" else "introduce"
+    more = {"new_key": "0f0f0f0f-0000-4000-8000-000000000001"} if phase == "retire" else {}
+    with pytest.raises(PlanError) as refused:
+        recipes.build("langsmith-api-key", phase, OPTIONS | {"store": [VAULT]} | more | {option: pasted}, HERE)  # fmt: skip
+    assert pasted not in str(refused.value)
+
+
+@pytest.mark.parametrize("pasted", PASTED)
+def test_a_langsmith_key_given_as_the_name_is_printed_nowhere(pasted, capfd):
+    argv = ["rotate", "plan", "langsmith-api-key", f"--organization={LANGSMITH_ORG}", "--old-key", LANGSMITH_OLD, "--name", pasted]  # fmt: skip
+    assert main([*argv, *ROLES, "--store", VAULT]) == 1
+    out, err = capfd.readouterr()
+    assert pasted not in out + err and "name must follow the naming policy" in err

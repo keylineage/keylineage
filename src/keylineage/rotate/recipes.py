@@ -257,7 +257,7 @@ def build(
         raise PlanError("a plan writes to one AWS account: make one plan for each")
     if options.get("link_names") is True and recipe != pinecone.RECIPE:
         raise PlanError(
-            f"--link-names writes a key under its standardized name, which only {pinecone.RECIPE} is given (--name)"
+            f"--link-names writes a key under its standardized name beside each store, which only {pinecone.RECIPE} does"
         )
     made = RECIPES[recipe](phase, options)
     if accounts:

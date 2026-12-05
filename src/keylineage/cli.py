@@ -1826,7 +1826,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--name",
         default="",
-        help="langsmith-api-key, openai-api-key, pinecone-api-key: the new key's name, by the naming policy then its generation (PINECONE__PROJECT__PROJECT_EDITOR__V1, LANGSMITH__PROD__TRACING__V1)",
+        help="langsmith-api-key, openai-api-key, pinecone-api-key: the new key's name, by the naming policy then its generation (OPENAI__PROD__SEARCH__V1, PINECONE__PROJECT__PROJECT_EDITOR__V1, LANGSMITH__PROD__TRACING__V1)",
     )
     plan_parser.add_argument(
         "--policy",

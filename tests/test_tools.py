@@ -8,6 +8,7 @@ import pytest
 
 from keylineage import probe as probe_module
 from keylineage.cli import main
+from keylineage.rotate import http, langsmith
 from keylineage.tools import NEEDS, TOOLS, check, report
 
 TOKEN = "gho_PLANTEDTOKEN0123456789"
@@ -150,8 +151,55 @@ def test_the_tools_command_exits_one_only_when_a_command_it_was_asked_about_cann
 def test_a_tool_older_than_keylineage_can_use_is_not_ready_and_says_so(version, ready):
     # curl reads a vendor's admin key from the environment only from 8.3 (`--variable`): an older one fails at its first request.
     run, _ = machine({"curl": version}, {})
-    text, able = report(run, "rotate openai-api-key")
+    text, able = report(run, "rotate openai-api-key", {"OPENAI_ADMIN_KEY": "set"})
     assert able is ready
     if not ready:
         shown = version.split()[1]
-        assert f"  curl       {shown:10} too old: 8.3 or later is needed\n" in text
+        # Homebrew's curl is keg-only: the hint puts it on PATH.
+        assert (
+            f'  curl       {shown:10} too old: 8.3 or later is needed: brew install curl && export PATH="$(brew --prefix curl)/bin:$PATH"\n'
+            in text
+        )
+
+
+def test_a_version_that_cannot_be_read_is_not_ready_where_a_minimum_is_needed():
+    run, _ = machine({"curl": "curl (a build that says no number)"}, {})
+    text, able = report(run, "rotate openai-api-key", {"OPENAI_ADMIN_KEY": "set"})
+    assert not able
+    assert (
+        "  curl       ?          its version could not be read: 8.3 or later is needed: brew install curl"
+        in text
+    )
+
+
+def test_the_admin_key_curl_sends_must_be_set_and_its_value_is_never_shown(monkeypatch):
+    run, _ = machine({"curl": "curl 8.7.1 (x)"}, {})
+    text, able = report(run, "rotate openai-api-key", {})
+    assert not able and text.splitlines()[0] == "keylineage tools: rotate openai-api-key: NOT ready"
+    assert (
+        '  OPENAI_ADMIN_KEY not set: read -rs OPENAI_ADMIN_KEY, then run OPENAI_ADMIN_KEY="$OPENAI_ADMIN_KEY" keylineage ...\n'
+        in text
+    )
+    # Set and empty is not set: curl would send an empty key.
+    assert not report(run, "rotate openai-api-key", {"OPENAI_ADMIN_KEY": ""})[1]
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", TOKEN)
+    text, able = report(run, "rotate openai-api-key")
+    assert able and "  OPENAI_ADMIN_KEY set\n" in text and TOKEN not in text
+    # Only a command that needs it is told of it.
+    assert "OPENAI_ADMIN_KEY" not in report(run)[0]
+
+
+def test_langsmith_s_admin_key_is_asked_for_by_its_own_name(monkeypatch):
+    run, _ = machine({"curl": "curl 8.7.1 (x)"}, {})
+    # OpenAI's key set is not LangSmith's: each recipe asks for its own.
+    text, able = report(run, "rotate langsmith-api-key", {"OPENAI_ADMIN_KEY": "set"})
+    assert not able
+    assert (
+        '  LANGSMITH_ADMIN_KEY not set: read -rs LANGSMITH_ADMIN_KEY, then run LANGSMITH_ADMIN_KEY="$LANGSMITH_ADMIN_KEY" keylineage ...\n'
+        in text
+    )
+    assert not report(run, "rotate langsmith-api-key", {"LANGSMITH_ADMIN_KEY": ""})[1]
+    text, able = report(run, "rotate langsmith-api-key", {"LANGSMITH_ADMIN_KEY": TOKEN})
+    assert able and "  LANGSMITH_ADMIN_KEY set\n" in text and TOKEN not in text
+    # Every region's vendor reads the one variable the recipe asks for.
+    assert {http.VENDORS[v].variable for v in langsmith.REGIONS.values()} == {"LANGSMITH_ADMIN_KEY"}

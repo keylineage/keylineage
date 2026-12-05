@@ -20,7 +20,8 @@ What each request takes and gives is from LangSmith's API reference (its OpenAPI
   `org_role_id`, never with its value. There is no read of one key by its id, so each check reads the
   listing, and a description two keys share stops the check that looks for it.
 - `DELETE /api/v1/orgs/current/service-keys/{id}` deletes a key. A service key cannot be deactivated.
-- `GET /api/v1/platform/orgs/current/info` describes the organization, with its `id`.
+- `GET /api/v1/platform/orgs/current/info` describes the organization, with its `id` and whether it lets API
+  keys make keys (`api_key_creation_from_api_keys_enabled`, a boolean); introduce stops unless it is `true`.
 
 Only a key of the whole organization is rotated: a key of some workspaces would need a list in the
 request, and a body here is plain strings. The plan proves the old key is the whole organization's, and
@@ -255,6 +256,20 @@ def plan(
         # digits) still fits a step's one line.
         steps = [
             reached,
+            # An organization may block API keys from making keys, and the admin key is one: the create would be
+            # refused. A JSON `true` only (`FLAGS`); a field missing, `false` or anything else stops the plan here.
+            Step(
+                id="keys-may-make-keys",
+                says="Check that the organization lets API keys make keys",
+                effect="read",
+                pipeline=(
+                    http.request(
+                        vendor, "GET", "/api/v1/platform/orgs/current/info", scope=organization
+                    ),
+                ),
+                select=("", "", "", "api_key_creation_from_api_keys_enabled"),
+                expect="true",
+            ),
             in_organization,
             old_generation,
             *scoped("old", old_key),
