@@ -890,7 +890,7 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
         if refused:
             raise ValueError("not rotated in place:\n  " + "\n  ".join(refused))
         above = (
-            _who_uses(graph, stores)
+            [*_who_uses(graph, stores), *guard.pinned(graph, stores)]
             if graph is not None
             else ([guard.NOT_CHECKED] if stores else [])
         )
@@ -1735,7 +1735,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="STORE",
-        help="where the credential is kept: aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:[HOST]SCOPE/KEY or vault:[MOUNT]KEY#FIELD; may be repeated",
+        help="where the credential is kept: aws-sm:SECRET_ID, aws-ssm:NAME (a SecureString), azure-kv:VAULT/NAME, databricks:[HOST]SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME (a repository's GitHub Actions secret, written to and never copied from) or vault:[MOUNT]KEY#FIELD; may be repeated",
     )
     plan_parser.add_argument(
         "--credential",
@@ -1749,12 +1749,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="ENTRY",
-        help="with --credential: a copy no recipe writes to, replaced another way; each such copy must be named; may be repeated",
+        help="with --credential: a copy replaced another way, and left out of the plan; each copy no recipe writes to must be named; may be repeated",
     )
     plan_parser.add_argument(
         "--old-key",
         default="",
-        help="the id of the key, secret or token being replaced (aws-iam-key, azure-app-secret, databricks-token, gcp-service-account-key, openai-api-key, pinecone-api-key); for gcp-service-account-key, the account's newest user-managed key",
+        help="the id of the key, secret or token being replaced (aws-iam-key, azure-app-secret, databricks-token, gcp-service-account-key, langsmith-api-key, openai-api-key, pinecone-api-key); for gcp-service-account-key, the account's newest user-managed key",
     )
     plan_parser.add_argument(
         "--new-key",
@@ -1800,18 +1800,39 @@ def build_parser() -> argparse.ArgumentParser:
         "--organization",
         default="",
         metavar="ORG_ID",
-        help="pinecone-api-key: the id of the organization the project is in (pc auth whoami --json); write --organization=ORG_ID, since an id may start with -",
+        help="pinecone-api-key: the id of the organization the project is in (pc auth whoami --json); write --organization=ORG_ID, since an id may start with -; "
+        "langsmith-api-key: the organization's id (a lower-case UUID), sent with every request as X-Organization-Id",
+    )
+    # LangSmith's own options share one prefix that no other option starts with, so that every abbreviation
+    # that named an option before (`--org` for --organization, `--re` for --resource-group) names the same one still.
+    plan_parser.add_argument(
+        "--langsmith-region",
+        default="",
+        metavar="REGION",
+        help="langsmith-api-key: the region whose API is asked, us (the default), eu, apac, aws-us or azure-us",
+    )
+    plan_parser.add_argument(
+        "--langsmith-role-id",
+        default="",
+        metavar="ID",
+        help="langsmith-api-key: the id of the old key's workspace role (role_id in the key listing); introduce gives it to the new key, retire finds it on both",
+    )
+    plan_parser.add_argument(
+        "--langsmith-org-role-id",
+        default="",
+        metavar="ID",
+        help="langsmith-api-key: the id of the old key's organization role (org_role_id in the key listing); introduce gives it to the new key, retire finds it on both",
     )
     plan_parser.add_argument(
         "--name",
         default="",
-        help="openai-api-key, pinecone-api-key: the new key's name, by the naming policy then its generation (OPENAI__PROD__SEARCH__V1, PINECONE__PROJECT__PROJECT_EDITOR__V1)",
+        help="langsmith-api-key, openai-api-key, pinecone-api-key: the new key's name, by the naming policy then its generation (OPENAI__PROD__SEARCH__V1, PINECONE__PROJECT__PROJECT_EDITOR__V1, LANGSMITH__PROD__TRACING__V1)",
     )
     plan_parser.add_argument(
         "--policy",
         default="",
         metavar="FILE",
-        help="openai-api-key, pinecone-api-key: the naming policy (TOML) --name follows; the default policy if not given",
+        help="langsmith-api-key, openai-api-key, pinecone-api-key: the naming policy (TOML) --name follows; the default policy if not given",
     )
     plan_parser.add_argument(
         "--years",

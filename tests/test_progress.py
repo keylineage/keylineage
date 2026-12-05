@@ -349,6 +349,7 @@ def test_comparing_copies_counts_only_the_copies_a_tool_reads(tmp_path, monkeypa
         '[copies]\nopenai = ["aws-sm:app/openai", "azure-kv:kv-prod/openai", "gh-secret:app:OPENAI"]\n'
     )
     monkeypatch.setattr(verify, "run_pair", lambda read, key: ("", "no answer"))
+    monkeypatch.setattr(verify, "history_kept", lambda options: "")
     assert main(["copies", "verify", "--copies", str(statement), "--read-values"]) == 3
     assert stages == [("comparing copies", 2, 2)]
 
@@ -367,7 +368,15 @@ def test_a_check_of_a_plan_counts_its_steps_and_names_the_one_running(
         "AKIAEXAMPLEOLDKEY001",
     ]
     assert main([*argv, "--store", "aws-sm:rag/aws", "--out", str(plan)]) == 0
-    monkeypatch.setattr(rotate_run, "run_pipeline", lambda pipeline, secret: (False, "", "no"))
+    monkeypatch.setattr(
+        rotate_run,
+        "run_pipeline",
+        lambda pipeline, secret: (
+            False,
+            "",
+            "exit code 1" if "cli_history" in pipeline[0] else "no",
+        ),
+    )
     main(["rotate", "check", str(plan)])
     ((label, done, total),) = stages
     assert label == "running steps" and done == total and total > 1

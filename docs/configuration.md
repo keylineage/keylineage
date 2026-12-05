@@ -252,7 +252,7 @@ same name at the same moment, and keylineage cannot tell which.
 **How is the key found?**
 
 - By the name the plan gave it (`databricks-token`'s comment, `openai-api-key`'s and
-  `pinecone-api-key`'s name, `azure-app-secret`'s display name). The plan shows this under the find:
+  `pinecone-api-key`'s name, `azure-app-secret`'s display name, `langsmith-api-key`'s description). The plan shows this under the find:
   "found by its name, ...". Two keys of that name fail the find. After a key surely made, the find is
   asked again for up to 90 seconds, as a listing can lag, and the key is deleted. After a step that
   may have made nothing, the find is asked once, and nothing is deleted, since a key of that name could
@@ -275,6 +275,79 @@ waits (`kubernetes-sync`); the others keep 1.0, and their hashes. A plan made by
 read as before, but its finds are taken as not by name: after a step that may have made nothing, its
 undo is not run, and the step's message gives the command that looks. A plan of schema 1.0 with a find
 by name or AWS's find of the other key, which only an unreleased build made, is refused: plan again.
+
+### Where a rotation writes (`rotate plan --store`)
+
+A store is named as the graph names it, so `--credential LABEL` takes the stores from a graph's copies:
+
+| Store | `--store` | What the plan writes |
+| --- | --- | --- |
+| AWS Secrets Manager | `aws-sm:SECRET_ID`, or `aws-sm:[ACCOUNT/REGION]NAME` | a new secret value (the old one stays as `AWSPREVIOUS`) |
+| AWS Systems Manager Parameter Store | `aws-ssm:NAME`, or `aws-ssm:[ACCOUNT/REGION]NAME` | a new version of a SecureString that is already there, with the KMS key and tier it has |
+| Azure Key Vault | `azure-kv:VAULT/NAME` | a new version of the secret |
+| Databricks secret scope | `databricks:SCOPE/KEY`, or `databricks:[HOST]SCOPE/KEY` | the key; a scope cannot be copied from |
+| GitHub Actions secret of a repository | `gh-secret:HOST/OWNER/REPO:NAME` | the secret, sealed by `gh` with the repository's public key; it cannot be copied from |
+| HashiCorp Vault KV version 2 | `vault:[MOUNT]KEY#FIELD` | the one field, keeping the secret's others |
+
+A GitHub secret is the graph's name for one in a repository cloned as `HOST/OWNER/REPO` (or given
+that address with `--address`). Before it is written, the plan reads that the repository holds a
+secret of that name (`gh api repos/OWNER/REPO/actions/secrets/NAME`, which gives its name and dates
+and never its value), so a write never adds one. GitHub gives a job an environment's secret before
+the repository's, and the graph's name does not say which a workflow reads: a copy a probe listed
+in an environment is refused, to be replaced `--by-hand`, as is an organisation's secret, whose
+write would name the repositories it is given to. Without a probe of the repository, check that no
+environment holds the name.
+
+A store named with an account and region is written in that region, and the plan first checks that
+it runs in that account. One named without them (`aws-sm:NAME`, `aws-ssm:NAME`) is written in the
+profile's region, in whatever account the profile reaches.
+
+Before any step runs, in `rotate check` too, the plan asks the aws tool whether each profile a value
+passes through keeps the tool's history (`aws configure get cli_history`). With `cli_history =
+enabled` the tool keeps every request and answer, the new key's value in them, in
+`~/.aws/cli/history/history.db`, so the plan stops: turn it off with `aws configure set cli_history
+disabled`. `copies verify` reads no AWS copy under such a profile. Every `aws` command goes to AWS's
+own endpoint: `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_<SERVICE>` are not given to it, nor is
+`AWS_CA_BUNDLE`, and an `endpoint_url` in the profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`).
+A `ca_bundle` in the profile, and a proxy in `HTTPS_PROXY`, are still used: a proxy that intercepts
+TLS, with its CA given to the tool, can read what the tool sends.
+
+#### A Parameter Store parameter
+
+A parameter is named by its name, never its ARN or a version (`NAME:3`). A shared parameter is
+written in the account that owns it. Before it is written, the plan reads its type, KMS key and
+tier, and none of its value (`aws ssm describe-parameters`, filtered to its exact name): a parameter
+that is not there, or is not a SecureString, stops the plan before any key is made, and the write
+names the key and tier it read, so that neither changes. What `put-parameter --overwrite` keeps,
+and what can make it fail once the key is made (the undo then deletes the key, as for any store
+written first):
+
+- **Its policies.** "All existing policies are preserved until you send new policies" (PutParameter),
+  and the plan sends none: an `Expiration` policy deletes the parameter, the new key in it, on its date.
+- **Its history.** The old value stays as an earlier version until 100 newer versions push it out.
+  If 100 versions are there and the oldest has a label, the write fails instead
+  (`ParameterMaxVersionLimitExceeded`): move the label to a newer version first.
+- **Its allowed pattern.** A parameter with an `AllowedPattern` the new key does not match refuses the write.
+- **Its size.** A standard parameter holds 4 KB and an advanced one 8 KB, and the write keeps the tier.
+  A Google Cloud key file is about 2.3 KB.
+
+A reader of a label (`NAME:LABEL`) or of a version (`NAME:3`, `{{resolve:ssm-secure:NAME:3}}`) keeps
+the old value: a write makes a new version, and moves no label. Move the label
+(`aws ssm label-parameter-version`) or change the reference by hand. With `--graph`, the plan lists
+over its hash each reader of one version the graph has.
+
+What the login needs, beyond what the recipe asks of it:
+
+| When | Permission |
+| --- | --- |
+| Every plan with a parameter | `ssm:DescribeParameters` (on `*`: it takes no resource) |
+| The parameter is written | `ssm:PutParameter` on it; under a customer managed key, `kms:Encrypt` (standard tier) or `kms:GenerateDataKey` (advanced tier) on that key |
+| It is the first store, so other stores are copied from it | `ssm:GetParameter` on it, and `kms:Decrypt` on its key |
+| It is named with an account | `sts:GetCallerIdentity`, which needs no permission |
+
+The AWS managed key (`alias/aws/ssm`) takes no access policy of yours ("you cannot establish access
+control policies for the default `aws/ssm` KMS key", Parameter Store's KMS page): the KMS permissions
+above are for a customer managed key.
 
 ### An OpenAI API key (`rotate plan openai-api-key`)
 
@@ -419,6 +492,68 @@ the new key's included, to its log files.
 
 Never run `retire` straight after `introduce`: wait until every consumer is confirmed to use the new
 key, since retire disables the old one.
+
+### A LangSmith service key (`rotate plan langsmith-api-key`)
+
+LangSmith has no command-line tool for its API, so the recipe asks it with `curl`, as OpenAI's does. The
+admin key (a service key or token with the Organization Admin role) stays in the environment as
+`LANGSMITH_ADMIN_KEY`: `curl` reads it there and sends it as `X-API-Key`, so it is on no command line and in
+no plan, and keylineage never reads it. Every request also names the organization's id in
+`X-Organization-Id`, so an admin key that reaches several organizations acts on the one named.
+`--langsmith-region` names the region whose API is asked: `us` (the default, `api.smith.langchain.com`),
+`eu`, `apac`, `aws-us` or `azure-us`.
+
+The recipe rotates a service key of the whole organization, and gives the new key the old key's roles.
+Name them with `--langsmith-role-id` and `--langsmith-org-role-id`, as the key listing gives them; the plan
+checks that the old key has exactly those, and is the whole organization's, before anything is made, and
+retire checks the same of the new key before it deletes the old one. The listing is one request, the one
+keylineage sends (each id is a lower-case UUID; `role_id` and `org_role_id` are the key's):
+
+```sh
+read -rs LANGSMITH_ADMIN_KEY   # typed, not shown, not in the history; a shell variable, not exported
+LANGSMITH_ADMIN_KEY="$LANGSMITH_ADMIN_KEY" curl --disable --silent --show-error --fail --proto =https \
+  --max-time 60 --variable %LANGSMITH_ADMIN_KEY --expand-header 'X-API-Key: {{LANGSMITH_ADMIN_KEY}}' \
+  --header 'X-Organization-Id: ORG_ID' --request GET https://api.smith.langchain.com/api/v1/orgs/current/service-keys
+```
+
+The new key's description is its name, by the policy then its generation. A key keylineage did not make
+(any other description) is replaced by `__V1`; after that, each rotation is the next generation, and the old
+key must be described as the generation before. Retire is given the same `--name`: it checks the new key
+is described by it and the old key by the generation before, so a `--new-key` naming any other key, even
+one with the same roles, deletes nothing:
+
+```sh
+keylineage rotate plan langsmith-api-key --organization ORG_ID --old-key OLD_KEY_ID \
+  --langsmith-role-id ROLE_ID --langsmith-org-role-id ORG_ROLE_ID \
+  --name LANGSMITH__PROD__TRACING__V1 --store 'vault:[secret]ml/langsmith#api_key' --out langsmith.json
+LANGSMITH_ADMIN_KEY="$LANGSMITH_ADMIN_KEY" keylineage rotate check langsmith.json
+LANGSMITH_ADMIN_KEY="$LANGSMITH_ADMIN_KEY" keylineage rotate apply langsmith.json --approve HASH
+keylineage rotate plan langsmith-api-key --phase retire --organization ORG_ID --old-key OLD_KEY_ID \
+  --new-key NEW_KEY_ID --langsmith-role-id ROLE_ID --langsmith-org-role-id ORG_ROLE_ID \
+  --name LANGSMITH__PROD__TRACING__V1 --out retire.json
+```
+
+What to know before you run it:
+
+- **Whole-organization keys only.** A key of some workspaces is not rotated by this recipe: the plan stops
+  at `old-key-scope` before anything is made.
+- **An organization that does not let API keys make keys** stops introduce at `keys-may-make-keys`,
+  before anything is made: the plan reads `api_key_creation_from_api_keys_enabled` from the organization,
+  and goes on only if it is `true`.
+- **A create LangSmith refuses** makes nothing and stores nothing. LangSmith names two reasons: the admin
+  key lacks the permission (the Organization Admin role), or the organization does not let API keys make
+  keys (read first, above). A third is likely outside an Enterprise plan: LangSmith says only Enterprise
+  plans assign workspace roles to service keys, and the plan always sends the old key's role.
+- **The overlap is assumed.** LangSmith does not say that the old key keeps working once a new one is made,
+  though nothing it documents revokes it.
+- **A deleted key may work a little longer.** LangSmith caches keys for a short while: it says a deleted
+  personal token stops working within a minute, and for service keys how long is not documented.
+- **The new key has no expiry date**, whatever the old one had.
+- **Only LangSmith's cloud regions** are asked; a self-hosted LangSmith is not.
+- **Not yet run against LangSmith itself.** Every request was checked against LangSmith's API reference
+  and a stand-in, not against a live organization.
+
+The listing of keys has no pages, so every key is read.
 
 ### Between introduce and retire: Kubernetes (`rotate plan kubernetes-sync`)
 

@@ -354,25 +354,29 @@ def test_a_copy_no_recipe_writes_is_named_with_why_until_it_is_said_to_be_replac
         "gh-secret:app:PINECONE_API_KEY",
         "vault:[secret]ml/pinecone",
         "azure-kv:kv-prod/cert",
-        "aws-ssm:/prod/pinecone",
+        "1password:ml/pinecone",
         extra_nodes=({"id": "azure-kv:kv-prod/cert", "kind": "azure-keyvault", "attrs": {"object_type": "certificate"}},),
     )  # fmt: skip
     with pytest.raises(PlanError) as refused:
         fanout.stores_of(copies, LABEL)
     assert str(refused.value) == (
         "no plan writes to every copy of pinecone-prod:\n"
-        "  aws-ssm:/prod/pinecone: a kind of store no recipe writes to\n"
+        "  1password:ml/pinecone: a kind of store no recipe writes to\n"
         "  azure-kv:kv-prod/cert: a Key Vault certificate, which no recipe writes\n"
-        "  gh-secret:app:PINECONE_API_KEY: a GitHub Actions secret, which no tool writes from a pipe\n"
+        "  gh-secret:app:PINECONE_API_KEY: a GitHub Actions secret of a repository not named HOST/OWNER/REPO: clone it as HOST/OWNER/NAME, or state --address DIR=HOST/OWNER/NAME, and scan again\n"
         "  vault:[secret]ml/pinecone: a Vault secret named without its field: a plan writes one field (vault:[MOUNT]KEY#FIELD), on a KV version 2 mount\n"
         "replace each another way and name it with --by-hand ENTRY, so that none is left with the old value"
     )
-    by_hand = ["gh-secret:app:PINECONE_API_KEY", "vault:[secret]ml/pinecone", "azure-kv:kv-prod/cert", "aws-ssm:/prod/pinecone"]  # fmt: skip
+    by_hand = ["gh-secret:app:PINECONE_API_KEY", "vault:[secret]ml/pinecone", "azure-kv:kv-prod/cert", "1password:ml/pinecone"]  # fmt: skip
     assert fanout.stores_of(copies, LABEL, by_hand) == ([VAULT], by_hand)
+    # A copy a plan could write may be replaced by hand too: it is left out of the plan, and listed as such.
     with pytest.raises(
-        PlanError, match=r"--by-hand vault:\[secret\]ml/pinecone#api_key: a plan writes to it"
+        PlanError,
+        match="no copy of pinecone-prod is one a plan writes to, other than those replaced by hand",
     ):
         fanout.stores_of(copies, LABEL, [*by_hand, VAULT])
+    both = graph(VAULT, "aws-sm:ml/pinecone")
+    assert fanout.stores_of(both, LABEL, [VAULT]) == (["aws-sm:ml/pinecone"], [VAULT])
     with pytest.raises(
         PlanError, match="--by-hand aws-sm:x: not a copy of pinecone-prod in the graph"
     ):

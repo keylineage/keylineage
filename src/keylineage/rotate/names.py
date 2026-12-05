@@ -5,7 +5,7 @@ the plan. Only the vendor's name for the key carries the generation: no code rea
 the names the code reads keep one name across rotations.
 
 A name refused is quoted back only when it holds nothing but upper-case letters, digits and `_`, as a name of
-the policy does, so a key pasted there by mistake (`sk-...`, `pcsk_...`) is not printed. A secret of only those
+the policy does, so a key pasted there by mistake (`sk-...`, `pcsk_...`, `lsv2_sk_...`) is not printed. A secret of only those
 characters would be: that is accepted, since no key a recipe makes has that shape.
 """
 
@@ -26,7 +26,7 @@ from .plan import PlanError
 
 _GENERATION = re.compile(r"(?P<base>.+)__V(?P<n>[1-9][0-9]{0,5})")
 # What a name given is quoted back as, when it is refused: a name of the policy's letters only. Anything else may be a
-# key pasted by mistake (`sk-...`, `pcsk_...`), and is not printed.
+# key pasted by mistake (`sk-...`, `pcsk_...`, `lsv2_sk_...`), and is not printed.
 _SHOWN = re.compile(r"[A-Z0-9_]{0,200}")
 # The longest name taken: the policy's longest, then the longest generation.
 _LONGEST = MAX_NAME_LENGTH + len("__V999999")

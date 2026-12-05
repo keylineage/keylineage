@@ -392,39 +392,39 @@ def test_any_change_to_what_would_run_changes_the_hash():
         (dict(stores=["a", "aws-sm:a"]), "give one or more distinct stores"),
         (
             dict(stores=["--secret-binary"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD, written plainly",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD, written plainly",
         ),
         (
             dict(stores=["a b"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["a;rm"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=[""]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:vault-without-a-name"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:kv/under_score"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:-kv/name"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:kv-prod/-name"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (
             dict(stores=["azure-kv:kv-prod/a/b"]),
-            "a store is aws-sm:SECRET_ID, azure-kv:VAULT/NAME, databricks:SCOPE/KEY or vault:[MOUNT]KEY#FIELD",
+            "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD",
         ),
         (dict(id_field="a-b"), "id-field and secret-field must be two different plain field names"),
         (dict(id_field="x", secret_field="x"), "id-field and secret-field must be two different"),
@@ -1325,11 +1325,19 @@ def test_a_program_is_never_filled_in():
 
 KEYS = {"aws-iam-key": ("AKIAOLD1234567890123", "AKIANEW1234567890123"), "azure-app-secret": ("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"),
         "databricks-token": ("1" * 32, "2" * 32), "pinecone-api-key": ("aaaaaaaa-0000-0000-0000-000000000001", "aaaaaaaa-0000-0000-0000-000000000002"),
-        "openai-api-key": ("key_old0001", "key_new0001"), "gcp-service-account-key": ("1" * 40, "2" * 40)}  # fmt: skip
-NAMES = {"openai-api-key": "OPENAI__PROD__ADMIN__V1"}
+        "openai-api-key": ("key_old0001", "key_new0001"), "gcp-service-account-key": ("1" * 40, "2" * 40),
+        "langsmith-api-key": ("0a0a0a0a-0000-4000-8000-000000000001", "0a0a0a0a-0000-4000-8000-000000000002")}  # fmt: skip
+NAMES = {
+    "openai-api-key": "OPENAI__PROD__ADMIN__V1",
+    "langsmith-api-key": "LANGSMITH__PROD__TRACING__V1",
+}
 PROJECTS = {"openai-api-key": "proj_0001"}  # OpenAI's ids carry their kind's prefix
-# A Google Cloud project's id and a service account's email are of their own forms.
+# What a recipe needs that no other does, or needs in another shape: a Google Cloud project's id and a service
+# account's email are of their own forms, and LangSmith's organization is a UUID.
 GCP = {"project": "ml-prod-1", "service_account": "deploy@ml-prod-1.iam.gserviceaccount.com"}
+MORE = {"gcp-service-account-key": GCP,
+        "langsmith-api-key": {"organization": "0e0e0e0e-0000-4000-8000-000000000001", "langsmith_role_id": "0b0b0b0b-0000-4000-8000-000000000001",
+                              "langsmith_org_role_id": "0c0c0c0c-0000-4000-8000-000000000001"}}  # fmt: skip
 PLANNED = [
     (r, p)
     for r, p in [
@@ -1343,6 +1351,7 @@ PLANNED = [
             "pinecone-api-key",
             "openai-api-key",
             "gcp-service-account-key",
+            "langsmith-api-key",
         )
         for p in ("introduce", "retire", "remove")
     ]
@@ -1360,7 +1369,7 @@ def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
         "store": ["aws-sm:app/key", "azure-kv:kv-prod/key", "vault:[secret]app/key#api_key", "databricks:ml/key"] if recipe != "databricks-token" else ["databricks:ml/key"],
         "app_id": "00000000-0000-0000-0000-000000000000", "years": 1, "lifetime_days": 90, "project": PROJECTS.get(recipe, "pppppppp-0000-0000-0000-000000000000"), "organization": "-Org_00000000000001", "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
         "service_account": "svc_acct_0001",
-    } | (GCP if recipe == "gcp-service-account-key" else {})  # fmt: skip
+    } | MORE.get(recipe, {})  # fmt: skip
     if recipe == "kubernetes-sync":  # it writes no store, and reads a cluster
         options = {"context": "prod", "namespace": "ml", "external_secret": ["pinecone"], "workload": ["deployment/search", "statefulset/index", "daemonset/agent"], "force_sync": "keylineage-20261204T120000Z"}  # fmt: skip
     environ = {"VAULT_ADDR": "https://vault.example.com:8200"}
@@ -1378,6 +1387,7 @@ def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
         "pinecone-api-key",
         "openai-api-key",
         "gcp-service-account-key",
+        "langsmith-api-key",
     ],
 )
 def test_the_new_id_is_shown_before_any_copy_is_made(recipe):
@@ -1405,7 +1415,7 @@ def test_the_new_id_is_shown_before_any_copy_is_made(recipe):
             "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"),
             "service_account": "svc_acct_0001",
         }
-        | (GCP if recipe == "gcp-service-account-key" else {}),
+        | MORE.get(recipe, {}),
     )
     ids = [step.id for step in plan.steps]
     shown = next(i for i, step in enumerate(plan.steps) if step.capture in ("new_key", "new_token"))
@@ -1578,7 +1588,7 @@ def test_a_copy_from_a_secret_that_prints_no_value_stops_before_anything_is_writ
 # The recipes whose undo finds the new key by the name the plan gave it; the others find it by a time or as "the other
 # key", which could be another's.
 BY_NAME = {"databricks-token": True, "pinecone-api-key": True, "openai-api-key": True, "azure-app-secret": True,
-           "aws-iam-key": False, "gcp-service-account-key": False}  # fmt: skip
+           "langsmith-api-key": True, "aws-iam-key": False, "gcp-service-account-key": False}  # fmt: skip
 
 
 def introduced(recipe: str, phase: str = "introduce") -> Plan:
@@ -1588,7 +1598,7 @@ def introduced(recipe: str, phase: str = "introduce") -> Plan:
         "lifetime_days": 90, "project": PROJECTS.get(recipe, "pppppppp-0000-0000-0000-000000000000"), "organization": "-Org_00000000000001",
         "name": NAMES.get(recipe, "PINECONE__PROD__PROJECT_EDITOR__V1"), "service_account": "svc_acct_0001",
         "store": ["databricks:ml/key"] if recipe == "databricks-token" else ["aws-sm:app/key"],
-    } | (GCP if recipe == "gcp-service-account-key" else {})  # fmt: skip
+    } | MORE.get(recipe, {})  # fmt: skip
     return recipes.build(recipe, phase, options, {"VAULT_ADDR": "https://vault.example.com:8200"})
 
 
@@ -1605,6 +1615,7 @@ def listing(find: Step, *items: tuple[str, str]) -> str:
 @pytest.mark.parametrize(("recipe", "by_name"), sorted(BY_NAME.items()))
 def test_after_a_create_that_may_have_made_nothing_a_find_by_name_reports_and_deletes_nothing(recipe, by_name, found, monkeypatch):  # fmt: skip
     monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")  # OpenAI's curl sends it
+    monkeypatch.setenv("LANGSMITH_ADMIN_KEY", "admin-key-for-the-stand-in")  # and LangSmith's
     # A wait long enough to ask many times, were the find asked again.
     monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.5)
     monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
@@ -1623,6 +1634,8 @@ def test_after_a_create_that_may_have_made_nothing_a_find_by_name_reports_and_de
     asked: list = []
 
     def answer(pipeline, secret):
+        if pipeline == (("aws", "configure", "get", "cli_history"),):
+            return False, "", "exit code 1"  # the aws tool keeps no history
         asked.append(pipeline)
         if secret:
             return False, "", f"{pipeline[0][0]} failed (exit code 1): {rotate_run.NOTHING_MADE}"
@@ -1996,16 +2009,24 @@ def test_retry_is_only_an_undo_s_read_written_when_set_and_read_back_as_a_bool()
         ("databricks-token", "ok"),
         # OpenAI always sends its list: `{}` is no listing, so the find fails and says where to look.
         ("openai-api-key", "failed"),
+        # LangSmith's listing is a bare array: an object, `{}` included, is no listing.
+        ("langsmith-api-key", "failed"),
     ],
 )
 def test_an_empty_object_after_a_create_that_may_have_made_its_key_is_nothing_only_where_the_listing_leaves_it_out(recipe, status, monkeypatch):  # fmt: skip
     monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
+    monkeypatch.setenv("LANGSMITH_ADMIN_KEY", "admin-key-for-the-stand-in")
     built = introduced(recipe)
     create = next(step for step in built.steps if step.undo)
     answers = iter(
         [(False, "", f"{recipe} failed (exit code 1): {rotate_run.NOTHING_MADE}"), (True, "{}", "")]
     )
-    results = execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, lambda pipeline, secret: next(answers))  # fmt: skip
+
+    def answer(pipeline, secret):
+        # The aws tool, asked whether it keeps a history, has no such setting.
+        return (False, "", "exit code 1") if "cli_history" in pipeline[0] else next(answers)
+
+    results = execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, answer)
     undone = [result for result in results if "/undo/" in result.id]
     assert [result.status for result in undone] == [status]
     assert undone[0].detail.startswith(rotate_run.NOTHING_TO_UNDO) == (status == "ok")
