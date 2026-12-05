@@ -523,11 +523,12 @@ def test_rotate_plan_rejects_control_chars_unknown_programs_and_shows_matches():
         ("tr", "-d", "\\n"),
     )
 
-    doc_11 = aws_iam.plan("svc", "AKIAOLDOLDOLDOLDOLD1", stores=["a"]).document() | {
-        "schema": "1.1"
+    # 1.1 is a plan that waits (kubernetes-sync); a schema this build does not know is refused.
+    doc_19 = aws_iam.plan("svc", "AKIAOLDOLDOLDOLDOLD1", stores=["a"]).document() | {
+        "schema": "1.9"
     }
-    with pytest.raises(PlanError, match=r"schema '1\.1'"):
-        from_document(doc_11)
+    with pytest.raises(PlanError, match=r"schema '1\.9'"):
+        from_document(doc_19)
 
     with pytest.raises(PlanError, match="IAM user"):
         aws_iam.plan("-bad-user", "AKIAOLDOLDOLDOLDOLD1", stores=["a"])

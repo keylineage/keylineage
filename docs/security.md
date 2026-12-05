@@ -43,8 +43,8 @@ never holds the new value: that moves between the vendor tools through an operat
 ## What it asks
 
 - **Vendor tools, and `curl` for a vendor with none.** `keylineage` has no network code of its own. Remote
-  requests are made by `gh`, `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc` or `git`, each with the
-  login its owner already set up. A vendor with no tool of its own (OpenAI) is asked with `curl`, in one
+  requests are made by `gh`, `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc`, `kubectl` or `git`, each
+  with the login its owner already set up. A vendor with no tool of its own (OpenAI) is asked with `curl`, in one
   fixed shape that keylineage writes and checks, reading no `.curlrc`: `curl` sends that vendor's admin key,
   which you give keylineage's process in an environment variable (`OPENAI_ADMIN_KEY`), and reads it there
   itself. keylineage's process inherits it from your shell, as any program does, never reads it, and
@@ -80,6 +80,12 @@ never holds the new value: that moves between the vendor tools through an operat
   stores](probes.md#the-probes).
 - **Cleanup and rotation need write access.** Run `clean plan` or `rotate plan` first, read the steps,
   check the read steps with `check`, then approve the hash it printed.
+- **`rotate plan kubernetes-sync` needs `get` and `patch` on the ExternalSecrets; `get`, `patch`,
+  `list` and `watch` on the Deployments, StatefulSets and DaemonSets; and nothing on Secrets.** That
+  is the ExternalSecrets it refreshes (`externalsecrets.external-secrets.io`) and the workloads it
+  restarts, in the one namespace it names: `rollout status` lists and watches the workload it waits
+  on. The plan asks the cluster for each of these (`auth can-i`) before it changes anything. It never
+  reads a Secret, so a Role without `secrets` in it is enough.
 - **Probe records are sensitive.** They list your secrets' names, their identifiers and their dates.
   Keep them with your internal configuration, not in a public repository.
 - **Reports are names too.** A graph, audit or page shows which code uses which name. Treat them as
