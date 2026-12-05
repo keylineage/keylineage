@@ -24,6 +24,10 @@ EFFECTS = ("read", "create", "write", "disable", "delete")
 # `curl` is the one other program, and only in the shape `http.request` writes (`_allowed_programs`).
 TOOLS = frozenset({"aws", "az", "databricks", "gcloud", "pc", "vault"})
 STRIP_NEWLINES = ("tr", "-d", "\\n")
+# The lists a vendor's API leaves out when they are empty, answering `{}`: Databricks' token list, with no token
+# (`choose`). Any other listing that answers `{}` is no listing, so a find after a create that may have made its key
+# fails, and says where to look, rather than finding nothing to undo.
+LEFT_OUT_WHEN_EMPTY = frozenset({"token_infos"})
 NOT_EMPTY = ("grep", ".")
 TOKEN_VALUE = (
     "sed",
@@ -513,9 +517,9 @@ def choose(output: str, select: tuple[str, ...], flag: bool = False) -> str:
         raise PlanError("the output is not JSON") from None
     if field:
         if isinstance(found, dict):
-            # An API that leaves an empty list out answers `{}` (Databricks' token list, with no token). An answer
-            # with other fields and not the list (an error, another object) is no listing, and is not read as empty.
-            if found and list_key not in found:
+            # An API that leaves an empty list out answers `{}` (`LEFT_OUT_WHEN_EMPTY`). An answer without the list
+            # (an error, another object, or `{}` from any other API) is no listing, and is not read as empty.
+            if list_key not in found and (found or list_key not in LEFT_OUT_WHEN_EMPTY):
                 raise PlanError("the output holds no list to choose from")
             found = found.get(list_key, [])
         if not isinstance(found, list):

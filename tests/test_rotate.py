@@ -1599,6 +1599,7 @@ def listing(find: Step, *items: tuple[str, str]) -> str:
 @pytest.mark.parametrize("found", ["nothing", "one", "error"])
 @pytest.mark.parametrize(("recipe", "by_name"), sorted(BY_NAME.items()))
 def test_after_a_create_that_may_have_made_nothing_a_find_by_name_reports_and_deletes_nothing(recipe, by_name, found, monkeypatch):  # fmt: skip
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")  # OpenAI's curl sends it
     # A wait long enough to ask many times, were the find asked again.
     monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.5)
     monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
@@ -1847,3 +1848,61 @@ def test_retry_is_only_an_undo_s_read_written_when_set_and_read_back_as_a_bool()
     doctored["steps"][0]["undo"][0]["retry"] = 1
     with pytest.raises(PlanError, match="a step's fields are not as keylineage writes them"):
         from_document(doctored)
+
+
+@pytest.mark.parametrize(
+    ("recipe", "status"),
+    [
+        # Databricks leaves an empty token list out: `{}` is no token, so there is nothing to undo.
+        ("databricks-token", "ok"),
+        # OpenAI always sends its list: `{}` is no listing, so the find fails and says where to look.
+        ("openai-api-key", "failed"),
+    ],
+)
+def test_an_empty_object_after_a_create_that_may_have_made_its_key_is_nothing_only_where_the_listing_leaves_it_out(recipe, status, monkeypatch):  # fmt: skip
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
+    built = introduced(recipe)
+    create = next(step for step in built.steps if step.undo)
+    answers = iter(
+        [(False, "", f"{recipe} failed (exit code 1): {rotate_run.NOTHING_MADE}"), (True, "{}", "")]
+    )
+    results = execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, lambda pipeline, secret: next(answers))  # fmt: skip
+    undone = [result for result in results if "/undo/" in result.id]
+    assert [result.status for result in undone] == [status]
+    assert (undone[0].detail == rotate_run.NOTHING_TO_UNDO) == (status == "ok")
+    if status == "failed":
+        assert undone[0].detail.startswith("the output holds no list to choose from; what was made may still be there: look with ")  # fmt: skip
+
+
+@pytest.mark.parametrize("path", ["fill", "read"])
+@pytest.mark.parametrize("recipe", ["openai-api-key", "aws-iam-key"])
+def test_a_step_refused_before_its_first_program_made_nothing_and_its_undo_deletes_nothing(recipe, path, monkeypatch):  # fmt: skip
+    # The review of PR #15: a create refused before it ran (a value not filled in, or a filled read not as keylineage
+    # writes it) was taken to have made its key, and its undo deleted a key of the plan's name: another run's.
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
+    built = introduced(recipe)
+    create = next(step for step in built.steps if step.undo)
+    take = Step("take", "Take a value", "read", (("pc", "api-key", "list", "--id", "p", "--json"),), select=("", "id", "x", "name"), capture="x")  # fmt: skip
+    if path == "fill":  # a change given a value that is no plain id
+        refused = replace(create, pipeline=((*create.pipeline[0], "<<x>>"), *create.pipeline[1:]))
+        taken = "a/b"
+    else:  # a read given a value its own shape refuses
+        refused = Step("read-it", "Read", "read", (("aws", "secretsmanager", "describe-secret", "--secret-id", "<<x>>"),), undo=create.undo)  # fmt: skip
+        taken = "file://.env"
+    find = refused.undo[0]
+    asked: list = []
+
+    def answer(pipeline, secret):
+        asked.append(pipeline[0])
+        if pipeline[0][0] == "pc":
+            return True, json.dumps([{"id": "x", "name": taken}]), ""
+        return True, listing(find, *([(named(find), KEYS[recipe][1])] if find.by_name else [])), ""
+
+    results = execute(Plan(built.recipe, built.phase, built.inputs, (take, refused)), False, answer)
+    assert results[1].status == "failed" and rotate_run.NOTHING_RUN in results[1].detail
+    # Nothing is deleted: a find by name only reports what it finds; any other find is not run, and says where to look.
+    assert not any("delete" in " ".join(command) or "DELETE" in command for command in asked)
+    if find.by_name:
+        assert results[2].id.endswith("/undo/find-the-new-key") and "exists" in results[2].detail
+    else:
+        assert len(results) == 2 and "; nothing is undone: look with " in results[1].detail

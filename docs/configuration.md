@@ -307,9 +307,12 @@ exported: an exported variable reaches every program the shell starts after it.
   with a deleted key.
 - **`curl` is not given** `CURL_HOME`, `SSLKEYLOGFILE`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` or `SSL_CERT_DIR`,
   so it checks the vendor's certificate against its default CA store only (on macOS's own curl, the
-  system keychain). A TLS-intercepting proxy whose CA you gave through one of those variables stops the
-  request; one whose CA is in the system store does not, and sees the request. A proxy named in
-  `HTTPS_PROXY` is still used.
+  system keychain). A CA given only through one of those variables is not trusted by a plan's curl: put
+  it in the system store. So a TLS-intercepting proxy whose CA you gave that way stops the request; one
+  whose CA is in the system store does not, and sees the request. A proxy named in `HTTPS_PROXY` is still
+  used. A curl whose own CA store is empty or elsewhere (Nix, a minimal container) fails the same way.
+- **`check` and `apply` refuse at once** when `OPENAI_ADMIN_KEY` is not set, or is empty, in their
+  environment: nothing runs.
 - **Retire** deletes the old key even if it was revoked. Run again after a retire that deleted it, it stops
   at the old key's read with a 404: the key is already gone.
 

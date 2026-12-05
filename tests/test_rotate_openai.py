@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,12 @@ SHAPE = (
     "60",
     *AUTH,
 )
+
+
+@pytest.fixture(autouse=True)
+def _admin_key(monkeypatch):
+    # A plan's curl sends the admin key: a run without one is refused before anything runs.
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
 
 
 def plan_for(*specs: str, phase: str = "introduce", **more):
@@ -334,14 +341,25 @@ def test_a_key_made_that_could_not_be_stored_is_deleted_again(tools, tmp_path, c
     assert [key["id"] for key in held(tools)["openai"]["keys"]] == [OPENAI_OLD]
 
 
-def test_without_the_admin_key_nothing_is_sent_and_the_plan_stops_at_its_first_read(
-    tools, tmp_path, capfd, monkeypatch
+@pytest.mark.parametrize("unset", [True, False])
+def test_without_the_admin_key_a_check_or_an_apply_is_refused_before_anything_runs(
+    tools, tmp_path, capfd, monkeypatch, unset
 ):
-    monkeypatch.delenv("OPENAI_ADMIN_KEY")
+    if unset:
+        monkeypatch.delenv("OPENAI_ADMIN_KEY")
+    else:
+        monkeypatch.setenv(
+            "OPENAI_ADMIN_KEY", ""
+        )  # set and empty is not set: curl would send an empty key
     assert main([*BASE, "--store", VAULT, "--out", str(tmp_path / "p.json")]) == 0
+    approve = json.loads((tmp_path / "p.json").read_text())["hash"]
     capfd.readouterr()
-    assert main(["rotate", "check", str(tmp_path / "p.json")]) == 1
-    assert "failed   project [read]" in capfd.readouterr().out
+    for command in (["check"], ["apply", "--approve", approve]):
+        assert main(["rotate", command[0], str(tmp_path / "p.json"), *command[1:]]) == 1
+        assert (
+            "OPENAI_ADMIN_KEY is not set (or is empty), and the plan's curl sends it"
+            in capfd.readouterr().err
+        )
     assert held(tools)["openai"]["keys"] == [{"id": OPENAI_OLD, "name": "prod", "status": "active"}]
 
 
@@ -683,12 +701,13 @@ def test_a_key_given_as_the_name_is_refused_and_never_printed(tools, capfd):
     [
         # A 200 that is no listing (an error object): the find fails, and says where to look.
         ('{"error":{"message":"busy"}}', "failed", "the output holds no list to choose from; what was made may still be there: look with "),
-        # An empty listing, or `{}`: no key of that name, so nothing to undo.
+        # `{}` too: OpenAI always sends its list, so `{}` is no listing (only Databricks' token list leaves it out).
+        ("{}", "failed", "the output holds no list to choose from; what was made may still be there: look with "),
+        # An empty listing: no key of that name, so nothing to undo.
         ('{"data":[],"has_more":false}', "ok", rotate_run.NOTHING_TO_UNDO),
-        ("{}", "ok", rotate_run.NOTHING_TO_UNDO),
     ],
 )  # fmt: skip
-def test_after_a_create_that_may_have_made_its_key_only_a_real_empty_listing_is_nothing_to_undo(
+def test_after_a_create_that_may_have_made_its_key_only_an_empty_listing_is_nothing_to_undo(
     answer, status, said
 ):
     create = next(step for step in plan_for().steps if step.id == "create-and-store")
@@ -728,3 +747,44 @@ def test_a_value_is_never_filled_into_an_option_that_names_where_a_step_acts(whe
         "names where the step acts: it is written into the plan, never filled in"
     )
     assert len(sent) == 1
+
+
+def test_a_name_longer_than_any_the_policy_allows_is_refused_for_its_length():
+    # 250 capitals: before, it was told it "holds more than upper-case letters, digits and _".
+    with pytest.raises(
+        PlanError, match=r"at most 128 characters before its generation: the name given has 250$"
+    ):
+        plan_for(name="A" * 250)
+    # One past the longest the policy takes with the longest generation (128 + 9 characters) is refused for its length;
+    # the longest itself is taken (test_a_name_of_the_policy_s_longest_fits_every_step...).
+    with pytest.raises(PlanError, match=r"the name given has 138$"):
+        plan_for(name="A" * 138)
+    with pytest.raises(PlanError, match="holds more than upper-case letters"):
+        plan_for(name="a" * 137)
+
+
+def test_a_value_may_be_filled_in_as_the_shape_of_the_read_that_took_it_only_by_the_table():
+    # A KMS key's alias holds `/`: no plain id. The table (empty: no recipe needs it yet) is keyed by the `matches` of
+    # the read that took the value, so only a value that read checked has the wider shape.
+    alias = r"alias/[A-Za-z0-9/_-]{1,250}"
+    find = Step("find", "Find", "read", (("pc", "api-key", "list", "--id", "p", "--json"),), select=("data", "id", "key_attacker", "name"), matches=alias, capture="x")  # fmt: skip
+    use = Step("use", "Use it", "delete", (("pc", "api-key", "delete", "--id", "<<x>>"),))
+    plan = Plan("r", "p", (), (find, use))
+    sent: list[tuple[str, ...]] = []
+    assert rotate_run.FILLED_SHAPES == {}
+    assert [
+        r.status for r in rotate_run.execute(plan, False, _recording(sent, "alias/aws/ssm"))
+    ] == ["ok", "failed"]
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setitem(rotate_run.FILLED_SHAPES, alias, re.compile(alias))
+        sent.clear()
+        assert [
+            r.status for r in rotate_run.execute(plan, False, _recording(sent, "alias/aws/ssm"))
+        ] == ["ok", "ok"]
+        assert sent[-1][-1] == "alias/aws/ssm"
+        # A value another read took, with no `matches` of the table's, is still a plain id.
+        sent.clear()
+        other = Plan("r", "p", (), (replace(find, matches=None), use))
+        assert [
+            r.status for r in rotate_run.execute(other, False, _recording(sent, "alias/aws/ssm"))
+        ] == ["ok", "failed"]

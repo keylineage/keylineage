@@ -19,7 +19,7 @@ import subprocess
 import sys
 import termios
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
 from ..model import bounded, scrubbed
@@ -42,6 +42,10 @@ CURL_UNSET = ("CURL_HOME", "SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "
 # What a value filled into a step that changes something, or into `curl`, may be: a plain id, never `.`, `/`, `@` or `:`,
 # which can change where a command acts (`_filled`).
 _PLAIN_FILLED = re.compile(r"[A-Za-z0-9_-]{1,200}")
+# What a value an earlier step took may be instead, by the `matches` of the read that took it: a closed table, empty
+# now, so every such value must be a plain id. A store whose ids are not plain (a KMS key's alias or ARN, with `/` and
+# `:`) adds its read's pattern here, with the shape its value may be filled in as (`_filled`).
+FILLED_SHAPES: dict[str, re.Pattern[str]] = {}
 # The options that name where a step acts (a tool's profile, region, subscription, vault, project or account): no recipe
 # fills them, since they are written into the plan when it is made, so a value an earlier step took may not either.
 _WHERE = ("--profile", "--region", "--subscription", "--vault-name", "--project", "--account")
@@ -146,6 +150,10 @@ TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when i
 # After a later program failed, or the first printed too much, the value was made: the undo runs (the reviews of
 # PR #11).
 NOTHING_MADE = "the first program failed, so it is taken to have made nothing"
+# What a step's detail says when it was refused before its first program started (a value not filled in, a filled read
+# not as keylineage writes it): nothing ran, so nothing was made. `execute` takes it as NOTHING_MADE (the review of
+# PR #15): the undo of a step that surely made nothing must not delete what another run of the plan made.
+NOTHING_RUN = "nothing was run, so it made nothing"
 MAYBE_MADE = "it may have made its value"
 NO_ANSWER = {"curl": (16, 18, 28, 52, 55, 56, 92)}
 NOT_OF_FORM = "the output is not of the expected form"
@@ -446,7 +454,17 @@ class StepResult:
     detail: str = ""
 
 
-def _filled(step: Step, filled: tuple[tuple[str, ...], ...], captured: dict[str, str]) -> str:
+def _shape(name: str, takers: Mapping[str, str] | None) -> re.Pattern[str]:
+    """What the value of a placeholder may be filled in as: by the `matches` of the read that took it, a plain id."""
+    return FILLED_SHAPES.get((takers or {}).get(name, ""), _PLAIN_FILLED)
+
+
+def _filled(
+    step: Step,
+    filled: tuple[tuple[str, ...], ...],
+    captured: dict[str, str],
+    takers: Mapping[str, str] | None = None,
+) -> str:
     """Why a step's commands, filled in, may not run; empty when they may.
 
     A plan read back is checked before its values are filled in, and a value an earlier step took from a vendor's
@@ -474,7 +492,9 @@ def _filled(step: Step, filled: tuple[tuple[str, ...], ...], captured: dict[str,
         curl = after[0] == http.PROGRAM
         if step.effect != "read" or curl:
             unplain = [
-                name for name in placeholders(before) if not _PLAIN_FILLED.fullmatch(captured[name])
+                name
+                for name in placeholders(before)
+                if not _shape(name, takers).fullmatch(captured[name])
             ]
             if unplain:
                 return f"<<{unplain[0]}>> is not a plain id (letters, digits, _ and -), so it is not filled in"
@@ -490,6 +510,7 @@ def _one(
     run: Runner,
     prefix: str = "",
     here: tuple[str, str | None] | None = None,
+    takers: Mapping[str, str] | None = None,
 ) -> StepResult:
     """Execute one rotation step after substituting captured placeholders.
 
@@ -505,10 +526,10 @@ def _one(
     try:
         pipeline = tuple(fill(command, captured) for command in step.pipeline)
     except PlanError as err:
-        return StepResult(name, step.effect, "failed", detail=str(err))
-    why = _filled(step, pipeline, captured)
+        return _refused(step, name, str(err))
+    why = _filled(step, pipeline, captured, takers)
     if why:
-        return StepResult(name, step.effect, "failed", detail=why)
+        return _refused(step, name, why)
     filled = bool(placeholders(step.pipeline[0]))
     why = (
         _unwritten(pipeline[0], here if here is not None else vault_asked(None))
@@ -516,18 +537,10 @@ def _one(
         else ""
     )
     if why:
-        return StepResult(
-            name,
-            step.effect,
-            "failed",
-            detail=f"filled in, it is not a read keylineage writes: {why}",
-        )
+        return _refused(step, name, f"filled in, it is not a read keylineage writes: {why}")
     if step.differs and step.differs not in captured:
-        return StepResult(
-            name,
-            step.effect,
-            "failed",
-            detail=f"needs <<{step.differs}>>, which no earlier step that ran has given",
+        return _refused(
+            step, name, f"needs <<{step.differs}>>, which no earlier step that ran has given"
         )
     waits = step.waits if here is None else 0
     deadline = time.monotonic() + waits
@@ -543,6 +556,16 @@ def _one(
             result, detail=f"{result.detail}; still so after {waits} seconds"
         )
     return result
+
+
+def _refused(step: Step, name: str, why: str) -> StepResult:
+    """A step refused before its first program started: nothing ran, so it made nothing.
+
+    A step with an undo says so (`NOTHING_RUN`), since what `execute` does after it hangs on it.
+    """
+    return StepResult(
+        name, step.effect, "failed", detail=f"{why}; {NOTHING_RUN}" if step.undo else why
+    )
 
 
 def _checked(
@@ -592,13 +615,19 @@ def _look(step: Step, captured: dict[str, str]) -> str:
         return ""
 
 
-def _undo(step: Step, inner: Step, captured: dict[str, str], run: Runner) -> StepResult:
+def _undo(
+    step: Step,
+    inner: Step,
+    captured: dict[str, str],
+    run: Runner,
+    takers: Mapping[str, str] | None = None,
+) -> StepResult:
     """One of the undo steps of a step that made its value: a find by name, or one marked `retry`, is asked again."""
     deadline = time.monotonic() + (UNDO_WAIT_SECONDS if inner.by_name or inner.retry else 0.0)
-    undone = _one(inner, captured, run, prefix=f"{step.id}/undo/")
+    undone = _one(inner, captured, run, prefix=f"{step.id}/undo/", takers=takers)
     while undone.status == "failed" and inner.effect == "read" and time.monotonic() < deadline:
         time.sleep(UNDO_POLL_SECONDS)
-        undone = _one(inner, captured, run, prefix=f"{step.id}/undo/")
+        undone = _one(inner, captured, run, prefix=f"{step.id}/undo/", takers=takers)
     if undone.status == "ok":
         return undone
     return _may_remain(step, undone, captured)
@@ -610,12 +639,18 @@ def _may_remain(step: Step, undone: StepResult, captured: dict[str, str]) -> Ste
     )
 
 
-def _reported(step: Step, find: Step, captured: dict[str, str], run: Runner) -> StepResult:
+def _reported(
+    step: Step,
+    find: Step,
+    captured: dict[str, str],
+    run: Runner,
+    takers: Mapping[str, str] | None = None,
+) -> StepResult:
     """After a step not known to have made its value, its find by name, asked once: what it finds is reported, not deleted.
 
     A value of that name may be another run's, of the same plan, made at the same time.
     """
-    found = _one(find, captured, run, prefix=f"{step.id}/undo/")
+    found = _one(find, captured, run, prefix=f"{step.id}/undo/", takers=takers)
     if found.status == "ok":
         later = [u.pipeline[0] for u in step.undo if u is not find]
         try:
@@ -629,6 +664,20 @@ def _reported(step: Step, find: Step, captured: dict[str, str], run: Runner) -> 
     if not found.output and found.detail == NOT_OF_FORM:
         return replace(found, status="ok", detail=NOTHING_TO_UNDO)
     return _may_remain(step, found, captured)
+
+
+def _unset_keys(plan: Plan) -> list[str]:
+    """The admin-key variables the plan's `curl` commands send that are not set, or are empty, here."""
+    sent = {
+        variable
+        for top in plan.steps
+        for step in (top, *top.undo)
+        for command in step.pipeline
+        if command[:1] == (http.PROGRAM,)
+        for variable in http.ADMIN_KEYS
+        if f"%{variable}" in command
+    }
+    return sorted(variable for variable in sent if not os.environ.get(variable))
 
 
 def execute(
@@ -652,6 +701,19 @@ def execute(
     here = vault_asked(None) if reads_only else None
     if reads_only:
         checkable(plan)
+    unset = _unset_keys(plan)
+    if unset:
+        raise PlanError(
+            f"{unset[0]} is not set (or is empty), and the plan's curl sends it: "
+            f'read -rs {unset[0]}, then run {unset[0]}="${unset[0]}" keylineage ...'
+        )
+    # Which read took each value a later step is given: what the value may be filled in as hangs on it (`_shape`).
+    takers = {
+        taker.capture: taker.matches or ""
+        for top in plan.steps
+        for taker in (top, *top.undo)
+        if taker.capture
+    }
     captured: dict[str, str] = {}
     results: list[StepResult] = []
     past_a_change = False
@@ -672,22 +734,22 @@ def execute(
                 )
             )
             continue
-        result = _one(step, captured, run, here=here)
+        result = _one(step, captured, run, here=here, takers=takers)
         results.append(result)
         if result.status == "failed" and not reads_only:
             undo_captured = dict(captured)
-            unsure = NOTHING_MADE in result.detail or MAYBE_MADE in result.detail
+            unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN))
             # The find the undo starts with: what it captures is what the later undo steps act on.
             find = next((inner for inner in step.undo if inner.effect == "read"), None)
             if unsure and find is not None and find.by_name:
-                results.append(_reported(step, find, undo_captured, run))
+                results.append(_reported(step, find, undo_captured, run, takers))
             elif unsure and step.undo:
                 results[-1] = replace(
                     result, detail=f"{result.detail}; nothing is undone{_look(step, captured)}"
                 )
             else:
                 for inner in step.undo:
-                    undone = _undo(step, inner, undo_captured, run)
+                    undone = _undo(step, inner, undo_captured, run, takers)
                     results.append(undone)
                     if undone.status == "failed":
                         break
