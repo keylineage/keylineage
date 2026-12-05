@@ -55,9 +55,25 @@ JSON_VALUE = (
     "-n",
     's/"value" *: *"sk-/""=sk-/;/""=/{s/^.*""=\\(sk-[A-Za-z0-9_-]\\{20,\\}\\)".*$/\\1/p;q;}',
 )
+# From LangSmith's new key, indented or on one line: the field named `key`. Its `short_key`, the key's few characters
+# a listing shows, is not taken: the quote must come straight before `key`, and inside a JSON string a quote is
+# escaped, so no text of a string can look like that field. LangSmith's answer has its `key` last, so neither the
+# first nor the last match is sure to be the one: a line with two `"key":` gives nothing, and two lines with one each
+# are refused by `ONE_LINE` after it. A value holding an escaped quote gives nothing, never a part of it. BSD's and
+# GNU's sed both run it as written.
+JSON_KEY = (
+    "sed",
+    "-n",
+    '/"key" *:.*"key" *:/d;s/^.*"key" *: *"\\([^"\\\\]*\\)".*$/\\1/p',
+)
+# Exactly one line through, or nothing and a failure: what a filter took more than once is no one value. The line is
+# printed only at the end, once it is known to be the only one.
+ONE_LINE = ("awk", "NR == 1 { line = $0 } END { if (NR != 1) exit 1; print line }")
 # What a step that expects one of these takes a JSON true or false as (`choose`).
 FLAGS = ("true", "false")
-FILTERS = frozenset({STRIP_NEWLINES, NOT_EMPTY, TOKEN_VALUE, KEY_VALUE, JSON_VALUE})
+FILTERS = frozenset(
+    {STRIP_NEWLINES, NOT_EMPTY, TOKEN_VALUE, KEY_VALUE, JSON_VALUE, JSON_KEY, ONE_LINE}
+)
 MAX_STEPS = 64
 MAX_ARGUMENT = 4096
 # The longest a read step may be run again until it passes: an hour.
