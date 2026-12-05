@@ -251,7 +251,7 @@ have made one of the same name at the same moment, and keylineage cannot tell wh
 **How is the key found?**
 
 - By the name the plan gave it (`databricks-token`'s comment, `openai-api-key`'s and
-  `pinecone-api-key`'s name, `azure-app-secret`'s display name). The plan shows this under the find:
+  `pinecone-api-key`'s name, `azure-app-secret`'s display name, `langsmith-api-key`'s description). The plan shows this under the find:
   "found by its name, ...". Two keys of that name fail the find. After a key surely made, the find is
   asked again for up to 90 seconds, as a listing can lag, and the key is deleted. After a step that
   may have made nothing, the find is asked once, and nothing is deleted: it reports "nothing to undo:
@@ -408,6 +408,68 @@ the new key's included, to its log files.
 
 Never run `retire` straight after `introduce`: wait until every consumer is confirmed to use the new
 key, since retire disables the old one.
+
+### A LangSmith service key (`rotate plan langsmith-api-key`)
+
+LangSmith has no command-line tool for its API, so the recipe asks it with `curl`, as OpenAI's does. The
+admin key (a service key or token with the Organization Admin role) stays in the environment as
+`LANGSMITH_ADMIN_KEY`: `curl` reads it there and sends it as `X-API-Key`, so it is on no command line and in
+no plan, and keylineage never reads it. Every request also names the organization's id in
+`X-Organization-Id`, so an admin key that reaches several organizations acts on the one named.
+`--langsmith-region` names the region whose API is asked: `us` (the default, `api.smith.langchain.com`),
+`eu`, `apac`, `aws-us` or `azure-us`.
+
+The recipe rotates a service key of the whole organization, and gives the new key the old key's roles.
+Name them with `--langsmith-role-id` and `--langsmith-org-role-id`, as the key listing gives them; the plan
+checks that the old key has exactly those, and is the whole organization's, before anything is made, and
+retire checks the same of the new key before it deletes the old one. The listing is one request, the one
+keylineage sends (each id is a lower-case UUID; `role_id` and `org_role_id` are the key's):
+
+```sh
+read -rs LANGSMITH_ADMIN_KEY   # typed, not shown, not in the history; a shell variable, not exported
+LANGSMITH_ADMIN_KEY="$LANGSMITH_ADMIN_KEY" curl --disable --silent --show-error --fail --proto =https \
+  --max-time 60 --variable %LANGSMITH_ADMIN_KEY --expand-header 'X-API-Key: {{LANGSMITH_ADMIN_KEY}}' \
+  --header 'X-Organization-Id: ORG_ID' --request GET https://api.smith.langchain.com/api/v1/orgs/current/service-keys
+```
+
+The new key's description is its name, by the policy then its generation. A key keylineage did not make
+(any other description) is replaced by `__V1`; after that, each rotation is the next generation, and the old
+key must be described as the generation before. Retire is given the same `--name`: it checks the new key
+is described by it and the old key by the generation before, so a `--new-key` naming any other key, even
+one with the same roles, deletes nothing:
+
+```sh
+keylineage rotate plan langsmith-api-key --organization ORG_ID --old-key OLD_KEY_ID \
+  --langsmith-role-id ROLE_ID --langsmith-org-role-id ORG_ROLE_ID \
+  --name LANGSMITH__PROD__TRACING__V1 --store 'vault:[secret]ml/langsmith#api_key' --out langsmith.json
+LANGSMITH_ADMIN_KEY="$LANGSMITH_ADMIN_KEY" keylineage rotate check langsmith.json
+LANGSMITH_ADMIN_KEY="$LANGSMITH_ADMIN_KEY" keylineage rotate apply langsmith.json --approve HASH
+keylineage rotate plan langsmith-api-key --phase retire --organization ORG_ID --old-key OLD_KEY_ID \
+  --new-key NEW_KEY_ID --langsmith-role-id ROLE_ID --langsmith-org-role-id ORG_ROLE_ID \
+  --name LANGSMITH__PROD__TRACING__V1 --out retire.json
+```
+
+What to know before you run it:
+
+- **Whole-organization keys only.** A key of some workspaces is not rotated by this recipe: the plan stops
+  at `old-key-scope` before anything is made.
+- **An organization that does not let API keys make keys** stops introduce at `keys-may-make-keys`,
+  before anything is made: the plan reads `api_key_creation_from_api_keys_enabled` from the organization,
+  and goes on only if it is `true`.
+- **A create LangSmith refuses** makes nothing and stores nothing. LangSmith names two reasons: the admin
+  key lacks the permission (the Organization Admin role), or the organization does not let API keys make
+  keys (read first, above). A third is likely outside an Enterprise plan: LangSmith says only Enterprise
+  plans assign workspace roles to service keys, and the plan always sends the old key's role.
+- **The overlap is assumed.** LangSmith does not say that the old key keeps working once a new one is made,
+  though nothing it documents revokes it.
+- **A deleted key may work a little longer.** LangSmith caches keys for a short while: it says a deleted
+  personal token stops working within a minute, and for service keys how long is not documented.
+- **The new key has no expiry date**, whatever the old one had.
+- **Only LangSmith's cloud regions** are asked; a self-hosted LangSmith is not.
+- **Not yet run against LangSmith itself.** Every request was checked against LangSmith's API reference
+  and a stand-in, not against a live organization.
+
+The listing of keys has no pages, so every key is read.
 
 ### Between introduce and retire: Kubernetes (`rotate plan kubernetes-sync`)
 

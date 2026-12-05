@@ -8,6 +8,7 @@ import pytest
 
 from keylineage import probe as probe_module
 from keylineage.cli import main
+from keylineage.rotate import http, langsmith
 from keylineage.tools import NEEDS, TOOLS, check, report
 
 TOKEN = "gho_PLANTEDTOKEN0123456789"
@@ -186,3 +187,19 @@ def test_the_admin_key_curl_sends_must_be_set_and_its_value_is_never_shown(monke
     assert able and "  OPENAI_ADMIN_KEY set\n" in text and TOKEN not in text
     # Only a command that needs it is told of it.
     assert "OPENAI_ADMIN_KEY" not in report(run)[0]
+
+
+def test_langsmith_s_admin_key_is_asked_for_by_its_own_name(monkeypatch):
+    run, _ = machine({"curl": "curl 8.7.1 (x)"}, {})
+    # OpenAI's key set is not LangSmith's: each recipe asks for its own.
+    text, able = report(run, "rotate langsmith-api-key", {"OPENAI_ADMIN_KEY": "set"})
+    assert not able
+    assert (
+        '  LANGSMITH_ADMIN_KEY not set: read -rs LANGSMITH_ADMIN_KEY, then run LANGSMITH_ADMIN_KEY="$LANGSMITH_ADMIN_KEY" keylineage ...\n'
+        in text
+    )
+    assert not report(run, "rotate langsmith-api-key", {"LANGSMITH_ADMIN_KEY": ""})[1]
+    text, able = report(run, "rotate langsmith-api-key", {"LANGSMITH_ADMIN_KEY": TOKEN})
+    assert able and "  LANGSMITH_ADMIN_KEY set\n" in text and TOKEN not in text
+    # Every region's vendor reads the one variable the recipe asks for.
+    assert {http.VENDORS[v].variable for v in langsmith.REGIONS.values()} == {"LANGSMITH_ADMIN_KEY"}

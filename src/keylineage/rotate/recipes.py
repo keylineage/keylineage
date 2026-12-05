@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from ..naming.policy import Policy, PolicyError, load_policy, load_policy_bytes
 from ..probe import PROFILE
 from ..vault_probe import asked as vault_asked
-from . import aws_iam, azure, databricks, gcp_iam, kubernetes, openai, pinecone
+from . import aws_iam, azure, databricks, gcp_iam, kubernetes, langsmith, openai, pinecone
 from . import stores as store_module
 from .plan import Plan, PlanError, Step
 
@@ -91,6 +91,21 @@ def _openai_api_key(phase: str, o: Mapping[str, object]) -> Plan:
     )
 
 
+def _langsmith_api_key(phase: str, o: Mapping[str, object]) -> Plan:
+    return langsmith.plan(
+        _text(o, "organization"),
+        _text(o, "old_key"),
+        phase,
+        _stores(o),
+        _text(o, "new_key"),
+        _text(o, "name"),
+        _policy(o),
+        _text(o, "langsmith_role_id"),
+        _text(o, "langsmith_org_role_id"),
+        _text(o, "langsmith_region") or "us",
+    )
+
+
 def _pinecone_api_key(phase: str, o: Mapping[str, object]) -> Plan:
     policy = _policy(o)
     return pinecone.plan(
@@ -146,6 +161,7 @@ RECIPES: dict[str, Callable[[str, Mapping[str, object]], Plan]] = {
     pinecone.RECIPE: _pinecone_api_key,
     openai.RECIPE: _openai_api_key,
     gcp_iam.RECIPE: _gcp_service_account_key,
+    langsmith.RECIPE: _langsmith_api_key,
     kubernetes.RECIPE: _kubernetes_sync,
 }
 
