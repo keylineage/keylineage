@@ -10,9 +10,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ..model import MARKER_KEY, bounded
-from . import http
+from . import http, kubectl
 
 PLAN_SCHEMA = "1.0"
+# A plan with a step that has any of these fields is 1.1: a build that reads only 1.0 refuses it by its
+# schema, before it could ignore a field it does not know. Every other plan stays 1.0, and keeps its hash.
+PLAN_SCHEMA_1_1 = "1.1"
+FIELDS_1_1 = ("waits", "differs", "by_name", "retry")
 EFFECTS = ("read", "create", "write", "disable", "delete")
 # The tools a step may run, and the only other commands it may join to them: the filters the recipes
 # write (`stores.py`, `databricks.py`, `pinecone.py`), each exactly so. `check` runs a plan's reads unapproved,
@@ -42,6 +46,8 @@ JSON_VALUE = (
 FILTERS = frozenset({STRIP_NEWLINES, NOT_EMPTY, TOKEN_VALUE, KEY_VALUE, JSON_VALUE})
 MAX_STEPS = 64
 MAX_ARGUMENT = 4096
+# The longest a read step may be run again until it passes: an hour.
+MAX_WAIT_SECONDS = 3600
 
 
 _NAME = re.compile(r"[a-z][a-z0-9_-]{0,47}")
@@ -87,6 +93,8 @@ class Step:
         undo: Rollback steps executed in order if this step fails.
         by_name: An undo's read that finds what was made by a name the plan chose, which nothing else has.
         retry: An undo's read, not by name, that may still be asked again after its step surely made its value.
+        waits: Seconds a `read` step is run again, until its checks pass; 0 runs it once.
+        differs: Name of an earlier capture a `read` step's output must not equal.
     """
 
     id: str
@@ -112,6 +120,11 @@ class Step:
     # asked again, after a step that surely made its value, while a listing lags. Not after a step that may have made
     # nothing, when it could find another's. Written only when true; accepted only on such a find (`Plan`).
     retry: bool = False
+    # For a read that waits for something to happen (a refresh, a rollout): it is run again, every few
+    # seconds, until its checks pass or this many seconds have gone by.
+    waits: int = 0
+    # A read's output must not be what an earlier step kept under this name: what it waits for is a change.
+    differs: str = ""
 
     def __post_init__(self) -> None:
         if not _NAME.fullmatch(self.id):
@@ -136,7 +149,12 @@ class Step:
         if self.carries_secret and self.effect not in ("create", "write"):
             raise PlanError(f"step {self.id}: only a create or write step carries a secret")
         if self.effect != "read" and (
-            self.expect is not None or self.matches or self.capture or self.select
+            self.expect is not None
+            or self.matches
+            or self.capture
+            or self.select
+            or self.waits
+            or self.differs
         ):
             raise PlanError(f"step {self.id}: only a read step checks or keeps its output")
         if (self.expect is not None and not _no_controls(self.expect)) or (
@@ -154,6 +172,12 @@ class Step:
             )
         if self.capture and not _PLACEHOLDER.fullmatch(f"<<{self.capture}>>"):
             raise PlanError(f"step {self.id}: capture must be a plain name")
+        if self.differs and not _PLACEHOLDER.fullmatch(f"<<{self.differs}>>"):
+            raise PlanError(f"step {self.id}: differs must be a plain name")
+        if isinstance(self.waits, bool) or not 0 <= self.waits <= MAX_WAIT_SECONDS:
+            raise PlanError(
+                f"step {self.id}: waits is a number of seconds, at most {MAX_WAIT_SECONDS}"
+            )
         if self.matches:
             try:
                 re.compile(self.matches)
@@ -191,6 +215,10 @@ def step_document(step: Step) -> dict:
         document["capture"] = step.capture
     if step.select:
         document["select"] = list(step.select)
+    if step.waits:
+        document["waits"] = step.waits
+    if step.differs:
+        document["differs"] = step.differs
     if step.undo:
         document["undo"] = [step_document(inner) for inner in step.undo]
     if step.by_name:
@@ -216,6 +244,8 @@ def _step_from(found: object) -> Step:
         "undo",
         "by_name",
         "retry",
+        "waits",
+        "differs",
     }
     if set(found) - known:
         raise PlanError(f"a step has an unknown field {sorted(set(found) - known)[0]!r}")
@@ -235,16 +265,19 @@ def _step_from(found: object) -> Step:
             ("effect", ""),
             ("matches", ""),
             ("capture", ""),
+            ("differs", ""),
         )
     }
     expect, secret = found.get("expect"), found.get("carries_secret", False)
     by_name, retry = found.get("by_name", False), found.get("retry", False)
+    waits = found.get("waits", 0)
     if (
         not all(isinstance(v, str) for v in text.values())
         or not isinstance(secret, bool)
         or not isinstance(by_name, bool)
         or not isinstance(retry, bool)
         or not isinstance(expect, str | None)
+        or not isinstance(waits, int)
     ):
         raise PlanError("a step's fields are not as keylineage writes them")
     return Step(
@@ -260,6 +293,8 @@ def _step_from(found: object) -> Step:
         undo=tuple(_step_from(inner) for inner in undo),
         by_name=by_name,
         retry=retry,
+        waits=waits,
+        differs=text["differs"],
     )
 
 
@@ -305,11 +340,33 @@ class Plan:
         ids = [step.id for step in self.steps]
         if len(set(ids)) != len(ids):
             raise PlanError("two steps share an id")
+        for position, step in enumerate(self.steps):
+            if step.differs and step.differs not in {s.capture for s in self.steps[:position]}:
+                raise PlanError(
+                    f"step {step.id}: differs names <<{step.differs}>>, which no earlier step keeps"
+                )
+        # A read run again and again is one that waits on a change keylineage made: never any other read.
+        for step in (*self.steps, *(inner for s in self.steps for inner in s.undo)):
+            if step.waits and not (len(step.pipeline) == 1 and kubectl.waitable(step.pipeline[0])):
+                raise PlanError(
+                    f"step {step.id}: only a refresh or a rollout is waited for: no other read is run again"
+                )
+
+    @property
+    def schema(self) -> str:
+        """The plan's schema: 1.1 when a step, or an undo, has a field of `FIELDS_1_1`, else 1.0.
+
+        Returns:
+            The schema this plan's document names.
+        """
+        steps = (*self.steps, *(inner for s in self.steps for inner in s.undo))
+        newer = any(getattr(s, field) for s in steps for field in FIELDS_1_1)
+        return PLAN_SCHEMA_1_1 if newer else PLAN_SCHEMA
 
     def _body(self) -> dict:
         return {
             MARKER_KEY: "rotation-plan",
-            "schema": PLAN_SCHEMA,
+            "schema": self.schema,
             "recipe": self.recipe,
             "phase": self.phase,
             "inputs": dict(self.inputs),
@@ -341,6 +398,8 @@ def _allowed_programs(step: Step) -> bool:
         or tuple(command) in FILTERS
         # `curl` only as `http.request` writes it: to a vendor's own host, sending nothing from a file.
         or (command[0] == http.PROGRAM and not http.refusal(command))
+        # `kubectl` only in the shapes `kubectl.py` writes: one context and namespace, no Secret, no file.
+        or (command[0] == kubectl.PROGRAM and not kubectl.refusal(command))
         for command in step.pipeline
     ) and all(_allowed_programs(inner) for inner in step.undo)
 
@@ -356,9 +415,9 @@ def from_document(document: object) -> Plan:
     """
     if not isinstance(document, dict) or document.get(MARKER_KEY) != "rotation-plan":
         raise PlanError("this is not a keylineage rotation plan")
-    if document.get("schema") != PLAN_SCHEMA:
+    if document.get("schema") not in (PLAN_SCHEMA, PLAN_SCHEMA_1_1):
         raise PlanError(
-            f"the plan has schema {document.get('schema')!r}; this build reads {PLAN_SCHEMA}"
+            f"the plan has schema {document.get('schema')!r}; this build reads {PLAN_SCHEMA} and {PLAN_SCHEMA_1_1}"
         )
     inputs, steps = document.get("inputs"), document.get("steps")
     if (
@@ -375,6 +434,10 @@ def from_document(document: object) -> Plan:
         inputs=tuple(sorted(inputs.items())),
         steps=tuple(_step_from(step) for step in steps),
     )
+    if document["schema"] != plan.schema:
+        raise PlanError(
+            f"the plan has schema {document['schema']}, but its steps are those of schema {plan.schema}"
+        )
     if not all(_allowed_programs(step) for step in plan.steps):
         raise PlanError(
             "a step runs a program keylineage does not run, or joins a command keylineage does not write"
@@ -521,6 +584,10 @@ def _lines(step: Step, number: str, indent: str) -> list[str]:
         )
     if step.matches:
         lines.append(f"{indent}    must match the pattern: {step.matches}")
+    if step.differs:
+        lines.append(f"{indent}    must not print what <<{step.differs}>> was")
+    if step.waits:
+        lines.append(f"{indent}    run again until it passes, for up to {step.waits} seconds")
     if step.capture:
         lines.append(f"{indent}    its output is kept as <<{step.capture}>>")
     if step.by_name:

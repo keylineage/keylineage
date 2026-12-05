@@ -135,7 +135,12 @@ def test_a_workload_is_followed_through_its_secret_to_vault(tree):
 
     (from_vault,) = edges(document, "synced-from", "vault:[secret]ml/pinecone#api_key")
     assert from_vault["src"] == "k8s-secret:chart:_/pinecone#api-key"
-    assert from_vault["attrs"] == {"kv_version": "v2", "server": "https://vault.example.internal"}
+    # The ExternalSecret that makes the Secret is named: `rotate plan kubernetes-sync` asks it to refresh.
+    assert from_vault["attrs"] == {
+        "external_secret": "pinecone",
+        "kv_version": "v2",
+        "server": "https://vault.example.internal",
+    }
     assert places(from_vault) == [
         ("chart/templates/externalsecret.yaml", 12, "eso.external-secret")
     ]
@@ -237,7 +242,7 @@ def test_each_provider_gives_its_own_kind_of_address(tree):
         "gcp-sm:own-key",
     ]
     (region,) = edges(document, "synced-from", "aws-sm:prod/pinecone")
-    assert region["attrs"] == {"region": "eu-west-1"}
+    assert region["attrs"] == {"external_secret": "a", "region": "eu-west-1"}
     # A provider this build does not read is said so, and its address stays untyped.
     assert sorted((u["reader"], u["reason"]) for u in document["unresolved"]) == [
         ("eso.external-secret", "provider onepassword is not read yet"),

@@ -49,7 +49,7 @@ from .remote import fetch as remote_fetch
 from .remote import inventory
 from .remote.discover import discover
 from .report import explain, summary
-from .rotate import fanout, guard, recipes
+from .rotate import fanout, guard, kubernetes, recipes
 from .rotate import plan as rotate_plan
 from .rotate import run as rotate_run
 from .scan import AVP_BACKENDS, scan, to_json
@@ -794,8 +794,65 @@ def _clean(args: argparse.Namespace) -> int:
     return 0
 
 
+def _kubernetes_sync(args: argparse.Namespace) -> int:
+    """Plan the refresh of ExternalSecrets and the restart of what reads their Secrets, found by name or in a graph."""
+    if args.store or args.by_hand:
+        raise ValueError(
+            f"{kubernetes.RECIPE} writes to no store: it brings what a rotation wrote into a cluster; give no --store or --by-hand"
+        )
+    if args.credential and not args.graph:
+        raise ValueError(
+            "--credential finds the ExternalSecrets and workloads that read it in a graph: give --graph"
+        )
+    # The plan's own force-sync value: an ExternalSecret refreshes only when its annotations change.
+    options = vars(args) | {"force_sync": datetime.now(UTC).strftime("keylineage-%Y%m%dT%H%M%SZ")}
+    above = [
+        f"Manifests do not say which cluster they are deployed to: every command names the context {args.context or 'given'}."
+    ]
+    if args.credential:
+        synced, workloads, not_handled = kubernetes.from_graph(
+            _load_graph(args.graph), args.credential, args.namespace
+        )
+        if not synced and not args.external_secret:
+            raise ValueError(
+                f"the graph shows no ExternalSecret in namespace {args.namespace} that copies {bounded(args.credential)}: nothing for this plan "
+                "to refresh" + "".join(f"\n  not handled: {line}" for line in not_handled)
+            )
+        options |= {
+            "external_secret": [*args.external_secret, *synced],
+            "workload": [*args.workload, *workloads],
+            "not_handled": not_handled,
+        }
+        if not_handled:
+            above.append(
+                "What reads the credential another way is listed above as not_handled: bring the new key to each of those by hand."
+            )
+    else:
+        above.append(
+            "Named by hand: what else reads the credential is not known here (--credential LABEL --graph FILE finds it)."
+        )
+    plan = recipes.build(args.recipe, args.phase or "sync", options)
+    above.append(
+        "Retire the old key only once this plan has run to its end: until then, a pod may still hold it. "
+        "keylineage does not stop a retire plan that is run anyway."
+    )
+    above.append(
+        "It shows each ExternalSecret refreshed and wrote its Secret, not that the value is the new one: run it only after "
+        "introduce succeeded against the store, server, namespace and region each SecretStore reads."
+        if options["external_secret"]
+        else "No ExternalSecret is refreshed: this plan only restarts. Run it only once a refresh has written the new key."
+    )
+    if args.out:
+        with open_to_write(args.out) as handle:
+            handle.write(to_json(plan.document()))
+    sys.stdout.write(rotate_plan.render(plan, above))
+    return 0
+
+
 def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
     """Make a rotation plan, check it, or run it once its hash is approved."""
+    if args.rotate_command == "plan" and args.recipe == kubernetes.RECIPE:
+        return _kubernetes_sync(args)
     if args.rotate_command == "plan":
         if args.credential and (args.store or not args.graph):
             raise ValueError(
@@ -820,7 +877,7 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
             known = copyfind.profiles(graph)
             if len(hosts) == 1 and not args.databricks_profile and known.get(next(iter(hosts))):
                 options["databricks_profile"] = known[next(iter(hosts))]
-        plan = recipes.build(args.recipe, args.phase, options)
+        plan = recipes.build(args.recipe, args.phase or "introduce", options)
         # Who uses each store the new credential is written to, when a graph is given: what to restart or check after.
         stores = [spec for spec in dict(plan.inputs).get("stores", "").split(", ") if spec]
         twins = [
@@ -1660,15 +1717,18 @@ def build_parser() -> argparse.ArgumentParser:
         "plan", help="print the steps and their hash; changes nothing"
     )
     plan_parser.add_argument(
-        "recipe", choices=sorted(recipes.RECIPES), help="the kind of credential to rotate"
+        "recipe",
+        choices=sorted(recipes.RECIPES),
+        help="the kind of credential to rotate; or kubernetes-sync, which brings a key introduce wrote into the Kubernetes clusters that read it",
     )
     plan_parser.add_argument(
         "--phase",
-        default="introduce",
+        default=None,
         choices=recipes.PHASES,
         help="which part of the rotation to plan: introduce the new credential beside the old (the default); "
         "retire the old one once consumers have picked the new one up; remove, for aws-iam-key and gcp-service-account-key, deletes the key retired; "
-        "create, for pinecone-api-key alone, makes a name's first key (__V1), which replaces none, and stores it",
+        "create, for pinecone-api-key alone, makes a name's first key (__V1), which replaces none, and stores it; "
+        "sync, for kubernetes-sync alone and its default, refreshes ExternalSecrets and restarts what reads their Secrets",
     )
     plan_parser.add_argument(
         "--store",
@@ -1681,7 +1741,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--credential",
         default="",
         metavar="LABEL",
-        help="write to every copy of this credential the --graph knows (a statement of copies, or a store's tag), in place of --store",
+        help="write to every copy of this credential the --graph knows (a statement of copies, or a store's tag), in place of --store; "
+        "kubernetes-sync: refresh the ExternalSecrets that copy it, and restart what reads their Secrets",
     )
     plan_parser.add_argument(
         "--by-hand",
@@ -1771,10 +1832,50 @@ def build_parser() -> argparse.ArgumentParser:
         help="databricks-token: how long the new token is valid",
     )
     plan_parser.add_argument(
+        "--context",
+        default="",
+        metavar="NAME",
+        help="kubernetes-sync: the context in your kubeconfig every command names; always given, since manifests do not say which cluster they are deployed to",
+    )
+    plan_parser.add_argument(
+        "--namespace",
+        default="",
+        metavar="NAME",
+        help="kubernetes-sync: the namespace every command names; a manifest that states none is taken to be in it",
+    )
+    plan_parser.add_argument(
+        "--external-secret",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="kubernetes-sync: an ExternalSecret to refresh; may be repeated, and is found in a graph with --credential",
+    )
+    plan_parser.add_argument(
+        "--workload",
+        action="append",
+        default=[],
+        metavar="KIND/NAME",
+        help="kubernetes-sync: a deployment, statefulset or daemonset to restart once the refresh is done; may be repeated",
+    )
+    plan_parser.add_argument(
+        "--sync-timeout",
+        type=int,
+        default=kubernetes.DEFAULT_SYNC_SECONDS,
+        metavar="SECONDS",
+        help="kubernetes-sync: how long to wait for each ExternalSecret to refresh, 1 to 3600 seconds (default 120)",
+    )
+    plan_parser.add_argument(
+        "--rollout-timeout",
+        type=int,
+        default=kubernetes.DEFAULT_ROLLOUT_SECONDS,
+        metavar="SECONDS",
+        help="kubernetes-sync: how long to wait for each workload's rollout, 1 to 3600 seconds (default 600)",
+    )
+    plan_parser.add_argument(
         "--graph",
         default="",
         metavar="FILE",
-        help="a graph written by `scan --json`: who uses each --store is printed over the plan's hash, and a store Terraform writes, or one whose account is not pinned, is refused",
+        help="a graph written by `scan --json`: who uses each --store is printed over the plan's hash, and a store Terraform writes, or one whose account is not pinned, is refused; kubernetes-sync: where --credential finds the ExternalSecrets and workloads",
     )
     plan_parser.add_argument(
         "--out", metavar="FILE", help="also write the plan to FILE, for `check` and `apply`"

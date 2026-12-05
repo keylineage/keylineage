@@ -10,11 +10,11 @@ from ..model import bounded
 from ..naming.policy import Policy, PolicyError, load_policy, load_policy_bytes
 from ..probe import PROFILE
 from ..vault_probe import asked as vault_asked
-from . import aws_iam, azure, databricks, gcp_iam, openai, pinecone
+from . import aws_iam, azure, databricks, gcp_iam, kubernetes, openai, pinecone
 from . import stores as store_module
 from .plan import Plan, PlanError, Step
 
-PHASES = ("introduce", "retire", "remove", "create")
+PHASES = ("introduce", "retire", "remove", "create", "sync")
 
 
 def _text(options: Mapping[str, object], name: str) -> str:
@@ -23,7 +23,11 @@ def _text(options: Mapping[str, object], name: str) -> str:
 
 
 def _stores(options: Mapping[str, object]) -> list[str]:
-    value = options.get("store")
+    return _texts(options, "store")
+
+
+def _texts(options: Mapping[str, object], name: str) -> list[str]:
+    value = options.get(name)
     return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
 
 
@@ -114,6 +118,26 @@ def _gcp_service_account_key(phase: str, o: Mapping[str, object]) -> Plan:
     )
 
 
+def _kubernetes_sync(phase: str, o: Mapping[str, object]) -> Plan:
+    if _stores(o):
+        raise PlanError(
+            f"{kubernetes.RECIPE} writes to no store: it brings what a rotation wrote into a cluster; give no --store"
+        )
+    sync, rollout = o.get("sync_timeout"), o.get("rollout_timeout")
+    return kubernetes.plan(
+        _text(o, "context"),
+        _text(o, "namespace"),
+        _texts(o, "external_secret"),
+        [kubernetes.workload_of(spec) for spec in _texts(o, "workload")],
+        _text(o, "force_sync"),
+        phase,
+        _texts(o, "not_handled"),
+        _text(o, "credential"),
+        sync if isinstance(sync, int) else kubernetes.DEFAULT_SYNC_SECONDS,
+        rollout if isinstance(rollout, int) else kubernetes.DEFAULT_ROLLOUT_SECONDS,
+    )
+
+
 RECIPES: dict[str, Callable[[str, Mapping[str, object]], Plan]] = {
     aws_iam.RECIPE: _aws_iam_key,
     databricks.RECIPE: _databricks_token,
@@ -123,6 +147,7 @@ RECIPES: dict[str, Callable[[str, Mapping[str, object]], Plan]] = {
     pinecone.RECIPE: _pinecone_api_key,
     openai.RECIPE: _openai_api_key,
     gcp_iam.RECIPE: _gcp_service_account_key,
+    kubernetes.RECIPE: _kubernetes_sync,
 }
 
 
