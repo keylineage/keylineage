@@ -955,6 +955,25 @@ def _namespaced(tmp_path: Path, files: dict[str, str]) -> tuple[list[str], list[
     return ids, [u["reason"] for u in document["unresolved"] if u["reader"] == "kustomize"]
 
 
+def test_an_object_of_a_kind_not_read_is_listed_in_the_namespace_a_kustomization_gives_it(
+    tmp_path: Path,
+):
+    # A Knative Service reading a Secret is listed by that Secret: in prod's namespace, not its file's.
+    service = NS_DEPLOYMENT.replace("apps/v1", "serving.knative.dev/v1").replace(
+        "kind: Deployment", "kind: Service"
+    )
+    write_tree(
+        tmp_path,
+        {
+            "base/kustomization.yaml": "resources:\n  - kn.yaml\n",
+            "base/kn.yaml": service.replace("NAMESPACE", "  namespace: written\n"),
+            "prod/kustomization.yaml": "namespace: ml-prod\nresources:\n  - ../base\n",
+        },
+    )
+    unread = [u for u in scan(str(tmp_path))["unresolved"] if u["reader"] == "k8s.unread-kind"]
+    assert [u["candidates"] for u in unread] == [["k8s-secret:prod:ml-prod/api-creds"]]
+
+
 def test_a_kustomization_s_namespace_is_given_to_every_object_it_takes_in_the_outermost_first(
     tmp_path: Path,
 ):

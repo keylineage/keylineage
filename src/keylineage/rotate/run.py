@@ -939,7 +939,14 @@ def applied(plan_hash: str, directory: str) -> tuple[bool, list[str]]:
 
 
 def moved(plan_hash: str) -> str:
-    """What `applied` says when logs are there and no plan beside one is the plan of `plan_hash`."""
+    """What `applied` says when logs are there and no plan beside one is the plan of `plan_hash`.
+
+    Args:
+        plan_hash: The hash of the plan that must have run.
+
+    Returns:
+        The line, naming the hash and what to do.
+    """
     return (
         f"no plan file with hash {bounded(plan_hash)} sits beside a log here (moved, renamed or remade?): "
         "keep each plan beside its log"

@@ -72,6 +72,12 @@ from .walk import Root
 INCOMPLETE = 3
 
 MAX_GRAPH_BYTES = 256 * 1024 * 1024
+# Why a run's log cannot be opened, said plainly: what is at its place is not a file to append to.
+NOT_A_LOG = {
+    errno.ELOOP: "it is a link, which is not followed",
+    errno.ENXIO: "it is a FIFO",
+    errno.EISDIR: "it is a folder",
+}
 
 
 ALREADY_MADE = (
@@ -808,13 +814,6 @@ def _clean(args: argparse.Namespace) -> int:
 
 
 # Why a log cannot be opened, said plainly: what is where the log goes.
-NOT_A_LOG = {
-    errno.ELOOP: "it is a link, which is not followed",
-    errno.ENXIO: "it is a FIFO",
-    errno.EISDIR: "it is a folder",
-}
-
-
 def _render_digest(env: str, path: str, shown: str, here: str) -> str:
     """A render's SHA-256, as a scan of it records it; no link is followed. `shown` is how it is named.
 
@@ -974,6 +973,14 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
         path = graphs.get(env.name if env else "", graphs.get("", ""))
         if args.credential and path not in loaded:
             loaded[path] = _load_graph(path)
+            schema = str(loaded[path].get("schema", ""))
+            minor = schema.partition(".")[2]
+            if not minor.isdigit() or (1, int(minor)) < kubernetes.GRAPH_SCHEMA:
+                # An older scan names renamed objects as their files do, and planned them so.
+                raise ValueError(
+                    f"{bounded(path)} was scanned by an earlier keylineage (schema {bounded(schema)}): it does not list "
+                    "what a kustomization's namePrefix or nameSuffix renames, nor apply its namespace: scan again"
+                )
             overlap = kubernetes.overlapping(loaded[path], list(scopes.values()))
             if overlap:
                 raise ValueError(overlap)
@@ -1018,7 +1025,7 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                     several=len(env.namespaces) > 1,
                 )
             others = [scope for name, scope in scopes.items() if env and name != env.name]
-            held: set[tuple[str, str]] = set()
+            held: set[tuple[str, str, str]] = set()
             unmapped: list[str] = []
             synced, workloads, not_handled = kubernetes.from_graph(
                 graph,

@@ -377,7 +377,8 @@ def _environments(name: str, tables: object, here: str) -> tuple[Environment, ..
             )
         for glob in [*paths, *(glob for _, globs in mapped for glob in globs)]:
             climbs = {"", ".", ".."} & set(glob.split("/"))
-            if glob.startswith("/") or "\\" in glob or climbs:
+            # A path from `/` has an empty first part: it climbs out as `..` does.
+            if "\\" in glob or climbs:
                 raise ValueError(
                     f"{name}: environment {env}'s path {bounded(glob)!r} is not a glob of the tree's files: "
                     "a path down from its top, as overlays/prod/**"

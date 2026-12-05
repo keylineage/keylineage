@@ -762,11 +762,12 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   ```
 
   `paths` may stand beside the table, for manifests that state their namespace.
-- **Overlapping environments.** Two environments whose different globs both take in one object are
-  refused: `deploy/**` or `**/*.yaml` in prod takes in dev's overlay too, and so does a glob naming one
-  of dev's files. Two that declare the same globs deploy one overlay to two clusters, and each plan
-  has its objects; a render both declare is the same bytes deployed to both. Each such plan lists
-  them in its inputs as `shared`, naming the other environment, sealed with its hash.
+- **Overlapping environments.** Two environments that take in one object only by different globs
+  are refused: `deploy/**` or `**/*.yaml` in prod takes in dev's overlay too, and so does a glob naming
+  one of dev's files. Two that name a folder by the same glob deploy it to two clusters, and each plan
+  has its objects: one overlay both declare, or plain `shared/**` manifests beside each one's own
+  overlay. A render both declare is the same bytes deployed to both. Each such plan lists them in its
+  inputs as `shared`, naming the other environment, sealed with its hash.
 - **Which objects are an environment's.** An ExternalSecret or a workload is an environment's when
   its file matches one of its `paths`, or when it is read in a unit that does. Kustomize: the scan
   follows an overlay's `resources` and `bases` inside the tree, and reads a base once in the unit
@@ -780,7 +781,10 @@ and prod may still hold it. Every plan before the last says so, naming the last.
 - **What the scan cannot place.** `namePrefix` and `nameSuffix` are not applied. A plan does not
   refresh or restart an object read in a unit they rename: it lists it, "read in overlays/stage, whose
   namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with
-  --external-secret". Name it by its name in the cluster, in a plan of that environment alone. A remote base (`git::`, `github.com/...`) is not followed, and is
+  --external-secret". Name it by its name in the cluster, in a plan of that environment alone. A graph
+  scanned by a keylineage before graph schema 1.8 does not list them, and `--credential` refuses it:
+  scan again. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
+  overlay of the same base) is that overlay's, never the environment's own. A remote base (`git::`, `github.com/...`) is not followed, and is
   listed. A transform the scan does not apply (`patches`, `components`, `replacements` and the rest)
   is listed, as before.
 - **A chart.** A chart's templates are the same files in every environment, so a chart is told apart
