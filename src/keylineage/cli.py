@@ -45,6 +45,7 @@ from .audit import audit
 from .diagram import markdown
 from .diff import PR_KINDS, diff
 from .model import (
+    _NOT_SHOWN,
     MARKER_KEY,
     SCHEMA,
     bounded,
@@ -967,7 +968,11 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
     chain: list[tuple[workspace.Environment | None, str]] = [*plans] or [(None, args.namespace)]
     # Each namespace of an environment with nothing of the credential in it, and what it lists.
     empty: list[tuple[workspace.Environment, str, list[str]]] = []
+    # Each namespace that holds objects of it no plan may take, and nothing a plan may.
+    blocked: list[tuple[workspace.Environment, str, list[str], list[str]]] = []
     names = list(dict.fromkeys(env.name for env, _ in plans))
+    # The environments the workspace declares that a chain leaves out: each may still hold the old key.
+    outside = [env.name for env in declared if env.name not in names] if len(names) > 1 else []
     after = ""
     for env, namespace in chain:
         path = graphs.get(env.name if env else "", graphs.get("", ""))
@@ -1014,16 +1019,7 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                 "applied with every step ok. That is what the log says: not that the cluster is still as it left it."
             )
         if graph is not None:
-            scope = None
-            if env:
-                scope = dataclasses.replace(
-                    scopes[env.name],
-                    own=env.globs(namespace),
-                    siblings=tuple(
-                        glob for name, globs in env.mapped if name != namespace for glob in globs
-                    ),
-                    several=len(env.namespaces) > 1,
-                )
+            scope = _scope_of(scopes, env, namespace) if env else None
             others = [scope for name, scope in scopes.items() if env and name != env.name]
             held: set[tuple[str, str, str]] = set()
             unmapped: list[str] = []
@@ -1039,15 +1035,8 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
             )
             if not synced and not args.external_secret and env and held:
                 # What it holds is renamed, states no namespace, or is written another way: never left out unsaid.
-                _not_handled(env.name, not_handled)
-                raise ValueError(
-                    f"environment {env.name} has namespaces {', '.join(env.namespaces)}, and objects of "
-                    f"{bounded(args.credential)} that state none (listed above): map their manifests under "
-                    f"[environments.{env.name}.namespaces], or state their namespace"
-                    if unmapped
-                    else f"environment {env.name} holds objects of {bounded(args.credential)} keylineage does not plan "
-                    "(listed above): refresh them by hand" + _leave_out(env.name, names)
-                )
+                blocked.append((env, namespace, not_handled, unmapped))
+                continue
             if not synced and not args.external_secret and env:
                 # Nothing of the credential is there: left out only if its environment has another plan.
                 empty.append((env, namespace, not_handled))
@@ -1069,13 +1058,21 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                 above.append(
                     "What another environment's plan has too is listed above as shared: it is deployed to both clusters."
                 )
-            if not_handled:
-                above.append(
-                    "What reads the credential another way is listed above as not_handled: bring the new key to each of those by hand."
-                )
         else:
             above.append(
                 "Named by hand: what else reads the credential is not known here (--credential LABEL --graph FILE finds it)."
+            )
+        if outside:
+            # Sealed with each plan of the chain: its retire line is not read as covering them.
+            options["not_handled"] = [
+                *(options.get("not_handled") or []),
+                f"{_some(outside, 'environment', 'environments')}, which the workspace declares, "
+                f"{'is' if len(outside) == 1 else 'are'} not in this chain: refresh what holds the credential there "
+                "before the old key is retired",
+            ]
+        if options.get("not_handled"):
+            above.append(
+                "What reads the credential another way is listed above as not_handled: bring the new key to each of those by hand."
             )
         plan = recipes.build(args.recipe, args.phase or "sync", options)
         above.append(
@@ -1091,19 +1088,44 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
         )
         made.append((out, plan, above, env, namespace))
         after = plan.hash if env else ""
+    for env, namespace, not_handled, unmapped in blocked[:1]:
+        _not_handled(env.name, not_handled)
+        if unmapped:
+            raise ValueError(
+                f"environment {env.name} has {_some(list(env.namespaces), 'namespace', 'namespaces')}, and objects of "
+                f"{bounded(args.credential)} that state none (listed above): map their manifests under "
+                f"[environments.{env.name}.namespaces], or state their namespace"
+            )
+        plannable = [ns for _, _, _, made_env, ns in made if made_env and made_env.name == env.name]
+        raise ValueError(
+            f"environment {env.name} holds objects of {bounded(args.credential)} keylineage does not plan "
+            f"in namespace {namespace} (listed above): refresh them by hand"
+            + _leave_out(env.name, names)
+            + (
+                f" ({_some(plannable, 'its namespace', 'its namespaces')} can be planned with --env {env.name} "
+                f"--namespace {plannable[0] if len(plannable) == 1 else 'NAME'})"
+                if plannable
+                else ""
+            )
+        )
     planned = {made_env.name for _, _, _, made_env, _ in made if made_env}
     for name in names:
         if name in planned:
             continue
         # An environment the chain would skip whole still holds the old key: the chain is refused.
         nothing = [namespace for env, namespace, _ in empty if env.name == name]
-        lines = [line for env, _, listed in empty if env.name == name for line in listed]
+        lines = kubernetes.at_most(
+            [line for env, _, listed in empty if env.name == name for line in listed]
+        )
         _not_handled(name, lines)
         raise ValueError(
             f"environment {name} gets no plan: the graph shows no ExternalSecret that copies {bounded(args.credential)} "
-            f"in {_namespaces(nothing)}{' (what it does not plan is listed above)' if lines else ''}: check that its paths "
-            "take in its manifests, or refresh it by hand" + _leave_out(name, names)
+            f"in {_some(nothing, 'namespace', 'namespaces')}{' (what it does not plan is listed above)' if lines else ''}: "
+            "check that its paths take in its manifests; or refresh it by hand"
+            + _leave_out(name, names)
         )
+    if args.namespace and graphs and args.credential:
+        _narrowed(args, plans, scopes, graphs, loaded)
     left_out = [
         f"Environment {env.name}, namespace {namespace}: the graph shows nothing there that copies "
         f"{bounded(args.credential)}, so no plan is made for it."
@@ -1124,9 +1146,14 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
             if last_env and number < len(made)
             else "this plan"
         )
+        beyond = (
+            f", and {_some(outside, '', '')}, not in this chain, {'is' if len(outside) == 1 else 'are'} refreshed"
+            if outside
+            else ""
+        )
         above.insert(
             len(above) - 1,
-            f"Retire the old key only once {until} has run to its end: until then, a pod may still hold it. "
+            f"Retire the old key only once {until} has run to its end{beyond}: until then, a pod may still hold it. "
             "keylineage does not stop a retire plan that is run anyway.",
         )
     _write_whole([(out, to_json(plan.document())) for out, plan, *_ in made if out])
@@ -1144,14 +1171,63 @@ def _not_handled(env: str, lines: list[str]) -> None:
 
 
 def _leave_out(env: str, names: list[str]) -> str:
-    """How to make the chain without an environment, when others are in it."""
+    """How to make the chain without an environment, when others are in it: refreshing it by hand goes with it."""
     rest = [name for name in names if name != env]
-    return f", or leave {env} out with --env {','.join(rest)}" if rest else ""
+    return f" and leave {env} out with --env {','.join(rest)}" if rest else ""
 
 
-def _namespaces(names: list[str]) -> str:
-    """`namespace a`, or `namespaces a, b`."""
-    return f"namespace{'s' if len(names) > 1 else ''} {', '.join(names)}"
+def _some(names: list[str], one: str, many: str) -> str:
+    """`namespace a`, or `namespaces a, b`: at most `kubernetes.MAX_NAMES` names, then a count of the rest."""
+    shown = ", ".join(names[: kubernetes.MAX_NAMES])
+    if len(names) > kubernetes.MAX_NAMES:
+        shown += f" and {len(names) - kubernetes.MAX_NAMES} more"
+    said = one if len(names) == 1 else many
+    return f"{said} {shown}" if said else shown
+
+
+def _scope_of(
+    scopes: dict[str, kubernetes.Scope], env: workspace.Environment, namespace: str
+) -> kubernetes.Scope:
+    """An environment's scope as one namespace's plan sees it: that namespace's globs its own."""
+    return dataclasses.replace(
+        scopes[env.name],
+        own=env.globs(namespace),
+        siblings=tuple(glob for name, globs in env.mapped if name != namespace for glob in globs),
+        several=len(env.namespaces) > 1,
+    )
+
+
+def _narrowed(
+    args: argparse.Namespace,
+    plans: list[tuple[workspace.Environment, str]],
+    scopes: dict[str, kubernetes.Scope],
+    graphs: dict[str, str],
+    loaded: dict[str, dict],
+) -> None:
+    """Say each namespace `--namespace` leaves out of a chain that holds anything of the credential, and what."""
+    for env in dict.fromkeys(env for env, _ in plans):
+        graph = loaded[graphs.get(env.name, graphs.get("", ""))]
+        others = [scope for name, scope in scopes.items() if name != env.name]
+        for namespace in env.namespaces:
+            if namespace == args.namespace:
+                continue
+            held: set[tuple[str, str, str]] = set()
+            synced, _, not_handled = kubernetes.from_graph(
+                graph,
+                args.credential,
+                namespace,
+                _scope_of(scopes, env, namespace),
+                others,
+                env.namespaces,
+                held,
+            )
+            if synced or held:
+                sys.stderr.write(
+                    f"keylineage: environment {env.name}, namespace {namespace}, is left out by --namespace "
+                    f"{bounded(args.namespace)}, and holds objects of {bounded(args.credential)}: plan it too before "
+                    "the old key is retired\n"
+                )
+                _not_handled(env.name, not_handled)
 
 
 def _write_whole(files: list[tuple[str, str]]) -> None:
@@ -1313,7 +1389,8 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
     # What the plan leaves to be done by hand, or shares with another environment's, was sealed with it: said again here.
     for name, value in plan.inputs:
         if name.startswith(("not_handled_", "shared_")):
-            sys.stderr.write(f"keylineage: {name.rsplit('_', 1)[0].replace('_', ' ')}: {value}\n")
+            shown = _NOT_SHOWN.sub(" ", value)
+            sys.stderr.write(f"keylineage: {name.rsplit('_', 1)[0].replace('_', ' ')}: {shown}\n")
     with logged as handle:
         with Progress(sys.stderr) as progress:
             results = rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress)

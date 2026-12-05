@@ -42,8 +42,10 @@ Attrs = tuple[tuple[str, str], ...]
 
 # What text quoted from a file never carries: C0 and C1 controls, DEL, the line and paragraph separators, and the marks
 # that reorder text (bidi embeddings, overrides and isolates), which can make a line read as another (the second audit, S7).
+# Controls, C1, bidi marks and overrides, zero-width characters and line separators: each may reorder, hide
+# or act on what a terminal shows.
 _NOT_SHOWN = re.compile(
-    "[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+    "[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
 )
 
 

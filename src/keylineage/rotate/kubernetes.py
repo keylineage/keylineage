@@ -744,6 +744,18 @@ def _names(names: Sequence[str]) -> str:
     return ", ".join(names[:MAX_NAMES]) + more
 
 
+def at_most(lines: list[str]) -> list[str]:
+    """Lines as a plan lists them: each once, at most `MAX_UNREAD` and a count, each at most `MAX_LINE` long.
+
+    Args:
+        lines: Lines of what is not handled, as one plan or several gave them.
+
+    Returns:
+        The lines, bounded.
+    """
+    return _capped(_most(lines))
+
+
 def _most(lines: list[str]) -> list[str]:
     """At most `MAX_UNREAD` lines, then a count of the rest: a large tree cannot bury the plan's text."""
     lines = list(dict.fromkeys(lines))

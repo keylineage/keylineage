@@ -462,6 +462,24 @@ def test_rotate_plan_rejects_control_chars_unknown_programs_and_shows_matches():
         Step("s", "say", "read", (("aws", "x"),), expect="a\nb")
     with pytest.raises(PlanError, match="inputs must be plain"):
         Plan("r", "p", (("k", "a\x1b[0m"),), (Step("s", "say", "read", (("aws", "x"),)),))
+    # What may reorder, hide or act on a terminal's text: C1, bidi controls, zero-width, line separators.
+    for odd in (
+        "\x85",
+        "\x9b",
+        "\u202e",
+        "\u2066",
+        "\u200b",
+        "\u200d",
+        "\ufeff",
+        "\u2028",
+        "\u2029",
+        "\u061c",
+    ):
+        with pytest.raises(PlanError, match="inputs must be plain"):
+            Plan("r", "p", (("k", f"ok{odd}evil"),), (Step("s", "say", "read", (("aws", "x"),)),))
+        with pytest.raises(PlanError, match="inputs must be plain"):
+            Plan("r", "p", ((f"k{odd}", "ok"),), (Step("s", "say", "read", (("aws", "x"),)),))
+    assert Plan("r", "p", (("k", "naïve — ok"),), (Step("s", "say", "read", (("aws", "x"),)),))
 
     rendered = render(
         Plan("r", "p", (), (Step("s", "say", "read", (("aws", "x"),), matches=r"\d+"),))

@@ -381,7 +381,7 @@ def _environments(name: str, tables: object, here: str) -> tuple[Environment, ..
             if "\\" in glob or climbs:
                 raise ValueError(
                     f"{name}: environment {env}'s path {bounded(glob)!r} is not a glob of the tree's files: "
-                    "a path down from its top, as overlays/prod/**"
+                    f"a path down from its top, as overlays/{env}/**"
                 )
             # A glob of every file takes in every other environment's manifests too, without a word.
             parts = glob.split("/")
@@ -396,7 +396,7 @@ def _environments(name: str, tables: object, here: str) -> tuple[Environment, ..
                 )
                 raise ValueError(
                     f"{name}: environment {env}'s path {bounded(glob)!r} takes in {every}, every other "
-                    "environment's too: name the manifests deployed there, as overlays/prod/**"
+                    f"environment's too: name the manifests deployed there, as overlays/{env}/**"
                 )
         for render in renders:
             if os.path.isabs(render) or "\\" in render or ".." in render.split("/"):

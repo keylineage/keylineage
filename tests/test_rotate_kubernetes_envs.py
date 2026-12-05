@@ -192,8 +192,8 @@ def test_a_workspace_declares_each_environment_with_its_context_namespaces_and_m
             "path '../a/**' is not a glob of the tree's files",
         ),
         (
-            '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["/a/**"]\n',
-            "is not a glob of the tree's files",
+            '[environments.edge]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["/a/**"]\n',
+            "is not a glob of the tree's files: a path down from its top, as overlays/edge/**",
         ),
         (
             '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["a\\\\b"]\n',
@@ -206,7 +206,7 @@ def test_a_workspace_declares_each_environment_with_its_context_namespaces_and_m
         # A glob of every file takes in every other environment's manifests.
         (
             '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["**"]\n',
-            "environment prod's path '**' takes in every file of the tree, every other environment's too: name the manifests deployed there",
+            "environment prod's path '**' takes in every file of the tree, every other environment's too: name the manifests deployed there, as overlays/prod/**",
         ),
         (
             '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["*/**"]\n',
@@ -450,16 +450,16 @@ def test_a_chain_is_written_whole_or_not_at_all(tmp_path, capfd):
     graph, space = _tree(tmp_path, files)
     code, printed, err = _plan(capfd, graph, space, "--env", "dev,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
     assert code == 1 and printed == "" and not list(tmp_path.glob("sync*.json"))
-    assert err.endswith("keylineage: environment prod gets no plan: the graph shows no ExternalSecret that copies cred in namespace ml (what it does not plan is listed above): check that its paths take in its manifests, or refresh it by hand, or leave prod out with --env dev\n")  # fmt: skip
+    assert err.endswith("keylineage: environment prod gets no plan: the graph shows no ExternalSecret that copies cred in namespace ml (what it does not plan is listed above): check that its paths take in its manifests; or refresh it by hand and leave prod out with --env dev\n")  # fmt: skip
     # Alone, the same; and what it lists is said.
     code, _, err = _plan(capfd, graph, space, "--env", "prod")
-    assert code == 1 and err.endswith("keylineage: environment prod gets no plan: the graph shows no ExternalSecret that copies cred in namespace ml (what it does not plan is listed above): check that its paths take in its manifests, or refresh it by hand\n")  # fmt: skip
+    assert code == 1 and err.endswith("keylineage: environment prod gets no plan: the graph shows no ExternalSecret that copies cred in namespace ml (what it does not plan is listed above): check that its paths take in its manifests; or refresh it by hand\n")  # fmt: skip
     assert "keylineage: not handled in environment prod: " in err
     # The first environment of the chain to get none is named.
     files = files | {"overlays/stage/kustomization.yaml": "resources: []\n"}
     graph, space = _tree(tmp_path, files)
     code, _, err = _plan(capfd, graph, space, "--env", "stage,prod")
-    assert code == 1 and "keylineage: environment stage gets no plan: " in err and "or leave stage out with --env prod\n" in err  # fmt: skip
+    assert code == 1 and "keylineage: environment stage gets no plan: " in err and "; or refresh it by hand and leave stage out with --env prod\n" in err  # fmt: skip
     # A link where a plan goes is refused before any plan is written: the file it names is left as it was.
     for old in tmp_path.glob("sync*.json"):
         old.unlink()
@@ -886,7 +886,7 @@ def test_a_name_a_kustomization_prefixes_or_suffixes_is_listed_not_planned(tmp_p
     files = plain | {"overlays/stage/kustomization.yaml": "namePrefix: stage-\nresources:\n  - ../../base\n"}  # fmt: skip
     graph, space = _tree(tmp_path, files)
     code, _, err = _plan(capfd, graph, space, "--env", "stage")
-    assert code == 1 and err.endswith("keylineage: environment stage holds objects of cred keylineage does not plan (listed above): refresh them by hand\n")  # fmt: skip
+    assert code == 1 and err.endswith("keylineage: environment stage holds objects of cred keylineage does not plan in namespace ml (listed above): refresh them by hand\n")  # fmt: skip
     assert "keylineage: not handled in environment stage: Deployment search (base/search.yaml:11) reads the Secret pinecone-creds, made by the ExternalSecret pinecone (base/es.yaml:10), read in overlays/stage, whose namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with --external-secret\n" in err  # fmt: skip
     # Said once, where the plan would have taken it: not again among what the scan could not read.
     assert err.count("whose namePrefix keylineage does not apply") == 1
@@ -901,7 +901,7 @@ def test_a_name_a_kustomization_prefixes_or_suffixes_is_listed_not_planned(tmp_p
     # A chain is refused whole: stage still holds the old key after dev's and prod's plans have run.
     code, _, err = _plan(capfd, graph, space, "--env", "dev,stage,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
     assert code == 1 and not list(tmp_path.glob("sync*"))
-    assert err.endswith("keylineage: environment stage holds objects of cred keylineage does not plan (listed above): refresh them by hand, or leave stage out with --env dev,prod\n")  # fmt: skip
+    assert err.endswith("keylineage: environment stage holds objects of cred keylineage does not plan in namespace ml (listed above): refresh them by hand and leave stage out with --env dev,prod\n")  # fmt: skip
     # Left out of --env on purpose, it is not asked of.
     assert _plan(capfd, graph, space, "--env", "dev,prod")[0] == 0
     # A workload renamed where its ExternalSecret is not: the refresh is planned, the restart listed.
@@ -1067,3 +1067,67 @@ def test_a_graph_file_whose_name_holds_an_equals_sign_is_every_environment_s(tmp
     named.write_text(graph.read_text())
     code, _, err = _plan(capfd, named, space, "--env", "dev")
     assert code == 0, err
+
+
+def test_a_refused_chain_names_each_line_once_and_so_many_namespaces(tmp_path, capfd):
+    # Prod's paths take in nothing, in each of 30 namespaces: its lines are said once, its namespaces counted.
+    many = ", ".join(f'"n{n}"' for n in range(29))
+    envs = ENVIRONMENTS.replace('namespaces = ["ml"]\npaths = ["overlays/prod/**"]', f'namespaces = ["ml", {many}]\npaths = ["overlay/prod/**"]')  # fmt: skip
+    graph, space = _tree(tmp_path, TREE, envs)
+    code, _, err = _plan(capfd, graph, space, "--env", "dev,prod")
+    assert code == 1
+    said = [line for line in err.splitlines() if line.startswith("keylineage: not handled in environment prod: ")]  # fmt: skip
+    assert said and len(said) == len(set(said)) and len(said) <= kubernetes.MAX_UNREAD + 1
+    assert (
+        "in namespaces ml, n0, n1, n2, n3 and 25 more (what it does not plan is listed above)"
+        in err
+    )
+
+
+STAGES = TREE | {
+    "base/kustomization.yaml": "namespace: ml\n" + TREE["base/kustomization.yaml"],
+    # Stage's second overlay deploys the base again, to ml2, renamed.
+    "overlays/stage2/kustomization.yaml": "namespace: ml2\nnameSuffix: -b\nresources:\n  - ../../base\n",
+}
+STAGED = ENVIRONMENTS.replace('namespaces = ["ml"]\npaths = ["overlays/stage/**"]', 'namespaces = ["ml", "ml2"]\npaths = ["overlays/stage/**", "overlays/stage2/**"]')  # fmt: skip
+
+
+def test_a_refusal_says_refreshing_by_hand_goes_with_leaving_out_and_what_may_be_planned(tmp_path, capfd):  # fmt: skip
+    graph, space = _tree(tmp_path, STAGES, STAGED)
+    code, printed, err = _plan(capfd, graph, space, "--env", "dev,stage,prod")
+    assert code == 1 and printed == ""
+    assert err.endswith("keylineage: environment stage holds objects of cred keylineage does not plan in namespace ml2 (listed above): refresh them by hand and leave stage out with --env dev,prod (its namespace ml can be planned with --env stage --namespace ml)\n")  # fmt: skip
+    assert "whose nameSuffix keylineage does not apply" in err
+
+
+def test_a_namespace_namespace_leaves_out_of_a_chain_is_said_when_it_holds_the_credential(tmp_path, capfd):  # fmt: skip
+    graph, space = _tree(tmp_path, STAGES, STAGED)
+    code, _, err = _plan(capfd, graph, space, "--env", "dev,stage,prod", "--namespace", "ml")
+    assert code == 0, err
+    assert "keylineage: environment stage, namespace ml2, is left out by --namespace ml, and holds objects of cred: plan it too before the old key is retired\n" in err  # fmt: skip
+    assert "keylineage: not handled in environment stage: " in err and "whose nameSuffix keylineage does not apply" in err  # fmt: skip
+    # A namespace that holds nothing of it is not said.
+    space.write_text(space.read_text().replace('namespaces = ["ml", "ml2"]', 'namespaces = ["ml", "ml2", "ml9"]'))  # fmt: skip
+    code, _, err = _plan(capfd, graph, space, "--env", "dev,stage,prod", "--namespace", "ml")
+    assert code == 0 and "namespace ml2, is left out" in err and "ml9" not in err, err
+    # Nor is the one it plans.
+    assert "namespace ml, is left out" not in err
+
+
+def test_environments_a_chain_leaves_out_are_named_in_each_of_its_plans(tmp_path, capfd):
+    graph, space = _tree(tmp_path)
+    code, printed, err = _plan(capfd, graph, space, "--env", "dev,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
+    assert code == 0, err
+    line = "environment stage, which the workspace declares, is not in this chain: refresh what holds the credential there before the old key is retired"  # fmt: skip
+    for env in ("dev", "prod"):
+        inputs = json.loads((tmp_path / f"sync.{env}.json").read_text())["inputs"]
+        assert line in [v for k, v in inputs.items() if k.startswith("not_handled")]
+    assert "Retire the old key only once the last plan of the chain (prod) has run to its end, and stage, not in this chain, is refreshed: " in printed  # fmt: skip
+    assert "Retire the old key only once this plan has run to its end, and stage, not in this chain, is refreshed: " in printed  # fmt: skip
+    # One environment alone is no chain.
+    code, printed, _ = _plan(capfd, graph, space, "--env", "prod")
+    assert code == 0 and "not in this chain" not in printed
+    space.write_text(HEAD + ENVIRONMENTS + '\n[environments.qa]\ncontext = "qa"\nnamespaces = ["ml"]\npaths = ["qa/**"]\n')  # fmt: skip
+    code, printed, _ = _plan(capfd, graph, space, "--env", "dev,prod")
+    assert code == 0 and "environments stage, qa, which the workspace declares, are not in this chain" in printed  # fmt: skip
+    assert "and stage, qa, not in this chain, are refreshed" in printed

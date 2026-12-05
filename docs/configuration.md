@@ -812,15 +812,25 @@ and prod may still hold it. Every plan before the last says so, naming the last.
 - **Files.** `--out sync.json` writes `sync.ENV.json`, or `sync.ENV.NAMESPACE.json` for an environment
   of several namespaces. A chain never leaves out an environment `--env` names: one that gets no plan
   at all refuses the chain, with what it lists: "environment prod gets no plan: the graph shows no
-  ExternalSecret that copies pinecone-prod in namespace ml: check that its paths take in its
-  manifests, or refresh it by hand, or leave prod out with --env dev,stage". A typo in its `paths` is
-  the usual cause. A namespace of an environment that has another plan is left out, with a line that
-  says so, only when nothing of the credential is there at all. A namespace that holds objects of the
-  credential keylineage lists rather than plans (renamed, or written another way), and nothing it
-  plans, refuses the chain with them: "environment stage holds objects of pinecone-prod keylineage
-  does not plan (listed above): refresh them by hand, or leave stage out with --env dev,prod". When
-  those objects state no namespace in an environment of several, the refusal names the mapping:
-  "map their manifests under [environments.prod.namespaces], or state their namespace". Every plan is made, and
+  ExternalSecret that copies pinecone-prod in namespace ml (what it does not plan is listed above):
+  check that its paths take in its manifests; or refresh it by hand and leave prod out with --env
+  dev,stage". A typo in its `paths` is the usual cause. Refreshing by hand does not unblock the chain:
+  it goes with leaving the environment out. A namespace of an environment that has another plan is
+  left out, with a line that says so, only when nothing of the credential is there at all. A
+  namespace that holds objects of the credential keylineage lists rather than plans (renamed, or
+  written another way), and nothing it plans, refuses the chain with them: "environment stage holds
+  objects of pinecone-prod keylineage does not plan in namespace ml2 (listed above): refresh them by
+  hand and leave stage out with --env dev,prod (its namespace ml can be planned with --env stage
+  --namespace ml)". When those objects state no namespace in an environment of several, the refusal
+  names the mapping: "map their manifests under [environments.prod.namespaces], or state their
+  namespace". The lines a refusal lists are each said once, at most 20 and a count.
+- **What a chain leaves out.** When `--env` names some of the environments the workspace declares,
+  each plan of the chain lists the others as not handled ("environment stage, which the workspace
+  declares, is not in this chain: refresh what holds the credential there before the old key is
+  retired"), sealed with its hash, and its retire line names them. `--namespace` in a chain plans that
+  namespace of each environment; each other namespace that holds anything of the credential is said,
+  with its lines ("environment stage, namespace ml2, is left out by --namespace ml, and holds objects
+  of pinecone-prod: plan it too before the old key is retired"). Every plan is made, and
   every place it goes checked, before any is written: if one cannot be made, or a link or anything
   but a file is where one goes, none is. Each is written beside its place and then renamed into it.
 - **The plan says which environment.** Its inputs record `env`, and each after the first records
