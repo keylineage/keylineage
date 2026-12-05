@@ -40,6 +40,7 @@ UNAPPLIED_TRANSFORMS = frozenset(
 # Transforms that rename or move every resource of a unit together, references included: a Secret's name in
 # a workload's `secretKeyRef` is rewritten with the Secret's own, so a join read from the files is still the
 # join Kustomize builds. A binding under nothing else that is uncertain is kept.
+RENAMES = frozenset({"namePrefix", "nameSuffix"})
 CONSISTENT = frozenset({"namePrefix", "nameSuffix", "namespace", "secretGenerator"})
 # Transforms that may introduce or rewrite store-backed ExternalSecret / Store definitions.
 STORE_TRANSFORMS = frozenset(
@@ -78,6 +79,8 @@ class _Parsed:
         self.store_risk = False
         # Its `namespace:`, when that is plain: applied to every object it takes in, as Kustomize does.
         self.namespace = ""
+        # Its `namePrefix` and `nameSuffix`, which rename every object it takes in: not applied here.
+        self.renames: set[str] = set()
 
 
 def _is_non_empty(node: yaml.Node) -> bool:
@@ -239,6 +242,8 @@ def _parse_kustomization(
                 Unresolved(rel, key_line, READER, "kustomize transform is not applied", key)
             )
             info.reasons.add(f"unapplied: {key}")
+            if key in RENAMES:
+                info.renames.add(key)
             if key in STORE_TRANSFORMS:
                 info.store_risk = True
         elif key in RESOURCE_KEYS:
@@ -365,6 +370,34 @@ def _apply_namespaces(
     return reasons
 
 
+def _apply_renames(
+    top: str, parsed: Mapping[str, _Parsed], cycle_edges: set[tuple[str, str]], facts: Facts
+) -> None:
+    """The renames each file a top-level kustomization takes in is given on some way down from `top`.
+
+    A kustomization's `namePrefix` and `nameSuffix` rename every object it takes in, its bases'
+    included. keylineage does not apply them, so each file renamed so is marked: its objects' names
+    in the cluster are not the file's.
+    """
+    seen: set[tuple[str, frozenset[str]]] = set()
+    queue: deque[tuple[str, frozenset[str]]] = deque([(top, frozenset(parsed[top].renames))])
+    while queue:
+        directory, renames = queue.popleft()
+        if (directory, renames) in seen:
+            continue
+        seen.add((directory, renames))
+        info = parsed[directory]
+        if renames:
+            for file_rel in info.direct_files:
+                before = facts.kustomize_renamed.get((top, file_rel), "")
+                facts.kustomize_renamed[(top, file_rel)] = " and ".join(
+                    sorted(set(before.split(" and ")) - {""} | renames)
+                )
+        for child_dir, _, _ in info.child_dirs:
+            if (directory, child_dir) not in cycle_edges:
+                queue.append((child_dir, renames | parsed[child_dir].renames))
+
+
 def keeps_bindings(reasons: Sequence[str]) -> bool:
     """Whether a unit's bindings, as its files write them, are the ones Kustomize builds.
 
@@ -451,6 +484,7 @@ def plan_units(
         seen_dirs: set[str] = {top}
         queue: deque[str] = deque([top])
         reasons: set[str] = _apply_namespaces(top, parsed, cycle_edges, facts)
+        _apply_renames(top, parsed, cycle_edges, facts)
         store_risk = False
         while queue:
             curr = queue.popleft()

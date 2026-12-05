@@ -203,6 +203,21 @@ def test_globs_match_whole_paths():
     assert not compile_glob("*.yaml").fullmatch("a/b.yaml")
     assert not compile_glob("a?.yaml").fullmatch("a/.yaml")
     assert compile_glob("a.b").fullmatch("a.b") and not compile_glob("a.b").fullmatch("axb")
+    assert compile_glob("a?.yaml").fullmatch("ab.yaml")
+    assert compile_glob("a/**/b").fullmatch("a/b") and compile_glob("a/**/b").fullmatch("a/x/y/b")
+    assert not compile_glob("a/**/b").fullmatch("a//b") and not compile_glob("a/**/b").fullmatch(
+        "a/x/c"
+    )
+    assert compile_glob("**.pyc").fullmatch("x/y.pyc") and compile_glob("**").fullmatch("")
+
+
+def test_a_glob_of_many_stars_is_matched_at_once_not_by_backtracking():
+    # As a regular expression, this glob took 49 seconds on one name of 60 characters.
+    started = time.monotonic()
+    assert not compile_glob("**a**a**a**a**a**a**a**ab").fullmatch("a" * 60)
+    assert not compile_glob("*a*a*a*a*a*a*a*ab").fullmatch("a" * 500)
+    assert compile_glob("*a*a*a*a*a*a*a*a").fullmatch("a" * 500)
+    assert time.monotonic() - started < 2
 
 
 def test_a_unit_is_the_nearest_chart_or_kustomization_else_the_directory(tmp_path: Path):
