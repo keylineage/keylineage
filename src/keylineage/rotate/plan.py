@@ -293,9 +293,8 @@ class Plan:
                     raise PlanError(
                         f"step {step.id}: {inner.id} finds by name only by the name this plan gives, in a name field"
                     )
-                if inner.retry and (
-                    inner.by_name or other_key(inner) != dict(self.inputs).get("old_key")
-                ):
+                # A find by name is never AWS's find of the other key: by_name and retry never meet.
+                if inner.retry and other_key(inner) != dict(self.inputs).get("old_key"):
                     raise PlanError(
                         f"step {step.id}: {inner.id} is asked again only as the find of a user's other key, not the plan's old one"
                     )
