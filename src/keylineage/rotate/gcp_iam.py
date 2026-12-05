@@ -52,7 +52,7 @@ source of Cloud SDK 594.0.1 has them (`keys create`'s output file, `--filter`'s 
 no key has yet been made through this recipe. Not checked before anything is made: an organisation
 policy that forbids new keys (`iam.disableServiceAccountKeyCreation`, enforced by default in an
 organisation made on or after 3 May 2024). The create step then fails (FAILED_PRECONDITION) and the
-plan stops there. A create whose gcloud fails is taken to have made nothing, and its undo is not run
+plan stops there. A create whose gcloud fails, or cannot start, is taken to have made nothing, and its undo is not run
 (`run.py`): a search by time could find another's key. Its detail gives the command that looks, since
 gcloud can fail after Google made the key (an answer lost on its way back).
 """

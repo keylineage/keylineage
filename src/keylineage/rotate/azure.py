@@ -309,7 +309,8 @@ def app_secret(
                 ),
                 carries_secret=True,
                 undo=(
-                    # Found by its display name, which no secret had before (`not-already-added`).
+                    # Found by its display name, which no secret had before (`not-already-added`); two fail the find.
+                    # After a create that may have made nothing, the find runs and reports, and nothing is deleted.
                     Step(
                         id="find-the-new-secret",
                         says="Find the secret that was added but could not be stored",

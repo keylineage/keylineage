@@ -400,8 +400,9 @@ def plan(
                 ),
                 carries_secret=True,
                 undo=(
-                    # Found by the key's name, which no key had before (`not-already-made`): never another's, so
-                    # the undo runs even after a create taken to have made nothing.
+                    # Found by the key's name, which no key had before (`not-already-made`); two fail the find. Even
+                    # so, a key of that name could be another run's: after a create that may have made nothing, the
+                    # find runs and reports, and nothing is deleted (`run.py`).
                     replace(
                         _named(
                             "find-the-new-key",

@@ -243,10 +243,11 @@ A step that makes a key and stores it has an undo: it finds the new key and dele
 is left that nobody holds. What it does hangs on two things.
 
 **Was the key made?** If the program that makes the key ran and a later one failed (the store, say),
-the key was made. If the program that makes it failed, it is taken to have made nothing; if it gave
-no answer in time, or was curl that sent its request and had no full answer, it may have. In those
-two cases the vendor may have made the key with its answer lost, or another run of the same plan may
-have made one of the same name at the same moment, and keylineage cannot tell which.
+the key was made. If the program that makes it failed or could not be started, or the step was refused
+before anything ran ("nothing was run"), it is taken to have made nothing; if it gave no answer in
+time, or was curl that sent its request and had no full answer, it may have. In those cases the vendor
+may have made the key with its answer lost, or another run of the same plan may have made one of the
+same name at the same moment, and keylineage cannot tell which.
 
 **How is the key found?**
 
@@ -254,9 +255,12 @@ have made one of the same name at the same moment, and keylineage cannot tell wh
   `pinecone-api-key`'s name, `azure-app-secret`'s display name). The plan shows this under the find:
   "found by its name, ...". Two keys of that name fail the find. After a key surely made, the find is
   asked again for up to 90 seconds, as a listing can lag, and the key is deleted. After a step that
-  may have made nothing, the find is asked once, and nothing is deleted: it reports "nothing to undo:
-  no key of that name was made", or "a key named X exists (id Y): if this run made it, delete it
-  with ...", since the key could be the other run's.
+  may have made nothing, the find is asked once, and nothing is deleted, since a key of that name could
+  be the other run's. It reports "nothing to undo: no key of that name is listed now (a listing can
+  lag); look again with ... in a minute", with the undo `ok`; or "a key named X exists (id Y): if this
+  run made it, delete it with ...", with the undo `failed`, as a key may be left.
+- A find that cannot answer (its tool fails, or prints what is not a list) fails, adding "what was
+  made may still be there: look with ..." and the command that looks.
 - Otherwise: `aws-iam-key` finds it as the user's other key, `gcp-service-account-key` as the one
   key made after the old one. Either could be someone else's after a step that may have made
   nothing: then the undo is not run, and the step's message gives the command that looks. After a key
@@ -265,6 +269,12 @@ have made one of the same name at the same moment, and keylineage cannot tell wh
   as IAM's list can lag: the plan checked the user had only the old key, and a user has two at most,
   so once this run's key is made the other key is it. The plan shows this under the find ("the user's
   key other than ...").
+
+A plan with a find by name, or with AWS's find of the other key, has schema 1.1, as does one that
+waits (`kubernetes-sync`); the others keep 1.0, and their hashes. A plan made by keylineage 0.1.0 is
+read as before, but its finds are taken as not by name: after a step that may have made nothing, its
+undo is not run, and the step's message gives the command that looks. A plan of schema 1.0 with a find
+by name or AWS's find of the other key, which only an unreleased build made, is refused: plan again.
 
 ### An OpenAI API key (`rotate plan openai-api-key`)
 
@@ -388,8 +398,9 @@ Vault secret's previous version), then plan again.
 **If the key could not be stored.** The plan deletes the key it made, which it finds the same way. It
 looks once: looked for again, the one key made after the old one could be someone else's. If it
 cannot find exactly one, it fails, saying the key may still be there and giving the `keys list`
-command that looks. If gcloud itself failed, or gave no answer in time, nothing is deleted: see
-[when a step that makes a key fails](#when-a-step-that-makes-a-key-fails).
+command that looks. If gcloud itself failed, could not be started, or gave no answer in time, nothing is
+deleted: see [when a step that makes a key
+fails](#when-a-step-that-makes-a-key-fails).
 
 A key id is what follows `keys/` in `gcloud iam service-accounts keys list`, and a key file's
 `private_key_id`. Google documents no form for it; its examples have 40 and 21 hexadecimal digits,
