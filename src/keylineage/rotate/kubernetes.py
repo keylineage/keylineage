@@ -9,7 +9,8 @@ store, so it is a recipe of its own phase, `sync`, run after `introduce` and bef
 In order, and stopping at the first step that fails:
 
 1. Reads, which `rotate check` runs: the kubeconfig has the context; the login may change each
-   ExternalSecret and each workload (`auth can-i`, which asks the cluster); each ExternalSecret is
+   ExternalSecret and each workload, and list and watch each workload as `rollout status` does
+   (`auth can-i`, which asks the cluster); each ExternalSecret is
    Ready, refreshes when asked, writes its Secret (no `creationPolicy: None`) and pins no version;
    each workload replaces all its pods on a restart (no paused Deployment, no `OnDelete`, no
    StatefulSet partition above 0). Then each ExternalSecret's synced version and Ready state are
@@ -21,8 +22,8 @@ In order, and stopping at the first step that fails:
    `RETRY_SECONDS` to pass, then the plan stops and shows the reason. A refresh that never comes
    stops it when its wait is over. Either way, before anything is restarted.
 3. For each workload, one at a time: `rollout restart`, then wait for `rollout status`. A rollout that
-   fails or runs out of time stops the plan: the new pods are failing on the new value, and the old
-   key must not be retired. Nothing is rolled back: the Secret already holds the new value, so pods
+   fails or runs out of time stops the plan, and the old key must not be retired: past its progress
+   deadline, the new pods are failing on the new value; refused (`Forbidden`), it was not watched. Nothing is rolled back: the Secret already holds the new value, so pods
    rolled back would read the new value too. The pods of the old template that still run keep the
    old key until a person has looked.
 
@@ -100,6 +101,8 @@ INJECTED = ("vault.agent-inject-annotation", "vault.template-secret")
 # The readers of Kubernetes manifests, whose unresolved entries may hide what reads the credential.
 MANIFEST_READERS = ("k8s.", "eso.", "vso.", "csi.", "sealed-secrets.", "avp.", "kustomize")
 UNREAD_KIND = "k8s.unread-kind"
+# At most this many of what the scan could not read are listed in a plan, then a count of the rest.
+MAX_UNREAD = 20
 _SECRET_ID = re.compile(r"k8s-secret:.*:([^:/]+)/([^:/#]+)(?:#.*)?")
 
 _WORKLOAD = re.compile(r"(?i)(deployment|statefulset|daemonset)/(.+)")
@@ -185,7 +188,7 @@ def plan(
     ]
     if bad:
         raise PlanError(f"{bounded(bad[0])} is not the name of an object this plan changes")
-    count = 1 + 7 * len(secrets) + 4 * len(restarted)
+    count = 1 + 7 * len(secrets) + 6 * len(restarted)
     if count > MAX_STEPS:
         raise PlanError(
             f"{len(secrets)} ExternalSecrets and {len(restarted)} workloads make {count} steps, more than {MAX_STEPS}: "
@@ -200,7 +203,9 @@ def plan(
         "force_sync": force_sync,
     }
     # Each on a line of its own, in the order found: read before the plan is approved, and sealed with it.
-    inputs |= {f"not_handled_{n:02}": line for n, line in enumerate(not_handled, 1)} or {
+    # Numbered wide enough that sorting the inputs keeps that order.
+    width = max(2, len(str(len(not_handled))))
+    inputs |= {f"not_handled_{n:0{width}}": line for n, line in enumerate(not_handled, 1)} or {
         "not_handled": "none"
     }
     if credential:
@@ -281,6 +286,8 @@ def plan(
                 waits=min(RETRY_SECONDS, sync_seconds),
             ),
         ]
+    # Without a refresh in the plan, a restart brings no value it can call new.
+    value = "the new value" if secrets else "the Secret as it is now"
     for number, spec in enumerate(restarted, 1):
         kind, name = spec.split("/", 1)
         word, resource = kubectl.WORKLOADS[kind]
@@ -309,6 +316,19 @@ def plan(
                 pipeline=(kubectl.can_patch(context, namespace, resource, name),),
                 expect="yes",
             ),
+        ]
+        # `rollout status` lists and watches the workload: a login without them is refused after the restart.
+        reads += [
+            Step(
+                id=f"may-{verb}-{number}",
+                says=f"Check that this login may {verb} the {kind} {name} in {where}, as waiting for its rollout does",
+                effect="read",
+                pipeline=(kubectl.can_watch(context, namespace, verb, resource, name),),
+                expect="yes",
+            )
+            for verb in ("list", "watch")
+        ]
+        reads += [
             Step(
                 id=f"restartable-{number}",
                 says=f"Check that the {kind} {name} {why}",
@@ -326,7 +346,7 @@ def plan(
             ),
             Step(
                 id=f"rolled-out-{number}",
-                says=f"Wait up to {rollout_seconds} seconds for {kind} {name} to run on the new value. If this fails, its new pods fail: do not retire the old key",
+                says=f"Wait up to {rollout_seconds} seconds for {kind} {name} to run on {value}. If this fails, do not retire the old key: check the rollout by hand",
                 effect="read",
                 pipeline=(kubectl.rollout_status(context, namespace, kind, name),),
                 waits=rollout_seconds,
@@ -417,8 +437,12 @@ def from_graph(
         )
 
     def place(attrs: dict) -> tuple[str, str]:
-        written = str(attrs.get("namespace", ""))
-        return (namespace if written in ("", NOT_WRITTEN) else written, str(attrs.get("name", "")))
+        # A graph may be edited by hand: what it names is shown in the plan, so it is made one plain line.
+        written = bounded(str(attrs.get("namespace", "")))
+        return (
+            namespace if written in ("", NOT_WRITTEN) else written,
+            bounded(str(attrs.get("name", ""))),
+        )
 
     nodes = {str(node.get("id", "")): node.get("attrs") or {} for node in document.get("nodes", [])}
     synced: list[str] = []
@@ -541,14 +565,7 @@ def from_graph(
         for at, why in sorted(elsewhere.items())
         if at not in read
     ]
-    not_handled += _unread(document, by_operator.keys() | elsewhere.keys(), place)
-    # A manifest whose structure was not read in full may hold anything past the point it stopped.
-    not_handled += [
-        f"{bounded(str(note.get('file', '?')))}: the scan could not read this file in full ({bounded(str(note.get('kind', '')))}): "
-        "what it reads or makes past that point is not known: check by hand whether it holds the credential"
-        for note in document.get("notes", [])
-        if str(note.get("file", "")).endswith((".yaml", ".yml"))
-    ]
+    not_handled += _unread(document, by_operator.keys() | elsewhere.keys(), place, namespace)
     return (
         list(dict.fromkeys(synced)),
         list(dict.fromkeys(restarted)),
@@ -556,29 +573,59 @@ def from_graph(
     )
 
 
+def _namespaces(document: dict) -> dict[str, set[str]]:
+    """The namespaces each file's Kubernetes objects are in, as the graph shows them: none for a file it shows nothing of."""
+    nodes = {str(node.get("id", "")): node.get("attrs") or {} for node in document.get("nodes", [])}
+    found: dict[str, set[str]] = defaultdict(set)
+    for edge in document.get("edges", []):
+        spaces = {
+            str(nodes.get(end, {}).get("namespace", ""))
+            for end in (str(edge.get("src", "")), str(edge.get("dst", "")))
+            if end.startswith(("k8s-secret:", "workload:"))
+        }
+        for evidence in edge.get("evidence", []):
+            found[str(evidence.get("file", ""))] |= spaces
+    return found
+
+
 def _unread(
     document: dict,
     secrets: set[tuple[str, str]],
     place: Callable[[dict], tuple[str, str]],
+    namespace: str,
 ) -> list[str]:
     """What the scan of the cluster's manifests could not read: each may read or copy the credential, unseen.
 
-    An object of a kind not read is listed only when it reads one of `secrets`, or a Secret whose name is not plain.
+    Listed only when it may be in the plan's namespace: its file holds no object the graph shows in
+    another one alone. An object of a kind not read is listed only when it reads one of `secrets`, or a
+    Secret whose name is not plain. At most `MAX_UNREAD` are listed, then a count of the rest; what is
+    left out is counted too, so nothing goes without a word.
     """
-    lines = []
+    spaces = _namespaces(document)
+
+    def here(file: str) -> bool:
+        found = spaces.get(file, set())
+        return not found or bool(found & {"", NOT_WRITTEN, namespace})
+
+    lines: list[str] = []
+    other = 0
     for entry in document.get("unresolved", []):
         reader = str(entry.get("reader", ""))
         if not reader.startswith(MANIFEST_READERS):
             continue
         where = bounded(f"{entry.get('file', '?')}:{entry.get('line', '?')}")
         text, reason = bounded(str(entry.get("text", ""))), bounded(str(entry.get("reason", "")))
-        if reader == UNREAD_KIND:
-            named = [_SECRET_ID.fullmatch(str(c)) for c in entry.get("candidates", [])]
-            if named and not any(
+        named = [_SECRET_ID.fullmatch(str(c)) for c in entry.get("candidates", [])]
+        if not here(str(entry.get("file", ""))) or (
+            reader == UNREAD_KIND
+            and named
+            and not any(
                 found and place({"namespace": found[1], "name": found[2]}) in secrets
                 for found in named
-            ):
-                continue
+            )
+        ):
+            other += 1
+        elif reader == UNREAD_KIND:
             lines.append(
                 f"{where}: {text}: {reason}. Restart it by hand once the Secret is refreshed"
             )
@@ -586,4 +633,26 @@ def _unread(
             lines.append(
                 f"{where}: the scan could not read this ({reason}: {text}); what it reads or makes is not known: check by hand whether it holds the credential"
             )
+    # A manifest whose structure was not read in full may hold anything past the point it stopped.
+    for note in document.get("notes", []):
+        file = str(note.get("file", ""))
+        if not file.endswith((".yaml", ".yml")):
+            continue
+        if not here(file):
+            other += 1
+            continue
+        lines.append(
+            f"{bounded(file)}: the scan could not read this file in full ({bounded(str(note.get('kind', '')))}): "
+            "what it reads or makes past that point is not known: check by hand whether it holds the credential"
+        )
+    lines = list(dict.fromkeys(lines))
+    if len(lines) > MAX_UNREAD:
+        lines[MAX_UNREAD:] = [
+            f"{len(lines) - MAX_UNREAD} more entries the scan could not read, which may bear on namespace {namespace}: "
+            "see `keylineage scan`, and check each by hand"
+        ]
+    if other:
+        lines.append(
+            f"{other} more unresolved entries elsewhere in the graph, in another namespace or reading other Secrets: see `keylineage scan`"
+        )
     return lines

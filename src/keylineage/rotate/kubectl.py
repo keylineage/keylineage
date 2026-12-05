@@ -21,7 +21,8 @@ v1.37) and its source, read 2026-12-04; no command has been run against a cluste
 - `config get-contexts NAME --output=name` prints the name, and fails with `context NAME not found`
   when the kubeconfig has no such context. It reads the kubeconfig only.
 - `auth can-i VERB TYPE/NAME` asks the API server (a SelfSubjectAccessReview) and prints `yes`, or
-  prints `no` and exits 1.
+  prints `no` and exits 1. It is asked for `patch` on each object changed, and for `list` and `watch`
+  on each workload: `rollout status` lists and watches it (a `ListWatch` by its name).
 - `rollout restart` works on Deployments, DaemonSets and StatefulSets: it sets the pod template's
   `kubectl.kubernetes.io/restartedAt`. It refuses a paused Deployment.
 - `rollout status --timeout=D` waits for the rollout and exits 0 only once it is complete. It exits 1
@@ -95,9 +96,12 @@ LASTING = re.compile(
 _SCOPED = (re.escape(PROGRAM), f"--context={CONTEXT}", f"--namespace={NAMESPACE}")
 _WORDS = "|".join(re.escape(word) for word, _ in WORKLOADS.values())
 _RESOURCES = "|".join(re.escape(r) for r in (EXTERNAL_SECRET, *(r for _, r in WORKLOADS.values())))
+_WORKLOAD_RESOURCES = "|".join(re.escape(r) for _, r in WORKLOADS.values())
 SHAPES: tuple[tuple[bool, tuple[str, ...]], ...] = (
     (True, (re.escape(PROGRAM), "config", "get-contexts", CONTEXT, "--output=name")),
     (True, (*_SCOPED, "auth", "can-i", "patch", f"(?:{_RESOURCES})/{NAME}")),
+    # `rollout status` lists and watches the workload it waits on.
+    (True, (*_SCOPED, "auth", "can-i", "(?:list|watch)", f"(?:{_WORKLOAD_RESOURCES})/{NAME}")),
     *(
         (True, (*_SCOPED, "get", f"{re.escape(kind)}/{NAME}", re.escape(f"--output=jsonpath={path}")))
         for kind, paths in FIELDS.items()
@@ -139,6 +143,24 @@ def has_context(context: str) -> tuple[str, ...]:
     if not _CONTEXT.fullmatch(context):
         raise ValueError(f"{bounded(context)} is not a context's name keylineage names")
     return (PROGRAM, "config", "get-contexts", context, "--output=name")
+
+
+def can_watch(context: str, namespace: str, verb: str, resource: str, name: str) -> tuple[str, ...]:
+    """Whether the login may list, or watch, one workload, as `rollout status` does: `yes`, or `no` and a failure.
+
+    Args:
+        context: The context the command asks with.
+        namespace: The workload's namespace.
+        verb: `list` or `watch`.
+        resource: Its resource: `deployments.apps` and so on.
+        name: The workload's name.
+
+    Returns:
+        The command.
+    """
+    if verb not in ("list", "watch") or resource not in (r for _, r in WORKLOADS.values()):
+        raise ValueError(f"{bounded(verb)} {bounded(resource)} is not a watch keylineage asks for")
+    return (*_where(context, namespace), "auth", "can-i", verb, f"{resource}/{_named(name)}")
 
 
 def can_patch(context: str, namespace: str, resource: str, name: str) -> tuple[str, ...]:

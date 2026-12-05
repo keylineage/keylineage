@@ -431,7 +431,8 @@ keylineage rotate plan pinecone-api-key --phase retire ...   # only once sync ha
   as they are for `gcloud`. A context pointed at another cluster between plan and apply is not
   noticed: the plan names the context, not its server.
 - **Before anything changes**, `rotate check` runs these reads, each once:
-  - may this login patch each object (`kubectl auth can-i`);
+  - may this login patch each object, and list and watch each workload, as `rollout status` does
+    (`kubectl auth can-i`)?
   - is each ExternalSecret `Ready`, and does it refresh when asked? With `refreshPolicy: OnChange`, or
     `Periodic` with a `refreshInterval` above 0, it does; with `CreatedOnce`, or `refreshInterval: 0`,
     it does not, and the check stops there;
@@ -454,14 +455,17 @@ keylineage rotate plan pinecone-api-key --phase retire ...   # only once sync ha
   kind `ExternalSecret` installed in the same cluster is never the one asked.
 - **Only a refresh or a rollout is waited for.** A plan read back is refused if any other read is to be
   run again; a check runs every read once. A wait ends early on an answer that asking again cannot
-  change: the object not found, the login refused, a rollout past its progress deadline.
+  change: the object not found, the login refused, a rollout past its progress deadline, a rollout
+  "only available for RollingUpdate" (an `OnDelete` strategy), or "no status viewer" for the kind.
 - **If a refresh fails or never comes**, the plan stops before any restart. When `Ready` turns
   `False`, the wait ends and the operator's next tries are given up to 30 seconds (or `--sync-timeout`,
   if shorter); then the plan stops, showing the condition's reason (`SecretSyncedError`,
   `SecretImmutable`, ...). A refresh that never comes stops it when `--sync-timeout` is over. Pods keep
   the old key, which still works.
-- **If a rollout fails or runs out of time**, the plan stops, and its new pods are failing on the new
-  key. Do not retire the old key. Nothing is rolled back: the Secret already holds the new value, so
+- **If a rollout fails or runs out of time**, the plan stops. Do not retire the old key. Past its
+  progress deadline, its new pods are failing on the new key. Refused (`Forbidden`), it was not
+  watched, and its pods may be fine or not: check it by hand. The reads before any change ask for
+  `list` and `watch` on each workload, so a refusal here means the login's access changed since. Nothing is rolled back: the Secret already holds the new value, so
   pods rolled back would read it too. The workloads after it are not restarted: once the rollout is
   mended, a plan of `--workload` alone restarts them.
 - **A rerun of the same plan** sets the same `force-sync` value, which changes nothing, so the plan
@@ -481,6 +485,9 @@ keylineage rotate plan pinecone-api-key --phase retire ...   # only once sync ha
   - an ExternalSecret whose store the scan did not find, reading a key like the credential's;
   - what the scan could not read in the manifests it read: a templated name, a `dataFrom.find` or a
     generator, a kustomize transform not applied, a `ClusterExternalSecret`, a file that did not parse.
+    Only what may be in the plan's namespace is listed: a file whose objects the graph shows only in
+    another namespace is not, nor an object of a kind not read that reads only other Secrets. At most
+    20 are listed. What is left out is counted, on a line of its own; `keylineage scan` shows each.
 
   What the scan could not see is not listed: manifests outside the trees you scanned, objects made by
   hand or by another tool, and charts rendered elsewhere. Reloader's annotations are not read: a
@@ -493,9 +500,9 @@ keylineage rotate plan pinecone-api-key --phase retire ...   # only once sync ha
   and source, and every command has been tested against a stand-in only.
 
 `--sync-timeout` (1 to 3600 seconds, default 120) and `--rollout-timeout` (1 to 3600, default 600) bound
-each wait. A plan holds at most 64 steps: one, then seven for each ExternalSecret and four for each
-workload. That is seven ExternalSecrets and three workloads, eight and one, or one and fourteen. Make
-several plans for more, each for some of them.
+each wait. A plan holds at most 64 steps: one, then seven for each ExternalSecret and six for each
+workload. That is seven ExternalSecrets and two workloads, eight and one, one and nine, or none and
+ten. Make several plans for more, each for some of them.
 
 ### A Pinecone key's first generation (`rotate plan --phase create`)
 

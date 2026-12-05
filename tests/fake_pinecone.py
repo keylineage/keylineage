@@ -224,7 +224,9 @@ def _kubectl(args: list[str], state: dict, save) -> int:
         es["seen"] = dict(es["annotations"])
 
     if words[:2] == ["auth", "can-i"]:
-        if f"{kind}/{name}" in cluster.get("denied", []):
+        # A denial names the object, for every verb, or one verb and the object.
+        denied = cluster.get("denied", [])
+        if f"{kind}/{name}" in denied or f"{words[2]} {kind}/{name}" in denied:
             print("no")
             return 1
         print("yes")

@@ -54,8 +54,12 @@ def test_the_plan_reads_first_then_refreshes_and_waits_and_only_then_restarts():
         "not-pinned-1",
         "synced-before-1",
         "may-restart-1",
+        "may-list-1",
+        "may-watch-1",
         "restartable-1",
         "may-restart-2",
+        "may-list-2",
+        "may-watch-2",
         "restartable-2",
         "sync-1",
         "synced-1",
@@ -72,6 +76,10 @@ def test_the_plan_reads_first_then_refreshes_and_waits_and_only_then_restarts():
     assert steps["context"].expect == "prod"
     assert steps["may-sync-1"].pipeline == ((*SCOPE, "auth", "can-i", "patch", ES),)
     assert steps["may-restart-2"].pipeline == ((*SCOPE, "auth", "can-i", "patch", "statefulsets.apps/index"),)  # fmt: skip
+    # `rollout status` lists and watches the workload: asked before any change, not found refused only after a restart.
+    assert steps["may-list-2"].pipeline == ((*SCOPE, "auth", "can-i", "list", "statefulsets.apps/index"),)  # fmt: skip
+    assert steps["may-watch-1"].pipeline == ((*SCOPE, "auth", "can-i", "watch", "deployments.apps/search"),)  # fmt: skip
+    assert steps["may-list-2"].expect == steps["may-watch-1"].expect == "yes"
     assert steps["refreshes-1"].pipeline == ((*SCOPE, "get", ES, f"--output=jsonpath={kubectl.SYNC_STATE}"),)  # fmt: skip
     assert steps["synced-before-1"].capture == "synced_1"
     assert steps["sync-1"].pipeline == ((*SCOPE, "annotate", ES, f"force-sync={WHEN}", "--overwrite"),)  # fmt: skip
@@ -98,8 +106,10 @@ def test_the_plan_reads_first_then_refreshes_and_waits_and_only_then_restarts():
     assert steps["restart-1"].pipeline == ((*SCOPE, "rollout", "restart", "deployment/search"),)
     assert steps["rolled-out-2"].pipeline == ((*SCOPE, "rollout", "status", "statefulset/index", "--timeout=60s"),)  # fmt: skip
     assert steps["rolled-out-2"].waits == 600
-    assert (
-        "If this fails, its new pods fail: do not retire the old key" in steps["rolled-out-1"].says
+    # A refusal (Forbidden) also fails it, so it says only what holds either way.
+    assert steps["rolled-out-1"].says == (
+        "Wait up to 600 seconds for Deployment search to run on the new value. "
+        "If this fails, do not retire the old key: check the rollout by hand"
     )
     assert dict(plan.inputs) == {
         "context": "prod",
@@ -148,7 +158,9 @@ def test_what_the_refresh_state_must_be_before_anything_changes():
         ({"rollout_timeout": 3601}, "rollout-timeout is a number of seconds"),
         ({"rollout_timeout": True}, "rollout-timeout is a number of seconds"),
         ({"store": ["vault:[secret]ml/pinecone#api_key"]}, "kubernetes-sync writes to no store"),
-        ({"external_secret": [f"e{n}" for n in range(8)], "workload": [f"deployment/w{n}" for n in range(2)]}, "8 ExternalSecrets and 2 workloads make 65 steps"),
+        ({"external_secret": [f"e{n}" for n in range(8)], "workload": [f"deployment/w{n}" for n in range(2)]}, "8 ExternalSecrets and 2 workloads make 69 steps"),
+        ({"external_secret": [f"e{n}" for n in range(7)], "workload": [f"deployment/w{n}" for n in range(3)]}, "7 ExternalSecrets and 3 workloads make 68 steps"),
+        ({"external_secret": ["a"], "workload": [f"deployment/w{n}" for n in range(10)]}, "1 ExternalSecrets and 10 workloads make 68 steps"),
         ({"external_secret": ["a"], "workload": [f"deployment/w{n}" for n in range(16)]}, "more than 64: make one plan for some of them, then another"),
         ({"external_secret": [f"e{n}" for n in range(10)], "workload": []}, "10 ExternalSecrets and 0 workloads make 71 steps"),
     ],
@@ -156,6 +168,13 @@ def test_what_the_refresh_state_must_be_before_anything_changes():
 def test_what_is_not_a_name_or_a_number_it_takes_is_refused(options, said):
     with pytest.raises(PlanError, match=re.escape(said)):
         plan_for(**options)
+
+
+@pytest.mark.parametrize(("secrets", "workloads", "steps"), [(7, 2, 62), (8, 1, 63), (1, 9, 62), (0, 10, 61), (9, 0, 64)])  # fmt: skip
+def test_how_many_targets_one_plan_holds(secrets, workloads, steps):
+    # One step, then seven for each ExternalSecret and six for each workload, as the docs say.
+    plan = plan_for(external_secret=[f"e{n}" for n in range(secrets)], workload=[f"deployment/w{n}" for n in range(workloads)])  # fmt: skip
+    assert len(plan.steps) == steps
 
 
 def test_its_one_phase_is_sync_and_no_other_recipe_takes_it():
@@ -175,8 +194,13 @@ def test_a_plan_with_no_workload_refreshes_only():
 def test_a_plan_with_no_external_secret_only_restarts_what_an_earlier_one_left():
     # After a rollout that failed, the workloads after it are restarted alone: no second refresh, no restart again.
     plan = plan_for(external_secret=[], workload=["statefulset/index"])
-    assert [step.id for step in plan.steps] == ["context", "may-restart-1", "restartable-1", "restart-1", "rolled-out-1"]  # fmt: skip
+    assert [step.id for step in plan.steps] == ["context", "may-restart-1", "may-list-1", "may-watch-1", "restartable-1", "restart-1", "rolled-out-1"]  # fmt: skip
     assert dict(plan.inputs)["external_secrets"] == "none"
+    # With no refresh in it, the restart brings no value it can call new.
+    assert plan.steps[-1].says == (
+        "Wait up to 600 seconds for StatefulSet index to run on the Secret as it is now. "
+        "If this fails, do not retire the old key: check the rollout by hand"
+    )
     assert (
         dict(plan.inputs)["proves"]
         == "nothing of a refresh: it only restarts. Run it only once a refresh has written the new key"
@@ -200,6 +224,9 @@ def test_each_command_kubectl_is_given_is_one_shape_and_a_check_runs_only_the_re
         lambda: kubectl.field("prod", "ml", kubectl.EXTERNAL_SECRET, "pinecone", "{.spec.data}"),
         lambda: kubectl.field("prod", "ml", "deployment", "x", kubectl.SYNCED),
         lambda: kubectl.can_patch("prod", "ml", "secrets", "pinecone"),
+        lambda: kubectl.can_watch("prod", "ml", "watch", "secrets", "pinecone"),
+        lambda: kubectl.can_watch("prod", "ml", "watch", kubectl.EXTERNAL_SECRET, "pinecone"),
+        lambda: kubectl.can_watch("prod", "ml", "get", "deployments.apps", "search"),
         lambda: kubectl.force_sync("prod", "ml", "pinecone", "now"),
         lambda: kubectl.restart("prod", "ml", "Job", "x"),
         lambda: kubectl.restart("prod", "-n", "Deployment", "x"),
@@ -239,6 +266,9 @@ def test_each_command_kubectl_is_given_is_one_shape_and_a_check_runs_only_the_re
         (*SCOPE, "rollout", "status", "deployment/search", "--timeout=0"),  # zero is no end too
         (*SCOPE, "rollout", "status", "deployment/search", "--timeout=24h"),
         (*SCOPE, "auth", "can-i", "get", "secrets/pinecone-creds"),
+        (*SCOPE, "auth", "can-i", "watch", "secrets/pinecone-creds"),
+        (*SCOPE, "auth", "can-i", "list", ES),
+        (*SCOPE, "auth", "can-i", "delete", "deployments.apps/search"),
         (*SCOPE, "secrets-dump", "pinecone-creds"),  # a plugin, `kubectl-secrets-dump` on the path
         ("kubectl", "--namespace=ml", "--context=prod", "rollout", "restart", "deployment/search"),
         ("kubectl", "rollout", "restart", "deployment/search"),  # the context selected
@@ -657,6 +687,20 @@ def test_a_paused_deployment_or_a_denied_login_stops_the_check_before_any_change
     assert (
         "failed   restartable-2 [read]: OnDelete/ (the output is not of the expected form)\n" in out
     )
+
+
+def test_a_login_that_may_restart_but_not_watch_stops_the_check_before_any_change(tools, tmp_path, capfd):  # fmt: skip
+    # Under a Role of get and patch alone, `rollout status` would be refused after the restart.
+    change(tools, lambda k8s: k8s.update(denied=["watch deployments.apps/search", "list statefulsets.apps/index"]))  # fmt: skip
+    plan = tmp_path / "sync.json"
+    planned(capfd, "--out", str(plan))
+    assert main(["rotate", "check", str(plan)]) == 1
+    out = capfd.readouterr().out
+    assert "ok       may-restart-1 [read]: yes\n" in out
+    assert "ok       may-list-1 [read]: yes\n" in out
+    assert "failed   may-watch-1 [read] (exit code 1)\n" in out
+    assert "failed   may-list-2 [read] (exit code 1)\n" in out
+    assert "ok       may-watch-2 [read]: yes\n" in out
 
 
 def test_a_partitioned_statefulset_stops_the_check(tools, tmp_path, capfd):
@@ -1160,6 +1204,7 @@ spec:
 """
 KNATIVE = "serving.knative.dev/v1"
 ALSO = "the scan could not read this"
+OTHER = "{} more unresolved entries elsewhere in the graph, in another namespace or reading other Secrets: see `keylineage scan`"
 LAYOUTS = {
     # A manifest that states no namespace is in the plan's, on either side.
     "the workload states no namespace": ({"m.yaml": [_es("a", "ml", "s-a"), _reader("d-a", "", "s-a")]}, ["a"], ["Deployment/d-a"], []),
@@ -1174,7 +1219,14 @@ LAYOUTS = {
     "a manifest that does not parse": ({"m.yaml": [_es("t", "ml", "s-t"), "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: x\n  labels: [\n"]}, ["t"], [],
         ["m.yaml: the scan could not read this file in full (yaml-error): what it reads or makes past that point is not known: check by hand whether it holds the credential"]),
     "a kind not read, reading the Secret": ({"m.yaml": [_es("i", "ml", "s-i"), _reader("kn", "ml", "s-i", "Service", KNATIVE), _reader("kn-other", "ml", "unrelated", "Service", KNATIVE)]}, ["i"], [],
-        ["m.yaml:25: Service kn: Secret s-i: a Service is not a kind keylineage reads, and it runs containers that read a Secret. Restart it by hand once the Secret is refreshed"]),
+        ["m.yaml:25: Service kn: Secret s-i: a Service is not a kind keylineage reads, and it runs containers that read a Secret. Restart it by hand once the Secret is refreshed", OTHER.format(1)]),
+    # What the scan could not read in a file of another namespace alone is counted, not listed.
+    "what the scan could not read in another namespace": ({"m.yaml": [_es("v", "ml", "s-v")], "other.yaml": [_reader("d-v", "other", "s-x"), _es("z", "other", "s-z", key="ml/other"), _reader("{{ .Release.Name }}-api", "other", "s-y")]}, ["v"], [], [OTHER.format(1)]),
+    "what the scan could not read where no namespace is stated": ({"m.yaml": [_es("y", "ml", "s-y")], "none.yaml": [_reader("d-y", "", "s-z"), _reader("{{ .Release.Name }}-api", "", "s-y")]}, ["y"], [],
+        [f"none.yaml:17: {ALSO} (Deployment name is templated or missing: {{{{ .Release.Name }}}}-api)"]),
+    "a file of another namespace that does not parse": ({"m.yaml": [_es("x", "ml", "s-x")], "other.yaml": [_reader("d-x", "other", "s-x"), "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: x\n  labels: [\n"]}, ["x"], [], [OTHER.format(1)]),
+    "what the scan could not read beside the plan's namespace": ({"m.yaml": [_es("w", "ml", "s-w")], "both.yaml": [_reader("d-w", "other", "s-x"), _reader("d-w2", "ml", "s-x"), _reader("{{ .Release.Name }}-api", "other", "s-y")]}, ["w"], [],
+        [f"both.yaml:32: {ALSO} (Deployment name is templated or missing: {{{{ .Release.Name }}}}-api)"]),
     "a ClusterExternalSecret": ({"m.yaml": [_es("j", "ml", "s-j"), CES]}, ["j"], [],
         [f"m.yaml:16: {ALSO} (a ClusterExternalSecret is not read: which ExternalSecrets it makes, in which namespaces, is not known: ClusterExternalSecret ces)"]),
     "an ExternalSecret that selects by pattern": ({"m.yaml": [_es("k", "ml", "s-k"), FIND]}, ["k"], [],
@@ -1206,6 +1258,56 @@ def test_each_layout_a_scan_gives_is_planned_or_listed_never_dropped(tmp_path, c
     found = kubernetes.from_graph(json.loads(path.read_text()), "cred", "ml")
     assert found[:2] == (synced, workloads)
     assert [line.split("; what it reads")[0] for line in found[2]] == not_handled
+
+
+def test_not_handled_lines_keep_their_order_however_many():
+    lines = [f"line {n}" for n in range(1, 101)]
+    inputs = plan_for(not_handled=lines).inputs
+    assert [value for key, value in inputs if key.startswith("not_handled_")] == lines
+    assert ("not_handled_007", "line 7") in inputs
+    assert ("not_handled_07", "line 7") in plan_for(not_handled=lines[:99]).inputs
+
+
+def test_what_the_scan_could_not_read_is_listed_up_to_a_bound_then_counted():
+    # A large or hostile tree cannot bury the lines that matter under hundreds more.
+    unread = [{"file": f"t{n}.yaml", "line": 1, "reader": "k8s.object", "reason": "name is templated\u202e", "text": "{{ x }}"} for n in range(23)]  # fmt: skip
+    notes = [
+        {"file": "broken.yaml", "kind": "yaml-error"},
+        {"file": "app.py", "kind": "syntax-error"},
+    ]
+    lines = kubernetes._unread({"unresolved": unread, "notes": notes}, set(), lambda a: (a["namespace"], a["name"]), "ml")  # fmt: skip
+    assert len(lines) == kubernetes.MAX_UNREAD + 1 == 21
+    assert lines[0] == "t0.yaml:1: the scan could not read this (name is templated : {{ x }}); what it reads or makes is not known: check by hand whether it holds the credential"  # fmt: skip
+    assert lines[-1] == "4 more entries the scan could not read, which may bear on namespace ml: see `keylineage scan`, and check each by hand"  # fmt: skip
+    assert len(kubernetes._unread({"unresolved": unread[:20]}, set(), lambda a: a, "ml")) == 20
+
+
+def test_a_namespace_a_graph_names_is_shown_on_one_plain_line():
+    # A graph edited by hand: the namespace is shown in the plan, as every other name is, made plain.
+    document = {
+        "nodes": [
+            {
+                "id": "k8s-secret:.:ot\u202eher/s#api-key",
+                "attrs": {"namespace": "ot\u202eher", "name": "s", "key": "api-key"},
+            }
+        ],
+        "edges": [
+            {
+                "src": "vault:[secret]ml/pinecone#api_key",
+                "dst": "credential:cred",
+                "kind": "copy-of",
+            },
+            {
+                "src": "k8s-secret:.:ot\u202eher/s#api-key",
+                "dst": "vault:[secret]ml/pinecone#api_key",
+                "kind": "synced-from",
+                "attrs": {"external_secret": "e"},
+                "evidence": [{"file": "m.yaml", "line": 3, "reader": "eso.external-secret"}],
+            },
+        ],
+    }
+    found = kubernetes.from_graph(document, "cred", "ml")
+    assert found[2] == ["the Secret s, made by the ExternalSecret e (m.yaml:3) in namespace ot her: plan it on its own (--namespace ot her); no workload in the graph reads it"]  # fmt: skip
 
 
 def test_two_external_secrets_that_fill_one_key_from_one_copy_make_one_edge_naming_both(
@@ -1306,8 +1408,10 @@ def test_a_kind_not_read_is_recorded_for_each_secret_its_containers_read(tmp_pat
     ]
     # In a plan: what reads a Secret the plan refreshes, or one whose name is not known; not what reads another.
     refreshed = {("ml", "s-env")}
-    lines = kubernetes._unread(document | {"unresolved": [*document["unresolved"], {"file": "app.py", "line": 3, "reader": "link.env-binding", "reason": "bound twice", "text": "X"}]}, refreshed, lambda a: (a["namespace"], a["name"]))  # fmt: skip
-    assert [line.split(":")[1] for line in lines] == ["18", "23"]
+    lines = kubernetes._unread(document | {"unresolved": [*document["unresolved"], {"file": "app.py", "line": 3, "reader": "link.env-binding", "reason": "bound twice", "text": "X"}]}, refreshed, lambda a: (a["namespace"], a["name"]), "ml")  # fmt: skip
+    assert [line.split(":")[1] for line in lines[:2]] == ["18", "23"]
+    # What reads another Secret is counted, not left out without a word.
+    assert lines[2:] == ["2 more unresolved entries elsewhere in the graph, in another namespace or reading other Secrets: see `keylineage scan`"]  # fmt: skip
 
 
 @pytest.mark.parametrize(
