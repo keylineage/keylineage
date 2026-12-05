@@ -354,14 +354,18 @@ class Plan:
                     f"step {step.id}: only an undo's find finds by name or is asked again"
                 )
             for inner in step.undo:
-                if inner.by_name and named(inner) not in names:
+                if inner.by_name and not _by_own_name(inner, step, names):
                     raise PlanError(
-                        f"step {step.id}: {inner.id} finds by name only by the name this plan gives, in a name field"
+                        f"step {step.id}: {inner.id} finds by name only by the name this plan gives its step, in a name"
+                        " field, and keeps the one id it finds"
                     )
                 # A find by name is never AWS's find of the other key: by_name and retry never meet.
-                if inner.retry and other_key(inner) != dict(self.inputs).get("old_key"):
+                if inner.retry and (
+                    other_key(inner) != dict(self.inputs).get("old_key") or not _keeps_one(inner)
+                ):
                     raise PlanError(
-                        f"step {step.id}: {inner.id} is asked again only as the find of a user's other key, not the plan's old one"
+                        f"step {step.id}: {inner.id} is asked again only as the find of a user's other key, not the plan's"
+                        " old one, and keeps the one id it finds"
                     )
         if not all(_no_controls(k) and _no_controls(v) for k, v in self.inputs):
             raise PlanError("a plan's inputs must be plain text")
@@ -577,6 +581,51 @@ def capturable(output: str) -> bool:
     return _CAPTURED.fullmatch(output) is not None
 
 
+def _by_own_name(find: Step, step: Step, names: set[str]) -> bool:
+    """Whether a find is by the name the plan gives the key its step makes, and keeps the one id it finds.
+
+    The name is a name input of the plan, and the step's own commands give it whole (`_gives`): databricks' comment,
+    `--display-name`, a JSON body's name.
+    """
+    name = named(find)
+    return (
+        name in names
+        and any(_gives(argument, name) for command in step.pipeline for argument in command)
+        and _keeps_one(find)
+    )
+
+
+def _gives(argument: str, name: str) -> bool:
+    """Whether a command's argument gives this name whole: as itself, as `--option=name`, or as a JSON body's value.
+
+    A part of a URL or of another value (`api_keys`, `V2`) is no name given.
+    """
+    if name in (argument, argument.partition("=")[2]):
+        return True
+    try:
+        body = json.loads(argument)
+    except ValueError:
+        return False
+    return isinstance(body, dict) and name in body.values()
+
+
+def _one_query(command: Sequence[str]) -> bool:
+    """Whether a command gives `--query` once, as the whole word, and no other word that could be one.
+
+    az and aws take the last query given, `--query=X` and an abbreviation (`--quer X`) among them, which need not be
+    the one read here.
+    """
+    return [word for word in command if word.startswith("--q")] == ["--query"]
+
+
+def _keeps_one(find: Step) -> bool:
+    """Whether a find keeps what it finds (`capture`) under a pattern that refuses an empty answer, one listing nothing.
+
+    No pattern is an empty one. So a find that lists two lines, or none, fails rather than keep one or nothing.
+    """
+    return bool(find.capture) and re.fullmatch(find.matches, "") is None
+
+
 def named(step: Step) -> str:
     """The name a find picks its item by: a name field's value in its `select`, or an Azure display name; else empty.
 
@@ -589,11 +638,7 @@ def named(step: Step) -> str:
     if step.select:
         return step.select[2] if step.select[1] in NAME_FIELDS else ""
     command = step.pipeline[0]
-    if (
-        command[:5] == ("az", "ad", "app", "credential", "list")
-        and step.matches
-        and "--query" in command
-    ):
+    if command[:5] == ("az", "ad", "app", "credential", "list") and _one_query(command):
         found = _BY_DISPLAY_NAME.fullmatch(command[command.index("--query") + 1])
         return found[1] if found else ""
     return ""
@@ -609,11 +654,7 @@ def other_key(step: Step) -> str:
         The old key's id, or an empty string when the step is no such find.
     """
     command = step.pipeline[0]
-    if (
-        command[:3] != ("aws", "iam", "list-access-keys")
-        or not step.matches
-        or "--query" not in command
-    ):
+    if command[:3] != ("aws", "iam", "list-access-keys") or not _one_query(command):
         return ""
     found = _OTHER_KEY.fullmatch(command[command.index("--query") + 1])
     return found[1] if found else ""

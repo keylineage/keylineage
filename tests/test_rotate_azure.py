@@ -280,7 +280,7 @@ def test_a_secret_that_was_never_added_leaves_nothing_to_delete(clouds, tmp_path
     # The program that adds the secret failed. The undo's find, by the plan's display name, is asked and lists none.
     assert f"(az ad failed (exit code 1): {rotate_run.NOTHING_MADE})\n" in out
     assert (
-        f"ok       add-and-store/undo/find-the-new-secret [read] ({rotate_run.NOTHING_TO_UNDO})\n"
+        f"ok       add-and-store/undo/find-the-new-secret [read] ({rotate_run.NOTHING_TO_UNDO}; look again with az ad app credential list"
         in out
     )
     assert not any("delete" in call for call in clouds.calls())
