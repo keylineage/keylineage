@@ -1927,13 +1927,13 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--name",
         default="",
-        help="openai-api-key, pinecone-api-key: the new key's name, by the naming policy then its generation (PINECONE__PROJECT__PROJECT_EDITOR__V1)",
+        help="openai-api-key, pinecone-api-key: the new key's name, by the naming policy then its generation (OPENAI__PROD__SEARCH__V1, PINECONE__PROJECT__PROJECT_EDITOR__V1)",
     )
     plan_parser.add_argument(
         "--policy",
         default="",
         metavar="FILE",
-        help="pinecone-api-key: the naming policy (TOML) --name follows; the default policy if not given",
+        help="openai-api-key, pinecone-api-key: the naming policy (TOML) --name follows; the default policy if not given",
     )
     plan_parser.add_argument(
         "--years",

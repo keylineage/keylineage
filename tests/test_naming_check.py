@@ -616,6 +616,37 @@ def test_a_name_only_a_binding_names_is_proven_and_not_checked_names_are_of_the_
     assert [i["name"] for i in evaluate(document, _policy(), "a")["not_checked"]] == ["PAGE_SIZE"]
 
 
+def test_a_recipe_s_provider_is_known_only_under_the_separator_the_recipes_take():
+    # `rotate plan` names keys OPENAI__...__V<n> and refuses a policy of one underscore: there, OPENAI_API_KEY is a
+    # name like any other, and a name proven to go to Azure OpenAI lacks metadata, not a provider of its own.
+    document = {
+        "repositories": ["app"],
+        "nodes": [
+            {"id": f"env:app:{name}", "kind": "env", "attrs": {"repository": "app", "name": name}}
+            for name in (
+                "OPENAI_API_KEY",
+                "OPENAI_API_TOKEN_X",
+                "PINECONE_API_KEY",
+                "OPENAI__AZ__CHAT",
+            )
+        ]
+        + [{"id": "provider:azure-openai", "kind": "provider", "attrs": {}}],
+        "edges": [
+            {"src": f"env:app:{name}", "dst": "provider:azure-openai", "kind": "sent-to"}
+            for name in ("OPENAI_API_TOKEN_X", "OPENAI__AZ__CHAT")
+        ],
+    }
+    single = {i["name"]: i["status"] for i in evaluate(document, load_policy_bytes(b'[naming]\nseparator = "_"\n'))["items"]}  # fmt: skip
+    assert single["OPENAI_API_KEY"] == "not-proven" and single["PINECONE_API_KEY"] == "not-proven"
+    assert single["OPENAI_API_TOKEN_X"] == "needs-metadata"
+    # Under `__`, a name led by OPENAI is a recipe's provider's, and one proven to go elsewhere is the wrong one.
+    double = {
+        i["name"]: i["status"]
+        for i in evaluate(document, load_policy_bytes(b"[naming]\n"))["items"]
+    }
+    assert double["OPENAI__AZ__CHAT"] == "wrong-provider"
+
+
 def test_a_provider_the_policy_does_not_know_is_taken_from_what_the_graph_proves():
     bare = load_policy_bytes(b"[naming]\n")
     # No recipe names keys after Stripe, and this policy declares none: only the proof makes the name compliant.
