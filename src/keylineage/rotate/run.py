@@ -129,6 +129,11 @@ TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when i
 # connection lost (52, 56), a partial answer (18), an HTTP/2 error (16, 92) or a failed send, which may come after
 # the request went out (55).
 NOTHING_MADE = "the first program failed, so it is taken to have made nothing"
+NOT_OF_FORM = "the output is not of the expected form"
+# What an undo's find by name says when, after a step taken to have made nothing, it answered and listed no value of
+# that name: there is nothing to undo, which is not a failed undo. A find that could not answer (its tool failed, or
+# printed what is not a list) still fails, and says where to look.
+NOTHING_TO_UNDO = "nothing to undo: no key of that name was made"
 NO_ANSWER = {"curl": (16, 18, 28, 52, 55, 56, 92)}
 # An undo's find by name that fails, after a step that made its value, is asked again until this many seconds have
 # passed: a listing can lag the change it should show. A find by time is asked once, since asked again it could find a
@@ -431,9 +436,7 @@ def _one(
     if step.expect is not None and output != step.expect:
         return StepResult(name, step.effect, "failed", shown, f"expected {step.expect}")
     if step.matches and not re.fullmatch(step.matches, output):
-        return StepResult(
-            name, step.effect, "failed", shown, "the output is not of the expected form"
-        )
+        return StepResult(name, step.effect, "failed", shown, NOT_OF_FORM)
     if step.capture:
         if not capturable(output):
             return StepResult(
@@ -467,6 +470,10 @@ def _undo(
         undone = _one(inner, captured, run, prefix=f"{step.id}/undo/")
     if undone.status == "ok":
         return undone
+    # Listed, and nothing of that name: only after a step taken to have made nothing. After one that surely made its
+    # value, a listing that still does not show it after the wait is no proof it is not there.
+    if inner.by_name and not again and not undone.output and undone.detail == NOT_OF_FORM:
+        return replace(undone, status="ok", detail=NOTHING_TO_UNDO)
     return replace(
         undone, detail=f"{undone.detail}; what was made may still be there{_look(step, captured)}"
     )
@@ -528,7 +535,7 @@ def execute(
             for inner in step.undo if by_name or not guessed else ():
                 undone = _undo(step, inner, undo_captured, run, again=not guessed)
                 results.append(undone)
-                if undone.status == "failed":
+                if undone.status == "failed" or undone.detail == NOTHING_TO_UNDO:
                     break
             done = {r.id for r in results}
             results += [

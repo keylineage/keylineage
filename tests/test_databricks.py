@@ -23,7 +23,7 @@ from keylineage.probe import load, probe_scopes, run_tool, summary
 from keylineage.report import summary as graph_summary
 from keylineage.rotate import databricks, recipes
 from keylineage.rotate.plan import Plan, PlanError, Step, choose, from_document, render
-from keylineage.rotate.run import NOTHING_MADE, execute
+from keylineage.rotate.run import NOTHING_MADE, NOTHING_TO_UNDO, execute
 from keylineage.rotate.stores import Store, parse
 from keylineage.scan import scan, to_json
 from keylineage.ui import rotations
@@ -759,6 +759,26 @@ def test_a_token_made_whose_answer_was_lost_is_found_by_its_comment_and_deleted(
     assert "ok       create-and-store/undo/delete-the-new-token [delete]\n" in out
     assert tokens(dbx) == [{"token_id": OLD_TOKEN, "comment": "made by hand"}]
     assert stored(dbx, "ml-scope__workspace-token") is None
+
+
+@pytest.mark.parametrize(
+    ("fail", "said"),
+    [
+        # databricks refused the token: the undo's find lists the tokens, and none has the plan's comment.
+        ("create", f"ok       create-and-store/undo/find-the-new-token [read] ({NOTHING_TO_UNDO})\n"),
+        # The list of tokens could not be had either: the find itself failed, and the token may be there.
+        ("create break-list", "failed   create-and-store/undo/find-the-new-token [read] (Error: the service is unavailable; what was made may still be there: look with databricks tokens list"),
+    ],
+)  # fmt: skip
+def test_a_refused_token_leaves_nothing_to_undo_unless_the_tokens_could_not_be_listed(dbx, tmp_path, capfd, fail, said):  # fmt: skip
+    (dbx / "fail").write_text("create")
+    if "break-list" in fail:
+        (dbx / "break-list").write_text("")
+    code, out = applied(tmp_path, capfd, "--store", "databricks:ml-scope/workspace-token")
+
+    assert code == 1 and f"(databricks tokens failed (exit code 1): {NOTHING_MADE})\n" in out
+    assert said in out and "delete-the-new-token" not in out
+    assert tokens(dbx) == [{"token_id": OLD_TOKEN, "comment": "made by hand"}]
 
 
 def test_the_same_plan_makes_no_second_token_and_an_unknown_old_token_stops_it(

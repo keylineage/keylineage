@@ -1566,8 +1566,9 @@ BY_NAME = {"databricks-token": True, "pinecone-api-key": True, "openai-api-key":
            "aws-iam-key": False, "azure-app-secret": False, "gcp-service-account-key": False}  # fmt: skip
 
 
+@pytest.mark.parametrize("listed", [True, False])
 @pytest.mark.parametrize(("recipe", "by_name"), sorted(BY_NAME.items()))
-def test_a_create_taken_to_have_made_nothing_is_undone_only_where_its_find_is_by_name(recipe, by_name, monkeypatch):  # fmt: skip
+def test_a_create_taken_to_have_made_nothing_is_undone_only_where_its_find_is_by_name(recipe, by_name, listed, monkeypatch):  # fmt: skip
     # A wait long enough to ask many times, were the find asked again.
     monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.5)
     monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
@@ -1586,19 +1587,32 @@ def test_a_create_taken_to_have_made_nothing_is_undone_only_where_its_find_is_by
     # The plan says so, and keeps saying so when read back.
     assert from_document(json.loads(json.dumps(built.document()))) == built
     asked: list = []
+    find = create.undo[0]
 
     def answer(pipeline, secret):
         asked.append(pipeline)
         if secret:
             return False, "", f"{pipeline[0][0]} failed (exit code 1): {rotate_run.NOTHING_MADE}"
-        return True, "", ""  # nothing found
+        if not listed:
+            return (
+                False,
+                "",
+                f"{pipeline[0][0]} failed (exit code 1)",
+            )  # the find itself could not answer
+        # The list the tool answers with, holding no item of that name.
+        return True, json.dumps({find.select[0]: []} if find.select else ""), ""
 
     results = execute(Plan(built.recipe, built.phase, (), (create,)), False, answer)
     undone = [result.id for result in results if "/undo/" in result.id]
     if by_name:
-        # Found by name, the undo runs, and finds nothing: asked once, since nothing was surely made.
-        assert undone == [f"{create.id}/undo/{create.undo[0].id}"] and len(asked) == 2
-        assert "what was made may still be there: look with" in results[-1].detail
+        # Found by name, the undo runs: asked once, since nothing was surely made.
+        assert undone == [f"{create.id}/undo/{find.id}"] and len(asked) == 2
+        if listed:
+            # It answered, and listed no key of that name: nothing to undo, which is no failed undo.
+            assert statuses(results)[1] == (undone[0], "ok", rotate_run.NOTHING_TO_UNDO)
+        else:
+            assert results[-1].status == "failed"
+            assert "what was made may still be there: look with" in results[-1].detail
     else:
         assert undone == [] and len(asked) == 1
         # gcp's find needs the old key's time, which no step here gave: there is no command to show.
@@ -1636,6 +1650,21 @@ def test_after_a_value_surely_made_only_a_find_by_name_is_asked_again(by_name, m
                 "the output is not plain enough to use in a later step; what was made may still be there: look with tool look",
             )
         ]
+
+
+def test_a_find_by_name_that_lists_nothing_after_a_value_surely_made_is_no_proof_none_was_made(
+    monkeypatch,
+):
+    # The value was made (the store failed), and the listing has not shown it by the end of the wait: the undo fails,
+    # and says the value may still be there. Nothing to undo is said only after a step taken to have made nothing.
+    monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
+    plan = Plan("r", "p", (), (change("break", undo=(read("look", capture="found", matches="[a-z]+", by_name=True), change("clean", "<<found>>"))),))  # fmt: skip
+    answers = {"break": (False, "", "store failed (exit code 2)"), "look": (True, "", "")}
+    results = statuses(execute(plan, False, scripted(answers)))
+    assert results[1:] == [
+        ("break/undo/look", "failed", "the output is not of the expected form; what was made may still be there: look with tool look")
+    ]  # fmt: skip
 
 
 def test_only_a_read_finds_by_name_and_a_plan_without_it_keeps_its_hash():

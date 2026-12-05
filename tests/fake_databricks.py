@@ -33,7 +33,13 @@ def main(argv: list[str]) -> int:
     def option(name: str) -> str:
         return argv[argv.index(name) + 1] if name in argv else ""
 
+    if argv[:2] == ["tokens", "list"] and (state / "list-broken").exists():
+        sys.stderr.write("Error: the service is unavailable\n")
+        return 1
     if any(word in argv for word in words("fail")):
+        if (state / "break-list").exists():
+            # From the failed command on, the list of tokens cannot be had either.
+            (state / "list-broken").touch()
         given = sys.stdin.read() if "put-secret" in argv else SECRET
         sys.stdout.write(f"partial {given}\n")
         sys.stderr.write(f"Error: something went wrong with {given}\n")
