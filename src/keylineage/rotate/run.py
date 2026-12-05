@@ -30,8 +30,9 @@ STEP_TIMEOUT_SECONDS = 120
 MAX_OUTPUT_BYTES = 64 * 1024
 # What `curl` is not given (`http.py`): a config file's place, a file to write TLS session keys to, and a CA that a
 # machine-in-the-middle could hold. Each changes what the request does, or who can read it, in a way the plan's
-# command does not show. curl then checks the vendor's certificate against the CAs it was built to trust, so a proxy
-# that intercepts TLS stops the request (docs/configuration.md).
+# command does not show. curl then checks the vendor's certificate against its default CA store only: a proxy that
+# intercepts TLS with a CA given through one of these is refused, one whose CA is in that store is not, and a proxy
+# named in HTTPS_PROXY is still used (docs/configuration.md).
 CURL_UNSET = ("CURL_HOME", "SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")
 # What a value filled into a step that changes something, or into `curl`, may be: a plain id, never `.`, `/`, `@` or `:`,
 # which can change where a command acts (`_filled`).
@@ -214,11 +215,9 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     environment would log the key.
     """
     curl = command[:1] == (http.PROGRAM,)
-    unset = {
-        vendor.variable
-        for vendor in http.VENDORS.values()
-        if not (curl and f"%{vendor.variable}" in command)
-    } | (set(CURL_UNSET) if curl else set())
+    given = {name for name in http.ADMIN_KEYS if curl and f"%{name}" in command}
+    # No program a run starts writes TLS session keys: the Python tools (aws, az) do so too, when it is set.
+    unset = (http.ADMIN_KEYS - given) | {"SSLKEYLOGFILE"} | (set(CURL_UNSET) if curl else set())
     environ = {name: value for name, value in os.environ.items() if name not in unset}
     if command[:1] == ("databricks",) and "--profile" in command:
         environ = {
@@ -385,8 +384,9 @@ def _filled(step: Step, filled: tuple[tuple[str, ...], ...], captured: dict[str,
     answer could change what a command does: `..` in a path climbs out of it (curl sends `/a/b/../../c` as `/c`), and
     a tool may read a full resource name (`projects/-/.../keys/ID`) over the options that name where it acts. So in a
     step that changes something, and in any `curl` command, a value filled in must be a plain id. A `curl` command,
-    filled in, is checked again too, at a check and at apply, whatever the step does. A read keeps its own checks
-    (`_unwritten`), and may be given a value that is not an id, such as a time.
+    filled in, is checked again too, at a check and at apply, whatever the step does. A read of another tool given
+    a value is checked by `_unwritten` instead, at apply as at a check (`_one`): its shape decides what the value may
+    be (an aws value is never `file://`), so it may be given one that is not an id, such as a time.
     """
     for before, after in zip(step.pipeline, filled, strict=True):
         curl = after[0] == http.PROGRAM
@@ -412,7 +412,8 @@ def _one(
     """Execute one rotation step after substituting captured placeholders.
 
     When `here` is supplied (check mode), re-validates the substituted read command
-    against the allow-list before executing it.
+    against the allow-list before executing it. At apply, a read given a value an earlier step took
+    is re-validated the same way: its value is checked by the read's own shape there, not as an id.
     """
     name = prefix + step.id
     try:
@@ -422,7 +423,12 @@ def _one(
     why = _filled(step, pipeline, captured)
     if why:
         return StepResult(name, step.effect, "failed", detail=why)
-    why = _unwritten(pipeline[0], here) if here is not None and step.effect == "read" else ""
+    filled = bool(placeholders(step.pipeline[0]))
+    why = (
+        _unwritten(pipeline[0], here if here is not None else vault_asked(None))
+        if step.effect == "read" and (here is not None or filled)
+        else ""
+    )
     if why:
         return StepResult(
             name,

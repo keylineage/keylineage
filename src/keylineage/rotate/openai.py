@@ -6,15 +6,16 @@ the Administration API can make: a person's own key is made only in the dashboar
 made is replaced by one of the service account, so the code that read it reads a key no person owns.
 
 The admin key (`OPENAI_ADMIN_KEY`, made in the dashboard's admin keys) is read by `curl` from the
-environment: it is on no command line and in no plan, keylineage never reads it, and no other program a plan
-runs is given it (`run._environment`).
+environment: it is on no command line and in no plan, keylineage never reads it, and no other program keylineage
+starts is given it (`run._environment`, `http.unshared`).
 
 What each request takes and gives is from OpenAI's API reference, read 2026-12-04
 (developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/projects):
 
 - `POST /v1/organization/projects/{project}/service_accounts/{account}/api_keys` makes a key and gives
   it once, in the answer's top-level `value` (`{"id": "key_...", "name": ..., "value": "sk-..."}`). `sed`
-  takes the value out on the way to the store (`JSON_VALUE`); keylineage reads none of it.
+  takes the first `value` that begins `sk-`, as the reference's example does, out on the way to the store
+  (`JSON_VALUE`); keylineage reads none of it.
 - `GET .../api_keys/{key}` describes a key (its `id`, `name`, `status`); with `?include_disabled=true` a
   revoked key too, as `inactive`. `GET .../api_keys` lists the project's keys under `data`, at most 100 at a
   time, with `has_more` when there are more, never with their value: a listing gives `redacted_value` only.
@@ -27,14 +28,17 @@ generation of this name.
 **What the new key may do.** It is made with its name alone: no `scopes`, no spend limit and no expiry. A key's
 description shows its spend limit and expiry but not its scopes, so the old key's cannot be carried over, and the
 reference does not say what a key made without `scopes` may do. Restrict it in the dashboard, or with the API's
-update of a key, before the code that reads it relies on it.
+update of a key, right after `introduce`, which stores and copies it, before anything reads the stores again.
 
 **A project of 100 keys or more is refused** before anything is made (`fewer-than-100-keys`): every later read
 finds a key by name in one listing of 100, and the new key must be in it, so the project must hold 99 at most.
+Keys someone else makes between that read and the create can still push the new key past 100: then `new-key-id`
+finds nothing (the key is stored in the first store only), or the undo's find misses it, as below.
 
 **A listing just after the create.** OpenAI says a listing filtered by status may take time to show a change; the
 plan's listings are not filtered, and nothing is said of them, so they are not retried: a retry is no step a plan
-holds. If `new-key-id` finds nothing, the key was made and stored: find its id in the dashboard, and give it to retire.
+holds. If `new-key-id` finds nothing, the key was made and stored in the first store only, since the copies come
+after it: copy it to the others, and give its id, from the dashboard, to retire.
 If the undo's `find-the-new-key` finds nothing, a key may have been made and not stored: look for one of the new
 name in the dashboard, and delete it.
 

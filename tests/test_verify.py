@@ -500,6 +500,7 @@ def test_a_tool_s_trace_settings_are_not_given_it(tools, monkeypatch):
         "AZURE_CORE_ENABLE_HTTP_LOGGER",
         "CLOUDSDK_CORE_LOG_HTTP",
         "AWS_TRACE",
+        "OPENAI_ADMIN_KEY",  # a vendor's admin key, which only `rotate`'s curl is given
     ):
         monkeypatch.setenv(name, "1")
     monkeypatch.setenv("KEPT_SETTING", "1")
@@ -512,6 +513,7 @@ def test_a_tool_s_trace_settings_are_not_given_it(tools, monkeypatch):
             "AZURE_CORE_ENABLE_HTTP_LOGGER",
             "CLOUDSDK_CORE_LOG_HTTP",
             "AWS_TRACE",
+            "OPENAI_ADMIN_KEY",
         )
     )
 

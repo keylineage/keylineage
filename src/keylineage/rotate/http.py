@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from ..model import bounded
@@ -72,6 +73,20 @@ VENDORS = {
     ),
 }
 _BY_HOST = {f"https://{vendor.host}": name for name, vendor in VENDORS.items()}
+# The variables that hold a vendor's admin key: only the `curl` command that names one is given it.
+ADMIN_KEYS = frozenset(vendor.variable for vendor in VENDORS.values())
+
+
+def unshared(environ: Mapping[str, str]) -> dict[str, str]:
+    """An environment without any vendor's admin key, for a program keylineage starts that is not `curl` sending it.
+
+    Args:
+        environ: The environment the program would be given.
+
+    Returns:
+        The environment without the variables in `ADMIN_KEYS`.
+    """
+    return {name: value for name, value in environ.items() if name not in ADMIN_KEYS}
 
 
 def request(

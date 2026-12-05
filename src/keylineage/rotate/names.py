@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import re
 
-from ..model import bounded
 from ..naming.policy import (
     MAX_NAME_LENGTH,
     Policy,
@@ -22,6 +21,9 @@ from ..naming.policy import (
 from .plan import PlanError
 
 _GENERATION = re.compile(r"(?P<base>.+)__V(?P<n>[1-9][0-9]{0,5})")
+# What a name given is quoted back as, when it is refused: a name of the policy's letters only. Anything else may be a
+# key pasted by mistake (`sk-...`, `pcsk_...`), and is not printed.
+_SHOWN = re.compile(r"[A-Z0-9_]{0,200}")
 
 
 def generation(name: str, policy: Policy, provider: str) -> tuple[str, int, list[str], Schema]:
@@ -52,7 +54,12 @@ def generation(name: str, policy: Policy, provider: str) -> tuple[str, int, list
     ):
         raise PlanError(
             f"name must follow the naming policy's schema for {provider}, {'__'.join(s.upper() for s in schema.segments)}, "
-            f"then the key's generation, __V1, __V2, ...: {bounded(name)!r} does not"
+            "then the key's generation, __V1, __V2, ...: "
+            + (
+                f"{name!r} does not"
+                if _SHOWN.fullmatch(name)
+                else "the name given does not, and holds more than upper-case letters, digits and _"
+            )
         )
     if len(found["base"]) > MAX_NAME_LENGTH:
         raise PlanError(

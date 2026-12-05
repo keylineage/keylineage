@@ -1,9 +1,10 @@
 """The vendor tools keylineage asks through: whether each is installed, at what version, and as whom it is logged in.
 
-Every store and host is asked through its own command-line tool, which holds the login; keylineage
-holds none. A vendor with no tool of its own (OpenAI) is asked with `curl`, which holds no login: it
-sends an admin key the operator puts in an environment variable (`rotate/http.py`), and only `curl` is
-given that variable. This says, for each tool, what is ready: its version, and who it is logged in as,
+Every store and host with a command-line tool of its own is asked through it, and that tool holds the
+login; keylineage holds none. A vendor with no tool of its own (OpenAI) is asked with `curl`, which
+holds no login: it sends an admin key the operator gives keylineage in an environment variable
+(`rotate/http.py`), and of the programs keylineage starts only a plan's `curl` is given it
+(`http.unshared`). This says, for each tool, what is ready: its version, and who it is logged in as,
 asked by a command that prints no secret (a name, an ARN, an email; never a token), and, for a command
 that needs an admin key, whether its variable is set (never its value). It says how to install a
 missing one, and never installs it: an install that needs a Homebrew tap of the vendor's says so,
@@ -269,9 +270,15 @@ def report(
     needed = [yes for state, yes in zip(states, ready, strict=True) if state["tool"] not in either]
     one_of = [yes for state, yes in zip(states, ready, strict=True) if state["tool"] in either]
     found = os.environ if environ is None else environ
-    unset = [name for name in VARIABLES.get(wanted, ()) if name not in found]
+    # Set and empty is not set: curl then sends an empty key, and the vendor refuses it. Only that it is empty is asked.
+    unset = [name for name in VARIABLES.get(wanted, ()) if not found.get(name)]
     lines += [
-        f"  {name} {'not set: read -rs ' + name + ' && export ' + name if name in unset else 'set'}"
+        f"  {name} "
+        + (
+            f'not set: read -rs {name}, then run {name}="${name}" keylineage ...'
+            if name in unset
+            else "set"
+        )
         for name in VARIABLES.get(wanted, ())
     ]
     able = all(needed) and (any(one_of) or not either) and not unset

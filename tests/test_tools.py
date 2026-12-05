@@ -173,8 +173,11 @@ def test_the_admin_key_curl_sends_must_be_set_and_its_value_is_never_shown(monke
     text, able = report(run, "rotate openai-api-key", {})
     assert not able and text.splitlines()[0] == "keylineage tools: rotate openai-api-key: NOT ready"
     assert (
-        "  OPENAI_ADMIN_KEY not set: read -rs OPENAI_ADMIN_KEY && export OPENAI_ADMIN_KEY\n" in text
+        '  OPENAI_ADMIN_KEY not set: read -rs OPENAI_ADMIN_KEY, then run OPENAI_ADMIN_KEY="$OPENAI_ADMIN_KEY" keylineage ...\n'
+        in text
     )
+    # Set and empty is not set: curl would send an empty key.
+    assert not report(run, "rotate openai-api-key", {"OPENAI_ADMIN_KEY": ""})[1]
     monkeypatch.setenv("OPENAI_ADMIN_KEY", TOKEN)
     text, able = report(run, "rotate openai-api-key")
     assert able and "  OPENAI_ADMIN_KEY set\n" in text and TOKEN not in text

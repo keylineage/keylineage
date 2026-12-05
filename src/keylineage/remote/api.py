@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ..model import bounded
+from ..rotate.http import unshared
 from .config import Source
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
@@ -78,7 +79,7 @@ def run_cli(argv: Sequence[str], cwd: str | None = None) -> tuple[int, bytes, st
         The exit code, standard output and standard error.
     """
     env = {
-        **os.environ,
+        **unshared(os.environ),
         "GH_PROMPT_DISABLED": "1",
         "GH_NO_UPDATE_NOTIFIER": "1",
         "NO_PROMPT": "1",

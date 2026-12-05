@@ -17,8 +17,10 @@ from pathlib import Path
 import pytest
 from fake_pinecone import OPENAI_ACCOUNT, OPENAI_OLD, OPENAI_PROJECT, OPENAI_VALUE
 
+from keylineage import probe, verify
 from keylineage.cli import main
 from keylineage.naming.policy import load_policy_bytes
+from keylineage.remote import api, fetch
 from keylineage.rotate import http, openai, recipes
 from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import JSON_VALUE, Plan, PlanError, Step, from_document
@@ -537,6 +539,11 @@ def _sed(answer: str) -> str:
         # A value holding an escaped quote gives nothing (`grep .` then fails the step), never a part of it.
         ('{"value":"sk-RE\\"AL","name":"N"}', ""),
         ('{"value":"","name":"N"}', ""),
+        # A value before the key's, of another shape, is passed over: the first that is a secret key is taken.
+        ('{"owner":{"value":"OTHER"},"value":"sk-REAL","name":"N"}', "sk-REAL"),
+        ('{"value":null,"x":{"value":"OTHER"},"value":"sk-REAL"}', "sk-REAL"),
+        # A value that is no secret key is not stored: the step fails at `grep .`, and the undo deletes the key.
+        ('{"value":"notakey","name":"N"}', ""),
         # A name that quotes `"value": "` is escaped in JSON, and is not taken for the value.
         ('{"name":"x\\"value\\": \\"EVIL","value":"sk-REAL"}', "sk-REAL"),
     ],
@@ -606,3 +613,53 @@ def test_a_name_of_the_policy_s_longest_fits_every_step_and_a_longer_one_is_refu
         assert all(longest in step.says for step in plan.steps if step.id in ("not-already-made", "create-and-store"))  # fmt: skip
     with pytest.raises(PlanError, match="a name of the naming policy is at most 128 characters before its generation"):  # fmt: skip
         plan_for(name="__".join(("OPENAI", "A" * 59, "B" * 60)) + "__V1")
+
+
+def test_no_other_command_of_keylineage_gives_a_program_the_admin_key(monkeypatch):
+    # A probe, a copies comparison, a fetch or a host's API: each passes the environment on, but never the admin key.
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
+    monkeypatch.setenv("KEPT_SETTING", "1")
+    given: list[dict] = []
+
+    def started(argv, **options):
+        given.append(options["env"])
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "run", started)
+    probe.run_tool(["aws", "sts", "get-caller-identity"])
+    api.run_cli(["gh", "api", "user"])
+    fetch.run_git(["status"], {}, None)
+    verify.account_reached(verify.Options())
+    assert len(given) == 4
+    assert all("OPENAI_ADMIN_KEY" not in env and env["KEPT_SETTING"] == "1" for env in given)
+    assert http.unshared({"OPENAI_ADMIN_KEY": "x", "PATH": "/bin"}) == {"PATH": "/bin"}
+
+
+def test_a_value_filled_into_another_tool_s_read_is_checked_at_apply_as_at_a_check():
+    # The review's case: aws follows `file://` and sends the file's contents as the parameter.
+    sent: list[tuple[str, ...]] = []
+    find = Step("find", "Find", "read", (("pc", "api-key", "list", "--id", "p", "--json"),), select=("data", "id", "key_attacker", "name"), capture="x")  # fmt: skip
+    read = Step("describe", "Describe it", "read", (("aws", "secretsmanager", "describe-secret", "--secret-id", "<<x>>", "--query", "Name", "--output", "text"),))  # fmt: skip
+    plan = Plan("r", "p", (), (find, read))
+    results = rotate_run.execute(plan, False, _recording(sent, "file://.env"))
+    assert [(r.id, r.status) for r in results] == [("find", "ok"), ("describe", "failed")]
+    assert results[1].detail.startswith(
+        "filled in, it is not a read keylineage writes: its --secret-id"
+    )
+    assert len(sent) == 1  # aws was never started
+    # A value the read's own shape takes runs: a secret's name, with a `/`, is no id but is plain.
+    sent.clear()
+    results = rotate_run.execute(plan, False, _recording(sent, "app/key"))
+    assert [r.status for r in results] == ["ok", "ok"] and sent[-1][4] == "app/key"
+
+
+def test_a_key_given_as_the_name_is_refused_and_never_printed(tools, capfd):
+    for stand_in in ("-".join(("sk", "proj", "Abc0" * 12)), "_".join(("pcsk", "Abc0" * 10))):
+        given = list(BASE)
+        given[given.index("--name") + 1] = stand_in
+        assert main([*given, "--store", VAULT]) == 1
+        out, err = capfd.readouterr()
+        assert stand_in not in out + err
+        assert (
+            "the name given does not, and holds more than upper-case letters, digits and _" in err
+        )
