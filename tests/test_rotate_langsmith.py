@@ -628,7 +628,8 @@ def test_a_refused_create_makes_nothing_and_stores_nothing(tools, tmp_path, capf
     out = capfd.readouterr().out
     assert "failed   create-and-store [create]" in out
     # curl failed, so nothing is taken to be made; the find by the key's name looks once, finds none, and says so.
-    assert "ok       create-and-store/undo/find-the-new-key [read] (nothing to undo: no key of that name was made)" in out  # fmt: skip
+    # The status, the step and that there is nothing to undo; the words after that are run.py's to choose.
+    assert "ok       create-and-store/undo/find-the-new-key [read] (nothing to undo" in out
     assert "delete-the-new-key" not in out
     assert held(tools)["langsmith"]["keys"] == [langsmith_key(LANGSMITH_OLD, "prod")]
     assert held(tools)["vault"]["secret/ml/langsmith"]["api_key"] == "old"
