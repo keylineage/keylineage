@@ -459,7 +459,9 @@ class Scope:
 def _scoped(document: dict, scope: Scope, others: Sequence[Scope]) -> tuple[dict, dict, list[dict]]:
     """The graph as one environment sees it; as it sees it with what no environment takes in; and that.
 
-    An object of another environment is left out of all three: it is another cluster's.
+    An object of another environment is left out of all three: it is another cluster's. So is what the
+    scan could not read in a file only another environment takes in, judged by the units the graph
+    reads that file in, or by the file alone when it shows nothing of it.
     """
     nodes = {str(node.get("id", "")): node.get("attrs") or {} for node in document.get("nodes", [])}
     common: list[dict] = []
@@ -480,9 +482,27 @@ def _scoped(document: dict, scope: Scope, others: Sequence[Scope]) -> tuple[dict
             mine.append(edge)
         elif not any(other.takes(unit, files) for other in others):
             nowhere.append(edge)
+    read_in: dict[str, set[str]] = defaultdict(set)
+    for edge in document.get("edges", []):
+        for end in (str(edge.get("src", "")), str(edge.get("dst", ""))):
+            if end.split(":", 1)[0] in ("k8s-secret", "workload"):
+                for found in edge.get("evidence", []):
+                    read_in[str(found.get("file", ""))].add(str(nodes.get(end, {}).get("unit", "")))
+
+    def anothers(entry: dict) -> bool:
+        file = str(entry.get("file", ""))
+        units = read_in.get(file) or {""}
+        return not any(scope.takes(unit, [file]) for unit in units) and any(
+            other.takes(unit, [file]) for other in others for unit in units
+        )
+
+    kept = {
+        key: [entry for entry in document.get(key, []) if not anothers(entry)]
+        for key in ("unresolved", "notes")
+    }
     return (
-        document | {"edges": common + mine},
-        document | {"edges": common + mine + nowhere},
+        document | kept | {"edges": common + mine},
+        document | kept | {"edges": common + mine + nowhere},
         nowhere,
     )
 

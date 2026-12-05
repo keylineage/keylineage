@@ -300,6 +300,9 @@ def test_env_writes_one_sealed_plan_per_environment_each_after_the_one_before(tm
     for plan in plans:
         assert {c[1] for s in plan["steps"] for c in s["pipeline"] if c[1].startswith("--context=")} == {f"--context={plan['inputs']['context']}"}  # fmt: skip
     assert "Environment prod: context prod, namespace ml; plan 3 of 3.\n" in printed
+    # Dev and stage still hold the old key in prod when they have run: retire after the last plan only.
+    assert printed.count("Retire the old key only once the last plan of the chain (prod) has run to its end") == 2  # fmt: skip
+    assert printed.count("Retire the old key only once this plan has run to its end") == 1
     assert f"It runs after the plan {plans[1]['hash']}: `rotate apply` refuses it until an apply log beside it shows that plan applied with every step ok." in printed  # fmt: skip
     assert [line.removeprefix("plan hash: ") for line in printed.splitlines() if line.startswith("plan hash: ")] == [p["hash"] for p in plans]  # fmt: skip
 
@@ -359,8 +362,47 @@ def test_a_chain_is_written_whole_or_not_at_all(tmp_path, capfd):
     files = {k: v for k, v in TREE.items() if k != "overlays/prod/kustomization.yaml"} | {"overlays/prod/kustomization.yaml": "resources:\n  - index.yaml\n"}  # fmt: skip
     graph, space = _tree(tmp_path, files)
     code, _, err = _plan(capfd, graph, space, "--env", "dev,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
-    assert code == 1 and "the graph shows no ExternalSecret in environment prod, namespace ml that copies cred" in err  # fmt: skip
+    assert code == 1 and "the graph shows no ExternalSecret in environment prod, namespace ml that copies cred: nothing for this plan to refresh; namespace ml is declared in environment prod: if the credential is not deployed there, remove it from the environment\n" in err  # fmt: skip
     assert not list(tmp_path.glob("sync*.json"))
+
+
+def test_a_declared_namespace_with_nothing_in_it_is_named_as_why_the_chain_stops(tmp_path, capfd):
+    # The base deploys to `ml` alone; stage also declares `ml2`, where nothing of the credential is.
+    files = TREE | {"base/kustomization.yaml": "namespace: ml\n" + TREE["base/kustomization.yaml"]}
+    stage = ENVIRONMENTS.replace('namespaces = ["ml"]\npaths = ["overlays/stage/**"]', 'namespaces = ["ml", "ml2"]\npaths = ["overlays/stage/**"]')  # fmt: skip
+    graph, space = _tree(tmp_path, files, stage)
+    code, _, err = _plan(capfd, graph, space, "--env", "dev,stage,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
+    assert code == 1 and "namespace ml2 that copies cred: nothing for this plan to refresh; namespace ml2 is declared in environment stage: if the credential is not deployed there, remove it from the environment, or plan the others with --namespace\n" in err  # fmt: skip
+    assert _plan(capfd, graph, space, "--env", "stage", "--namespace", "ml")[0] == 0
+
+
+def test_a_plan_before_the_last_names_the_last_and_its_namespace_when_it_has_several(tmp_path, capfd):  # fmt: skip
+    graph, space = _tree(tmp_path, TREE, ENVIRONMENTS.replace('namespaces = ["ml"]\npaths = ["overlays/prod/**"]', 'namespaces = ["ml", "ml3"]\npaths = ["overlays/prod/**"]'))  # fmt: skip
+    code, printed, err = _plan(capfd, graph, space, "--env", "dev,prod")
+    assert code == 0, err
+    assert printed.count("Retire the old key only once the last plan of the chain (prod, namespace ml3) has run to its end") == 2  # fmt: skip
+
+
+def test_an_overlay_s_namespace_is_the_one_its_environment_plans(tmp_path, capfd):
+    files = TREE | {"overlays/prod/kustomization.yaml": "namespace: ml-prod\nresources:\n  - ../../base\n  - index.yaml\n"}  # fmt: skip
+    graph, space = _tree(tmp_path, files, ENVIRONMENTS.replace('namespaces = ["ml"]\npaths = ["overlays/prod/**"]', 'namespaces = ["ml-prod"]\npaths = ["overlays/prod/**"]'))  # fmt: skip
+    code, _, err = _plan(capfd, graph, space, "--env", "dev,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
+    assert code == 0, err
+    prod = json.loads((tmp_path / "sync.prod.json").read_text())["inputs"]
+    assert (prod["namespace"], prod["external_secrets"], prod["workloads"]) == ("ml-prod", "pinecone", "Deployment/search, StatefulSet/index")  # fmt: skip
+    assert not any(key.startswith("not_handled_") and "namespace" in value for key, value in prod.items())  # fmt: skip
+
+
+def test_what_the_scan_could_not_read_is_listed_only_in_the_plans_of_its_environment(tmp_path, capfd):  # fmt: skip
+    files = TREE | {"overlays/stage/kustomization.yaml": "resources:\n  - ../../base\n  - https://github.com/example/infra//base?ref=v1\n", "overlays/prod/kustomization.yaml": "resources:\n  - ../../base\n  - index.yaml\npatches:\n  - path: patch.yaml\n"}  # fmt: skip
+    graph, space = _tree(tmp_path, files)
+    for env, mine, theirs in (("dev", [], ["remote", "patches"]), ("stage", ["remote"], ["patches"]), ("prod", ["patches"], ["remote"])):  # fmt: skip
+        code, _, err = _plan(
+            capfd, graph, space, "--env", env, "--out", str(tmp_path / "sync.json")
+        )
+        assert code == 0, err
+        lines = " ".join(v for k, v in json.loads((tmp_path / f"sync.{env}.json").read_text())["inputs"].items() if k.startswith("not_handled_"))  # fmt: skip
+        assert all(word in lines for word in mine) and not any(word in lines for word in theirs), (env, lines)  # fmt: skip
 
 
 def test_a_render_is_its_environment_s_by_its_file(tmp_path, capfd, monkeypatch):
@@ -388,6 +430,43 @@ def test_a_render_is_its_environment_s_by_its_file(tmp_path, capfd, monkeypatch)
     monkeypatch.undo()
     code, _, err = _plan(capfd, graph, space, "--env", "dev")
     assert code == 1 and "the graph shows no ExternalSecret in environment dev" in err
+    # One scan reads one render of a chart: each environment is found in a graph of its own, in one chain.
+    dev_graph = tmp_path / "graph.dev.json"
+    assert main(["scan", str(tmp_path / "tree"), "--copies", str(copies), "--rendered", f"charts/api={tmp_path / 'dev.yaml'}", "--json", str(dev_graph)]) == 0  # fmt: skip
+    plan = ["rotate", "plan", "kubernetes-sync", "--credential", "cred", "--workspace", str(space), "--env", "dev,prod"]  # fmt: skip
+    for graphs in ([f"--graph=dev={dev_graph}", f"--graph=prod={graph}"], [f"--graph=dev={dev_graph}", f"--graph={graph}"]):  # fmt: skip
+        capfd.readouterr()
+        assert main([*plan, *graphs, "--out", str(tmp_path / "chain.json")]) == 0, capfd.readouterr().err  # fmt: skip
+        dev, prod = (
+            json.loads((tmp_path / f"chain.{n}.json").read_text()) for n in ("dev", "prod")
+        )
+        assert (dev["inputs"]["external_secrets"], prod["inputs"]["after"]) == ("pinecone", dev["hash"])  # fmt: skip
+    for graphs, said in (
+        (
+            [f"--graph=dev={dev_graph}", f"--graph=dev={graph}"],
+            "--graph is given twice for environment dev: give it once",
+        ),
+        (
+            [f"--graph={graph}", f"--graph={dev_graph}"],
+            "--graph is given twice for every environment: give it once",
+        ),
+        (
+            [f"--graph=dev={dev_graph}"],
+            "--credential finds what each environment reads in a graph: give --graph FILE, or --graph prod=FILE",
+        ),
+    ):
+        capfd.readouterr()
+        assert main([*plan, *graphs]) == 1
+        assert said in capfd.readouterr().err
+    capfd.readouterr()
+    assert main([*plan[:-1], "dev", f"--graph=prod={graph}", f"--graph=dev={dev_graph}"]) == 1
+    assert f"--graph prod={graph} is for environment prod, which --env does not plan" in capfd.readouterr().err  # fmt: skip
+    for recipe in (
+        ["kubernetes-sync", "--context", "prod", "--namespace", "ml"],
+        ["pinecone-api-key"],
+    ):
+        assert main(["rotate", "plan", *recipe, "--credential", "cred", "--graph", str(graph), "--graph", str(dev_graph)]) == 1  # fmt: skip
+        assert "--graph is given once: only with --env, once for each environment as --graph ENV=FILE" in capfd.readouterr().err  # fmt: skip
 
 
 # --- `rotate apply` runs a plan only after the one before it ---------------------------------------------

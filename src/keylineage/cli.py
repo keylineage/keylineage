@@ -852,6 +852,40 @@ def _environments(args: argparse.Namespace) -> list[tuple[workspace.Environment,
     return plans
 
 
+def _graphs(args: argparse.Namespace, plans: list, declared: Sequence[str]) -> dict[str, str]:
+    """The graph each plan is found in, by its environment's name: "" for a plan of none, or for every one.
+
+    One scan reads one render of a chart, so the environments of a chart are found each in a graph of
+    its own: `--graph dev=g.dev.json --graph prod=g.prod.json`. A plain `--graph G` is every other's.
+    """
+    if not plans:
+        if len(args.graph) > 1:
+            raise ValueError(
+                "--graph is given once: only with --env, once for each environment as --graph ENV=FILE"
+            )
+        return {"": args.graph[0]} if args.graph else {}
+    planned = {env.name for env, _ in plans}
+    found: dict[str, str] = {}
+    for value in args.graph:
+        name, equals, path = value.partition("=")
+        key = name if equals and name in declared else ""
+        if key and key not in planned:
+            raise ValueError(
+                f"--graph {bounded(value)} is for environment {key}, which --env does not plan"
+            )
+        if key in found:
+            raise ValueError(
+                f"--graph is given twice for {f'environment {key}' if key else 'every environment'}: give it once"
+            )
+        found[key] = path if key else value
+    lacking = [name for name in planned if name not in found and "" not in found]
+    if args.credential and lacking:
+        raise ValueError(
+            f"--credential finds what each environment reads in a graph: give --graph FILE, or --graph {sorted(lacking)[0]}=FILE"
+        )
+    return found
+
+
 def _env_out(out: str, env: str, namespace: str, several: bool) -> str:
     """Where a plan of an environment is written: `sync.json` gives `sync.prod.json`, or `sync.prod.ml.json`."""
     stem = out.removesuffix(".json")
@@ -875,7 +909,6 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
     plans = _environments(args)
     # The plan's own force-sync value: an ExternalSecret refreshes only when its annotations change.
     force_sync = datetime.now(UTC).strftime("keylineage-%Y%m%dT%H%M%SZ")
-    graph = _load_graph(args.graph) if args.credential else None
     # Every environment the workspace declares: what one takes in is its cluster's, never another's plan's.
     scopes = {
         env.name: kubernetes.Scope(
@@ -883,9 +916,16 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
         )
         for env in (workspace.load(args.workspace).environments if plans else ())
     }
+    graphs = _graphs(args, plans, list(scopes))
+    loaded: dict[str, dict] = {}
     made: list[tuple[str, rotate_plan.Plan, list[str]]] = []
     after = ""
+    last = plans[-1] if plans else None
     for number, (env, namespace) in enumerate(plans or [(None, args.namespace)], 1):
+        path = graphs.get(env.name if env else "", graphs.get("", ""))
+        if args.credential and path not in loaded:
+            loaded[path] = _load_graph(path)
+        graph = loaded.get(path) if args.credential else None
         context = env.context if env else args.context
         options = vars(args) | {
             "force_sync": force_sync,
@@ -916,9 +956,17 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                 [scope for name, scope in scopes.items() if env and name != env.name],
             )
             if not synced and not args.external_secret:
+                # The usual cause, in a chain: a namespace the environment declares that the credential is not in.
+                cause = (
+                    f"; namespace {namespace} is declared in environment {env.name}: if the credential is not deployed "
+                    "there, remove it from the environment"
+                    + (", or plan the others with --namespace" if len(env.namespaces) > 1 else "")
+                    if env
+                    else ""
+                )
                 raise ValueError(
                     f"the graph shows no ExternalSecret in {f'environment {env.name}, ' if env else ''}namespace {namespace} "
-                    f"that copies {bounded(args.credential)}: nothing for this plan to refresh"
+                    f"that copies {bounded(args.credential)}: nothing for this plan to refresh{cause}"
                     + "".join(f"\n  not handled: {line}" for line in not_handled)
                 )
             options |= {
@@ -935,8 +983,16 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                 "Named by hand: what else reads the credential is not known here (--credential LABEL --graph FILE finds it)."
             )
         plan = recipes.build(args.recipe, args.phase or "sync", options)
+        # In a chain, a later cluster still holds the old key when this plan has run.
+        until = (
+            f"the last plan of the chain ({last[0].name}"
+            + (f", namespace {last[1]}" if len(last[0].namespaces) > 1 else "")
+            + ")"
+            if last and number < len(plans)
+            else "this plan"
+        )
         above.append(
-            "Retire the old key only once this plan has run to its end: until then, a pod may still hold it. "
+            f"Retire the old key only once {until} has run to its end: until then, a pod may still hold it. "
             "keylineage does not stop a retire plan that is run anyway."
         )
         above.append(
@@ -969,6 +1025,7 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
     if args.rotate_command == "plan" and args.recipe == kubernetes.RECIPE:
         return _kubernetes_sync(args)
     if args.rotate_command == "plan":
+        args.graph = _graphs(args, [], ()).get("", "")
         if args.credential and (args.store or not args.graph):
             raise ValueError(
                 "--credential takes the stores from a graph's copies of it: give --graph, and no --store"
@@ -2008,9 +2065,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     plan_parser.add_argument(
         "--graph",
-        default="",
+        action="append",
+        default=[],
         metavar="FILE",
-        help="a graph written by `scan --json`: who uses each --store is printed over the plan's hash, and a store Terraform writes, or one whose account is not pinned, is refused; kubernetes-sync: where --credential finds the ExternalSecrets and workloads",
+        help="a graph written by `scan --json`: who uses each --store is printed over the plan's hash, and a store Terraform writes, or one whose account is not pinned, is refused; kubernetes-sync: where --credential finds the ExternalSecrets and workloads, and with --env, ENV=FILE for one environment's graph (a chart's render is read one to a scan), repeated",
     )
     plan_parser.add_argument(
         "--out", metavar="FILE", help="also write the plan to FILE, for `check` and `apply`"

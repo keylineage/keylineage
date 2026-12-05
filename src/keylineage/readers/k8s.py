@@ -287,10 +287,18 @@ def scalar(node: yaml.Node | None) -> str:
 
 class _Context:
     def __init__(
-        self, rel: str, unit: str, repository: str, facts: Facts, index: LineIndex
+        self,
+        rel: str,
+        unit: str,
+        repository: str,
+        facts: Facts,
+        index: LineIndex,
+        namespace: str = "",
     ) -> None:
         self.rel = rel
         self.unit = unit
+        # The namespace a kustomization gives every object of this file in this unit; empty for none.
+        self.namespace = namespace
         self.repository = repository
         self.facts = facts
         self.index = index
@@ -325,7 +333,15 @@ class _Context:
         )
 
 
-def read(rel: str, text: str, unit: str, repository: str, facts: Facts, index: LineIndex) -> None:
+def read(
+    rel: str,
+    text: str,
+    unit: str,
+    repository: str,
+    facts: Facts,
+    index: LineIndex,
+    namespace: str = "",
+) -> None:
     """Parse Kubernetes/ESO/Argo YAML manifests in `text` and record secret facts.
 
     Args:
@@ -335,6 +351,8 @@ def read(rel: str, text: str, unit: str, repository: str, facts: Facts, index: L
         repository: Repository identifier owning `rel`.
         facts: Shared `Facts` accumulator mutated with discovered nodes, edges, and notes.
         index: Precomputed `LineIndex` for `text`.
+        namespace: The namespace a kustomization gives the file's objects in this unit, which
+            replaces theirs, as Kustomize does; empty for none.
     """
     if "apiVersion" not in text or _READ_KIND.search(text) is None:
         return
@@ -344,7 +362,7 @@ def read(rel: str, text: str, unit: str, repository: str, facts: Facts, index: L
         facts.notes.add(
             Note(rel, kind, "structure not read past the error; line patterns still apply")
         )
-    context = _Context(rel, unit, repository, facts, index)
+    context = _Context(rel, unit, repository, facts, index, namespace)
     for document in documents:
         if scalar(child(document, "kind")) == "List":
             for item in items(child(document, "items")):
@@ -385,7 +403,7 @@ def _object(c: _Context, obj: yaml.Node) -> None:
     if namespace_node is not None and namespace and not _NAME.fullmatch(namespace):
         c.unresolved(namespace_node, READER_OBJECT, f"{kind} namespace is templated", namespace)
         return
-    namespace = namespace or NOT_WRITTEN
+    namespace = c.namespace or namespace or NOT_WRITTEN
     if kind in _POD_SPEC:
         _workload(c, obj, kind, namespace, name)
     elif kind == "Secret":
@@ -415,7 +433,7 @@ def _unread(c: _Context, obj: yaml.Node, kind: str, api: str) -> None:
         )
         return
     namespace = scalar(dig(obj, "metadata", "namespace"))
-    namespace = namespace if _NAME.fullmatch(namespace) else NOT_WRITTEN
+    namespace = c.namespace or (namespace if _NAME.fullmatch(namespace) else NOT_WRITTEN)
     spec = next(
         (
             found

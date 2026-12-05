@@ -591,7 +591,11 @@ keylineage rotate plan kubernetes-sync --env dev,stage,prod --workspace keylinea
 keylineage rotate apply sync.dev.json --approve DEV_HASH
 keylineage rotate apply sync.stage.json --approve STAGE_HASH   # refused until dev has run
 keylineage rotate apply sync.prod.json --approve PROD_HASH     # refused until stage has run
+keylineage rotate plan pinecone-api-key --phase retire ...     # only once sync.prod.json has run to its end
 ```
+
+Retire the old key only after the last plan, `sync.prod.json`, has run to its end: until then, stage
+and prod may still hold it. Every plan before the last says so, naming the last.
 
 - **An environment.** `context` is one context of your kubeconfig. `namespaces` are one or more, one
   plan each; `--namespace` narrows that to one. `paths` are globs over the tree's files as the graph
@@ -603,19 +607,37 @@ keylineage rotate apply sync.prod.json --approve PROD_HASH     # refused until s
   of each overlay that takes it in. So `deploy/overlays/prod/**` takes in the base as prod deploys
   it, and the same base is dev's too, as dev deploys it. An object two environments take in is in both
   plans.
-- **What the scan cannot place.** A remote base (`git::`, `github.com/...`) is not followed. A
-  transform it does not apply (`patches`, `components`, `replacements` and the rest) is listed as not
-  handled, as before; `namespace`, `namePrefix` and `nameSuffix` rename all of a unit's objects
-  together, so the join still holds, but the names a plan uses are those the files give. A chart's
-  templates are the same files in every environment, so a chart is told apart by its render: name the
-  render an environment deploys under `renders` (from the workspace file's folder), and give the
-  same render to the scan with `rendered`.
+- **An overlay's namespace.** The scan applies a kustomization's `namespace:` as Kustomize does: to
+  every object the overlay takes in, its bases' included, the outermost first. So an overlay with
+  `namespace: ml-prod` deploys the base to `ml-prod`, and prod declares `namespaces = ["ml-prod"]`. A
+  file taken in under two namespaces is given neither, and listed.
+- **What the scan cannot place.** `namePrefix` and `nameSuffix` are not applied, and are listed as not
+  handled: a plan uses the files' names, so under them its reads before any change find nothing, and
+  it stops. Refresh those by hand. A remote base (`git::`, `github.com/...`) is not followed, and is
+  listed. A transform the scan does not apply (`patches`, `components`, `replacements` and the rest)
+  is listed, as before.
+- **A chart.** A chart's templates are the same files in every environment, so a chart is told apart
+  by its render: name the render an environment deploys under `renders` (from the workspace file's
+  folder). One scan reads one render of a chart, so scan each environment's render on its own and
+  give each plan its graph: `--graph dev=graph.dev.json --graph prod=graph.prod.json`. A plain
+  `--graph G` is the graph of every environment not named. The chain holds across them:
+
+  ```sh
+  keylineage scan keylineage.toml --rendered charts/api=renders/dev.yaml --json graph.dev.json
+  keylineage scan keylineage.toml --rendered charts/api=renders/prod.yaml --json graph.prod.json
+  keylineage rotate plan kubernetes-sync --env dev,prod --workspace keylineage.toml \
+    --credential pinecone-prod --graph dev=graph.dev.json --graph prod=graph.prod.json --out sync.json
+  ```
 - **What no environment takes in** is never guessed into one. Each such object the plan would have
   taken is listed as not handled, with its file and line and the unit it was read in. Add its path
   to the environment it is deployed to, or plan it with `--context`. What another environment takes in
-  is that environment's cluster, and left out of this plan.
+  is that environment's cluster, and left out of this plan. So is what the scan could not read in a
+  file only another environment takes in: an entry is judged by the units its file is read in, or by
+  the file alone. What the scan could not read in a file no environment takes in is in every plan.
 - **Files.** `--out sync.json` writes `sync.ENV.json`, or `sync.ENV.NAMESPACE.json` for an environment
   of several namespaces. Every plan is made before any is written: if one cannot be made, none is.
+  The usual cause is a namespace an environment declares where the credential is not deployed: the
+  error names it. Remove it from the environment, or plan the others with `--namespace`.
 - **The plan says which environment.** Its inputs record `env`, and each after the first records
   `after`, the hash of the plan before it. The text above the hash names the environment, its
   context and namespace, and the plan it runs after.
@@ -635,7 +657,8 @@ What it proves is what the log says, and no more:
 - the cluster may have changed since: by hand, by another tool, or by a GitOps controller;
 - the context's name is what was checked, not the server it points to;
 - only plans made together, by one `--env A,B,C`, are ordered. A plan made alone with `--env prod`
-  records no `after`, and runs whenever it is approved.
+  records no `after`, and runs whenever it is approved;
+- at most 256 logs in the folder, each at most 16 MiB, are read: a log past those is not seen.
 
 **One key for every environment, or one each.** When dev, stage and prod read the same store entry, it
 is one credential, and `--env dev,stage,prod` orders its refresh across the three. When each reads its

@@ -356,7 +356,6 @@ def test_unfollowed_resources_prevent_false_dead_and_record_unresolved(tmp_path:
     # whole unit keep theirs (the audit of #57, 2026-11-30).
     ("extra_yaml", "expected_reason", "downgrades_orphan"),
     [
-        ("namespace: prod\n", "unapplied: namespace", False),
         ("namePrefix: prod-\n", "unapplied: namePrefix", False),
         ("nameSuffix: -v2\n", "unapplied: nameSuffix", False),
         (
@@ -933,3 +932,95 @@ def test_places_that_each_lead_to_the_same_two_entries_are_still_not_known(tmp_p
     assert gap["kind"] == "multiple-bindings"
     fills = {e["dst"] for e in document["edges"] if e["kind"] == "synced-from"}
     assert {"aws-sm:prod/openai", "aws-sm:prod/other"} <= fills
+
+
+NS_ES = (
+    "apiVersion: external-secrets.io/v1\nkind: ExternalSecret\nmetadata:\n  name: api\nNAMESPACE"
+    "spec:\n  secretStoreRef: {name: vault}\n  target: {name: api-creds}\n  data:\n"
+    "    - secretKey: k\n      remoteRef: {key: app/api, property: k}\n"
+)
+NS_DEPLOYMENT = (
+    "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nNAMESPACE"
+    "spec:\n  template:\n    spec:\n      containers:\n        - name: c\n"
+    "          envFrom:\n            - secretRef: {name: api-creds}\n"
+)
+
+
+def _namespaced(tmp_path: Path, files: dict[str, str]) -> tuple[list[str], list[str]]:
+    write_tree(tmp_path, files)
+    document = scan(str(tmp_path))
+    ids = sorted(
+        n["id"] for n in document["nodes"] if n["id"].startswith(("workload:", "k8s-secret:"))
+    )
+    return ids, [u["reason"] for u in document["unresolved"] if u["reader"] == "kustomize"]
+
+
+def test_a_kustomization_s_namespace_is_given_to_every_object_it_takes_in_the_outermost_first(
+    tmp_path: Path,
+):
+    # As Kustomize does: the base's own `namespace:` is the overlay's when the overlay sets none, and
+    # the overlay's replaces it, and the files', when it does. A plan of that namespace then finds them.
+    ids, unread = _namespaced(
+        tmp_path,
+        {
+            "base/kustomization.yaml": "namespace: base-ns\nresources:\n  - es.yaml\n  - web.yaml\n",
+            "base/es.yaml": NS_ES.replace("NAMESPACE", "  namespace: written\n"),
+            "base/web.yaml": NS_DEPLOYMENT.replace("NAMESPACE", ""),
+            "prod/kustomization.yaml": "namespace: ml-prod\nresources:\n  - ../base\n",
+            "dev/kustomization.yaml": "resources:\n  - ../base\n",
+        },
+    )
+    assert ids == [
+        "k8s-secret:dev:base-ns/api-creds",
+        "k8s-secret:dev:base-ns/api-creds#k",
+        "k8s-secret:prod:ml-prod/api-creds",
+        "k8s-secret:prod:ml-prod/api-creds#k",
+        "workload:dev:Deployment/base-ns/web",
+        "workload:prod:Deployment/ml-prod/web",
+    ]
+    assert unread == []
+
+
+def test_a_file_taken_in_under_two_namespaces_is_given_neither_and_said(tmp_path: Path):
+    ids, unread = _namespaced(
+        tmp_path,
+        {
+            "base/kustomization.yaml": "resources:\n  - web.yaml\n",
+            "base/web.yaml": NS_DEPLOYMENT.replace("NAMESPACE", ""),
+            "a/kustomization.yaml": "namespace: a\nresources:\n  - ../base\n",
+            "b/kustomization.yaml": "namespace: b\nresources:\n  - ../base\n",
+            "top/kustomization.yaml": "resources:\n  - ../a\n  - ../b\n",
+        },
+    )
+    assert ids == ["k8s-secret:top:_/api-creds", "workload:top:Deployment/_/web"]
+    assert unread == [
+        "kustomize namespace is not applied: the file is taken in under two namespaces"
+    ]
+
+
+def test_a_namespace_that_is_not_plain_is_not_applied_but_listed(tmp_path: Path):
+    ids, unread = _namespaced(
+        tmp_path,
+        {
+            "prod/kustomization.yaml": "namespace: Prod_NS\nresources:\n  - web.yaml\n",
+            "prod/web.yaml": NS_DEPLOYMENT.replace("NAMESPACE", ""),
+        },
+    )
+    assert ids == ["k8s-secret:prod:_/api-creds", "workload:prod:Deployment/_/web"]
+    assert unread == ["kustomize transform is not applied"]
+
+
+def test_a_file_taken_in_twice_under_one_namespace_is_given_it(tmp_path: Path):
+    # Two overlays take in one base, and the top-level one gives both one namespace: no doubt.
+    ids, unread = _namespaced(
+        tmp_path,
+        {
+            "base/kustomization.yaml": "resources:\n  - web.yaml\n",
+            "base/web.yaml": NS_DEPLOYMENT.replace("NAMESPACE", ""),
+            "a/kustomization.yaml": "resources:\n  - ../base\n",
+            "b/kustomization.yaml": "resources:\n  - ../base\n",
+            "top/kustomization.yaml": "namespace: one\nresources:\n  - ../a\n  - ../b\n",
+        },
+    )
+    assert ids == ["k8s-secret:top:one/api-creds", "workload:top:Deployment/one/web"]
+    assert unread == []
