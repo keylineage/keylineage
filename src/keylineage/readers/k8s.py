@@ -65,6 +65,8 @@ READER_STORE = "eso.secret-store"
 READER_VSO = "vso.vault-secret"
 READER_SEALED = "sealed-secrets.sealed-secret"
 READER_CSI = "csi.secret-provider-class"
+READER_CLUSTER_ES = "eso.cluster-external-secret"
+READER_UNREAD = "k8s.unread-kind"
 
 MAX_MERGE_DEPTH = 8
 _MERGE_TAG = "tag:yaml.org,2002:merge"
@@ -106,6 +108,7 @@ _READ_KIND = re.compile(
                 *_POD_SPEC,
                 "Secret",
                 "ExternalSecret",
+                "ClusterExternalSecret",
                 "SecretStore",
                 "ClusterSecretStore",
                 *_VSO_KINDS,
@@ -116,6 +119,15 @@ _READ_KIND = re.compile(
         )
     )
     + r")\b"
+    # Or any object that runs containers, whatever its kind: what it reads is recorded, unresolved.
+    + r"|\bcontainers[\"']?[ \t]*:"
+)
+# Where an object of a kind not read here may hold a pod spec: a Knative Service, a KEDA ScaledJob, and others.
+_UNREAD_POD_SPEC = (
+    ("spec", "template", "spec"),
+    ("spec", "jobTemplate", "spec", "template", "spec"),
+    ("spec", "jobTargetRef", "template", "spec"),
+    ("spec",),
 )
 
 
@@ -358,6 +370,7 @@ def _object(c: _Context, obj: yaml.Node) -> None:
         or is_sealed
         or is_csi
     ):
+        _unread(c, obj, kind, api)
         return
     metadata = child(obj, "metadata")
     name_node = child(metadata, "name")
@@ -385,6 +398,66 @@ def _object(c: _Context, obj: yaml.Node) -> None:
         _provider_class(c, obj, namespace, name)
     else:
         _store(c, obj, kind, namespace, name)
+
+
+def _unread(c: _Context, obj: yaml.Node, kind: str, api: str) -> None:
+    """An object of a kind not read here that may read a Secret or make one: recorded as unresolved, never left out."""
+    name_node = dig(obj, "metadata", "name")
+    name = scalar(name_node)
+    if kind == "ClusterExternalSecret" and api.startswith("external-secrets.io/"):
+        c.unresolved(
+            name_node or obj,
+            READER_CLUSTER_ES,
+            "a ClusterExternalSecret is not read: which ExternalSecrets it makes, in which namespaces, is not known",
+            f"ClusterExternalSecret {name}",
+        )
+        return
+    namespace = scalar(dig(obj, "metadata", "namespace"))
+    namespace = namespace if _NAME.fullmatch(namespace) else NOT_WRITTEN
+    spec = next(
+        (
+            found
+            for path in _UNREAD_POD_SPEC
+            if isinstance(child(found := dig(obj, *path), "containers"), yaml.SequenceNode)
+        ),
+        None,
+    )
+    for at, secret_name in _secrets_named(spec):
+        plain = _NAME.fullmatch(secret_name) is not None
+        c.facts.unresolved.add(
+            Unresolved(
+                c.rel,
+                c.line(at),
+                READER_UNREAD,
+                f"a {bounded(kind)} is not a kind keylineage reads, and it runs containers that read a Secret",
+                bounded(f"{kind} {name}: Secret {secret_name}"),
+                (k8s_secret(c.unit, namespace, secret_name).id,) if plain else (),
+            )
+        )
+
+
+def _secrets_named(spec: yaml.Node | None) -> list[tuple[yaml.Node, str]]:
+    """Each Secret a pod spec names, by where it is named: env, envFrom and volumes."""
+    found: list[tuple[yaml.Node, str]] = []
+    for group in ("initContainers", "containers"):
+        for container in items(child(spec, group)):
+            for entry in items(child(container, "env")):
+                reference = dig(entry, "valueFrom", "secretKeyRef")
+                if reference is not None:
+                    found.append((reference, scalar(child(reference, "name"))))
+            for entry in items(child(container, "envFrom")):
+                reference = child(entry, "secretRef")
+                if reference is not None:
+                    found.append((reference, scalar(child(reference, "name"))))
+    for volume in items(child(spec, "volumes")):
+        secret = child(volume, "secret")
+        if secret is not None:
+            found.append((secret, scalar(child(secret, "secretName"))))
+        for source in items(dig(volume, "projected", "sources")):
+            projected = child(source, "secret")
+            if projected is not None:
+                found.append((projected, scalar(child(projected, "name"))))
+    return found
 
 
 def _workload(c: _Context, obj: yaml.Node, kind: str, namespace: str, name: str) -> None:
@@ -805,6 +878,7 @@ def _external_secret(c: _Context, obj: yaml.Node, namespace: str, name: str) -> 
                 property=prop,
                 version=version,
                 evidence=c.evidence(at, READER_ES, f"remoteRef {shown}"),
+                external_secret=name,
             )
         )
 
