@@ -209,6 +209,9 @@ def test_globs_match_whole_paths():
         "a/x/c"
     )
     assert compile_glob("**.pyc").fullmatch("x/y.pyc") and compile_glob("**").fullmatch("")
+    # The whole path, never a part of it: a glob that ends where the path goes on does not match it.
+    assert not compile_glob("overlays/dev").fullmatch("overlays/dev2")
+    assert not compile_glob("a/*.yaml").fullmatch("a/b.yaml/c")
 
 
 def test_a_glob_of_many_stars_is_matched_at_once_not_by_backtracking():
