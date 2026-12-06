@@ -1381,6 +1381,30 @@ def test_no_kustomization_beside_two_overlays_makes_them_one(tmp_path, capfd, mo
     assert "overlays/prod, overlays/stage" in err, err
 
 
+def _overlay(env: str, *more: str) -> dict[str, str]:
+    return {f"overlays/{env}/store.yaml": STORE, f"overlays/{env}/es.yaml": _es(f"pinecone-{env}"), f"overlays/{env}/reader.yaml": _reader(f"search-{env}"), f"overlays/{env}/kustomization.yaml": _k("store.yaml", "es.yaml", "reader.yaml", *more)}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        _overlay("stage", "../prod"),
+        _overlay("stage", "../prod", "../prod/"),
+        {"overlays/zz/kustomization.yaml": _k("../prod")},
+        {"overlays/zz/kustomization.yaml": _k("../prod", "../prod")},
+        {"overlays/zz/kustomization.yaml": _k("../prod/", "./../prod", "../../overlays/prod")},
+    ],
+)
+def test_an_overlay_a_sibling_takes_in_is_never_its_base(tmp_path, capfd, added):
+    # One line in one overlay taking in the other, or a new folder beside them that does: two units.
+    files = _overlay("stage") | _overlay("prod") | added
+    err = _refused(capfd, tmp_path, "t", files, '["overlays/**"]')
+    assert "overlays/prod, overlays/stage" in err, err
+    # Each environment's own overlay by its own glob: where stage takes prod in, by different globs.
+    err = _refused(capfd, tmp_path, "own", files, '["overlays/stage/**"]', '["overlays/prod/**"]')
+    assert ("by different globs" in err) is ("overlays/stage/kustomization.yaml" in added), err
+
+
 def test_a_kustomization_file_kustomize_ignores_on_the_tree_s_filesystem_is_none(tmp_path, capfd, monkeypatch):  # fmt: skip
     # An aggregator spelled as kustomize finds it only where case is ignored: each overlay its own.
     files = SIBLINGS | {"all/KUSTOMIZATION.YAML": _k("../overlays/stage", "../overlays/prod")}
@@ -1647,14 +1671,26 @@ def test_a_kustomization_file_s_name_is_taken_in_any_case_where_the_tree_ignores
 
 
 def test_whether_a_filesystem_ignores_case_is_asked_of_the_root_itself(tmp_path, monkeypatch):
-    real = os.path.realpath(tmp_path)
-    folds = os.path.exists(real.swapcase())
-    assert walk.ignores_case(str(tmp_path)) is folds
-    assert not walk.ignores_case(str(tmp_path / "nothing"))
-    # A path with no letter cannot be asked: taken as minding case.
-    monkeypatch.setattr(walk.os.path, "realpath", lambda path: "/")
-    assert not walk.ignores_case("/")
+    # Asked of an entry of the root: the probe file is found in the other case where case is ignored.
+    root = tmp_path / "123"
+    root.mkdir()
+    (root / "probe").write_text("")
+    folds = (root / "PROBE").exists()
+    (root / "1").write_text("")
+    assert walk.ignores_case(str(root)) is folds
+    # Found in neither case, or found as another entry: it minds case.
+    real = os.lstat
+    monkeypatch.setattr(walk.os, "lstat", lambda place: (_ for _ in ()).throw(FileNotFoundError(place)) if place.endswith("PROBE") else real(place))  # fmt: skip
+    assert not walk.ignores_case(str(root))
+    monkeypatch.setattr(walk.os, "lstat", lambda place: real(str(root / "1")) if place.endswith("PROBE") else real(place))  # fmt: skip
+    assert not walk.ignores_case(str(root))
     monkeypatch.undo()
+    # No entry with a letter, no entry at all, or no folder: names in any case count.
+    (root / "probe").unlink()
+    assert walk.ignores_case(str(root))
+    (root / "1").unlink()
+    assert walk.ignores_case(str(root))
+    assert walk.ignores_case(str(tmp_path / "nothing"))
     # The scan asks it of its roots, given as one or several, by position or by name.
     (tmp_path / "t").mkdir()
     (tmp_path / "t" / "KUSTOMIZATION.YAML").write_text("resources: []\n")

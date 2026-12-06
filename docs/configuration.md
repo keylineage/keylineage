@@ -821,7 +821,10 @@ and prod may still hold it. Every plan before the last says so, naming the last.
     base is deployed on its own too, the tree cannot say, so a kustomization another takes in counts
     on its own unless it takes in no other (an overlay of a base always counts, as one chained on
     another, `resources: [../stage]`, may be deployed itself), and each kustomization taking it in
-    is taken in by the glob too and takes in nothing else. A kustomization that takes in several (an
+    is taken in by the glob too, takes in nothing else, and is in another folder (`overlays/stage`
+    taking in `../prod` takes in a sibling, not a base). So a kustomization that only one other
+    takes in, and that takes in nothing itself, is taken as that one's base: if it is also deployed
+    on its own, name it by a glob of its own in each environment. A kustomization that takes in several (an
     aggregator listing each overlay for CI or an app of apps, or an overlay of two bases) is never
     one with them: if only it is deployed, name its folder alone in both (`deploy/all/**`). A
     kustomization file above two overlays never makes them one, whether it takes them in, is taken

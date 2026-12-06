@@ -627,7 +627,8 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
     (`_unread_kustomizations`), unless it is a base the glob deploys with what takes it in: one that
     takes in no other kustomization (not an overlay), each kustomization taking it in taken in by the
     glob too and taking in nothing else (not an aggregator, nor an overlay of several bases, which
-    may each be deployed on their own). The tree cannot say whether a base is deployed on its own
+    may each be deployed on their own), and none of them beside it in one folder (as
+    `overlays/stage` taking in `../prod`, a sibling overlay, not a base). The tree cannot say whether a base is deployed on its own
     too: one that is folded is taken to be not, and anything else counts.
 
     Args:
@@ -657,7 +658,10 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
         return (
             not tree.takes_in.get(folder)
             and bool(tree.taken_by.get(folder))
-            and all(deploys(by) and len(tree.takes_in[by]) == 1 for by in tree.taken_by[folder])
+            and all(
+                deploys(by) and len(tree.takes_in[by]) == 1 and _parent(by) != _parent(folder)
+                for by in tree.taken_by[folder]
+            )
         )
 
     taken = sorted(
@@ -710,6 +714,11 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
         "in each to that environment's own folder",
         plain,
     )
+
+
+def _parent(folder: str) -> str:
+    """The folder a folder is in: "" for one at the tree's top, or the top itself."""
+    return folder.rpartition("/")[0]
 
 
 def _own_glob(unit: str, taken: Sequence[str]) -> str:

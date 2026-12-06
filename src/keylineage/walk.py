@@ -101,21 +101,34 @@ _IGNORES_CASE: ContextVar[bool] = ContextVar("keylineage_ignores_case", default=
 
 
 def ignores_case(path: str) -> bool:
-    """Whether the filesystem a directory is on finds it by its name in another case.
+    """Whether the filesystem a root is on finds its entries by their names in another case.
+
+    Asked of the root's own entries, never of its path, whose folders may be on other filesystems:
+    an entry whose name has a letter, looked up in the root by its name in the other case.
 
     Args:
-        path: A directory.
+        path: A root.
 
     Returns:
-        True when the directory is found by its path with every letter's case swapped; False when it
-        is not, or its path has no letter to swap.
+        True when that name finds the same entry; False when it finds none, or another. True too
+        when no entry has a letter, or the root cannot be listed: names in any case then count,
+        which counts more, never less.
     """
-    real = os.path.realpath(path)
-    swapped = real.swapcase()
     try:
-        return swapped != real and os.path.samefile(real, swapped)
+        names = os.listdir(path)
+    except OSError:
+        return True
+    name = next((name for name in sorted(names) if name.swapcase() != name), None)
+    if name is None:
+        return True
+    try:
+        found, own = (
+            os.lstat(os.path.join(path, name.swapcase())),
+            os.lstat(os.path.join(path, name)),
+        )
     except OSError:
         return False
+    return (found.st_dev, found.st_ino) == (own.st_dev, own.st_ino)
 
 
 @contextmanager
