@@ -1330,10 +1330,13 @@ def test_an_overlay_or_a_kustomization_of_several_is_never_folded_into_what_take
     # Chained: prod builds on stage, which is deployed on its own too.
     chained = base | stage | {"overlays/stage/kustomization.yaml": _k("../../base", "es.yaml"), "overlays/prod/kustomization.yaml": _k("../stage", "es.yaml")}  # fmt: skip
     err = _refused(capfd, tmp_path, "x1", chained, '["overlays/**"]')
-    # Its remedy is not a glob of each one's own, which takes stage's objects in twice.
-    assert "which takes in the folders overlays/prod, overlays/stage: overlays/prod takes in overlays/stage, so deploys its objects with its own: each object" in err, err  # fmt: skip
-    assert "; move what both deploy into a base each takes in, so that neither takes in the other; then name each by a glob of its own in each\n" in err, err  # fmt: skip
+    # Its remedy is not a glob of each one's own, which is refused too: stage planned on its own.
+    assert "which takes in the folders overlays/prod, overlays/stage: overlays/prod takes in overlays/stage, so overlays/stage's objects are read only in overlays/prod's unit: each object" in err, err  # fmt: skip
+    assert "; plan the environment that deploys overlays/stage on its own (a workspace that declares only it, or --context)\n" in err, err  # fmt: skip
     assert "by different globs" in _refused(capfd, tmp_path, "x1b", chained, '["overlays/stage/**"]', '["overlays/prod/**"]')  # fmt: skip
+    graph, space = _tree(tmp_path / "x1alone", chained, '[environments.stage]\ncontext = "stage-eu"\nnamespaces = ["ml"]\npaths = ["overlays/stage/**"]\n')  # fmt: skip
+    code, out, err = _plan(capfd, graph, space, "--env", "stage", "--out", str(tmp_path / "x1alone" / "s.json"))  # fmt: skip
+    assert code == 0 and "external_secrets = stage-only\n" in out, err
     # The base both name, as one overlay deploys it: that one alone, as the base is stage's own.
     err = _refused(capfd, tmp_path, "x1c", chained, '["overlays/stage/**", "base/**"]', '["overlays/prod/**", "base/**"]')  # fmt: skip
     assert "which takes in a base as the overlay overlays/prod deploys it:" in err, err
@@ -1354,13 +1357,16 @@ def test_an_overlay_or_a_kustomization_of_several_is_never_folded_into_what_take
     for at, glob in enumerate(('["deploy/overlays/**"]', '["deploy/**"]')):
         err = _refused(capfd, tmp_path, f"x2b{at}", aside, glob)
         assert "deploy/all takes in several kustomizations, and each may be deployed on its own: each object" in err, err  # fmt: skip
-        assert "; if only deploy/all is deployed, name deploy/all/** in both; if each is, name each by a glob of its own in each (as deploy/overlays/prod/**)\n" in err, err  # fmt: skip
+        assert "; if only deploy/all is deployed, name deploy/all/** in both; otherwise plan each environment on its own\n" in err, err  # fmt: skip
     assert not _refused(capfd, tmp_path, "x2ball", aside, '["deploy/all/**"]')
+    # Each overlay named in both is refused again, as each is read in deploy/all's unit: so not offered.
+    assert "deploy/all takes in several" in _refused(capfd, tmp_path, "x2beach", aside, '["deploy/overlays/stage/**", "deploy/overlays/prod/**"]')  # fmt: skip
     # An overlay of two bases: either may be deployed on its own, so both count.
     two = {"deploy/base/kustomization.yaml": "resources:\n  - es.yaml\n", "deploy/base/es.yaml": STORE + "---\n" + _es("app"), "deploy/common/kustomization.yaml": "resources:\n  - es.yaml\n", "deploy/common/es.yaml": _es_of("common", "common-creds"), "deploy/overlays/prod/kustomization.yaml": _k("../../base", "../../common")}  # fmt: skip
     err = _refused(capfd, tmp_path, "two", two, '["deploy/**"]')
     assert "which takes in the folders deploy/base, deploy/common, deploy/overlays/prod: deploy/overlays/prod takes in several kustomizations" in err, err  # fmt: skip
-    assert "; if only deploy/overlays/prod is deployed, name deploy/overlays/prod/** in both; if each is, name each by a glob of its own in each (as deploy/base/**)\n" in err  # fmt: skip
+    assert "; if only deploy/overlays/prod is deployed, name deploy/overlays/prod/** in both; otherwise plan each environment on its own\n" in err  # fmt: skip
+    assert "takes in several" in _refused(capfd, tmp_path, "twoeach", two, '["deploy/base/**", "deploy/common/**"]')  # fmt: skip
     assert not _refused(capfd, tmp_path, "twoprod", two, '["deploy/overlays/prod/**"]')
     # A base the glob takes in, whose overlay it does not deploy: it counts (paths not alike, as
     # alike ones share plain folders beside one kustomization).

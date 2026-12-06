@@ -686,16 +686,16 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
         and not any(child.startswith(f"{by}/") for child in tree.takes_in[by])
     )
     if several:
-        child = _own_glob(min(tree.takes_in[several[0]] & set(taken)), taken, read)
+        # Not a glob of each one's own: what it takes in is read in its unit alone, and is refused again.
         return (
             f"by the glob {bounded(glob)!r}, which takes in the folders {shown}: "
             f"{bounded(several[0])} takes in several kustomizations, and each may be deployed on its own",
-            f"if only {bounded(several[0])} is deployed, name {bounded(several[0])}/** in both; if each is, "
-            f"name each by a glob of its own in each (as {child})",
+            f"if only {bounded(several[0])} is deployed, name {bounded(several[0])}/** in both; otherwise "
+            "plan each environment on its own",
             plain,
         )
     # A deployed kustomization that takes in another the glob counts, beside it or above it: one
-    # overlay deploying another's objects with its own, which no glob of either's own keeps apart.
+    # overlay deploying another's objects with its own, read in its unit alone, which no glob keeps apart.
     chained = sorted(
         (by, folder)
         for by in units
@@ -707,9 +707,9 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
         by, folder = chained[0]
         return (
             f"by the glob {bounded(glob)!r}, which takes in the folders {shown}: {bounded(by)} takes in "
-            f"{bounded(folder)}, so deploys its objects with its own",
-            "move what both deploy into a base each takes in, so that neither takes in the other; then "
-            "name each by a glob of its own in each",
+            f"{bounded(folder)}, so {bounded(folder)}'s objects are read only in {bounded(by)}'s unit",
+            f"plan the environment that deploys {bounded(folder)} on its own (a workspace that declares "
+            "only it, or --context)",
             plain,
         )
     # A unit taken in only by files read from outside its folder: a base, as that unit deploys it.

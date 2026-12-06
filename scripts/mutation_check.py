@@ -3844,7 +3844,6 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('k8s-26 globs: a kustomization of several is not named', 'src/keylineage/rotate/kubernetes.py', '        and len(tree.takes_in[by]) > 1\n', '        and len(tree.takes_in[by]) > 9\n'),
     ('k8s-26 globs: the top is named as an aggregator', 'src/keylineage/rotate/kubernetes.py', '        and by != "."\n', ''),
     ('k8s-26 globs: an aggregator over its own folder is named', 'src/keylineage/rotate/kubernetes.py', '        and not any(child.startswith(f"{by}/") for child in tree.takes_in[by])\n', ''),
-    ("k8s-26 globs: the remedy names an aggregator's own folder", 'src/keylineage/rotate/kubernetes.py', '        child = _own_glob(min(tree.takes_in[several[0]] & set(taken)), taken, read)\n', '        child = example\n'),
     ('k8s-26 globs: the remedy names ./**', 'src/keylineage/rotate/kubernetes.py', '    example = _own_glob(taken[1] if taken[0] == "." else taken[0], taken, read)\n', '    example = _own_glob(taken[0], taken, read)\n'),
     ('k8s-26 globs: the top is a base its files deploy', 'src/keylineage/rotate/kubernetes.py', '        and unit != "."\n', ''),
     ("k8s-26 globs: a unit with one inside is named by its folder's glob", 'src/keylineage/rotate/kubernetes.py', '    if not inner:\n        return f"{bounded(unit)}/**"\n', '    if True:\n        return f"{bounded(unit)}/**"\n'),
@@ -3869,6 +3868,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('k8s-26 globs: one overlay is named as several', 'src/keylineage/rotate/kubernetes.py', '                if len(deploying) > 1\n', '                if True\n'),
     ("k8s-26 globs: the tree's top is named .", 'src/keylineage/rotate/kubernetes.py', '    return "the top of the tree" if unit == "." else bounded(unit)\n', '    return bounded(unit)\n'),
     ("k8s-26 globs: a unit's own files are taken as .yaml files in its folder", 'src/keylineage/rotate/kubernetes.py', '    if not own or all(posixpath.dirname(file) == unit and file.endswith(".yaml") for file in own):\n', '    if True:\n'),
+    ('k8s-26 globs: the chained remedy plans the overlay that takes it in', 'src/keylineage/rotate/kubernetes.py', '            f"plan the environment that deploys {bounded(folder)} on its own', '            f"plan the environment that deploys {bounded(by)} on its own'),
 ]
 
 
