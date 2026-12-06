@@ -57,23 +57,6 @@ _NOT_SHOWN = re.compile(
 )
 
 
-def unshown(text: str) -> str:
-    """Why a value written in a file keylineage reads is refused, if it holds a character `_NOT_SHOWN` names.
-
-    Args:
-        text: The value.
-
-    Returns:
-        "holds a control, invisible or format character (U+FE0F): remove it", naming the first; or "".
-    """
-    found = _NOT_SHOWN.search(text)
-    return (
-        f"holds a control, invisible or format character (U+{ord(found.group()):04X}): remove it"
-        if found
-        else ""
-    )
-
-
 # What text quoted from a file never carries: a URL's user and password, a URL's query (a SAS
 # token's `sig=`), and what follows a word that names a secret (`token=...`, `password: ...`; not
 # `secret:name`, which is how an ARN names one).
@@ -164,6 +147,23 @@ _NON_SECRET_SUFFIXES = frozenset(
     }
 )
 NOT_WRITTEN = "_"  # a namespace the manifest does not state; never a valid namespace name
+
+
+def unshown(text: str) -> str:
+    """Why a value written in a file keylineage reads is refused, if it holds a character `_NOT_SHOWN` names.
+
+    Args:
+        text: The value.
+
+    Returns:
+        "holds a control, invisible or format character (U+FE0F): remove it", naming the first; or "".
+    """
+    found = _NOT_SHOWN.search(text)
+    return (
+        f"holds a control, invisible or format character (U+{ord(found.group()):04X}): remove it"
+        if found
+        else ""
+    )
 
 
 def bounded(text: str) -> str:
