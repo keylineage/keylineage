@@ -527,8 +527,10 @@ def test_a_secret_whose_environments_were_all_listed_is_not_named():
 def test_settings_that_cannot_be_read_stop_a_plan_and_list_no_host(monkeypatch):
     made = plan_for(SECRET)
     listed(text="[github\n")
+    # github.com is always allowed: the settings are read only for another host (the second security review of #29).
+    assert stores.parse(SECRET).github[0] == "github.com"
     with pytest.raises(PlanError, match="not TOML"):
-        stores.parse(SECRET)
+        stores.parse("gh-secret:ghe.example.com/team/search:API_KEY")
     with pytest.raises(PlanError, match="not TOML"):
         rotate_run.execute(made, True)
     monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "planted")

@@ -15,8 +15,10 @@ own `hosts.yml` is not read, since it holds the tokens.
 
 from __future__ import annotations
 
+import errno
 import os
 import re
+import stat
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
@@ -43,6 +45,15 @@ def path(environ: Mapping[str, str] | None = None) -> Path:
     return Path(base) / "keylineage" / "config.toml"
 
 
+def _read(found: Path) -> str:
+    """The settings file's text. A FIFO or a device is not waited on: it is not opened to block, and is refused."""
+    handle = os.open(found, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(handle, "rb") as opened:
+        if not stat.S_ISREG(os.fstat(opened.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        return opened.read().decode("utf-8")
+
+
 def github_hosts(environ: Mapping[str, str] | None = None) -> frozenset[str]:
     """The hosts a `gh` command keylineage runs may name: github.com, and each the settings list.
 
@@ -57,7 +68,7 @@ def github_hosts(environ: Mapping[str, str] | None = None) -> frozenset[str]:
     """
     found = path(environ)
     try:
-        text = found.read_text(encoding="utf-8")
+        text = _read(found)
     except FileNotFoundError:
         return frozenset({GITHUB})
     except OSError as err:

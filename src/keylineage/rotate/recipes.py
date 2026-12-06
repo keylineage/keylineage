@@ -12,7 +12,7 @@ from ..probe import PROFILE
 from ..vault_probe import asked as vault_asked
 from . import aws_iam, azure, databricks, gcp_iam, kubernetes, langsmith, openai, pinecone
 from . import stores as store_module
-from .plan import Plan, PlanError, Step, at_server
+from .plan import Plan, PlanError, Step, at_server, workspace_check
 
 PHASES = ("introduce", "retire", "remove", "create", "sync")
 
@@ -422,15 +422,7 @@ def build(
         return made
     steps = tuple(_profiled(step, profile) for step in made.steps)
     if hosts:
-        check = Step(
-            id="workspace-is-the-one-named",
-            says=f"Check that the profile {profile} asks the workspace {hosts[0]}",
-            effect="read",
-            pipeline=(("databricks", "auth", "profiles", "--skip-validate", "--output", "json"),),
-            select=("profiles", "name", profile, "host"),
-            matches=rf"(?i)https://{re.escape(hosts[0])}(?::443)?/?",
-        )
-        steps = (check, *steps)
+        steps = (workspace_check(profile, hosts[0]), *steps)
     return Plan(
         made.recipe,
         made.phase,

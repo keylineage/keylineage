@@ -295,6 +295,17 @@ class Store:
             "--file", "/dev/stdin", "--encoding", "utf-8", "--output", "none",
         )  # fmt: skip
 
+    def writers(self) -> tuple[tuple[str, ...], ...]:
+        """Every command keylineage writes a value to this store with: what a step that carries one may end in.
+
+        A plan read back is held to these (`plan.value_refusal`), compared whole: a writer built anywhere but here is
+        refused when its plan is loaded, so one added to a recipe is added here, where that check finds it.
+
+        Returns:
+            The commands, each as `put` gives it, before a plan pins it to its Vault server or Databricks profile.
+        """
+        return (self.put(),)
+
     def get(self) -> tuple[str, ...]:
         """The command that prints the stored value. Only ever run with its output joined to a writer.
 
@@ -392,7 +403,8 @@ def parse(spec: str, default_kind: str = "") -> Store:
     if kind == "vault" and _VAULT.fullmatch(address):
         return Store(kind, address)
     if kind == "gh-secret" and (found := _GH_SECRET.fullmatch(address)):
-        if found["host"] not in github_hosts():
+        # github.com is always allowed: the settings are read only for another host.
+        if found["host"] != settings.GITHUB and found["host"] not in github_hosts():
             raise PlanError(
                 f"gh-secret:{address}: {found['host']} is not github.com, nor a host listed in keylineage's settings "
                 f"([github] hosts in {settings.path()}): a GitHub Enterprise Server host is written to only once listed there"

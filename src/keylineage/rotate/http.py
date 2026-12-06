@@ -50,6 +50,11 @@ SCOPE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _SCOPE = re.compile(SCOPE)
 
 
+# A value a later step is given, as a plan holds it before it runs (`plan.fill`): a path with one is matched as if
+# filled with an id, which `run._filled` holds to an id's shape when it is.
+_UNFILLED = re.compile(r"<<[a-z][a-z0-9_]{0,31}>>")
+
+
 @dataclass(frozen=True)
 class Vendor:
     """A vendor's API: its one host, how its admin key is sent, and the reads a check may run.
@@ -59,6 +64,8 @@ class Vendor:
         variable: The environment variable `curl` reads the admin key from.
         header: The header that carries it, with `{{variable}}` where the key goes.
         reads: Patterns of the paths a check may `GET`, each matched in full.
+        creates: Patterns of the paths keylineage sends a POST to, which makes a key and is answered with it.
+        deletes: Patterns of the paths keylineage sends a DELETE to, which deletes a key and gives back none.
         scope: The header that names, on every request, the organization it is about; none when empty.
     """
 
@@ -66,6 +73,8 @@ class Vendor:
     variable: str
     header: str
     reads: tuple[str, ...]
+    creates: tuple[str, ...] = ()
+    deletes: tuple[str, ...] = ()
     scope: str = ""
 
 
@@ -76,6 +85,8 @@ def _langsmith(host: str) -> Vendor:
         variable="LANGSMITH_ADMIN_KEY",
         header="X-API-Key: {{LANGSMITH_ADMIN_KEY}}",
         reads=(r"/api/v1/platform/orgs/current/info", r"/api/v1/orgs/current/service-keys"),
+        creates=(r"/api/v1/orgs/current/service-keys",),
+        deletes=(r"/api/v1/orgs/current/service-keys/[A-Za-z0-9_-]+",),
         scope="X-Organization-Id",
     )
 
@@ -92,6 +103,10 @@ VENDORS = {
             r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys/[A-Za-z0-9_-]+\?include_disabled=true",
             r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys\?limit=(?:99|100)",
         ),
+        creates=(
+            r"/v1/organization/projects/[A-Za-z0-9_-]+/service_accounts/[A-Za-z0-9_-]+/api_keys",
+        ),
+        deletes=(r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys/[A-Za-z0-9_-]+",),
     ),
     # LangSmith's regions, as its documentation lists their API hosts (`langsmith.py`).
     "langsmith-us": _langsmith("api.smith.langchain.com"),
@@ -265,3 +280,51 @@ def read_refusal(command: tuple[str, ...]) -> str:
     if not any(re.fullmatch(pattern, path) for pattern in VENDORS[vendor].reads):
         return f"{bounded(path)} is not a path keylineage reads from {VENDORS[vendor].host}"
     return ""
+
+
+def _sent(command: tuple[str, ...], methods: tuple[str, ...]) -> str:
+    """Why a `curl` command is not one keylineage writes, sending one of `methods` to a path it sends that to."""
+    why, found = _checked(command)
+    if found is None:
+        return why
+    vendor, method, path, _, _ = found
+    if method not in methods:
+        return (
+            "a POST makes a key, and is answered with it"
+            if method == "POST"
+            else f"a {method} is not sent here"
+        )
+    paths = {
+        "GET": VENDORS[vendor].reads,
+        "POST": VENDORS[vendor].creates,
+        "DELETE": VENDORS[vendor].deletes,
+    }[method]
+    if not any(re.fullmatch(pattern, _UNFILLED.sub("x", path)) for pattern in paths):
+        return f"{bounded(path)} is not a path keylineage sends a {method} to on {VENDORS[vendor].host}"
+    return ""
+
+
+def quiet_refusal(command: tuple[str, ...]) -> str:
+    """Why a `curl` command is not one that prints no value: a GET of a path keylineage reads, or a DELETE of a key.
+
+    A POST makes a key and is answered with it; a GET of another path may be answered with what is not shown.
+
+    Args:
+        command: A command from a plan.
+
+    Returns:
+        Why it is refused, or an empty string.
+    """
+    return _sent(command, ("GET", "DELETE"))
+
+
+def make_refusal(command: tuple[str, ...]) -> str:
+    """Why a `curl` command is not one keylineage sends to make a key: a POST to a path that makes one.
+
+    Args:
+        command: A command from a plan.
+
+    Returns:
+        Why it is refused, or an empty string.
+    """
+    return _sent(command, ("POST",))

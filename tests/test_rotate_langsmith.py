@@ -431,7 +431,7 @@ def test_a_check_sends_only_a_get_to_a_path_the_recipe_reads():
     # would still send no POST.
     with pytest.raises(
         PlanError,
-        match="step organization carries no secret, and runs curl POST, which is not a command",
+        match="step organization carries no secret, and runs curl POST",
     ):
         from_document(doctored.document())
     with pytest.raises(PlanError, match="a check runs reads unapproved"):
