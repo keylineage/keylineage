@@ -1,4 +1,4 @@
-"""The folder every program keylineage starts runs in: a fresh, empty one, made for that run and removed after.
+"""Where every program keylineage starts runs: `/`, never the folder keylineage was started in.
 
 A tool reads more of the folder it runs in than its command line says:
 
@@ -7,19 +7,24 @@ A tool reads more of the folder it runs in than its command line says:
 - Homebrew's `az` runs `python -sm azure.cli`, which puts the folder first on Python's path: a `knack.py` in it runs
   as az, with the login and a value on its standard input.
 
-So a program runs in an empty folder of its own, never in the one keylineage was started in, and the variables that
-point Python, or the Databricks CLI, at other code or another bundle are not passed on (the audit of 2026-12-05).
+`/` has no folder above it, and only root can write a bundle or a module there. A fresh temporary folder would not do:
+`TMPDIR` can be a link whose target is in a bundle, which the CLI finds and a check of the path's parents does not; and
+where `TMPDIR` is unset (Linux), its parent is `/tmp`, where any user can put a `databricks.yml` (the reviews of #30).
+So every program runs in `/`, and none runs while a bundle is there.
+
+A path the shell gives a tool relative to where keylineage was started would then be read from `/`, so each variable
+that names a file or a folder is made absolute first (`anchored`); and the variables that point Python, or the
+Databricks CLI, at other code or another bundle are not passed on (`unsteered`) (the argv audit of 2026-12-05).
 """
 
 from __future__ import annotations
 
-import contextlib
 import errno
-import shutil
-import tempfile
-from collections.abc import Iterator, Mapping
+import os
+from collections.abc import Mapping
 from pathlib import Path
 
+ROOT = "/"
 # The files the Databricks CLI takes for a bundle's root, as its binary (v1.28.0) names them.
 BUNDLES = ("databricks.yml", "databricks.yaml", "bundle.yml", "bundle.yaml")
 # What Python reads from the environment to run other code first, or from elsewhere.
@@ -27,10 +32,20 @@ PYTHON = frozenset({"PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONUSERBASE
 # What points the Databricks CLI at a bundle wherever it runs (`DATABRICKS_BUNDLE_ROOT`, the older `BUNDLE_ROOT`), or
 # picks its target and variables.
 _BUNDLE_VARIABLES = ("DATABRICKS_BUNDLE_", "BUNDLE_")
+# The variables a tool reads a file or a folder from: its configuration, its credentials, the certificates it trusts.
+PATHS = frozenset({
+    "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CA_BUNDLE", "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "DATABRICKS_CONFIG_FILE", "GH_CONFIG_DIR",
+    "VAULT_CACERT", "VAULT_CAPATH", "VAULT_CLIENT_CERT", "VAULT_CLIENT_KEY", "VAULT_CONFIG_PATH",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
+    "CLOUDSDK_CONFIG", "AZURE_CONFIG_DIR", "GOOGLE_APPLICATION_CREDENTIALS",
+})  # fmt: skip
+# The ones that name several, joined as `PATH` is.
+PATH_LISTS = frozenset({"KUBECONFIG"})
 
 
 class BundleAbove(OSError):
-    """A Databricks bundle is above the folder programs would run in: none is run."""
+    """A Databricks bundle is in the folder programs would run in: none is run."""
 
 
 def unsteered(environ: Mapping[str, str]) -> dict[str, str]:
@@ -49,41 +64,43 @@ def unsteered(environ: Mapping[str, str]) -> dict[str, str]:
     }
 
 
-def bundle_above(folder: Path) -> Path | None:
-    """The first bundle file the Databricks CLI would find from this folder: in it, or in a folder above it.
+def _absolute(path: str) -> str:
+    """A path made absolute against the folder keylineage runs in; one the tool expands itself (`~`), or none, as it is."""
+    return path if not path or path.startswith(("/", "~")) else os.path.join(os.getcwd(), path)
+
+
+def anchored(environ: Mapping[str, str]) -> dict[str, str]:
+    """An environment for a program run in `ROOT`: each path the shell gave it made absolute, and `PWD` the folder.
+
+    A Go program (databricks, vault, gh) takes `PWD` for its folder when it names the same one, so it says `ROOT` too.
 
     Args:
-        folder: Where a program would run.
+        environ: The environment the program would be given.
 
     Returns:
-        The bundle file's path, or None.
+        It with each of `PATHS` and `PATH_LISTS` absolute, against the folder keylineage was started in.
     """
-    for place in (folder, *folder.parents):
-        for name in BUNDLES:
-            if (place / name).exists():
-                return place / name
-    return None
+    made = dict(environ)
+    for name in PATHS & made.keys():
+        made[name] = _absolute(made[name])
+    for name in PATH_LISTS & made.keys():
+        made[name] = os.pathsep.join(_absolute(part) for part in made[name].split(os.pathsep))
+    return made | {"PWD": ROOT}
 
 
-@contextlib.contextmanager
-def empty() -> Iterator[str]:
-    """A fresh, empty folder to run programs in, removed when they are done.
+def root() -> str:
+    """The folder to run a program in: `ROOT`, when no Databricks bundle is there.
 
-    Yields:
-        The folder's path.
+    Returns:
+        `ROOT`.
 
     Raises:
-        BundleAbove: When a Databricks bundle is above it (`TMPDIR` set inside a bundle): no program is run.
+        BundleAbove: When a bundle file is in it, which only root could have put there: no program is run.
     """
-    folder = tempfile.mkdtemp(prefix="keylineage-run-")
-    try:
-        found = bundle_above(Path(folder))
-        if found is not None:
-            raise BundleAbove(
-                errno.EEXIST,
-                f"a Databricks bundle ({found}) is above the folder its tools would run in: unset TMPDIR, or set it "
-                "outside the bundle",
-            )
-        yield folder
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
+    found = next((Path(ROOT, name) for name in BUNDLES if Path(ROOT, name).exists()), None)
+    if found is not None:
+        raise BundleAbove(
+            errno.EEXIST,
+            f"a Databricks bundle ({found}) is in {ROOT}, where keylineage runs its tools: remove it first",
+        )
+    return ROOT

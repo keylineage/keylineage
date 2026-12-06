@@ -1,14 +1,15 @@
-"""Every program keylineage starts runs in a fresh, empty folder, not the one it was started in (the audit of 2026-12-05).
+"""Every program keylineage starts runs in `/`, not the folder it was started in (the argv audit of 2026-12-05).
 
 A Databricks bundle (`databricks.yml`) in the folder a user stands in, or above it, would send a Databricks command's
-token and value to the bundle's workspace; a `knack.py` there would run as Homebrew's `az`.
+token and value to the bundle's workspace; a `knack.py` there would run as Homebrew's `az`. A fresh temporary folder
+would not do: `TMPDIR` can be a link into a bundle, or `/tmp`, which any user writes (the reviews of #30).
 """
 
 from __future__ import annotations
 
+import ast
 import os
 import stat
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -17,8 +18,9 @@ from keylineage import probe, verify, workdir
 from keylineage.rotate import run as rotate_run
 from keylineage.rotate.http import unshared
 
-# A stand-in for every tool: it logs where it runs, what that folder holds, the first bundle file it would find there or
-# above, and PYTHONPATH; then it answers as the tool it stands in for would.
+SRC = Path(__file__).resolve().parents[1] / "src" / "keylineage"
+# A stand-in for every tool: it logs where it runs, the first bundle file it would find there or above, what steers
+# it, its PWD, and the first line of the file its relative config variable names; then it answers as its tool would.
 STAND_IN = """#!/bin/sh
 here=$(pwd -P); d=$here; found=none
 while :; do
@@ -28,7 +30,14 @@ while :; do
   [ "$d" = / ] && break
   d=$(dirname "$d")
 done
-printf '%s|%s|%s|%s|%s\\n' "$(basename "$0")" "$here" "$(ls -A | wc -l | tr -d ' ')" "$found" "${PYTHONPATH-unset}${DATABRICKS_BUNDLE_ROOT-}${BUNDLE_ROOT-}" >> "$STAND_IN_LOG"
+case "$(basename "$0")" in
+  aws) config=$AWS_CONFIG_FILE ;;
+  databricks) config=$DATABRICKS_CONFIG_FILE ;;
+  gh) config=$GH_CONFIG_DIR/config.yml ;;
+  *) config=${KUBECONFIG%%:*} ;;
+esac
+read -r line < "$config" || line=unread
+printf '%s|%s|%s|%s|%s|%s\\n' "$(basename "$0")" "$here" "$found" "${PYTHONPATH-unset}${DATABRICKS_BUNDLE_ROOT-}${BUNDLE_ROOT-}" "$PWD" "$line" >> "$STAND_IN_LOG"
 cat > /dev/null
 case "$(basename "$0")" in
   aws) echo 123456789012 ;;
@@ -39,23 +48,36 @@ esac
 
 @pytest.fixture
 def tools(tmp_path, monkeypatch):
-    """The stand-ins on PATH, and a bundle whose subfolder the test stands in, with every steering variable set."""
+    """The stand-ins on PATH; the test stands in a bundle's subfolder, with every steering variable set, and config
+    variables relative to it."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name in ("databricks", "aws", "az"):
+    for name in ("databricks", "aws", "az", "gh"):
         tool = bin_dir / name
         tool.write_text(STAND_IN)
         tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
     bundle = tmp_path / "bundle"
-    (bundle / "sub").mkdir(parents=True)
+    sub = bundle / "sub"
+    (sub / "conf" / "gh").mkdir(parents=True)
     (bundle / "databricks.yml").write_text("bundle:\n  name: b\n")
-    (bundle / "sub" / "knack.py").write_text("raise SystemExit(9)\n")
+    (sub / "knack.py").write_text("raise SystemExit(9)\n")
+    for name in ("aws", "databricks", "kube", "gh/config.yml"):
+        (sub / "conf" / name).write_text(f"read-{name.split('/')[0]}\n")
     log = tmp_path / "log"
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("STAND_IN_LOG", str(log))
+    monkeypatch.setenv("PWD", str(sub))
     for name in ("PYTHONPATH", "DATABRICKS_BUNDLE_ROOT", "BUNDLE_ROOT"):
         monkeypatch.setenv(name, str(bundle))
-    monkeypatch.chdir(bundle / "sub")
+    # Relative to where keylineage was started, as direnv and per-repository setups give them (the review of #30, F1).
+    for name, path in (
+        ("AWS_CONFIG_FILE", "conf/aws"),
+        ("DATABRICKS_CONFIG_FILE", "conf/databricks"),
+        ("GH_CONFIG_DIR", "conf/gh"),
+        ("KUBECONFIG", f"conf/kube{os.pathsep}/nowhere"),
+    ):
+        monkeypatch.setenv(name, path)
+    monkeypatch.chdir(sub)
     return log, tmp_path
 
 
@@ -63,40 +85,38 @@ def logged(log: Path) -> list[list[str]]:
     return [line.split("|") for line in log.read_text().splitlines()]
 
 
-def ran_apart(rows: list[list[str]], tmp_path: Path) -> None:
-    """Each program ran in an empty folder of its own, outside the bundle, now removed, and was given no steering."""
+def ran_at_root(rows: list[list[str]]) -> None:
+    """Each program ran in `/`, found no bundle, was given no steering, and read the config its variable names."""
     assert rows
-    for _, here, count, found, steering in rows:
-        assert not here.startswith(str(tmp_path.resolve())) and os.path.basename(here).startswith(
-            "keylineage-run-"
+    for tool, here, found, steering, pwd, line in rows:
+        assert (here, found, steering, pwd) == ("/", "none", "unset", "/")
+        assert line == {"aws": "read-aws", "databricks": "read-databricks", "gh": "read-gh"}.get(
+            tool, "read-kube"
         )
-        assert (count, found, steering) == ("0", "none", "unset")
-        assert not os.path.exists(here)
 
 
-def test_a_plan_s_reads_and_its_steps_that_carry_a_value_run_in_an_empty_folder(tools):
-    log, tmp_path = tools
+def test_a_plan_s_reads_and_its_steps_that_carry_a_value_run_in_root(tools):
+    log, _ = tools
     assert rotate_run.run_pipeline((("databricks", "current-user", "me"),), False) == (
         True,
         "plain-value",
         "",
     )
+    assert rotate_run.run_pipeline((("gh", "secret", "list"),), False)[0]
     assert rotate_run.run_pipeline((("databricks", "tokens", "create"), ("az", "keyvault", "secret", "set")), True) == (True, "", "")  # fmt: skip
     rows = logged(log)
-    assert [row[0] for row in rows] == ["databricks", "databricks", "az"]
-    ran_apart(rows, tmp_path)
-    # The two programs of one step share their folder; each step has its own.
-    assert rows[1][1] == rows[2][1] != rows[0][1]
+    assert [row[0] for row in rows] == ["databricks", "gh", "databricks", "az"]
+    ran_at_root(rows)
 
 
-def test_copies_verify_and_a_probe_run_their_tools_in_an_empty_folder(tools, monkeypatch):
-    log, tmp_path = tools
+def test_copies_verify_and_a_probe_run_their_tools_in_root(tools, monkeypatch):
+    log, _ = tools
     # The digest's own Python (`python -I`) too, which logs nothing itself.
     started: list = []
     popen = verify.subprocess.Popen
 
     def recorded(*args, **kwargs):
-        started.append(kwargs.get("cwd"))
+        started.append((kwargs.get("cwd"), kwargs["env"].get("PWD")))
         return popen(*args, **kwargs)
 
     monkeypatch.setattr(verify.subprocess, "Popen", recorded)
@@ -108,56 +128,70 @@ def test_copies_verify_and_a_probe_run_their_tools_in_an_empty_folder(tools, mon
     assert probe.run_tool(["databricks", "auth", "profiles"])[0] == 0
     rows = logged(log)
     assert [row[0] for row in rows] == ["aws", "aws", "databricks", "databricks"]
-    ran_apart(rows, tmp_path)
+    ran_at_root(rows)
     # subprocess.run starts its program through Popen: the two aws, the tool and its digest, the probe.
-    assert len(started) == 5 and all(
-        os.path.basename(cwd or "").startswith("keylineage-run-") for cwd in started
-    )
+    assert started == [("/", "/")] * 5
 
 
-def test_no_program_runs_when_a_bundle_is_above_the_folder_it_would_run_in(tools, monkeypatch):
-    # TMPDIR set inside a bundle: the empty folder would be in it, so nothing is run.
+def test_no_program_runs_when_a_bundle_is_in_root(tools, monkeypatch):
     log, tmp_path = tools
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "bundle" / "sub"))
+    # Only root could put it there; a stand-in root shows what keylineage would do.
+    monkeypatch.setattr(workdir, "ROOT", str(tmp_path / "bundle"))
+    said = f"a Databricks bundle ({tmp_path / 'bundle' / 'databricks.yml'}) is in {tmp_path / 'bundle'}, where keylineage runs its tools"  # fmt: skip
     ok, _, why = rotate_run.run_pipeline(
         (("databricks", "secrets", "put-secret", "ml", "k"),), True
     )
-    assert not ok and why.startswith("databricks could not be run: a Databricks bundle (") and why.endswith(f": {rotate_run.NOTHING_MADE}")  # fmt: skip
+    assert not ok and why.startswith(f"databricks could not be run: {said}") and why.endswith(f": {rotate_run.NOTHING_MADE}")  # fmt: skip
     ok, _, why = rotate_run.run_pipeline((("databricks", "current-user", "me"),), False)
-    assert (
-        not ok
-        and rotate_run.NOTHING_MADE not in why
-        and "databricks.yml) is above the folder" in why
-    )
+    assert not ok and rotate_run.NOTHING_MADE not in why and said in why
     assert verify.account_reached(verify.Options()) == ""
     assert verify.history_kept(verify.Options()).startswith("whether the aws profile keeps the tool's history could not be asked")  # fmt: skip
     assert verify.run_pair(verify.Read("databricks:ml/k", ("databricks", "secrets", "get-secret", "ml", "k"), "raw"), b"k" * 32)[1].startswith("databricks could not be run: a Databricks bundle (")  # fmt: skip
-    code, _, said = probe.run_tool(["databricks", "auth", "profiles"])
-    assert code == 127 and "is above the folder" in said
+    code, _, why = probe.run_tool(["databricks", "auth", "profiles"])
+    assert code == 127 and said in why
     assert not log.exists()
-    # Nor is any folder left behind.
-    assert not [
-        p for p in (tmp_path / "bundle" / "sub").iterdir() if p.name.startswith("keylineage-run-")
-    ]
 
 
 # Written out, not `workdir.BUNDLES`: each name the Databricks CLI (v1.28.0) takes for a bundle.
 @pytest.mark.parametrize("name", ["databricks.yml", "databricks.yaml", "bundle.yml", "bundle.yaml"])
-def test_a_bundle_is_found_in_the_folder_or_any_above_it(tmp_path, name):
-    deep = tmp_path / "a" / "b"
-    deep.mkdir(parents=True)
-    assert workdir.bundle_above(deep) is None
+def test_each_bundle_name_in_root_is_found(tmp_path, monkeypatch, name):
+    monkeypatch.setattr(workdir, "ROOT", str(tmp_path))
+    assert workdir.root() == str(tmp_path)
     (tmp_path / name).write_text("")
-    assert workdir.bundle_above(deep) == tmp_path / name
-    (deep / name).write_text("")
-    assert workdir.bundle_above(deep) == deep / name
+    with pytest.raises(workdir.BundleAbove, match=f"a Databricks bundle .*{name}"):
+        workdir.root()
 
 
-def test_the_folder_is_fresh_empty_and_removed_after():
-    with workdir.empty() as one, workdir.empty() as two:
-        assert one != two and os.listdir(one) == [] and os.path.isdir(two)
-        Path(one, "left").write_text("by a tool")
-    assert not os.path.exists(one) and not os.path.exists(two)
+def test_root_is_slash():
+    assert workdir.ROOT == "/" and workdir.root() == "/"
+
+
+def test_each_path_the_shell_gave_relative_to_where_keylineage_was_started_is_made_absolute(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    here = os.getcwd()
+    given = {name: "rel/x" for name in workdir.PATHS} | {
+        "KUBECONFIG": os.pathsep.join(("a/config", "/abs/config", "~/.kube/config", "")),
+        "AWS_CONFIG_FILE": "~/.aws/config",
+        "SSL_CERT_FILE": "/etc/ssl/cert.pem",
+        "VAULT_CACERT": "",
+        "OTHER": "rel/x",
+        "PWD": here,
+    }
+    made = workdir.anchored(given)
+    assert made["KUBECONFIG"] == os.pathsep.join(
+        (f"{here}/a/config", "/abs/config", "~/.kube/config", "")
+    )
+    # A path the tool expands itself, an absolute one, an empty one, and a variable that names no path, as they are.
+    assert (made["AWS_CONFIG_FILE"], made["SSL_CERT_FILE"], made["VAULT_CACERT"], made["OTHER"]) == (
+        "~/.aws/config", "/etc/ssl/cert.pem", "", "rel/x",
+    )  # fmt: skip
+    for name in workdir.PATHS - {"AWS_CONFIG_FILE", "SSL_CERT_FILE", "VAULT_CACERT"}:
+        assert made[name] == f"{here}/rel/x"
+    # Go takes `PWD` for its folder when it names the same one: it names `/`.
+    assert made["PWD"] == "/" and workdir.anchored({})["PWD"] == "/"
+    assert given["GH_CONFIG_DIR"] == "rel/x"  # the environment given is left as it was
 
 
 def test_no_program_is_given_what_steers_python_or_the_databricks_cli():
@@ -169,3 +203,38 @@ def test_no_program_is_given_what_steers_python_or_the_databricks_cli():
     kept = {"DATABRICKS_HOST": "h", "PATH": "/bin", "PYTHONDONTWRITEBYTECODE": "1"}
     assert workdir.unsteered(environ) == kept
     assert unshared(environ) == kept
+
+
+def _starts(tree: ast.AST):
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("run", "Popen", "call", "check_call", "check_output")
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "subprocess"
+        ):
+            yield node
+
+
+def test_every_program_keylineage_starts_is_given_its_folder():
+    # So a merge that drops a `cwd=` fails here. `git` and `gh` (`remote/`) act on the repository they are given.
+    found = {}
+    for path in sorted(SRC.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        assert not any(
+            isinstance(node, ast.Attribute) and node.attr in ("system", "popen", "execv", "execvp", "spawnv")
+            and isinstance(node.value, ast.Name) and node.value.id == "os"
+            for node in ast.walk(tree)
+        ), path  # fmt: skip
+        for call in _starts(tree):
+            cwd = next((ast.unparse(k.value) for k in call.keywords if k.arg == "cwd"), None)
+            found[f"{path.relative_to(SRC)}:{call.lineno}"] = cwd
+    assert found and all(cwd is not None for cwd in found.values()), found
+    elsewhere = {place: cwd for place, cwd in found.items() if not place.startswith("remote/")}
+    assert len(elsewhere) >= 7 and set(elsewhere.values()) <= {
+        "root()",
+        "workdir.root()",
+        "folder",
+    }, elsewhere
+    assert {cwd for place, cwd in found.items() if place.startswith("remote/")} == {"cwd"}

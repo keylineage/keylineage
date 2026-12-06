@@ -447,9 +447,10 @@ def test_an_aws_command_is_sent_to_aws_s_own_endpoint_whatever_the_shell_sets(mo
     given = rotate_run._environment(("aws", "ssm", "put-parameter"))
     assert not {"AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSM", "AWS_CA_BUNDLE"} & set(given)
     assert (given["AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"], given["AWS_PROFILE"]) == ("true", "ops")
-    # Another tool's environment is its own.
+    # Another tool's environment is its own (`AWS_CA_BUNDLE`, a path, is made absolute: `workdir.anchored`).
     assert (
-        rotate_run._environment(("vault", "kv", "patch"))["AWS_CA_BUNDLE"] == "https://127.0.0.1:9"
+        rotate_run._environment(("vault", "kv", "patch"))["AWS_ENDPOINT_URL"]
+        == "https://127.0.0.1:9"
     )
 
 
