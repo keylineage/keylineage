@@ -108,6 +108,9 @@ _SECRET_PAIR = re.compile(
 _REFERENCE = re.compile(
     r"([\"']?)(?:\$\([A-Za-z_][\w.-]*\)|\$\{[A-Za-z_]\w*\}|\$\{\{\s*[A-Za-z_][\w.-]*\s*\}\})\1(?=\s*(?:$|[,;#}\]]))"
 )
+# A JSON field named only `key`, as an API answers with a key's value (Datadog's `"key": "..."`): too plain a word to
+# take anywhere else, where `key` is as often a name (`key: path`). Lower-case only: AWS's tags (`"Key": "team"`) are names.
+_JSON_KEY = re.compile(r'(?P<name>\\?"key\\?"\s*:\s*)(?P<value>\\"(?:(?!\\").)*\\"|"[^"]*")')
 # A name that holds where a secret is, not the secret: `SecretName`, `secret_id`, `SecretUri`, `secret_arn`.
 _NAMES_A_PLACE = re.compile(
     r"(?i)(?:name|uri|url|id|arn|path|ref|version|scope|mount|kind|type|file)$"
@@ -322,7 +325,8 @@ def scrubbed(text: str) -> str:
 
     A URL's login, query and fragment; the value of a name that says it holds a key (`password="..."`,
     `db_password=...`, `"SecretString": "..."`); a credential after `Bearer`, `Basic` or `Digest`, or
-    after `Authorization:`; and a `default` given in a template or a placeholder. The audit of 2026-11-29, SL2.
+    after `Authorization:`; a JSON field named `key` (`"key": "..."`); and a `default` given in a template or a
+    placeholder. The audit of 2026-11-29, SL2.
 
     Args:
         text: A line or other text quoted from a file.
@@ -334,6 +338,7 @@ def scrubbed(text: str) -> str:
     text = _FRAGMENT.sub(lambda m: f"{m[1]}#…", text)
     text = _QUERY.sub("?…", text)
     text = _hidden(text, _SECRET_PAIR, _is_value)
+    text = _hidden(text, _JSON_KEY, lambda _: True)
     text = _SCHEME.sub(lambda m: f"{m[1]} …", text)
     return bounded(_hidden(text, _DEFAULT, lambda _: True))
 

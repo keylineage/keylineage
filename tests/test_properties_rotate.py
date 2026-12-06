@@ -39,6 +39,7 @@ STORES_BY_RECIPE = {
     "openai-api-key": ["vault:[secret]app/key#api_key", "aws-sm:app/key"],
     "gcp-service-account-key": ["vault:[secret]app/key#key_file", "azure-kv:kv-prod/key"],
     "langsmith-api-key": ["vault:[secret]app/key#api_key", "azure-kv:kv-prod/key"],
+    "datadog-api-key": ["vault:[secret]app/key#api_key", "aws-ssm:/app/key"],
     "kubernetes-sync": [],  # it writes no store
 }
 ALL_STORES = [
@@ -58,6 +59,7 @@ PHASES_BY_RECIPE = {
     "openai-api-key": ("introduce", "retire"),
     "gcp-service-account-key": ("introduce", "retire", "remove"),
     "langsmith-api-key": ("introduce", "retire"),
+    "datadog-api-key": ("introduce", "retire"),
     "kubernetes-sync": ("sync",),
 }
 
@@ -183,6 +185,20 @@ def valid_case(draw) -> tuple[str, str, dict]:
             ),
             "name": f"LANGSMITH__{draw(st.sampled_from(['PROD', 'EVALS']))}__{draw(st.sampled_from(['TRACING', 'ADMIN']))}__V{draw(st.integers(1, 9))}",
         }
+    elif recipe == "datadog-api-key":
+        key = st.uuids().map(str)
+        old = draw(key)
+        options |= {
+            "old_key": old,
+            "new_key": draw(key.filter(lambda k: k != old)),
+            "dd_remote_config": draw(st.sampled_from(["true", "false"])),
+            "dd_site": draw(
+                st.sampled_from(
+                    ["", "datadoghq.com", "datadoghq.eu", "us5.datadoghq.com", "us2.ddog-gov.com"]
+                )
+            ),
+            "name": f"DATADOG__{draw(st.sampled_from(['PROD', 'STAGE']))}__{draw(st.sampled_from(['AGENT', 'TERRAFORM']))}__V{draw(st.integers(1, 9))}",
+        }
     else:  # databricks-token
         old = draw(st.from_regex(r"[0-9a-f]{32}", fullmatch=True))
         options |= {
@@ -218,6 +234,10 @@ def any_options(draw) -> dict:
         "langsmith_region": draw(st.sampled_from(["", "us", "eu", "mars"])),
         "langsmith_role_id": draw(PLAIN),
         "langsmith_org_role_id": draw(PLAIN),
+        "dd_site": draw(
+            st.sampled_from(["", "datadoghq.com", "datadoghq.us", "app.datadoghq.com"])
+        ),
+        "dd_remote_config": draw(st.sampled_from(["", "true", "false", "True", "yes"])),
         "context": draw(PLAIN),
         "namespace": draw(PLAIN),
         "external_secret": draw(st.lists(PLAIN, max_size=2)),

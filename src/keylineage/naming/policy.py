@@ -22,7 +22,7 @@ MAX_POLICY_BYTES = 1 * 1024 * 1024
 # a name it gives is the policy's, so its leading segment is a provider even where none is declared. Only
 # under the separator `__`: a recipe refuses any other (`rotate/names.py`), so under `_` it gives no name,
 # and `OPENAI_API_KEY` there is a name like any other, not one a recipe gave.
-RECIPE_PROVIDERS = ("langsmith", "openai", "pinecone")
+RECIPE_PROVIDERS = ("datadog", "langsmith", "openai", "pinecone")
 RECIPE_SEPARATOR = "__"
 MAX_NAME_LENGTH = 128
 VALID_SEPARATORS = ("__", "_")

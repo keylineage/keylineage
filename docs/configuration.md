@@ -259,7 +259,8 @@ same name at the same moment, and keylineage cannot tell which.
 **How is the key found?**
 
 - By the name the plan gave it (`databricks-token`'s comment, `openai-api-key`'s and
-  `pinecone-api-key`'s name, `azure-app-secret`'s display name, `langsmith-api-key`'s description). The plan shows this under the find:
+  `pinecone-api-key`'s name, `azure-app-secret`'s display name, `langsmith-api-key`'s description,
+  `datadog-api-key`'s name). The plan shows this under the find:
   "found by its name, ...". Two keys of that name fail the find. After a key surely made, the find is
   asked again for up to 90 seconds, as a listing can lag, and the key is deleted. After a step that
   may have made nothing, the find is asked once, and nothing is deleted, since a key of that name could
@@ -282,6 +283,21 @@ waits (`kubernetes-sync`); the others keep 1.0, and their hashes. A plan made by
 read as before, but its finds are taken as not by name: after a step that may have made nothing, its
 undo is not run, and the step's message gives the command that looks. A plan of schema 1.0 with a find
 by name or AWS's find of the other key, which only an unreleased build made, is refused: plan again.
+
+**What a step tells when it fails (`fails`, a plan-format addition).** A step may hold one line, at most
+300 characters of plain text (no character a quoted line may not hold, as an input, and no two spaces in a
+row), that says what its failure may mean and what to do: `datadog-api-key`'s say, for one, "if the create
+was refused for its name, ... plan the next generation (--name ...__V3)". It is sealed under the plan's hash,
+shown in the plan under its step ("if it fails: ..."), and shown after the step's own error in its report
+line and its log line, at check and apply, only when that step fails, and only once its undo is decided. It
+is kept apart from the error the undo is decided by, so it never changes what is undone. It is worded "if"
+where it cannot know which failure it follows. The log bounds the step's own error at 200 characters, as it
+always has, and logs this whole after it. A plan with one is schema 1.1. A build before this refuses it: a
+Datadog plan at its select check ("select is a list key, a field, a value and the field to take"), another
+plan holding one with "a step has an unknown field 'fails'", and keylineage 0.1.0 either by its schema. An
+undo step holds none. A step's `says` may not hold two spaces in a row either. A read may wait for the key an
+earlier step made, by the name the plan gives it (`datadog-api-key`'s `new-key-id`), as well as for a
+refresh or a rollout.
 
 ### Where a rotation writes (`rotate plan --store`)
 
@@ -606,6 +622,99 @@ What to know before you run it:
   and a stand-in, not against a live organization.
 
 The listing of keys has no pages, so every key is read.
+
+### A Datadog API key (`rotate plan datadog-api-key`)
+
+Datadog's API is asked with `curl`, as OpenAI's and LangSmith's are. Every Datadog request sends two keys,
+and `curl` reads each from the environment itself: an API key of the organization, `DATADOG_ADMIN_API_KEY`,
+sent as `DD-API-KEY`, and an application key, `DATADOG_ADMIN_APP_KEY`, sent as `DD-APPLICATION-KEY`. Neither
+is on a command line or in a plan, and keylineage never reads them. `--dd-site` names the site whose API is
+asked, as `DD_SITE` does: `datadoghq.com` (US1, the default), `us3.datadoghq.com`, `us5.datadoghq.com`,
+`datadoghq.eu`, `ap1.datadoghq.com`, `ap2.datadoghq.com`, `uk1.datadoghq.com`, `ddog-gov.com` (US1-FED) or
+`us2.ddog-gov.com` (US2-FED); the host is `api.` and the site.
+
+Which keys to give it:
+
+- **The application key holds the permissions.** Use one of a service account whose role holds only
+  `api_keys_read`, `api_keys_write` and `api_keys_delete`, or an application key scoped to them, if Datadog
+  lets you scope one so (not confirmed: its list of scopes does not name them). `api_keys_read` alone lets its
+  holder read every API key's value: keylineage asks only for the listing, which holds none, but the key can.
+- **The API key must not be the one being rotated:** retire deletes that one, and every request after it
+  would fail. Use a low-value key of the same organization. keylineage cannot tell which key it is sent, since
+  it never reads it; retire's delete step says so.
+- **An access token, and why not `Authorization: Bearer`.** Datadog's documentation says a Personal or
+  Service Access Token (`ddpat_…`, `ddsat_…`) is taken in `DD-APPLICATION-KEY`, and that the API key is then
+  not checked: any value that is not empty does, though `DATADOG_ADMIN_API_KEY` must still be set. Such a
+  token must be given scopes, and whether any scope reaches the API-key endpoints is not confirmed: Datadog's
+  own curl examples for listing, making and deleting API keys send a token as `Authorization: Bearer`, but its
+  API reference lists no Bearer scheme on those requests and no `api_keys_*` scope. Not run here; keylineage
+  sends the key pair until the scopes are confirmed.
+
+Nothing of an API key is carried over but two settings, each given as the key listing gives it for the old
+key: whether it serves Remote Configuration, `--dd-remote-config true` or `false`
+(`remote_config_read_enabled`), and, if you give it, its category, `--dd-category` (`category`; without it
+the new key is made in Datadog's default). The plan checks the old key has each before anything is made,
+makes the new key so, and retire checks the new key has them. The old key's Remote Configuration is not
+checked again at retire: it is about to be deleted. The listing is the request keylineage sends:
+
+```sh
+read -rs DATADOG_ADMIN_API_KEY   # typed, not shown, not in the history; a shell variable, not exported
+read -rs DATADOG_ADMIN_APP_KEY
+DATADOG_ADMIN_API_KEY="$DATADOG_ADMIN_API_KEY" DATADOG_ADMIN_APP_KEY="$DATADOG_ADMIN_APP_KEY" curl --disable \
+  --silent --show-error --fail --proto =https --max-time 60 \
+  --variable %DATADOG_ADMIN_API_KEY --expand-header 'DD-API-KEY: {{DATADOG_ADMIN_API_KEY}}' \
+  --variable %DATADOG_ADMIN_APP_KEY --expand-header 'DD-APPLICATION-KEY: {{DATADOG_ADMIN_APP_KEY}}' \
+  --request GET 'https://api.datadoghq.com/api/v2/api_keys?page%5Bsize%5D=100&sort=name'
+```
+
+Each key is listed with its `id` and, in `attributes`, its `name`, `last4`, `category` and
+`remote_config_read_enabled`, never its value. The new key's name is its name by the policy, then its
+generation, as for LangSmith: a key keylineage did not make is replaced by `__V1`, then each rotation is a later
+generation. Retire is given the same `--name`, and deletes nothing unless the new key has it:
+
+```sh
+keylineage rotate plan datadog-api-key --old-key OLD_KEY_ID --dd-remote-config true \
+  --name DATADOG__PROD__AGENT__V1 --store 'vault:[secret]ml/datadog#api_key' --out datadog.json
+DATADOG_ADMIN_API_KEY="$DATADOG_ADMIN_API_KEY" DATADOG_ADMIN_APP_KEY="$DATADOG_ADMIN_APP_KEY" \
+  keylineage rotate apply datadog.json --approve HASH
+keylineage rotate plan datadog-api-key --phase retire --old-key OLD_KEY_ID --new-key NEW_KEY_ID \
+  --dd-remote-config true --name DATADOG__PROD__AGENT__V1 --out retire.json
+```
+
+`--dd-site`, `--dd-remote-config` and `--dd-category` are this recipe's: another recipe refuses them.
+
+What to know before you run it:
+
+- **Every read is of the listing**, one page of 100 keys by name: never of one key, which Datadog answers
+  with its value (a plan that asks for one is refused, at apply as at check). The plan's first Datadog reads
+  stop it when one page would not hold every key: the count Datadog gives (`meta.page.total_filtered_count`)
+  and the page after, which must be empty. Introduce needs room for the key it makes, so 99 keys at most.
+  Either failing says so: delete unused keys first.
+  An organization holds as many keys as the listing's `meta.max_allowed` says, 50 unless Datadog has raised it.
+- **Names are unique** in an organization, Datadog says, so a run that already made its key stops at
+  `not-already-made`, and a key made but not stored is found by its name and deleted.
+- **A deleted key's name may be held.** Datadog's UI keeps a revoked key, listed, for 7 days. If the name of
+  a key that was deleted is still taken (the plan stops at `not-already-made`, or Datadog refuses the create),
+  plan the next generation: `--name DATADOG__PROD__AGENT__V3` follows `V1` when `V2` was deleted. The old key
+  may be any earlier generation of the name. If `not-already-made` stops a plan that already ran to its end,
+  its key is the one listed: plan retire with `--new-key` and that id. The run's report says so where it
+  applies, and a refused create shows the status Datadog answered (`api.datadoghq.com answered 409`), so a
+  name refused can be told from a permission missing (403).
+- **A new or deleted key takes a few seconds** to reach all of Datadog: until then a new key may be refused
+  with a 401 or 403, and a deleted one may still be taken. `new-key-id` asks the listing again for a minute (no other recipe's find waits).
+  If it still does not show the key, the report says the key was made and stored in the first store, and not
+  copied: find its id by its name in the listing. Run retire only once every consumer uses the new key.
+- **Not carried over:** whether a key may enroll a Private Action Runner (Datadog does not take it when it
+  makes a key).
+- **A deleted key**: keylineage cannot undo a delete. Datadog's UI can restore a revoked key for 7 days;
+  whether a key deleted through the API is one it keeps is not documented. A retire whose delete answers 404
+  says the old key is no longer there.
+- **An application key is not rotated** by this recipe.
+- **Not yet run against Datadog itself.** Every request was checked against Datadog's API reference (its
+  OpenAPI document) and a stand-in, not against a live organization. Not known until then: that key ids are
+  lower-case UUIDs (from the reference's examples; a plan given another id is refused before it is made),
+  which categories Datadog uses, whether an API delete revokes or removes a key, and whether a revoked key's
+  name may be used again before its 7 days.
 
 ### Between introduce and retire: Kubernetes (`rotate plan kubernetes-sync`)
 
