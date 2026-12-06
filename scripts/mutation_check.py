@@ -3825,6 +3825,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('k8s-21 narrowed: a namespace --namespace leaves out is not said', 'src/keylineage/cli.py', '        _narrowed(args, plans, scopes, graphs, loaded)', '        pass'),
     ('k8s-21 narrowed: the namespace planned is said too', 'src/keylineage/cli.py', '            if namespace == args.namespace:\n                continue\n', ''),
     ('k8s-21 narrowed: only one that would be planned is said', 'src/keylineage/cli.py', '            if synced or held:', '            if synced:'),
+    ('timing: a JS scope finds a name by reading each it holds, so a file of many declarations is read in quadratic time', 'src/keylineage/readers/javascript.py', '        self.bound[name] = None if name in self.bound else value', '        self.bound[name] = None if any(bound == name for bound in self.bound) else value'),
     ('argv: a plan read back gives vault, databricks, az, gcloud and pc any argv', RPLAN, '            why = argv.refusal(inner.pipeline, inner.carries_secret, profile)\n', '            why = ""\n'),
     ('argv: an undo is not checked', RPLAN, '        for inner in (step, *step.undo):\n            why = argv.refusal(', '        for inner in (step,):\n            why = argv.refusal('),
     ("argv: databricks's profile is not pinned at load", RPLAN, '            why = argv.refusal(inner.pipeline, inner.carries_secret, profile)\n', '            why = argv.refusal(inner.pipeline, inner.carries_secret)\n'),
