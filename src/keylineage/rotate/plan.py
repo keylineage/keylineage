@@ -16,7 +16,7 @@ PLAN_SCHEMA = "1.0"
 # A plan with a step that has any of these fields is 1.1: a build that reads only 1.0 refuses it by its
 # schema, before it could ignore a field it does not know. Every other plan stays 1.0, and keeps its hash.
 PLAN_SCHEMA_1_1 = "1.1"
-FIELDS_1_1 = ("waits", "differs", "by_name", "retry")
+FIELDS_1_1 = ("waits", "differs", "by_name", "retry", "fails")
 EFFECTS = ("read", "create", "write", "disable", "delete")
 # The tools a step may run, and the only other commands it may join to them: the filters the recipes
 # write (`stores.py`, `databricks.py`, `pinecone.py`, `openai.py`), each exactly so. `check` runs a plan's reads
@@ -78,16 +78,43 @@ MAX_STEPS = 64
 MAX_ARGUMENT = 4096
 # The longest a read step may be run again until it passes: an hour.
 MAX_WAIT_SECONDS = 3600
+# The fields a step's document may hold: one this build does not know is refused, not dropped.
+STEP_FIELDS = frozenset(
+    {
+        "id",
+        "says",
+        "effect",
+        "pipeline",
+        "carries_secret",
+        "expect",
+        "matches",
+        "capture",
+        "select",
+        "undo",
+        "by_name",
+        "retry",
+        "waits",
+        "differs",
+        "fails",
+    }
+)
+# The longest a step's `fails` may be: a line printed after the step's own failure.
+MAX_FAILS = 300
 
 
 _NAME = re.compile(r"[a-z][a-z0-9_-]{0,47}")
 _PLACEHOLDER = re.compile(r"<<([a-z][a-z0-9_]{0,31})>>")
 # What a captured value may be. It goes into a later command line, so it must be plain.
 _FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+# A field a `select` picks by or takes may be inside objects of the item, named by the fields to it, joined by dots: an
+# API that wraps what it lists (Datadog's `{"id": ..., "attributes": {"name": ...}}`) holds a key's name there. Only a
+# read from such an API (`http.wrapped`) names one. A build before this refuses a plan with one at its select check,
+# so none reads it as some other field.
+_FIELD_PATH = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}(?:\.[A-Za-z_][A-Za-z0-9_]{0,63}){0,3}")
 # A find by name (`Step.by_name`) picks the item whose name, description or comment is the name the plan gives the new
 # key, one of these inputs: never any other field or value. Or, for Azure, an exact `--query` by display name, which
 # prints every match, so that two fail the find's pattern.
-NAME_FIELDS = ("name", "description", "comment")
+NAME_FIELDS = ("name", "description", "comment", "attributes.name")
 NAME_INPUTS = ("name", "comment", "display_name")
 # A find that may be asked again (`Step.retry`) without being by name: AWS's find of a user's other key, after the plan
 # checked the user had only the old one. IAM allows two keys, so once this run's key is made, the other key is it.
@@ -125,6 +152,7 @@ class Step:
         retry: An undo's read, not by name, that may still be asked again after its step surely made its value.
         waits: Seconds a `read` step is run again, until its checks pass; 0 runs it once.
         differs: Name of an earlier capture a `read` step's output must not equal.
+        fails: What a person is told when the step fails: what that may mean, and what to do.
     """
 
     id: str
@@ -138,7 +166,8 @@ class Step:
     capture: str = ""  # a read step's output is kept under this name for later steps
     # For a tool that prints JSON and cannot pick a field itself: (list key, field, value, take).
     # The output becomes `take` of the one item whose `field` is `value`, or of the whole object
-    # when `field` is empty. It is applied before expect, matches and capture.
+    # when `field` is empty. It is applied before expect, matches and capture. `field` and `take` may name a field
+    # inside the item's objects (`attributes.name`).
     select: tuple[str, ...] = ()
     undo: tuple[Step, ...] = ()  # run in order if this step fails
     # An undo's read finds what its step made by the name the plan gave it (`named`), and fails on two: so it may be
@@ -155,13 +184,19 @@ class Step:
     waits: int = 0
     # A read's output must not be what an earlier step kept under this name: what it waits for is a change.
     differs: str = ""
+    # Told after the step's own failure, at check and apply, once its undo is decided: what the failure may mean (a key
+    # already gone, a name still held) and what to do, worded as "if", since it cannot know which failure it follows.
+    # It never changes what is run or undone, and nothing is told when the step passes. Written only when given, and
+    # held to the plain text an input is (no control, bidi or zero-width character), since it is printed.
+    fails: str = ""
 
     def __post_init__(self) -> None:
         if not _NAME.fullmatch(self.id):
             raise PlanError(f"step id {bounded(self.id)!r} is not a plain name")
         if self.effect not in EFFECTS:
             raise PlanError(f"step {self.id}: effect must be one of {', '.join(EFFECTS)}")
-        if not self.says or self.says != bounded(self.says):
+        # Nor two spaces in a row, with which a line printed after the step's could be pushed onto a row of its own.
+        if not self.says or self.says != bounded(self.says) or "  " in self.says:
             raise PlanError(f"step {self.id}: says must be one short line")
         if not self.pipeline or not all(
             command
@@ -194,14 +229,33 @@ class Step:
         if self.select and not (
             len(self.select) == 4
             and all(isinstance(part, str) and part == bounded(part) for part in self.select)
-            and all(_FIELD.fullmatch(part) or not part for part in self.select[:2])
-            and _FIELD.fullmatch(self.select[3])
+            and (_FIELD.fullmatch(self.select[0]) or not self.select[0])
+            and (_FIELD_PATH.fullmatch(self.select[1]) or not self.select[1])
+            and _FIELD_PATH.fullmatch(self.select[3])
         ):
             raise PlanError(
                 f"step {self.id}: select is a list key, a field, a value and the field to take"
             )
+        if (
+            self.select
+            and any("." in part for part in (self.select[1], self.select[3]))
+            and not (self.pipeline and http.wrapped(self.pipeline[0]))
+        ):
+            raise PlanError(
+                f"step {self.id}: only a read from an API that wraps what it lists picks a field inside an item"
+            )
         if self.capture and not _PLACEHOLDER.fullmatch(f"<<{self.capture}>>"):
             raise PlanError(f"step {self.id}: capture must be a plain name")
+        if (
+            not isinstance(self.fails, str)
+            or len(self.fails) > MAX_FAILS
+            or _NOT_SHOWN.search(self.fails)
+            or "  " in self.fails
+        ):
+            raise PlanError(
+                f"step {self.id}: fails must be one line of plain text, at most {MAX_FAILS} characters, with no two"
+                " spaces in a row"
+            )
         if self.differs and not _PLACEHOLDER.fullmatch(f"<<{self.differs}>>"):
             raise PlanError(f"step {self.id}: differs must be a plain name")
         if isinstance(self.waits, bool) or not 0 <= self.waits <= MAX_WAIT_SECONDS:
@@ -219,6 +273,10 @@ class Step:
             raise PlanError(f"step {self.id}: only a read step is asked again")
         if any(inner.undo for inner in self.undo):
             raise PlanError(f"step {self.id}: an undo step has no undo of its own")
+        if any(inner.fails for inner in self.undo):
+            raise PlanError(
+                f"step {self.id}: an undo step's failure is told by its step, not by itself"
+            )
 
 
 def step_document(step: Step) -> dict:
@@ -249,6 +307,8 @@ def step_document(step: Step) -> dict:
         document["waits"] = step.waits
     if step.differs:
         document["differs"] = step.differs
+    if step.fails:
+        document["fails"] = step.fails
     if step.undo:
         document["undo"] = [step_document(inner) for inner in step.undo]
     if step.by_name:
@@ -261,24 +321,8 @@ def step_document(step: Step) -> dict:
 def _step_from(found: object) -> Step:
     if not isinstance(found, dict):
         raise PlanError("a step is not as keylineage writes it")
-    known = {
-        "id",
-        "says",
-        "effect",
-        "pipeline",
-        "carries_secret",
-        "expect",
-        "matches",
-        "capture",
-        "select",
-        "undo",
-        "by_name",
-        "retry",
-        "waits",
-        "differs",
-    }
-    if set(found) - known:
-        raise PlanError(f"a step has an unknown field {sorted(set(found) - known)[0]!r}")
+    if set(found) - STEP_FIELDS:
+        raise PlanError(f"a step has an unknown field {sorted(set(found) - STEP_FIELDS)[0]!r}")
     pipeline, undo, select = found.get("pipeline"), found.get("undo", []), found.get("select", [])
     if (
         not isinstance(pipeline, list)
@@ -296,6 +340,7 @@ def _step_from(found: object) -> Step:
             ("matches", ""),
             ("capture", ""),
             ("differs", ""),
+            ("fails", ""),
         )
     }
     expect, secret = found.get("expect"), found.get("carries_secret", False)
@@ -325,6 +370,7 @@ def _step_from(found: object) -> Step:
         retry=retry,
         waits=waits,
         differs=text["differs"],
+        fails=text["fails"],
     )
 
 
@@ -380,11 +426,26 @@ class Plan:
                 raise PlanError(
                     f"step {step.id}: differs names <<{step.differs}>>, which no earlier step keeps"
                 )
-        # A read run again and again is one that waits on a change keylineage made: never any other read.
-        for step in (*self.steps, *(inner for s in self.steps for inner in s.undo)):
-            if step.waits and not (len(step.pipeline) == 1 and kubectl.waitable(step.pipeline[0])):
+        # A read run again and again is one that waits on a change keylineage made: never any other read. That is a refresh
+        # or a rollout, or, after a step that makes a key, the find of that key by the name the plan gives it, which only
+        # the key made can answer, from an API that lags its create (`http.wrapped`: Datadog's listing, a few seconds
+        # behind): no other recipe's find waits.
+        for position, step in enumerate(
+            (*self.steps, *(inner for s in self.steps for inner in s.undo))
+        ):
+            if step.waits and not (
+                (len(step.pipeline) == 1 and kubectl.waitable(step.pipeline[0]))
+                or (
+                    position < len(self.steps)
+                    and http.wrapped(step.pipeline[0])
+                    and any(made.effect == "create" for made in self.steps[:position])
+                    and named(step) in names
+                    and _keeps_one(step)
+                )
+            ):
                 raise PlanError(
-                    f"step {step.id}: only a refresh or a rollout is waited for: no other read is run again"
+                    f"step {step.id}: only a refresh or a rollout is waited for, or the find by its name of the key a step"
+                    " made: no other read is run again"
                 )
 
     @property
@@ -532,6 +593,13 @@ def choose(output: str, select: tuple[str, ...], flag: bool = False) -> str:
         The chosen value, or an empty string when no item matches.
     """
     list_key, field, value, take = select
+
+    def at(item: object, path: str) -> object:
+        """The field a dotted path names, inside the item's objects; None when any of them is missing."""
+        for part in path.split("."):
+            item = item.get(part) if isinstance(item, dict) else None
+        return item
+
     try:
         found = json.loads(output)
     except ValueError:
@@ -546,14 +614,17 @@ def choose(output: str, select: tuple[str, ...], flag: bool = False) -> str:
         if not isinstance(found, list):
             raise PlanError("the output holds no list to choose from")
         matching = [
-            item for item in found if isinstance(item, dict) and str(item.get(field, "")) == value
+            item
+            for item in found
+            if isinstance(item, dict)
+            and (str(found_at) if (found_at := at(item, field)) is not None else "") == value
         ]
         if not matching:
             return ""
         if len(matching) > 1:
             raise PlanError(f"more than one item has that {field}")
         found = matching[0]
-    taken = found.get(take) if isinstance(found, dict) else None
+    taken = at(found, take)
     if flag:
         if not isinstance(taken, bool):
             raise PlanError(f"the output has no {take} that is true or false")
@@ -589,17 +660,20 @@ def _by_own_name(find: Step, step: Step, names: set[str]) -> bool:
     `--display-name`, a JSON body's name.
     """
     name = named(find)
+    field = find.select[1] if find.select else ""
     return (
         name in names
-        and any(_gives(argument, name) for command in step.pipeline for argument in command)
+        and any(_gives(argument, name, field) for command in step.pipeline for argument in command)
         and _keeps_one(find)
     )
 
 
-def _gives(argument: str, name: str) -> bool:
+def _gives(argument: str, name: str, field: str = "") -> bool:
     """Whether a command's argument gives this name whole: as itself, as `--option=name`, or as a JSON body's value.
 
-    A part of a URL or of another value (`api_keys`, `V2`) is no name given.
+    A find by a dotted field (`attributes.name`) reads back a wrapped request's body (`http.Vendor.wrapped`): the name is
+    given at that field under `data`, Datadog's `{"data": {"attributes": {"name": ...}}}`, and nowhere else. A part of a
+    URL or of another value (`api_keys`, `V2`) is no name given.
     """
     if name in (argument, argument.partition("=")[2]):
         return True
@@ -607,7 +681,14 @@ def _gives(argument: str, name: str) -> bool:
         body = json.loads(argument)
     except ValueError:
         return False
-    return isinstance(body, dict) and name in body.values()
+    if not isinstance(body, dict):
+        return False
+    if "." not in field:
+        return name in body.values()
+    at: object = body
+    for part in ("data", *field.split(".")):
+        at = at.get(part) if isinstance(at, dict) else None
+    return at == name
 
 
 def _one_query(command: Sequence[str]) -> bool:
@@ -686,6 +767,8 @@ def _lines(step: Step, number: str, indent: str) -> list[str]:
         lines.append(f"{indent}    must not print what <<{step.differs}>> was")
     if step.waits:
         lines.append(f"{indent}    run again until it passes, for up to {step.waits} seconds")
+    if step.fails:
+        lines.append(f"{indent}    if it fails: {_NOT_SHOWN.sub(' ', step.fails)}")
     if step.capture:
         lines.append(f"{indent}    its output is kept as <<{step.capture}>>")
     if step.by_name:

@@ -17,13 +17,15 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from typing import IO
 
 from .. import settings, workdir
-from ..model import bounded, open_regular, scrubbed
+from ..model import _NOT_SHOWN, bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
 from ..verify import _TRACES, HISTORY_ENABLED, PROFILE, aws_environment, history_command
@@ -41,6 +43,28 @@ MAX_LOGS = 256
 MAX_LOG_BYTES = 16 * 1024 * 1024
 # A plan beside a log is read to learn its hash and steps: one larger is not a plan keylineage wrote.
 MAX_PLAN_BYTES = 1024 * 1024
+# What `curl`, making a value, may say of its own failure: its error line, holding no URL and never the value (its
+# output goes down the pipe). An HTTP status is shown as the host's answer; a failed connect (7) or a timeout (28) as
+# its code and fixed words, since curl's own line names the host and port; any other line only when it is plain words.
+_CURL_STATUS = re.compile(r"curl: \(\d{1,3}\) The requested URL returned error: (\d{3})")
+_CURL_FIXED = (
+    (
+        re.compile(
+            r"curl: \(7\) Failed to connect to [A-Za-z0-9.:\[\]-]{1,255} port \d{1,5}"
+            r"(?: after \d{1,10} ms)?: [A-Za-z ,'.]{1,100}"
+        ),
+        "curl: (7) could not connect",
+    ),
+    (
+        re.compile(
+            r"curl: \(28\) (?:(?:Operation|Connection|Resolving|SSL connection) timed out after \d{1,10} milliseconds"
+            r"(?: with -?\d{1,20}(?: out of -?\d{1,20})? bytes received)?"
+            r"|Failed to connect to [A-Za-z0-9.:\[\]-]{1,255} port \d{1,5}(?: after \d{1,10} ms)?: [A-Za-z ,'.]{1,100})"
+        ),
+        "curl: (28) timed out",
+    ),
+)
+_CURL_PLAIN = re.compile(r"curl: \(\d{1,3}\) [A-Za-z ,.:'-]{1,100}")
 # What `curl` is not given (`http.py`): a config file's place, a file to write TLS session keys to, and a CA that a
 # machine-in-the-middle could hold. Each changes what the request does, or who can read it, in a way the plan's
 # command does not show. curl then checks the vendor's certificate against its default CA store only: a proxy that
@@ -507,12 +531,50 @@ def _wait(process: subprocess.Popen, output: object | None) -> int | None:
                 return None
 
 
+def _curl_said(command: tuple[str, ...], said: bytes) -> str:
+    """What a `curl` that made nothing said of why, as `_CURL_STATUS`, `_CURL_FIXED` or `_CURL_PLAIN` take it; empty for anything else."""
+    lines = said.decode("utf-8", "replace").strip().splitlines()
+    if len(lines) != 1:
+        return ""
+    status = _CURL_STATUS.fullmatch(lines[0])
+    if status:
+        return f"{command[-1].split('/')[2]} answered {status[1]}"
+    for shape, words in _CURL_FIXED:
+        if shape.fullmatch(lines[0]):
+            return words
+    # Never a line that reads as what decides the undo (`execute`): curl's own words, which these are not.
+    if _CURL_PLAIN.fullmatch(lines[0]) and not any(
+        said in lines[0] for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN, MAYBE_STORED)
+    ):
+        return lines[0]
+    return ""
+
+
 def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]:
+    # The one program whose error line is kept: a `curl` that makes the value, whose line says why it made nothing.
+    # Its file is made only for it, before anything runs: if it cannot be, nothing is run.
+    if pipeline[0][0] != http.PROGRAM:
+        return _joined(pipeline, None)
+    try:
+        errors = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the `with` below, once it exists
+    except OSError as err:
+        unmade = (
+            f"no file could be made for curl's error line ({err.strerror or type(err).__name__})"
+        )
+        return False, "", f"{unmade}; {NOTHING_RUN}"
+    with errors:
+        return _joined(pipeline, errors)
+
+
+def _joined(
+    pipeline: tuple[tuple[str, ...], ...], errors: IO[bytes] | None
+) -> tuple[bool, str, str]:
     """Programs joined so that each one's output is the next one's input, with none of it read here.
 
     Each program runs to its end before the next one starts, and the next starts only if it
     succeeded: a tool that failed must never hand an empty value on to be stored. Until then the
-    operating system holds the bytes in the pipe. Nothing any of them prints is kept.
+    operating system holds the bytes in the pipe. Nothing any of them prints is kept, but for the error line
+    of a `curl` that makes the value (`errors`, read by `_curl_said`): curl writes the value to the pipe, never there.
     """
     upstream = None
     try:
@@ -523,7 +585,7 @@ def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]
                     list(command),
                     stdin=upstream if upstream is not None else subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL if last else subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    stderr=errors if position == 0 and errors is not None else subprocess.DEVNULL,
                     env=_environment(command),
                     cwd=workdir.root(),
                 )
@@ -560,6 +622,10 @@ def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]
                 unanswered = code in NO_ANSWER.get(os.path.basename(command[0]), ())
                 if position:
                     return False, "", failed
+                if errors is not None:
+                    errors.seek(0)
+                    why = _curl_said(command, errors.read(512))
+                    failed += f" ({why})" if why else ""
                 return False, "", f"{failed}: {MAYBE_MADE if unanswered else NOTHING_MADE}"
         return True, "", ""
     finally:
@@ -592,6 +658,7 @@ class StepResult:
         status: One of `ok`, `failed`, or `not-run`.
         output: Bounded non-secret stdout captured from a `read` step.
         detail: Optional failure or skip explanation.
+        told: What the plan says of the step's failure (`Step.fails`), when it failed: shown after `detail`, never in it.
     """
 
     id: str
@@ -599,6 +666,8 @@ class StepResult:
     status: str  # "ok", "failed" or "not-run"
     output: str = ""
     detail: str = ""
+    # Kept apart from `detail`, which what is undone is decided by: the words a plan gives never steer it.
+    told: str = ""
 
 
 def _shape(name: str, takers: Mapping[str, str] | None) -> re.Pattern[str]:
@@ -733,7 +802,9 @@ def _checked(
             return StepResult(name, step.effect, "failed", detail=str(err))
     shown = bounded(output)
     if step.expect is not None and output != step.expect:
-        return StepResult(name, step.effect, "failed", shown, f"expected {step.expect}")
+        return StepResult(
+            name, step.effect, "failed", shown, f"expected {step.expect or 'nothing'}"
+        )
     if step.matches and not re.fullmatch(step.matches, output):
         return StepResult(name, step.effect, "failed", shown, NOT_OF_FORM)
     if step.differs and output == captured[step.differs]:
@@ -900,6 +971,7 @@ def execute(
             continue
         result = _one(step, captured, run, here=here, takers=takers)
         results.append(result)
+        at = len(results) - 1
         if result.status == "failed" and not reads_only:
             undo_captured = dict(captured)
             unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN))
@@ -922,6 +994,7 @@ def execute(
                     results.append(undone)
                     if undone.status == "failed":
                         break
+            _told(results, at, step)
             done = {r.id for r in results}
             results += [
                 StepResult(later.id, later.effect, "not-run", detail="an earlier step failed")
@@ -929,7 +1002,18 @@ def execute(
                 if later.id not in done
             ]
             break
+        _told(results, at, step)
     return results
+
+
+def _told(results: list[StepResult], at: int, step: Step) -> None:
+    """Give a failed step's result what its plan says of its failure (`Step.fails`).
+
+    It is given once the step's undo is decided, and kept apart from the detail that decision reads, so that the words
+    a plan gives never change what is undone.
+    """
+    if results[at].status == "failed" and step.fails:
+        results[at] = replace(results[at], told=_NOT_SHOWN.sub(" ", step.fails))
 
 
 def succeeded(results: list[StepResult], reads_only: bool) -> bool:
@@ -1086,7 +1170,9 @@ def log_lines(
             "effect": result.effect,
             "status": result.status,
             "output": scrubbed(bounded(result.output)),
-            "detail": scrubbed(bounded(result.detail)),
+            # The step's own detail is bounded; what its plan says of the failure is logged whole, as the plan holds it.
+            "detail": scrubbed(bounded(result.detail))
+            + (f"; {_NOT_SHOWN.sub(' ', result.told)}" if result.told else ""),
         }
         if run_id:
             entry["run_id"] = run_id
@@ -1109,6 +1195,7 @@ def render(results: list[StepResult]) -> str:
     for result in results:
         line = f"{result.status:8} {result.id} [{result.effect}]"
         line += f": {result.output}" if result.output else ""
-        line += f" ({result.detail})" if result.detail else ""
+        said = "; ".join(part for part in (result.detail, result.told) if part)
+        line += f" ({said})" if said else ""
         lines.append(line)
     return "\n".join(lines) + "\n"
