@@ -2220,7 +2220,7 @@ def test_that_nothing_ran_is_said_only_where_the_flag_is_set():
     # `execute` keys on `StepResult.nothing_ran`, never on the words. The words are written only where the flag is set:
     # a runner's text that held them would read "nothing is undone" while the undo ran in full (the logic review of
     # PR #27, against #22's tempfile site). So `NOTHING_RUN` is named in run.py only where it is defined, in `_refused`
-    # and in `_checked`.
+    # and in `_checked`; and in `_curl_said`, which keeps curl's line from holding the words.
     tree = ast.parse(Path(rotate_run.__file__).read_text(encoding="utf-8"))
     where = {
         function.name
@@ -2235,4 +2235,4 @@ def test_that_nothing_ran_is_said_only_where_the_flag_is_set():
         if isinstance(node, ast.Assign)
         and any(getattr(t, "id", "") == "NOTHING_RUN" for t in node.targets)
     ]
-    assert where == {"_refused", "_checked"} and len(defined) == 1
+    assert where == {"_refused", "_checked", "_curl_said"} and len(defined) == 1
