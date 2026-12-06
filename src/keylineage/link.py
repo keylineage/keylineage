@@ -183,6 +183,9 @@ RECORD_READERS = frozenset(
     }
 )
 
+# A secret's ARN: its region, then its account.
+_SECRET_ARN = re.compile(r"arn:aws[a-z-]*:secretsmanager:([a-z0-9-]+):([0-9]{12}):secret:.+")
+
 
 def _remote_address(store: StoreDef, ref: RemoteRef) -> tuple[Node, Attrs] | str:
     """The typed address a remote key names in its store, or the reason it cannot be given."""
@@ -400,7 +403,9 @@ def serves(file: str, deploys: Sequence[tuple[str, str]]) -> tuple[str, ...]:
         The repositories whose code the file's bindings are for; empty when nothing was stated for it.
     """
     over = [
-        (len(directory), code) for directory, code in deploys if file.startswith(f"{directory}/")
+        (0 if directory == "." else len(directory), code)
+        for directory, code in deploys
+        if directory == "." or file.startswith(f"{directory}/")
     ]
     return tuple(sorted({code for length, code in over if length == max(over)[0]}))
 
@@ -1279,7 +1284,7 @@ def _apply_several(
     references = sorted(node for node in facts.nodes.values() if node.kind in reads)
     ids = {node.id for node in references}
     sites = _sites(facts, ids)
-    by_length = sorted(stated, key=lambda pair: len(pair[0]), reverse=True)
+    by_length = sorted(stated, key=lambda pair: 0 if pair[0] == "." else len(pair[0]), reverse=True)
     meant: dict[
         str, dict[int, bool]
     ] = {}  # by reference: each probe it means, and whether a statement says so
@@ -1288,9 +1293,11 @@ def _apply_several(
     for edge in facts.edges:
         account = dict(edge.attrs).get("account")
         if edge.kind == "read-at-runtime" and edge.dst in ids and account:
-            by_account[edge.dst] |= {
+            found = {
                 at for at, probe in enumerate(probes) if str(probe.get("account", "")) == account
             }
+            if found:  # an account no probe is of places it nowhere: every probe says what it has
+                by_account[edge.dst] |= found
     for node in references:
         means: dict[int, bool] = dict.fromkeys(by_account.get(node.id, set()), True)
         # A reference placed by nothing at all (no file, no account) means every probe of its kind.
@@ -1300,7 +1307,7 @@ def _apply_several(
                 (
                     at
                     for directory, at in by_length
-                    if file == directory or file.startswith(f"{directory}/")
+                    if directory == "." or file == directory or file.startswith(f"{directory}/")
                 ),
                 None,
             )
@@ -1535,13 +1542,7 @@ def _apply_aws(
                         }
                     )
             continue
-        arn = (
-            re.fullmatch(
-                r"arn:aws[a-z-]*:secretsmanager:([a-z0-9-]+):([0-9]{12}):secret:.+", written
-            )
-            if is_secret
-            else None
-        )
+        arn = _SECRET_ARN.fullmatch(written) if is_secret else None
         asked = sorted(listed_regions["secrets" if is_secret else "parameters"])
         if arn is not None and arn[2] == account and arn[1] in asked:
             gaps.append(
@@ -1983,17 +1984,25 @@ def _apply_vault_audit(facts: Facts, record: dict, probes: Sequence[dict] = ()) 
             )
 
 
-def _apply_aws_reads(facts: Facts, record: dict) -> None:
+def _apply_aws_reads(facts: Facts, record: dict, probes: Sequence[dict] = ()) -> None:
     """Each secret CloudTrail says was read, joined in as read by whoever read it (`read-at-runtime`).
 
     It is applied before a probe of Secrets Manager is, so that the secret is referenced as a
     file's reference is, by the name or the ARN its caller wrote: in use, and never a dead candidate.
     """
     file = _told(record.get("file"))
-    # The account the record says it read in (a newer record): with several probes, the read means that one.
-    account = str(record.get("account") or "")
-    account = account if re.fullmatch(r"[0-9]{12}", account) else ""
+    # The account the record says it read in (a newer record). An older record says none, and its reads still join.
+    caller = str(record.get("account") or "")
+    caller = caller if re.fullmatch(r"[0-9]{12}", caller) else ""
+    aws_probes = [probe for probe in probes if probe.get("kind") == "aws-secrets"]
+    wanted = {str(probe.get("account") or "") for probe in aws_probes}
     for item in record["secrets"]:
+        # An ARN names the secret's own account, whoever read it. A name is looked up in the caller's: with one or
+        # more probes of Secrets Manager, a name read in an account none of them is of means none of their secrets.
+        arn = _SECRET_ARN.fullmatch(item["secret_id"])
+        account = arn[2] if arn else caller
+        if not arn and aws_probes and account and account not in wanted:
+            continue
         secret = facts.node(aws_secret(item["secret_id"]))
         for reader in item["readers"]:
             who = facts.node(runtime_reader("aws", reader["name"], reader["address"]))
@@ -2878,7 +2887,7 @@ def link(
         if probe.get("kind") == "vault-audit":
             _apply_vault_audit(facts, probe, probes)
         elif probe.get("kind") == "aws-secret-reads":
-            _apply_aws_reads(facts, probe)
+            _apply_aws_reads(facts, probe, probes)
     several = {
         kind: [at for at, probe in enumerate(probes) if probe.get("kind") == kind]
         for kind in SEVERAL

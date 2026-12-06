@@ -422,9 +422,12 @@ def _ordered_repos(plan: NamingPlan) -> list[str]:
     """Order affected repositories so deploy/config repos come before code repos."""
     affected = sorted({pf.repository for pf in plan.files})
     deploy_sources: set[str] = set()
-    for directory, _ in plan.deploys:
+    for directory, code in plan.deploys:
         for repo in affected:
-            if repo != "." and (directory == repo or directory.startswith(f"{repo}/")):
+            if directory == ".":  # the top of the tree: every repository but the one it deploys
+                if repo != code:
+                    deploy_sources.add(repo)
+            elif repo != "." and (directory == repo or directory.startswith(f"{repo}/")):
                 deploy_sources.add(repo)
     return sorted(affected, key=lambda r: (0 if r in deploy_sources else 1, r))
 

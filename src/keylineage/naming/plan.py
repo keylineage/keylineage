@@ -38,6 +38,8 @@ SPAN_KINDS = (
     entries_module.KIND,
 )
 MAX_PLAN_BYTES = 32 * 1024 * 1024
+# Said beside an added line that reads like a removed one once both are scrubbed: what changed is in what is hidden.
+CHANGED_UNSHOWN = "  [changed where the line is not shown]"
 
 
 class NamingPlanError(ValueError):
@@ -791,6 +793,26 @@ def load_plan(path: str) -> NamingPlan:
     return plan_from_document(doc)
 
 
+def _shown_diff(rel: str, before: list[str], after: list[str]) -> str:
+    """A unified diff of a file's lines as they are, each then scrubbed: a change in what is hidden is still a change."""
+    shown: list[str] = []
+    removed: set[str] = set()
+    for number, line in enumerate(
+        difflib.unified_diff(before, after, fromfile=f"a/{rel}", tofile=f"b/{rel}", lineterm="")
+    ):
+        if number < 2 or line.startswith("@@"):
+            removed.clear()
+            shown.append(line)
+            continue
+        mark, text = line[0], scrubbed(line[1:])
+        if mark == "-":
+            removed.add(text)
+        elif mark == "+" and text in removed:
+            text += CHANGED_UNSHOWN
+        shown.append(mark + text)
+    return "".join(f"{line}\n" for line in shown)
+
+
 def render_diff(root: str, plan: NamingPlan) -> str:
     """Render unified diffs for every file in `plan`, scrubbing any context lines.
 
@@ -807,15 +829,13 @@ def render_diff(root: str, plan: NamingPlan) -> str:
         with open(path, "rb") as handle:
             original = handle.read()
         patched = apply_spans(original, pf.spans)
-        before = [
-            scrubbed(line) + "\n" for line in original.decode("utf-8", "replace").splitlines()
-        ]
-        after = [scrubbed(line) + "\n" for line in patched.decode("utf-8", "replace").splitlines()]
-        diff = "".join(
-            difflib.unified_diff(before, after, fromfile=f"a/{pf.rel}", tofile=f"b/{pf.rel}")
+        chunks.append(
+            _shown_diff(
+                pf.rel,
+                original.decode("utf-8", "replace").splitlines(),
+                patched.decode("utf-8", "replace").splitlines(),
+            )
         )
-        if diff:
-            chunks.append(diff)
     return "".join(chunks)
 
 

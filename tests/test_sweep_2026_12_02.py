@@ -8,9 +8,8 @@ render is the page made from its saved graph; `--exclude` is refused with a grap
 the page's Rotate section names an AWS entry by its account, one account to a plan; and `keylineage
 tools --for` knows `probe aws-secret-reads` and `pr-check`.
 
-What the sweep found and left for a decision is at the end: each a strict xfail that names its
-issue, so a fix turns it into a failure that asks for its marker to be removed. To see each
-failure's trace, run `pytest tests/test_sweep_2026_12_02.py --runxfail`.
+What the sweep found and left for a decision (#111) is at the end as a strict xfail; #108, #109,
+#110, and #112 are fixed. To see #111's trace, run `pytest tests/test_sweep_2026_12_02.py --runxfail`.
 """
 
 from __future__ import annotations
@@ -389,7 +388,7 @@ def test_tools_knows_the_command_that_reads_cloudtrail_and_the_pull_request_s_ch
     assert able is False and text.startswith(f"keylineage tools: {wanted}: NOT ready\n  {tool} ")
 
 
-# --- found and left for a decision: each a strict xfail, with its issue ----------------------------------------
+# --- fixed from the sweep (#108, #109, #110, #112) and left for a decision (#111) ------------------------------
 
 BUILD = """
 on: push
@@ -403,11 +402,6 @@ jobs:
 """
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#108: for a file at the tree's top, suggest prints `--deploys .=REPO`, "
-    "and scan refuses it: nothing was read under '.'",
-)
 def test_every_statement_suggest_prints_is_one_scan_takes(tmp_path, capsys):
     root = write_tree(
         tmp_path,
@@ -426,12 +420,6 @@ def test_every_statement_suggest_prints_is_one_scan_takes(tmp_path, capsys):
         assert code == 0, (flag, statement, capsys.readouterr().err)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#109: with two AWS probes, a reference no statement places (aws-sm:NAME) gets a Rotate "
-    "command on the page, which `rotate plan --graph` refuses as not pinned; with no --graph the plan "
-    "writes to whichever account the profile reaches",
-)
 def test_the_page_offers_no_rotation_a_plan_given_the_graph_refuses(tmp_path):
     document = scan(
         write_tree(tmp_path, {"app.py": READ.format("prod/db")}),
@@ -445,13 +433,22 @@ def test_the_page_offers_no_rotation_a_plan_given_the_graph_refuses(tmp_path):
         if (said := guard.refusals(document, stores_of(offered["commands"]["aws-iam-key"])))
     }
     assert refused == {}
+    # A copy Terraform writes is listed by hand on its sibling's card, and gets no card of its own.
+    tf = {
+        "infra.tf": 'resource "aws_secretsmanager_secret_version" "v" {\n  secret_id = "prod/db"\n  secret_string = "x"\n}\n',
+        "app.py": 'import os\nx = os.environ["K"]\n',
+    }
+    copies = {
+        "file": "copies.toml",
+        "copies": [("k", "aws-sm:prod/db", 1), ("k", "azure-kv:kv-prod/db", 2)],
+    }
+    doc = scan(write_tree(tmp_path / "tf", tf), copies=copies)
+    offers = rotations(doc)
+    assert set(offers) == {"azure-kv:kv-prod/db"} and offers["azure-kv:kv-prod/db"]["by_hand"] == [
+        "aws-sm:prod/db"
+    ]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#110: --deploys and --probe-for take a directory as typed, so ./DIR is 'nothing was "
-    "read under ./DIR', where --rendered, --github-owner and --address take ./DIR as DIR",
-)
 @pytest.mark.parametrize("flag", ["--deploys", "--probe-for"])
 def test_a_directory_written_with_a_dot_in_front_is_the_same_directory(tmp_path, capsys, flag):
     if flag == "--deploys":
@@ -494,11 +491,6 @@ def test_the_top_of_a_tree_with_no_git_is_a_repository_deploys_can_name(tmp_path
     assert code == 0, capsys.readouterr().err
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#112: with one AWS probe, a CloudTrail read recorded in another account marks that "
-    "probe's secret of the same name in use; with two probes the same read is placed nowhere",
-)
 def test_a_read_in_an_account_the_one_probe_is_not_of_uses_nothing():
     # What two probes say of a read in an account neither is of: it places nothing, and each entry stays a dead candidate.
     two = scan_of(

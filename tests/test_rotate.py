@@ -1355,10 +1355,12 @@ def test_a_program_is_never_filled_in():
 KEYS = {"aws-iam-key": ("AKIAOLD1234567890123", "AKIANEW1234567890123"), "azure-app-secret": ("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"),
         "databricks-token": ("1" * 32, "2" * 32), "pinecone-api-key": ("aaaaaaaa-0000-0000-0000-000000000001", "aaaaaaaa-0000-0000-0000-000000000002"),
         "openai-api-key": ("key_old0001", "key_new0001"), "gcp-service-account-key": ("1" * 40, "2" * 40),
-        "langsmith-api-key": ("0a0a0a0a-0000-4000-8000-000000000001", "0a0a0a0a-0000-4000-8000-000000000002")}  # fmt: skip
+        "langsmith-api-key": ("0a0a0a0a-0000-4000-8000-000000000001", "0a0a0a0a-0000-4000-8000-000000000002"),
+        "datadog-api-key": ("0a0a0a0a-0000-4000-8000-0000000000d1", "0a0a0a0a-0000-4000-8000-0000000000d2")}  # fmt: skip
 NAMES = {
     "openai-api-key": "OPENAI__PROD__ADMIN__V1",
     "langsmith-api-key": "LANGSMITH__PROD__TRACING__V1",
+    "datadog-api-key": "DATADOG__PROD__AGENT__V1",
 }
 PROJECTS = {"openai-api-key": "proj_0001"}  # OpenAI's ids carry their kind's prefix
 # What a recipe needs that no other does, or needs in another shape: a Google Cloud project's id and a service
@@ -1366,7 +1368,8 @@ PROJECTS = {"openai-api-key": "proj_0001"}  # OpenAI's ids carry their kind's pr
 GCP = {"project": "ml-prod-1", "service_account": "deploy@ml-prod-1.iam.gserviceaccount.com"}
 MORE = {"gcp-service-account-key": GCP,
         "langsmith-api-key": {"organization": "0e0e0e0e-0000-4000-8000-000000000001", "langsmith_role_id": "0b0b0b0b-0000-4000-8000-000000000001",
-                              "langsmith_org_role_id": "0c0c0c0c-0000-4000-8000-000000000001"}}  # fmt: skip
+                              "langsmith_org_role_id": "0c0c0c0c-0000-4000-8000-000000000001"},
+        "datadog-api-key": {"dd_remote_config": "true"}}  # fmt: skip
 PLANNED = [
     (r, p)
     for r, p in [
@@ -1381,6 +1384,7 @@ PLANNED = [
             "openai-api-key",
             "gcp-service-account-key",
             "langsmith-api-key",
+            "datadog-api-key",
         )
         for p in ("introduce", "retire", "remove")
     ]
@@ -1417,6 +1421,7 @@ def test_every_read_each_recipe_writes_is_one_a_check_runs(recipe, phase):
         "openai-api-key",
         "gcp-service-account-key",
         "langsmith-api-key",
+        "datadog-api-key",
     ],
 )
 def test_the_new_id_is_shown_before_any_copy_is_made(recipe):
@@ -1617,7 +1622,7 @@ def test_a_copy_from_a_secret_that_prints_no_value_stops_before_anything_is_writ
 # The recipes whose undo finds the new key by the name the plan gave it; the others find it by a time or as "the other
 # key", which could be another's.
 BY_NAME = {"databricks-token": True, "pinecone-api-key": True, "openai-api-key": True, "azure-app-secret": True,
-           "langsmith-api-key": True, "aws-iam-key": False, "gcp-service-account-key": False}  # fmt: skip
+           "langsmith-api-key": True, "datadog-api-key": True, "aws-iam-key": False, "gcp-service-account-key": False}  # fmt: skip
 
 
 def introduced(recipe: str, phase: str = "introduce") -> Plan:
@@ -1633,9 +1638,15 @@ def introduced(recipe: str, phase: str = "introduce") -> Plan:
 
 def listing(find: Step, *items: tuple[str, str]) -> str:
     """What a find's tool answers, listing these (name, id) items, in the form its step reads."""
+
+    def nested(path: str, value: str) -> dict:
+        # A dotted field is inside the item's objects (Datadog's `attributes.name`).
+        first, _, rest = path.partition(".")
+        return {first: nested(rest, value) if rest else value}
+
     if find.select:
         _, field, _, take = find.select
-        rows = [{field: name, take: key} for name, key in items]
+        rows = [nested(field, name) | nested(take, key) for name, key in items]
         return json.dumps({find.select[0]: rows} if find.select[0] else rows)
     return "\n".join(key for _, key in items)  # Azure: one id a line
 
@@ -1645,6 +1656,8 @@ def listing(find: Step, *items: tuple[str, str]) -> str:
 def test_after_a_create_that_may_have_made_nothing_a_find_by_name_reports_and_deletes_nothing(recipe, by_name, found, monkeypatch):  # fmt: skip
     monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")  # OpenAI's curl sends it
     monkeypatch.setenv("LANGSMITH_ADMIN_KEY", "admin-key-for-the-stand-in")  # and LangSmith's
+    monkeypatch.setenv("DATADOG_ADMIN_API_KEY", "admin-key-for-the-stand-in")  # and Datadog's two
+    monkeypatch.setenv("DATADOG_ADMIN_APP_KEY", "admin-key-for-the-stand-in")
     # A wait long enough to ask many times, were the find asked again.
     monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.5)
     monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
@@ -1833,6 +1846,8 @@ def test_by_name_is_refused_on_a_find_that_is_not_by_the_plan_s_own_name(look, i
         ('{"name":"SOMEONE_NAME"}', False),
         ('["NAME"]', False),  # JSON, but no body of fields
         ('{"name":{"inner":"NAME"}}', False),  # not a value of the body itself
+        # Inside the body's objects, only at the find's own field: this find picks by `name`, not by a dotted path.
+        ('{"data":{"attributes":{"name":"NAME"}}}', False),
     ],
 )  # fmt: skip
 def test_a_find_by_name_is_by_a_name_its_step_gives_whole(argument, gives):
@@ -1844,6 +1859,37 @@ def test_a_find_by_name_is_by_a_name_its_step_gives_whole(argument, gives):
         select=("data", "name", "NAME", "id"),
         **KEEPS,
     )
+    make = Step("break", "change break", "delete", (("tool", argument),), undo=(look,))
+    if gives:
+        assert Plan("r", "p", (("name", "NAME"),), (make,)).steps[0].undo[0].by_name
+    else:
+        with pytest.raises(
+            PlanError, match="finds by name only by the name this plan gives its step"
+        ):
+            Plan("r", "p", (("name", "NAME"),), (make,))
+
+
+@pytest.mark.parametrize(
+    ("argument", "gives"),
+    [
+        ('{"data":{"type":"api_keys","attributes":{"name":"NAME","remote_config_read_enabled":true}}}', True),  # Datadog's
+        ('{"data":{"attributes":{"name":"NAME"}}}', True),
+        # Only under `data`, where Datadog reads it (the security review of #22): not at the top, nor beside `data`.
+        ('{"attributes":{"name":"NAME"}}', False),
+        ('{"name":"NAME"}', False),
+        ('{"data":{"attributes":{"name":"OTHER"}},"x":{"attributes":{"name":"NAME"}}}', False),
+        ('{"data":{"attributes":{"name":"OTHER"}},"name":"NAME"}', False),
+        ('{"data":{"attributes":{"label":"NAME"}}}', False),  # another field
+        ('{"data":{"name":"NAME"}}', False),  # not where the find reads it back
+        ('{"data":{"attributes":{"name":{"inner":"NAME"}}}}', False),
+        ('{"data":{"attributes":{"name":"SOMEONE_NAME"}}}', False),
+    ],
+)  # fmt: skip
+def test_a_find_by_a_field_inside_objects_is_by_a_name_its_step_gives_at_that_field(
+    argument, gives
+):
+    listing = http.request("datadog-us1", "GET", "/api/v2/api_keys?page%5Bsize%5D=100&sort=name")
+    look = Step("look", "read look", "read", (listing,), select=("data", "attributes.name", "NAME", "id"), **KEEPS)  # fmt: skip
     make = Step("break", "change break", "delete", (("tool", argument),), undo=(look,))
     if gives:
         assert Plan("r", "p", (("name", "NAME"),), (make,)).steps[0].undo[0].by_name
@@ -2040,11 +2086,15 @@ def test_retry_is_only_an_undo_s_read_written_when_set_and_read_back_as_a_bool()
         ("openai-api-key", "failed"),
         # LangSmith's listing is a bare array: an object, `{}` included, is no listing.
         ("langsmith-api-key", "failed"),
+        # Datadog always sends its `data`, an empty list when there is no key.
+        ("datadog-api-key", "failed"),
     ],
 )
 def test_an_empty_object_after_a_create_that_may_have_made_its_key_is_nothing_only_where_the_listing_leaves_it_out(recipe, status, monkeypatch):  # fmt: skip
     monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
     monkeypatch.setenv("LANGSMITH_ADMIN_KEY", "admin-key-for-the-stand-in")
+    monkeypatch.setenv("DATADOG_ADMIN_API_KEY", "admin-key-for-the-stand-in")
+    monkeypatch.setenv("DATADOG_ADMIN_APP_KEY", "admin-key-for-the-stand-in")
     built = introduced(recipe)
     create = next(step for step in built.steps if step.undo)
     answers = iter(
