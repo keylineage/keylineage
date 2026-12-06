@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ..model import _NOT_SHOWN, MARKER_KEY, bounded
-from . import http, kubectl
+from . import argv, http, kubectl
 
 PLAN_SCHEMA = "1.0"
 # A plan with a step that has any of these fields is 1.1: a build that reads only 1.0 refuses it by its
@@ -534,6 +534,14 @@ def from_document(document: object) -> Plan:
         raise PlanError(
             f"the plan has schema {document['schema']}, but its steps are those of schema {plan.schema}"
         )
+    # vault, databricks, az, gcloud and pc only with the commands and options keylineage gives them (`argv.py`), and
+    # databricks with the profile the plan was made with, or none.
+    profile = dict(plan.inputs).get("databricks_profile", "")
+    for step in plan.steps:
+        for inner in (step, *step.undo):
+            why = argv.refusal(inner.pipeline, inner.carries_secret, profile)
+            if why:
+                raise PlanError(f"step {inner.id}: {why}")
     if not all(_allowed_programs(step) for step in plan.steps):
         raise PlanError(
             "a step runs a program keylineage does not run, or joins a command keylineage does not write "
