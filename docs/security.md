@@ -91,6 +91,11 @@ it goes is refused, not written through, and the run changes nothing; so is one 
   file, and never asks for a scope.
 - **No shell.** Each tool is run with an argument list, never through a shell, and only five modules
   start a process. The test suite checks both.
+- **Each tool runs in `/`.** Not in the folder keylineage was started in, where a Databricks bundle
+  (`databricks.yml`) or a Python module could change what a tool does. Each is given no `PYTHONPATH`
+  (or Python's other start-up variables) and none of the Databricks CLI's bundle variables, and a
+  path variable given relative to your folder is made absolute first. Nothing runs while `/` holds a
+  bundle. `git` and `gh`, acting on a repository, run in it, without those variables too.
 - **Read-only, unless you approve a change.** Probes and scans only read. A cleanup or rotation runs
   only when you approve its hash, and `check` runs a plan's read steps without changing anything.
 - **Copies are compared by keyed digests, and only when you ask.** With `--read-values`, `copies
