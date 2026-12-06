@@ -10,13 +10,13 @@ from __future__ import annotations
 import posixpath
 import re
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 
 import yaml
 
 from ..lines import LineIndex
 from ..model import Facts, Note, Unresolved, bounded, scrubbed
-from ..walk import is_kustomization, repository_of, unit_of
+from ..walk import repository_of, unit_of
 from .k8s import compose as compose_yaml
 
 READER = "kustomize"
@@ -139,8 +139,12 @@ def _parse_entry(
     yaml_files: Mapping[str, object],
     repositories: frozenset[str],
     facts: Facts,
+    kustomized: Collection[str] = frozenset(),
 ) -> None:
-    """Validate and classify a single `resources` or `bases` entry for `info`."""
+    """Validate and classify a single `resources` or `bases` entry for `info`.
+
+    `kustomized` are the kustomization files, as the scan found them (`walk.kustomization_files`).
+    """
     target, err = _resolve_local(kdir, raw, info.repo, repositories)
     if target is None:
         facts.unresolved.add(Unresolved(info.rel, line, READER, err, scrubbed(raw)))
@@ -158,7 +162,7 @@ def _parse_entry(
         info.child_dirs.append((target, raw, line))
         return
     if target in yaml_files:
-        if is_kustomization(target):
+        if target in kustomized:
             facts.unresolved.add(
                 Unresolved(
                     info.rel,
@@ -193,6 +197,7 @@ def _parse_kustomization(
     yaml_files: Mapping[str, object],
     repositories: frozenset[str],
     facts: Facts,
+    kustomized: Collection[str] = frozenset(),
 ) -> _Parsed:
     """Parse one kustomization directory into `_Parsed` dependency and uncertainty state."""
     rel, text, repo, index = entries[0]
@@ -280,6 +285,7 @@ def _parse_kustomization(
                     yaml_files,
                     repositories,
                     facts,
+                    kustomized,
                 )
     return info
 
@@ -454,8 +460,12 @@ def plan_units(
     placeholders: dict[str, _Parsed] = {
         kdir: _Parsed(entries[0][0], entries[0][2]) for kdir, entries in by_dir.items()
     }
+    # The kustomization files, as the scan found them, under another name too: a resource naming one is refused.
+    kustomized = frozenset(item[0] for item in kustomize_files)
     parsed: dict[str, _Parsed] = {
-        kdir: _parse_kustomization(kdir, entries, placeholders, yaml_files, repositories, facts)
+        kdir: _parse_kustomization(
+            kdir, entries, placeholders, yaml_files, repositories, facts, kustomized
+        )
         for kdir, entries in sorted(by_dir.items())
     }
     cycle_edges = _mark_cycles(parsed, facts)

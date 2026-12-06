@@ -169,6 +169,7 @@ def plan(
     env: str = "",
     after: str = "",
     shared: Sequence[str] = (),
+    folded: Sequence[str] = (),
 ) -> Plan:
     """Build a plan that refreshes ExternalSecrets, then restarts the workloads that read their Secrets.
 
@@ -186,6 +187,8 @@ def plan(
         env: The environment the plan is for, as a workspace declares it; "" for a plan by its context.
         after: The hash of the plan this one runs after: `rotate apply` refuses it until that one has run.
         shared: What another environment's plan has too, each on a line: sealed with the plan.
+        folded: Each kustomization taken as a base of the one taking it in, by a glob environments
+            both name (`folds`), each on a line: sealed with the plan.
 
     Returns:
         The plan, ready to print, check or run.
@@ -254,6 +257,9 @@ def plan(
     # Only when another environment takes in some of the same objects: every other plan keeps its hash.
     width = max(2, len(str(len(shared))))
     inputs |= {f"shared_{n:0{width}}": line for n, line in enumerate(shared, 1)}
+    # Only where a glob both name folds a base into what takes it in: every other plan keeps its hash.
+    width = max(2, len(str(len(folded))))
+    inputs |= {f"folded_{n:0{width}}": line for n, line in enumerate(folded, 1)}
     inputs["proves"] = (
         "that each ExternalSecret was refreshed from its store and wrote its Secret, not that the value is the new one: "
         "run it only after introduce wrote the new key to the store, server, namespace and region each SecretStore reads"
@@ -533,28 +539,9 @@ def overlapping(document: dict, scopes: Sequence[Scope]) -> str:
     """
     nodes = {str(node.get("id", "")): node.get("attrs") or {} for node in document.get("nodes", [])}
     objects = _objects(document, nodes)
-    recorded = document.get("kustomizations")
-    # A graph without the record is refused before it is judged; here it has none.
-    folders = (
-        frozenset(str(folder) for folder in recorded) if isinstance(recorded, list) else frozenset()
-    )
-    # Each kustomization's folder, with those it takes in; and each taken in, with what takes it in.
-    resources = document.get("kustomization_resources")
-    takes_in: dict[str, frozenset[str]] = {
-        str(folder): frozenset(str(child) for child in taken)
-        for folder, taken in (resources.items() if isinstance(resources, dict) else ())
-        if isinstance(taken, list)
-    }
-    taken_by: dict[str, set[str]] = defaultdict(set)
-    for folder, taken in takes_in.items():
-        for child in taken:
-            taken_by[child].add(folder)
-    tree = _Kustomized(folders, takes_in, taken_by)
-    read: dict[str, list[str]] = defaultdict(list)
-    for _, _, unit, found in objects:
-        read[unit] += found
+    tree, read = _recorded(document, objects)
     # What makes each glob too broad depends on nothing but the glob: worked out once for each.
-    judged: dict[str, tuple[str, str, bool]] = {}
+    judged: dict[str, _Judged] = {}
     for edge, source, unit, files in objects:
         taking = [(scope, scope.taking(unit, files)) for scope in scopes]
         taking = [(scope, globs) for scope, globs in taking if globs]
@@ -577,10 +564,10 @@ def overlapping(document: dict, scopes: Sequence[Scope]) -> str:
                         f"{bounded(min(globs))!r})",
                         "narrow the broader glob, or name a folder both deploy by the same glob in each",
                     )
-                elif all(why for why, _, _ in broad) and not (
-                    alike and any(plain for _, _, plain in broad)
+                elif all(judged.why for judged in broad) and not (
+                    alike and any(judged.plain for judged in broad)
                 ):
-                    why = broad[0][:2]
+                    why = (broad[0].why, broad[0].remedy)
                 elif own:
                     mine, other, extra = own[0]
                     why = (
@@ -598,6 +585,86 @@ def overlapping(document: dict, scopes: Sequence[Scope]) -> str:
     return ""
 
 
+def _recorded(
+    document: dict, objects: Sequence[tuple[dict, dict, str, list[str]]]
+) -> tuple[_Kustomized, dict[str, list[str]]]:
+    """What the scan recorded of the kustomizations, and each unit objects were read in, with their files."""
+    recorded = document.get("kustomizations")
+    # A graph without the record is refused before it is judged; here it has none.
+    folders = (
+        frozenset(str(folder) for folder in recorded) if isinstance(recorded, list) else frozenset()
+    )
+    # Each kustomization's folder, with those it takes in; and each taken in, with what takes it in.
+    resources = document.get("kustomization_resources")
+    takes_in: dict[str, frozenset[str]] = {
+        str(folder): frozenset(str(child) for child in taken)
+        for folder, taken in (resources.items() if isinstance(resources, dict) else ())
+        if isinstance(taken, list)
+    }
+    taken_by: dict[str, set[str]] = defaultdict(set)
+    for folder, taken in takes_in.items():
+        for child in taken:
+            taken_by[child].add(folder)
+    read: dict[str, list[str]] = defaultdict(list)
+    for _, _, unit, found in objects:
+        read[unit] += found
+    return _Kustomized(folders, takes_in, taken_by), read
+
+
+def folds(document: dict, scope: Scope, others: Sequence[Scope]) -> list[str]:
+    """Each kustomization a glob this environment names with another is taken as a base of, each on a line.
+
+    The tree cannot say whether a base is deployed on its own too, nor tell `deploy/base` under
+    `deploy/overlays/prod` from an overlay one folder down taking in another (`envs/stage/eu` taking
+    in `../../prod`): so each is said, and sealed with the plan, for the approver to see.
+
+    Args:
+        document: A graph document.
+        scope: The environment of the plan.
+        others: The other environments the workspace declares.
+
+    Returns:
+        A line for each kustomization taken so, at most `MAX_UNREAD` and a count of the rest.
+    """
+    nodes = {str(node.get("id", "")): node.get("attrs") or {} for node in document.get("nodes", [])}
+    tree, read = _recorded(document, _objects(document, nodes))
+    judged: dict[str, _Judged] = {}
+    lines: list[str] = []
+    for glob in dict.fromkeys(scope.paths):
+        named = sorted(other.name for other in others if glob in other.paths)
+        if not named:
+            continue
+        names = sorted([scope.name, *named])
+        envs = f"{', '.join(names[:-1])} and {names[-1]}"
+        for base, takers in _judged(judged, glob, tree, read).folded:
+            lines.append(
+                f"{bounded(base)} is taken as a base of {_names([bounded(taker) for taker in takers])}, deployed "
+                f"with it by environments {envs} (the glob {bounded(glob)!r}): if {bounded(base)} is deployed on "
+                "its own, name it by a glob of its own in each"
+            )
+    lines = list(dict.fromkeys(lines))
+    if len(lines) > MAX_UNREAD:
+        lines = [
+            *lines[:MAX_UNREAD],
+            _count(len(lines) - MAX_UNREAD, "more base", "more bases") + " taken so",
+        ]
+    return _capped(lines)
+
+
+@dataclass(frozen=True)
+class _Judged:
+    """What one glob both environments name is, as `_too_broad` judges it.
+
+    `why` and `remedy` are why it is too broad and what to do, or empty; `plain` whether fewer than
+    two of what it takes in are kustomizations; `folded` the bases it folds, each with what takes it in.
+    """
+
+    why: str
+    remedy: str
+    plain: bool
+    folded: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+
 @dataclass(frozen=True)
 class _Kustomized:
     """What the scan recorded of the kustomizations: their folders, and which takes in which."""
@@ -608,18 +675,18 @@ class _Kustomized:
 
 
 def _judged(
-    judged: dict[str, tuple[str, str, bool]],
+    judged: dict[str, _Judged],
     glob: str,
     tree: _Kustomized,
     read: dict[str, list[str]],
-) -> tuple[str, str, bool]:
+) -> _Judged:
     """`_too_broad` of a glob, worked out once in a call: each object asks it again of the same glob."""
     if glob not in judged:
         judged[glob] = _too_broad(glob, tree, read)
     return judged[glob]
 
 
-def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tuple[str, str, bool]:
+def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> _Judged:
     """Why one glob two environments name is not one folder both deploy, what to do, and whether it is plain.
 
     It is when it takes in at most one unit: a named file, `shared/**`, or one overlay deployed to two
@@ -638,8 +705,9 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
         read: Each unit objects were read in, with the files they were read from.
 
     Returns:
-        Why it is too broad and what to do, or ("", ""); and whether fewer than two of what it takes
-        in are kustomizations, so two environments of the same paths may both deploy them.
+        Why it is too broad and what to do, or ("", ""); whether fewer than two of what it takes in
+        are kustomizations, so two environments of the same paths may both deploy them; and the
+        bases it folds, each with what takes it in, said in each plan (`folds`).
     """
     matcher = compile_glob(glob)
 
@@ -668,8 +736,11 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
     taken = sorted(
         units | _unread_kustomizations(set(read), {folder for folder in held if not folded(folder)})
     )
+    bases = tuple(
+        (folder, tuple(sorted(tree.taken_by[folder]))) for folder in sorted(held) if folded(folder)
+    )
     if len(taken) < 2:
-        return ("", "", True)
+        return _Judged("", "", True, bases)
     folders = tree.folders
     plain = len([unit for unit in taken if unit in folders]) < 2
     shown = _names([_folder(unit) for unit in taken])
@@ -687,12 +758,13 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
     )
     if several:
         # Not a glob of each one's own: what it takes in is read in its unit alone, and is refused again.
-        return (
+        return _Judged(
             f"by the glob {bounded(glob)!r}, which takes in the folders {shown}: "
             f"{bounded(several[0])} takes in several kustomizations, and each may be deployed on its own",
             f"if only {bounded(several[0])} is deployed, name {bounded(several[0])}/** in both; otherwise "
             "plan each environment on its own",
             plain,
+            bases,
         )
     # A deployed kustomization that takes in another the glob counts, beside it or above it: one
     # overlay deploying another's objects with its own, read in its unit alone, which no glob keeps apart.
@@ -705,12 +777,13 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
     )
     if chained:
         by, folder = chained[0]
-        return (
+        return _Judged(
             f"by the glob {bounded(glob)!r}, which takes in the folders {shown}: {bounded(by)} takes in "
             f"{bounded(folder)}, so {bounded(folder)}'s objects are read only in {bounded(by)}'s unit",
             f"plan the environment that deploys {bounded(folder)} on its own (a workspace that declares "
             "only it, or --context)",
             plain,
+            bases,
         )
     # A unit taken in only by files read from outside its folder: a base, as that unit deploys it.
     deploying = [
@@ -723,7 +796,7 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
     ]
     if deploying:
         overlays = _names([bounded(unit) for unit in deploying])
-        return (
+        return _Judged(
             f"by the glob {bounded(glob)!r}, which takes in a base as "
             + (
                 f"the overlays {overlays} each deploy it"
@@ -732,12 +805,14 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
             ),
             "narrow it in each to that environment's own overlay",
             plain,
+            bases,
         )
-    return (
+    return _Judged(
         f"by the glob {bounded(glob)!r}, which takes in the folders {shown}",
         f"if both deploy each, name each by a glob of its own in each (as {example}); if not, narrow it "
         "in each to that environment's own folder",
         plain,
+        bases,
     )
 
 

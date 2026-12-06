@@ -923,7 +923,7 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   overlay, or a file both name. The same glob counts so only when:
   - It takes in at most one unit: a folder the graph's objects were read in (a plain folder, or an
     overlay with the bases it takes in), each as it is; or one the scan recorded as holding a
-    kustomization file (its name in another case where kustomize finds it in that folder, a link to one included, and a linked folder that leads
+    kustomization file (by another name, where that folder gives it for one of kustomize's own, a link to one included, and a linked folder that leads
     out of the root or to nothing) that no object was read in and that holds no unit. A base the
     glob deploys with the one kustomization taking it in is that one's: `deploy/**` over
     `deploy/base` and the one overlay `deploy/overlays/prod` that takes it in is one unit. Whether a
@@ -933,7 +933,12 @@ and prod may still hold it. Every plan before the last says so, naming the last.
     is taken in by the glob too, takes in nothing else, and is in another folder (`overlays/stage`
     taking in `../prod` takes in a sibling, not a base). So a kustomization that only one other
     takes in, and that takes in nothing itself, is taken as that one's base: if it is also deployed
-    on its own, name it by a glob of its own in each environment. A kustomization that takes in several (an
+    on its own, name it by a glob of its own in each environment. No path tells such a base from an
+    overlay one folder down taking in another (`envs/stage/eu` taking in `../../prod`), so each base
+    taken so is said over each plan, and sealed in it as a `folded_NN` input, said again at check and
+    apply: "envs/prod is taken as a base of envs/stage/eu, deployed with it by environments prod and
+    stage (the glob 'envs/**'): if envs/prod is deployed on its own, name it by a glob of its own in
+    each". Read it before approving. A kustomization that takes in several (an
     aggregator listing each overlay for CI or an app of apps, or an overlay of two bases) is never
     one with them: if only it is deployed, name its folder alone in both (`deploy/all/**`);
     otherwise plan each environment on its own, as what it takes in is read in its unit alone. So

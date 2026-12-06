@@ -1078,9 +1078,15 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
             }
             if scope is not None:
                 options["shared"] = kubernetes.shared(graph, scope, others)
+                options["folded"] = kubernetes.folds(graph, scope, others)
             if options.get("shared"):
                 above.append(
                     "What another environment's plan has too is listed above as shared: it is deployed to both clusters."
+                )
+            if options.get("folded"):
+                above.append(
+                    "What is taken as a base of the kustomization taking it in is listed above as folded: "
+                    "if it is deployed on its own too, name it by a glob of its own in each environment."
                 )
         else:
             above.append(
@@ -1426,9 +1432,9 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
         raise ValueError(
             f"the log {bounded(log)} cannot be opened ({why}): nothing was run"
         ) from None
-    # What the plan leaves to be done by hand, or shares with another environment's, was sealed with it: said again here.
+    # What the plan leaves to be done by hand, shares with another environment's, or takes as a base, was sealed with it: said again here.
     for name, value in plan.inputs:
-        if name.startswith(("not_handled_", "shared_")):
+        if name.startswith(("not_handled_", "shared_", "folded_")):
             shown = _NOT_SHOWN.sub(" ", value)
             sys.stderr.write(f"keylineage: {name.rsplit('_', 1)[0].replace('_', ' ')}: {shown}\n")
     with logged as handle:
