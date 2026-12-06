@@ -1181,6 +1181,42 @@ def test_no_other_program_s_error_line_is_kept(tmp_path):
     assert "answered" not in detail and "409" not in detail
 
 
+def _no_file(*args, **kwargs):
+    raise OSError(28, "No space left on device")
+
+
+def test_curl_s_error_file_is_made_only_for_curl_and_if_it_cannot_be_nothing_runs(monkeypatch):
+    # The security check of #22's curl line, Info: the file is curl's alone, and a failure to make it is no crash.
+    started: list = []
+    monkeypatch.setattr(rotate_run.tempfile, "TemporaryFile", _no_file)
+    monkeypatch.setattr(
+        rotate_run.subprocess, "Popen", lambda command, **k: started.append(command) or 1 / 0
+    )
+    command = http.request("datadog-us1", "POST", "/api/v2/api_keys", json.loads(body()))
+    assert rotate_run.run_pipeline((command, ("cat",)), True) == (
+        False,
+        "",
+        f"no file could be made for curl's error line (No space left on device); {rotate_run.NOTHING_RUN}",
+    )
+    assert started == []
+    # Any other program needs no file, so it runs as before.
+    monkeypatch.undo()
+    monkeypatch.setattr(rotate_run.tempfile, "TemporaryFile", _no_file)
+    assert rotate_run.run_pipeline((("true",), ("cat",)), True) == (True, "", "")
+
+
+def test_a_create_whose_error_file_cannot_be_made_runs_nothing_and_undoes_nothing(
+    tools, tmp_path, capfd, monkeypatch
+):
+    approved = planned(capfd, "--store", VAULT, "--out", str(tmp_path / "p.json"))
+    monkeypatch.setattr(rotate_run.tempfile, "TemporaryFile", _no_file)
+    assert main(["rotate", "apply", str(tmp_path / "p.json"), "--approve", approved]) == 1
+    out = capfd.readouterr().out
+    assert "failed   create-and-store [create] (no file could be made for curl's error line (No space left on device); nothing was run, so it made nothing" in out  # fmt: skip
+    assert "POST" not in methods(tools) and "DELETE" not in methods(tools)
+    assert DATADOG_VALUE not in out
+
+
 @pytest.mark.parametrize(
     "text", ["a  b", "check the key" + " " * 150 + "ok       new-key-id [read]: 6666"]
 )

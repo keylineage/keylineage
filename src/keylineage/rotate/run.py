@@ -546,8 +546,18 @@ def _curl_said(command: tuple[str, ...], said: bytes) -> str:
 
 def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]:
     # The one program whose error line is kept: a `curl` that makes the value, whose line says why it made nothing.
-    with tempfile.TemporaryFile() as errors:
-        return _joined(pipeline, errors if pipeline[0][0] == http.PROGRAM else None)
+    # Its file is made only for it, before anything runs: if it cannot be, nothing is run.
+    if pipeline[0][0] != http.PROGRAM:
+        return _joined(pipeline, None)
+    try:
+        errors = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the `with` below, once it exists
+    except OSError as err:
+        unmade = (
+            f"no file could be made for curl's error line ({err.strerror or type(err).__name__})"
+        )
+        return False, "", f"{unmade}; {NOTHING_RUN}"
+    with errors:
+        return _joined(pipeline, errors)
 
 
 def _joined(
