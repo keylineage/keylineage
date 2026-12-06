@@ -312,7 +312,7 @@ undo is not run, and the step's message gives the command that looks. A plan of 
 by name or AWS's find of the other key, which only an unreleased build made, is refused: plan again.
 
 **What a step tells when it fails (`fails`, a plan-format addition).** A step may hold one line, at most
-300 characters of plain text (no control, bidi or zero-width character, as an input, and no two spaces in a
+300 characters of plain text (no character a quoted line may not hold, as an input, and no two spaces in a
 row), that says what its failure may mean and what to do: `datadog-api-key`'s say, for one, "if the create
 was refused for its name, ... plan the next generation (--name ...__V3)". It is sealed under the plan's hash,
 shown in the plan under its step ("if it fails: ..."), and shown after the step's own error in its report
@@ -1013,8 +1013,55 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   are refused: `deploy/**` or `**/*.yaml` in prod takes in dev's overlay too, and so does a glob naming
   one of dev's files. Two that name a folder by the same glob deploy it to two clusters, and each plan
   has its objects: one overlay both declare, or plain `shared/**` manifests beside each one's own
-  overlay. A render both declare is the same bytes deployed to both. Each such plan lists them in its
-  inputs as `shared`, naming the other environment, sealed with its hash.
+  overlay, or a file both name. The same glob counts so only when:
+  - It takes in at most one unit: a folder the graph's objects were read in (a plain folder, or an
+    overlay with the bases it takes in), each as it is; or one the scan recorded as holding a
+    kustomization file (by another name, where that folder gives it for one of kustomize's own, a link to one included, and a linked folder that leads
+    out of the root or to nothing) that no object was read in and that holds no unit. A base the
+    glob deploys with the one kustomization taking it in is that one's: `deploy/**` over
+    `deploy/base` and the one overlay `deploy/overlays/prod` that takes it in is one unit. Whether a
+    base is deployed on its own too, the tree cannot say, so a kustomization another takes in counts
+    on its own unless it takes in no other (an overlay of a base always counts, as one chained on
+    another, `resources: [../stage]`, may be deployed itself), and each kustomization taking it in
+    is taken in by the glob too, takes in nothing else, and is in another folder (`overlays/stage`
+    taking in `../prod` takes in a sibling, not a base). So a kustomization that only one other
+    takes in, and that takes in nothing itself, is taken as that one's base: if it is also deployed
+    on its own, name it by a glob of its own in each environment. No path tells such a base from an
+    overlay one folder down taking in another (`envs/stage/eu` taking in `../../prod`), so each base
+    taken so is said over each plan, and sealed in it as a `folded_NN` input, said again at check and
+    apply: "envs/prod is taken as a base of envs/stage/eu, deployed with it by environments prod and
+    stage (the glob 'envs/**'): if envs/prod is deployed on its own, name it by a glob of its own in
+    each". Read it before approving. A kustomization that takes in several (an
+    aggregator listing each overlay for CI or an app of apps, or an overlay of two bases) is never
+    one with them: if only it is deployed, name its folder alone in both (`deploy/all/**`);
+    otherwise plan each environment on its own, as what it takes in is read in its unit alone. So
+    with an aggregator, each environment naming only its own overlay is taken, but neither plan
+    holds the base's ExternalSecret, and each says so in a not-handled line. Where each overlay is
+    one environment's own (two overlays over the same two bases), narrow the glob in each to that
+    environment's own overlay. A
+    kustomization file above two overlays never makes them one, whether it takes them in, is taken
+    in by them (`k8s/` a base, `k8s/stage` and `k8s/prod` each taking `..`), or neither (an empty
+    one, a link to nothing). `overlays/**`
+    in both takes in each one's own overlay, and `**/common.yaml` each one's own `common.yaml`. If
+    both do deploy each of several folders (`shared/app1`, `shared/app2`), name each by a glob of its
+    own in each. Chained overlays (prod's `resources: [../stage]`) are kept apart by no glob, as
+    stage's objects are read only in prod's unit: plan stage on its own, a workspace that declares
+    only stage, with the paths it deploys (`overlays/stage/**` and `base/**`), and prod on its own
+    too; retire the old key only once both plans have run.
+  - Or the two name the same `paths`, one set of manifests deployed to two clusters, and the glob
+    takes in at most one kustomization: `*.yaml` in a flat repo, or `k8s/**` over plain folders.
+  - And neither environment takes the object in by another glob of its own too: with `shared/**` in
+    both and `shared/es.yaml` in prod as well, prod claims that file as its own. Drop the extra glob,
+    or name it in the other environment too.
+
+  Which folders hold a kustomization, and which kustomizations each takes in, is what the scan
+  recorded in the graph (`kustomizations` and `kustomization_resources`, graph schema 1.9), never the tree as it
+  is when the plan is made, so a workspace of several roots, a linked overlay folder and a graph
+  scanned elsewhere are judged alike. Where the workspace declares two or more environments, a graph
+  without that record, or of schema 1.9 with it missing or not of folders, is refused by
+  `--credential`: scan again. A render both declare is the same bytes deployed to both.
+  Each such plan lists what it shares in its inputs as `shared`, naming the other environment, sealed
+  with its hash.
 - **Which objects are an environment's.** An ExternalSecret or a workload is an environment's when
   its file matches one of its `paths`, or when it is read in a unit that does. Kustomize: the scan
   follows an overlay's `resources` and `bases` inside the tree, and reads a base once in the unit
@@ -1030,8 +1077,11 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with
   --external-secret". Name it by its name in the cluster, in a plan of that environment alone. A graph
   scanned by a keylineage before graph schema 1.8 does not list them, and `--credential` refuses it:
-  scan again. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
-  overlay of the same base) is that overlay's, never the environment's own. A remote base (`git::`, `github.com/...`) is not followed, and is
+  scan again. One before 1.9 does not record the kustomizations, and is refused where the workspace
+  declares two or more environments. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
+  overlay of the same base) is that overlay's, never the environment's own; nor is one a renamed
+  ExternalSecret writes the same as one of that name an unrenamed ExternalSecret of the environment
+  writes, so the renamed one is still listed. A remote base (`git::`, `github.com/...`) is not followed, and is
   listed. A transform the scan does not apply (`patches`, `components`, `replacements` and the rest)
   is listed, as before.
 - **A chart.** A chart's templates are the same files in every environment, so a chart is told apart

@@ -190,7 +190,7 @@ class Step:
     # Told after the step's own failure, at check and apply, once its undo is decided: what the failure may mean (a key
     # already gone, a name still held) and what to do, worded as "if", since it cannot know which failure it follows.
     # It never changes what is run or undone, and nothing is told when the step passes. Written only when given, and
-    # held to the plain text an input is (no control, bidi or zero-width character), since it is printed.
+    # held to the plain text an input is (no character a quoted line may not hold), since it is printed.
     fails: str = ""
 
     def __post_init__(self) -> None:

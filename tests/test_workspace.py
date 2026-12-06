@@ -193,8 +193,8 @@ def test_flags_beside_a_workspace_add_to_its_lists_and_a_single_value_is_said_on
         ),
         ('keylineage = "workspace"\nversion = 1\nroot = ""\n', "the workspace's root is text"),
         (
-            'keylineage = "workspace"\nversion = 1\nroot = "a\\u0007b"\n',
-            "with no control character",
+            'keylineage = "workspace"\nversion = 1\nroot = "a\\ufe0fb"\n',
+            "the workspace's root holds a control, invisible or format character (U+FE0F): remove it",
         ),
         (
             'keylineage = "workspace"\nversion = 1\nroot = "."\nexclude = "x"\n',
