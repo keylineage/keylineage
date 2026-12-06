@@ -26,9 +26,10 @@ from .. import settings
 from ..model import bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
-from ..verify import _TRACES, HISTORY_ENABLED, PROFILE, aws_environment, history_command
+from ..verify import _TRACES, HISTORY_ENABLED, PROFILE, ask_aws, aws_environment, history_command
 from . import gcp_iam, http, kubectl
 from . import stores as store_module
+from .http import Asker, aws_place_refusal, unset
 from .plan import FLAGS, Plan, PlanError, Step, capturable, choose, fill, named, placeholders
 from .stores import SSM_FILTER, SSM_KEY, ssm_query
 
@@ -46,11 +47,9 @@ MAX_PLAN_BYTES = 1024 * 1024
 # command does not show. curl then checks the vendor's certificate against its default CA store only: a proxy that
 # intercepts TLS with a CA given through one of these is refused, one whose CA is in that store is not, and a proxy
 # named in HTTPS_PROXY is still used (docs/configuration.md).
-# What `execute` asks a profile's endpoint with, when set: the tests set a stand-in, as no test runs the real `aws`.
-# Unset, it is `ask_endpoint`.
-ASK_ENDPOINT: Callable[[str], tuple[bool, str, str]] | None = None
-# The variables that name an endpoint for the aws tool: set, a plan with aws steps is refused (`endpoint_refusal`).
-ENDPOINT_SET = re.compile(r"AWS_ENDPOINT_URL(?:_[A-Z0-9_]+)?")
+# What `execute` asks a profile's settings with, when set: the tests set a stand-in, as no test runs the real `aws`.
+# Unset, it is `ask_setting`.
+ASK: Asker | None = None
 CURL_UNSET = ("CURL_HOME", "SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")
 # What `gh` is not given, for the same reason: a CA that a machine-in-the-middle could hold, which Go takes from these
 # on Linux. gh seals a secret with the public key the host gives it, so who answers for the host can read the secret.
@@ -324,28 +323,30 @@ def _aws_profiles(plan: Plan, every: bool = False) -> list[str]:
     return sorted(profiles)
 
 
-def ask_endpoint(profile: str) -> tuple[bool, str, str]:
-    """Ask a profile's `endpoint_url`, in the environment a plan's aws steps run in: no secret, and nothing sent.
+def ask_setting(profile: str, setting: str) -> tuple[int | None, str, str]:
+    """Ask a profile's setting, in the environment a plan's aws steps run in: no secret, and nothing sent.
 
     Args:
         profile: The profile asked; the one the environment selects when empty.
+        setting: The setting asked (`http.aws_setting`).
 
     Returns:
-        Whether it was answered, what it printed, and what went wrong; `exit code 1` when it is not set.
+        Its exit code, what it printed, and what went wrong (`http.ask_aws`).
     """
-    return run_pipeline((history_command(profile, "endpoint_url"),), False)
+    command = history_command(profile, setting)
+    return ask_aws(command, _environment(command))
 
 
-def endpoint_refusal(plan: Plan, ask: Callable[[str], tuple[bool, str, str]]) -> str:
+def endpoint_refusal(plan: Plan, ask: Asker) -> str:
     """Why a plan is not run: this shell, or a profile its aws commands run under, names an endpoint; empty when none does.
 
-    Every `aws` command a plan runs goes to AWS's own endpoint (`verify.aws_environment`). Where an endpoint is named, as
+    Every `aws` command a plan runs goes to AWS's own endpoint (`http.aws_environment`). Where an endpoint is named, as
     for LocalStack or moto, that is not where its user means the plan to act: it is refused, not run against AWS
-    unawares (the regression review of PR #15, N2). Asked before any step runs, in a check too.
+    unawares (the regression review of PR #15, N2; `http.aws_place_refusal`). Asked before any step runs, in a check too.
 
     Args:
         plan: The plan to run.
-        ask: Asks a profile's `endpoint_url` (`ask_endpoint`).
+        ask: Asks a profile's setting (`ask_setting`).
 
     Returns:
         Why the plan is not run, or an empty string.
@@ -353,41 +354,24 @@ def endpoint_refusal(plan: Plan, ask: Callable[[str], tuple[bool, str, str]]) ->
     profiles = _aws_profiles(plan, every=True)
     if not profiles:
         return ""
-    named = sorted(
-        name for name, value in os.environ.items() if value and ENDPOINT_SET.fullmatch(name)
-    )
-    if named:
-        return (
-            f"{named[0]} is set: keylineage's aws steps go only to AWS's own endpoint, never to one this shell names "
-            "(a stand-in such as LocalStack is not asked); unset it to act on AWS"
-        )
     # A profile filled in from an earlier step's value is refused where it would be filled (`_filled`).
-    for profile in (p for p in profiles if "<<" not in p):
-        if profile and not PROFILE.fullmatch(profile):
-            return f"the aws profile {bounded(profile)!r} is not a plain name"
-        command = history_command(profile, "endpoint_url")
-        ok, said, detail = ask(profile)
-        which = f"the aws profile {profile}" if profile else "the aws profile this shell selects"
-        if ok and said.strip():
-            return (
-                f"{which} names an endpoint (endpoint_url): keylineage's aws steps go only to AWS's own endpoint; "
-                "use a profile that names none to act on AWS"
-            )
-        if not ok and detail != "exit code 1":
-            return f"whether {which} names an endpoint could not be asked ({shlex.join(command)}): {detail}"
-    return ""
+    asked = [p for p in profiles if "<<" not in p]
+    odd = next((p for p in asked if p and not PROFILE.fullmatch(p)), None)
+    if odd is not None:
+        return f"the aws profile {bounded(odd)!r} is not a plain name"
+    return aws_place_refusal(asked, ask, os.environ)
 
 
-def history_refusal(plan: Plan, run: Runner) -> str:
+def history_refusal(plan: Plan, ask: Asker) -> str:
     """Why a plan is not run: an aws profile its values pass through keeps the tool's history; empty when none does.
 
     The aws tool keeps every request and answer, a key's value in them, in `~/.aws/cli/history/history.db` when the
     profile says `cli_history = enabled`: outside every store, and after the rotation. Each profile is asked before any
-    step runs, in a check too, in the environment the steps are run in (`verify.history_command`).
+    step runs, in a check too, in the environment the steps are run in (`ask_setting`).
 
     Args:
         plan: The plan to run.
-        run: Runs one pipeline, as `execute` is given it.
+        ask: Asks a profile's setting (`ask_setting`).
 
     Returns:
         Why the plan is not run, or an empty string.
@@ -396,16 +380,16 @@ def history_refusal(plan: Plan, run: Runner) -> str:
         if profile and not PROFILE.fullmatch(profile):
             return f"the aws profile {bounded(profile)!r} is not a plain name"
         command = history_command(profile)
-        ok, said, detail = run((command,), False)
+        code, said, detail = ask(profile, "cli_history")
         which = f"the aws profile {profile}" if profile else "the aws profile this shell selects"
-        if ok and said.strip() == HISTORY_ENABLED:
+        if code == 0 and said == HISTORY_ENABLED:
             return (
                 f"{which} keeps a history of what the aws tool sends and is answered (cli_history = enabled), "
                 f"which would keep the new key's value in ~/.aws/cli/history: turn it off "
                 f"(aws {'--profile ' + profile + ' ' if profile else ''}configure set cli_history disabled) and run this again"
             )
-        # Not set: `configure get` prints nothing and ends with 1, which is all `_read_step` then says.
-        if not ok and detail != "exit code 1":
+        # Set otherwise, or not set: `configure get` prints nothing and ends with 1, whatever it writes to stderr.
+        if code != 0 and not unset(code, said):
             return f"whether {which} keeps the aws tool's history could not be asked ({shlex.join(command)}): {detail}"
     return ""
 
@@ -927,7 +911,8 @@ def execute(
             f"{unset[0]} is not set (or is empty), and the plan's curl sends it: "
             f'read -rs {unset[0]}, then run {unset[0]}="${unset[0]}" keylineage ...'
         )
-    kept = endpoint_refusal(plan, ASK_ENDPOINT or ask_endpoint) or history_refusal(plan, run)
+    ask = ASK or ask_setting
+    kept = endpoint_refusal(plan, ask) or history_refusal(plan, ask)
     if kept:
         raise PlanError(kept)
     # By the name of each value taken, the `matches` of the read that took it, kept as it is taken: what the value

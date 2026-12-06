@@ -27,7 +27,8 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Mapping
+import shlex
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ..model import bounded
@@ -52,6 +53,19 @@ _SCOPE = re.compile(SCOPE)
 # What moves where the aws tool sends a request, or whom it trusts: an endpoint, a CA, or a folder of its own data,
 # whose endpoint rule sets may name any host (`AWS_DATA_PATH`).
 AWS_PLACES = re.compile(r"AWS_ENDPOINT_URL(?:_[A-Z0-9_]+)?|AWS_CA_BUNDLE|AWS_DATA_PATH")
+# The variables that name an endpoint for the aws tool: set, keylineage's aws commands are refused (`aws_place_refusal`).
+ENDPOINT_SET = re.compile(r"AWS_ENDPOINT_URL(?:_[A-Z0-9_]+)?")
+# What a profile may say that sends the aws tool elsewhere than AWS's own endpoint, each asked with `configure get`:
+# an endpoint, a `services` section of an endpoint for each service, or a data path, whose endpoint rule sets may
+# name any host. The tool is told to ignore the first two (`aws_environment`), so a profile that names one is one
+# whose user means a stand-in, not AWS (the re-checks of #24).
+AWS_PLACE_SETTINGS = (
+    ("endpoint_url", "an endpoint"),
+    ("services", "a services section of endpoints"),
+    ("data_path", "a data path, whose endpoint rule sets may name any host"),
+)
+# Asks a profile's setting: its exit code (None when it did not end), what it printed, and what went wrong.
+Asker = Callable[[str, str], tuple[int | None, str, str]]
 
 
 @dataclass(frozen=True)
@@ -276,3 +290,71 @@ def aws_environment(environ: Mapping[str, str]) -> dict[str, str]:
         "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true",
         "AWS_CLI_HISTORY_FILE": os.devnull,
     }
+
+
+def aws_setting(profile: str = "", setting: str = "cli_history") -> tuple[str, ...]:
+    """The command that prints a profile's setting: no secret, and nothing sent.
+
+    Args:
+        profile: The profile asked; the one the environment selects when empty.
+        setting: The setting asked: `cli_history`, or one of `AWS_PLACE_SETTINGS`.
+
+    Returns:
+        The command, for the `aws` tool.
+    """
+    return ("aws", *(("--profile", profile) if profile else ()), "configure", "get", setting)
+
+
+def unset(code: int | None, said: str) -> bool:
+    """Whether `configure get` says a setting is not set: it prints nothing and ends with 0 or 1, whatever its stderr.
+
+    A tool that warns on every command (a Python deprecation) still says a setting is not set (the logic re-check of
+    #24, 2).
+
+    Args:
+        code: Its exit code; None when it did not end.
+        said: What it printed.
+
+    Returns:
+        Whether the setting is not set.
+    """
+    return code in (0, 1) and not said
+
+
+def aws_place_refusal(profiles: Sequence[str], ask: Asker, environ: Mapping[str, str]) -> str:
+    """Why keylineage runs no aws command here: this shell, or a profile, sends the tool elsewhere than AWS; empty when not.
+
+    Every `aws` command keylineage runs goes to AWS's own endpoint (`aws_environment`). Where an endpoint is named, as for
+    LocalStack or moto, that is not where its user means a plan to act, nor a read to read: it is refused, not run
+    against AWS unawares. Asked before the first aws command of a plan, a check, `copies verify`, `copies find
+    --read-values`, and the `aws-secrets` and `aws-secret-reads` probes.
+
+    Args:
+        profiles: The profiles the aws commands run under; empty for the one the environment selects.
+        ask: Asks a profile's setting (`verify.ask_aws`).
+        environ: The shell's environment.
+
+    Returns:
+        Why no aws command is run, or an empty string.
+    """
+    named = sorted(
+        name for name, value in environ.items() if value and ENDPOINT_SET.fullmatch(name)
+    )
+    if named:
+        return (
+            f"{named[0]} is set: keylineage's aws commands go only to AWS's own endpoint, never to one this shell "
+            "names (a stand-in such as LocalStack is not asked); unset it to act on AWS"
+        )
+    for profile in profiles:
+        which = f"the aws profile {profile}" if profile else "the aws profile this shell selects"
+        for setting, what in AWS_PLACE_SETTINGS:
+            code, said, detail = ask(profile, setting)
+            if code == 0 and said:
+                return (
+                    f"{which} names {what} ({setting}): keylineage's aws commands go only to AWS's own endpoint; "
+                    "use a profile that names none to act on AWS"
+                )
+            if not unset(code, said):
+                asked = shlex.join(aws_setting(profile, setting))
+                return f"whether {which} names {what} could not be asked ({asked}): {detail}"
+    return ""

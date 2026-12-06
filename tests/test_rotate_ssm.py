@@ -8,6 +8,7 @@ find it in anything keylineage prints or writes, or on any command line.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -299,8 +300,8 @@ def test_a_parameter_in_its_region_is_written_there_from_its_account(tools, tmp_
     capfd.readouterr()
     assert held(tools)["ssm"]["/ml/pinecone/api-key"]["Value"] == NEW_VALUE
     asked = [c for c in calls(tools) if c[0] == "aws"]
-    assert [c[1:3] for c in asked] == [["configure", "get"], ["sts", "get-caller-identity"], ["ssm", "describe-parameters"], ["ssm", "describe-parameters"], ["ssm", "put-parameter"]]  # fmt: skip
-    assert all(c[3:5] == ["--region", "eu-west-1"] for c in asked[2:])
+    assert [c[1:3] for c in asked] == [["sts", "get-caller-identity"], ["ssm", "describe-parameters"], ["ssm", "describe-parameters"], ["ssm", "put-parameter"]]  # fmt: skip
+    assert all(c[3:5] == ["--region", "eu-west-1"] for c in asked[1:])
     assert asked[-1][-7:-3] == ["--key-id", "alias/ml-keys", "--tier", "Standard"]
 
 
@@ -346,7 +347,8 @@ def test_a_key_made_that_could_not_be_written_to_a_parameter_is_deleted_again(
         "1234abcd-12ab-34cd-56ef-1234567890ab",
         "arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
         "arn:aws:kms:eu-west-1:123456789012:alias/ml-keys",  # an alias's ARN
-        "alias/" + "k" * 250,  # 256 characters, as many as PutParameter takes
+        "alias/" + "k" * 250,  # 256 characters, an alias's longest
+        "arn:aws:kms:eu-west-1:123456789012:alias/" + "k" * 250,  # the ARN of the longest alias
     ],
 )
 def test_a_kms_key_in_any_form_aws_gives_is_kept(key):
@@ -355,7 +357,7 @@ def test_a_kms_key_in_any_form_aws_gives_is_kept(key):
 
 @pytest.mark.parametrize(
     "key",
-    ["alias/" + "k" * 251, "file:///etc/passwd", "-x", "alias/a b", "a=b", "'x'", "https://x", ""],
+    ["alias/" + "k" * 295, "file:///etc/passwd", "-x", "alias/a b", "a=b", "'x'", "https://x", ""],
 )
 def test_a_kms_key_that_is_too_long_or_not_plain_is_not(key):
     assert not re.fullmatch(stores.SSM_KEY, key)
@@ -365,8 +367,9 @@ def test_a_kms_key_that_is_too_long_or_not_plain_is_not(key):
 
 
 def test_a_profile_that_keeps_the_aws_history_stops_the_plan_before_any_step_check_or_apply(
-    tools, tmp_path, capfd
+    tools, tmp_path, capfd, monkeypatch
 ):
+    monkeypatch.setattr(rotate_run, "ASK", None)
     start(tools, {"/ml/pinecone/api-key": parameter()})
     state = held(tools) | {"cli_history": {"": "enabled"}}
     (tools / "state.json").write_text(json.dumps(state))
@@ -406,25 +409,35 @@ def test_the_history_is_asked_of_each_profile_a_plan_s_values_pass_through():
     ))  # fmt: skip
     asked: list = []
 
-    def run(pipeline, secret):
-        asked.append(pipeline)
-        return (True, "enabled", "") if "dev" in pipeline[0] else (False, "", "exit code 1")
+    def ask(profile, setting):
+        asked.append((profile, setting))
+        return (0, "enabled", "") if profile == "dev" else (1, "", "exit code 1")
 
-    assert rotate_run.history_refusal(plan, run) == (
+    assert rotate_run.history_refusal(plan, ask) == (
         "the aws profile dev keeps a history of what the aws tool sends and is answered (cli_history = enabled), "
         "which would keep the new key's value in ~/.aws/cli/history: turn it off "
         "(aws --profile dev configure set cli_history disabled) and run this again"
     )
-    assert asked == [(("aws", "--profile", "dev", "configure", "get", "cli_history"),)]
+    assert asked == [("dev", "cli_history")]
     asked.clear()
-    assert rotate_run.history_refusal(plan, lambda pipeline, secret: (asked.append(pipeline), (False, "", "exit code 1"))[1]) == ""  # fmt: skip
+    assert rotate_run.history_refusal(plan, lambda p, s: (asked.append((p, s)), (1, "", "exit code 1"))[1]) == ""  # fmt: skip
     # Each profile a value passes through, once; a read's is not asked.
-    assert [p[0][2] for p in asked] == ["dev", "ops"]
+    assert [p for p, _ in asked] == ["dev", "ops"]
+    # Not set, though the tool warns on stderr (the logic re-check of #24, 2); set otherwise, or printed nothing.
+    for answer in (
+        (1, "", "Warning: Python 3.8 is no longer supported"),
+        (0, "disabled", ""),
+        (0, "", ""),
+    ):
+        assert rotate_run.history_refusal(plan, lambda p, s, a=answer: a) == ""
     # A question that could not be answered stops the plan: whether the history is kept is not known.
+    assert rotate_run.history_refusal(plan, lambda p, s: (1, "x", "odd")).startswith(
+        "whether the aws profile dev"
+    )
     assert rotate_run.history_refusal(
         plan,
-        lambda pipeline, secret: (
-            False,
+        lambda p, s: (
+            255,
             "",
             "aws: [ERROR]: The config profile (dev) could not be found",
         ),
@@ -433,10 +446,10 @@ def test_the_history_is_asked_of_each_profile_a_plan_s_values_pass_through():
         "(aws --profile dev configure get cli_history): aws: [ERROR]: The config profile (dev) could not be found"
     )
     odd = Plan("r", "p", (), (step(("aws", "--profile", "-x", "ssm", "put-parameter")),))
-    assert rotate_run.history_refusal(odd, run) == "the aws profile '-x' is not a plain name"
+    assert rotate_run.history_refusal(odd, ask) == "the aws profile '-x' is not a plain name"
     # A plan with no aws program carrying a value asks nothing.
     assert (
-        rotate_run.history_refusal(Plan("r", "p", (), (step(("vault", "kv", "patch")),)), run) == ""
+        rotate_run.history_refusal(Plan("r", "p", (), (step(("vault", "kv", "patch")),)), ask) == ""
     )
 
 
@@ -530,10 +543,11 @@ def test_copies_verify_reads_no_aws_copy_where_the_profile_keeps_the_aws_history
     programs.mkdir()
     said = tmp_path / "said"
     program = programs / "aws"
-    program.write_text(f"#!{sys.executable}\nimport json, os, sys\nopen({str(tmp_path / 'env')!r}, 'w').write(json.dumps(sorted(os.environ)))\nopen({str(tmp_path / 'argv')!r}, 'w').write(json.dumps(sys.argv[1:]))\nsys.stdout.write(open({str(said)!r}).read())\nsys.exit(int(os.environ.get('CODE', '0')))\n")  # fmt: skip
+    # Only `cli_history` is set: an endpoint, a services section and a data path are not (1, and nothing printed).
+    program.write_text(f"#!{sys.executable}\nimport json, os, sys\nif sys.argv[-1] != 'cli_history':\n    sys.exit(1)\nopen({str(tmp_path / 'env')!r}, 'w').write(json.dumps(sorted(os.environ)))\nopen({str(tmp_path / 'argv')!r}, 'w').write(json.dumps(sys.argv[1:]))\nsys.stdout.write(open({str(said)!r}).read())\nsys.stderr.write(os.environ.get('WARN', ''))\nsys.exit(int(os.environ.get('CODE', '0')))\n")  # fmt: skip
     program.chmod(program.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("PATH", f"{programs}{os.pathsep}/usr/bin{os.pathsep}/bin")
-    monkeypatch.setenv("AWS_ENDPOINT_URL_SSM", "https://127.0.0.1:9")
+    monkeypatch.setenv("AWS_CA_BUNDLE", "/tmp/ca.pem")
     said.write_text("enabled\n")
     why = verify.history_kept(verify.Options("ops"))
     assert why.startswith(
@@ -546,7 +560,7 @@ def test_copies_verify_reads_no_aws_copy_where_the_profile_keeps_the_aws_history
         "get",
         "cli_history",
     ]
-    assert "AWS_ENDPOINT_URL_SSM" not in json.loads((tmp_path / "env").read_text())
+    assert "AWS_CA_BUNDLE" not in json.loads((tmp_path / "env").read_text())
     ran: list = []
 
     def run(read, key):
@@ -560,6 +574,9 @@ def test_copies_verify_reads_no_aws_copy_where_the_profile_keeps_the_aws_history
     # Not set: nothing printed, and 1. Set otherwise: read.
     said.write_text("")
     monkeypatch.setenv("CODE", "1")
+    assert verify.history_kept(verify.Options()) == ""
+    # Not set, though the tool warns on stderr (the logic re-check of #24, 2).
+    monkeypatch.setenv("WARN", "Warning: Python 3.8 is no longer supported\n")
     assert verify.history_kept(verify.Options()) == ""
     monkeypatch.setenv("CODE", "0")
     said.write_text("disabled\n")
@@ -622,7 +639,7 @@ def test_a_plan_with_aws_steps_is_not_run_where_this_shell_names_an_endpoint(
         assert main(["rotate", "check", str(plan)]) == 1
         assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
         assert (
-            f"{name} is set: keylineage's aws steps go only to AWS's own endpoint, never to one this shell names "
+            f"{name} is set: keylineage's aws commands go only to AWS's own endpoint, never to one this shell names "
             "(a stand-in such as LocalStack is not asked); unset it to act on AWS"
         ) in capfd.readouterr().err
         monkeypatch.delenv(name)
@@ -633,23 +650,32 @@ def test_a_plan_with_aws_steps_is_not_run_where_this_shell_names_an_endpoint(
     assert main(["rotate", "check", str(plan)]) == 0
 
 
+@pytest.mark.parametrize(
+    ("setting", "value", "what"),
+    [
+        ("endpoint_url", "http://localhost:4566", "an endpoint"),
+        # A services section names an endpoint for each service (the re-checks of #24, 1).
+        ("services", "local", "a services section of endpoints"),
+        ("data_path", "/home/me/models", "a data path, whose endpoint rule sets may name any host"),
+    ],
+)
 def test_a_plan_with_aws_steps_is_not_run_where_the_profile_names_an_endpoint(
-    tools, tmp_path, capfd, monkeypatch
+    tools, tmp_path, capfd, monkeypatch, setting, value, what
 ):
-    monkeypatch.setattr(rotate_run, "ASK_ENDPOINT", None)
+    monkeypatch.setattr(rotate_run, "ASK", None)
     start(tools, {"/ml/pinecone/api-key": parameter()})
-    state = held(tools) | {"endpoint_url": {"": "http://localhost:4566"}}
+    state = held(tools) | {setting: {"": value}}
     (tools / "state.json").write_text(json.dumps(state))
     plan, approved = planned(tmp_path, capfd, PARAMETER)
     assert main(["rotate", "check", str(plan)]) == 1
     assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
     assert (
-        "the aws profile this shell selects names an endpoint (endpoint_url): keylineage's aws steps go only to "
+        f"the aws profile this shell selects names {what} ({setting}): keylineage's aws commands go only to "
         "AWS's own endpoint; use a profile that names none to act on AWS"
     ) in capfd.readouterr().err
     assert [c for c in calls(tools) if c[1] != "configure"] == []
     # Not set (configure get ends with 1), it runs.
-    (tools / "state.json").write_text(json.dumps(held(tools) | {"endpoint_url": {}}))
+    (tools / "state.json").write_text(json.dumps(held(tools) | {setting: {}}))
     assert main(["rotate", "apply", str(plan), "--approve", approved]) == 0
 
 
@@ -659,23 +685,26 @@ def test_the_endpoint_is_asked_of_every_profile_a_plan_s_aws_commands_run_under(
     made = Step("m", "x", "create", (("aws", "iam", "create-access-key"),), undo=(undo,))
     filled = Step("f", "x", "read", (("aws", "sts", "get-caller-identity", "--profile", "<<x>>"),))
     plan = Plan("r", "p", (), (read, made, filled))
-    asked: list[str] = []
+    asked: list[tuple[str, str]] = []
 
-    def ask(profile):
-        asked.append(profile)
-        return (
-            (True, "http://localhost:4566\n", "")
-            if profile == "undo"
-            else (False, "", "exit code 1")
-        )
+    def ask(profile, setting):
+        asked.append((profile, setting))
+        return (0, "http://localhost:4566", "") if profile == "undo" else (1, "", "exit code 1")
 
     assert rotate_run.endpoint_refusal(plan, ask).startswith(
         "the aws profile undo names an endpoint (endpoint_url)"
     )
-    assert asked == ["", "reads", "undo"]
-    assert rotate_run.endpoint_refusal(plan, lambda p: (True, "", "")) == ""
+    settings = ["endpoint_url", "services", "data_path"]
+    assert asked == [(p, s) for p in ("", "reads") for s in settings] + [("undo", "endpoint_url")]
+    assert rotate_run.endpoint_refusal(plan, lambda p, s: (0, "", "")) == ""
+    # Not set, though the tool warns on stderr (the logic re-check of #24, 2).
+    assert rotate_run.endpoint_refusal(plan, lambda p, s: (1, "", "Warning: an old Python")) == ""
+    assert rotate_run.endpoint_refusal(plan, lambda p, s: (1, "x", "")).startswith("whether")
+    assert rotate_run.endpoint_refusal(plan, lambda p, s: (None, "", "no answer")).startswith(
+        "whether"
+    )
     assert rotate_run.endpoint_refusal(
-        plan, lambda p: (False, "", "aws: [ERROR]: no such profile")
+        plan, lambda p, s: (255, "", "aws: [ERROR]: no such profile")
     ) == (
         "whether the aws profile this shell selects names an endpoint could not be asked "
         "(aws configure get endpoint_url): aws: [ERROR]: no such profile"
@@ -686,7 +715,7 @@ def test_the_endpoint_is_asked_of_every_profile_a_plan_s_aws_commands_run_under(
     monkeypatch.setenv("AWS_ENDPOINT_URL", "http://localhost:4566")
     vault = Plan("r", "p", (), (Step("v", "x", "read", (("vault", "kv", "get"),)),))
     assert rotate_run.endpoint_refusal(vault, ask) == ""
-    assert rotate_run.ask_endpoint.__name__ == "ask_endpoint"
+    assert rotate_run.ask_setting.__name__ == "ask_setting"
 
 
 def test_every_aws_command_keeps_no_history_and_loads_no_data_of_the_shell_s(monkeypatch):
@@ -789,7 +818,11 @@ def test_a_parameter_of_the_longest_name_aws_allows_is_planned_and_written_end_t
     document = json.loads(plan.read_text())
     copy = next(step for step in document["steps"] if step["id"] == "copy-to-store-2")
     # The text names it by its start and end; the command names it whole.
-    assert copy["says"] == f"Copy the new value from {VAULT} to aws-ssm:/{'p' * 21}…{'p' * 29}"
+    digest = hashlib.sha256(longest.encode()).hexdigest()[:4]
+    assert (
+        copy["says"]
+        == f"Copy the new value from {VAULT} to aws-ssm:/{'p' * 15}…(1019, #{digest})…{'p' * 23}"
+    )
     assert name in copy["pipeline"][-1]
     assert all(len(step["says"]) <= 200 for step in document["steps"])
     assert main(["rotate", "check", str(plan)]) == 0
@@ -800,8 +833,12 @@ def test_a_parameter_of_the_longest_name_aws_allows_is_planned_and_written_end_t
 
 def test_a_name_is_shown_whole_up_to_its_bound_and_by_its_ends_past_it():
     assert stores.shown("a" * stores.SHOWN) == "a" * stores.SHOWN
-    past = stores.shown("a" * 30 + "b" * 31)
-    assert past == "a" * 30 + "…" + "b" * 29 and len(past) == stores.SHOWN
+    text = "a" * 30 + "b" * 31
+    past = stores.shown(text)
+    digest = hashlib.sha256(text.encode()).hexdigest()[:4]
+    assert past == "a" * 24 + f"…(61, #{digest})…" + "b" * 23
+    # Two names that differ only in their middle are told apart (the contract re-check of #24).
+    assert stores.shown("a" * 40 + "x" + "a" * 40) != stores.shown("a" * 81)
 
 
 def test_a_copy_replaced_by_hand_that_a_plan_could_write_is_said_so_over_the_plan(tmp_path, capfd):
@@ -842,3 +879,98 @@ def test_a_plan_that_runs_aws_ssm_is_schema_1_1_and_a_1_0_document_of_one_is_ref
         },
     )
     assert other.schema == "1.0"
+
+
+# --- The re-checks of #24: copies and probes stop where an endpoint is named ---------------------------
+
+ENDPOINT_SAID = (
+    "AWS_ENDPOINT_URL is set: keylineage's aws commands go only to AWS's own endpoint, never to one this shell "
+    "names (a stand-in such as LocalStack is not asked); unset it to act on AWS"
+)
+IN_ACCOUNT = "aws-sm:[111111111111/eu-west-1]prod/db"
+
+
+def unasked(options):
+    raise AssertionError("the account was asked")
+
+
+def test_copies_verify_reads_no_aws_copy_where_an_endpoint_is_named(monkeypatch):
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://localhost:4566")
+    monkeypatch.setenv("PATH", "/nowhere")  # no aws is run: not a question, not the account
+    ran: list = []
+
+    def run(read, key):
+        ran.append(read.entry)
+        return "a" * 64 + " " + "c" * 64, ""
+
+    stated = [("p", PARAMETER, 1), ("p", IN_ACCOUNT, 2), ("p", "azure-kv:kv-prod/p", 3)]
+    text, code = verify.verify(stated, verify.Options(), run, b"k" * 32, reaches=unasked, kept=verify.history_kept)  # fmt: skip
+    assert ran == ["azure-kv:kv-prod/p"] and code == 3
+    assert f"  not compared: {PARAMETER}: {ENDPOINT_SAID}" in text
+    assert f"  not compared: {IN_ACCOUNT}: {ENDPOINT_SAID}" in text
+
+
+def test_copies_find_reads_no_aws_value_where_an_endpoint_is_named(monkeypatch):
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://localhost:4566")
+    monkeypatch.setenv("PATH", "/nowhere")
+    found = [copyfind.Candidate(IN_ACCOUNT, ("x",)), copyfind.Candidate("vault:[secret]ml/key#k", ("x",))]  # fmt: skip
+    read: list = []
+
+    def run(how, key, show):
+        read.append(how.entry)
+        return [], "not here"
+
+    text, _ = copyfind.find(found, verify.Options(), {}, run=run, reaches=unasked, kept=verify.history_kept)  # fmt: skip
+    assert read == ["vault:[secret]ml/key#k"] and ENDPOINT_SAID in text
+
+
+@pytest.mark.parametrize("kind", ["aws-secrets", "aws-secret-reads"])
+def test_an_aws_probe_asks_nothing_of_aws_where_an_endpoint_is_named(tmp_path, monkeypatch, capsys, kind):  # fmt: skip
+    asked: list = []
+
+    def run(command):
+        asked.append(tuple(command))
+        return (
+            (0, b"local\n", "")
+            if command[-1] == "services"
+            else (1, b"", "Warning: an old Python\n")
+        )
+
+    monkeypatch.setattr(probe, "run_tool", run)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    argv = [
+        "probe",
+        kind,
+        "--region",
+        "us-east-1",
+        "--pause",
+        "0",
+        "--out",
+        str(tmp_path / "p.json"),
+    ]
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://localhost:4566")
+    assert main(argv) != 0
+    assert ENDPOINT_SAID in capsys.readouterr().err and asked == []
+    monkeypatch.delenv("AWS_ENDPOINT_URL")
+    assert main(argv) != 0
+    assert (
+        "the aws profile default names a services section of endpoints (services): keylineage's aws commands go "
+        "only to AWS's own endpoint; use a profile that names none to act on AWS"
+    ) in capsys.readouterr().err
+    assert [c[-1] for c in asked] == ["endpoint_url", "services"]
+    monkeypatch.setenv("AWS_PROFILE", "-x")
+    before = len(asked)
+    assert main(argv) != 0
+    # Not asked, not even the question: an option is never a profile.
+    assert (
+        "profile must be a plain profile name" in capsys.readouterr().err and len(asked) == before
+    )
+
+
+def test_a_question_that_gives_no_answer_in_time_is_not_taken_for_unset(tmp_path, monkeypatch):
+    program = tmp_path / "aws"
+    program.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(5)\n")
+    program.chmod(program.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(verify, "TIMEOUT_SECONDS", 0.2)
+    assert verify.ask_aws((str(program), "configure", "get", "services"), {}) == (None, "", "no answer in 0.2 seconds")  # fmt: skip
+    assert verify.ask_aws((str(tmp_path / "none"),), {})[0] is None

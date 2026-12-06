@@ -91,9 +91,10 @@ _SSM = re.compile(_SSM_NAME)
 _SSM_SCOPED = re.compile(_AWS_PLACE + _SSM_NAME)
 # One parameter, by its exact name: unfiltered, `describe-parameters` lists them all.
 SSM_FILTER = re.compile("Key=Name,Option=Equals,Values=" + _SSM_NAME)
-# A KMS key as a parameter names it (`^([a-zA-Z0-9:/_-]+)$`, 1 to 256 characters, PutParameter): a key id, a key ARN,
-# an alias or an alias ARN. Never an option, a file or a URL.
-SSM_KEY = r"(?!.*://)[A-Za-z0-9:/_][A-Za-z0-9:/_-]{0,255}"
+# A KMS key as a parameter names it (`^([a-zA-Z0-9:/_-]+)$`, PutParameter): a key id, a key ARN, an alias or an alias
+# ARN. An alias is at most 256 characters, `alias/` included; its ARN adds about 40, so at most 300 are taken (the
+# logic re-check of #24, 3). Never an option, a file or a URL.
+SSM_KEY = r"(?!.*://)[A-Za-z0-9:/_][A-Za-z0-9:/_-]{0,299}"
 SSM_TIERS = r"Standard|Advanced"
 _KV = re.compile(
     r"(?P<vault>[A-Za-z0-9][A-Za-z0-9-]{2,23})/(?P<name>[0-9A-Za-z][0-9A-Za-z-]{0,126})"
@@ -375,18 +376,21 @@ def ssm_query(name: str) -> str:
 
 
 def shown(text: str) -> str:
-    """A name as a step's text gives it: whole, or its first and last `SHOWN // 2` characters about an ellipsis.
+    """A name as a step's text gives it: whole, or its start and end about its length and a short hash.
 
-    A step's text is one short line (`plan.Step`); a parameter's name may be 1011 characters. Its command names it whole.
+    A step's text is one short line (`plan.Step`); a parameter's name may be 1011 characters. Its command names it whole;
+    the length and the hash tell two long names apart that differ only in their middle (the contract re-check of #24).
 
     Args:
         text: A store's spec, or a name.
 
     Returns:
-        The text, at most `SHOWN` characters long.
+        The text whole, when at most `SHOWN` characters; else `START…(LENGTH, #HASH)…END`.
     """
-    half = SHOWN // 2
-    return text if len(text) <= SHOWN else f"{text[:half]}…{text[-(SHOWN - half - 1) :]}"
+    if len(text) <= SHOWN:
+        return text
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:4]
+    return f"{text[:24]}…({len(text)}, #{digest})…{text[-23:]}"
 
 
 def parse(spec: str, default_kind: str = "") -> Store:

@@ -48,10 +48,12 @@ tool's history (`cli_history`, which would keep every request and answer in
 `~/.aws/cli/history/history.db`) and stops if it does; every aws command is given
 `AWS_CLI_HISTORY_FILE=/dev/null` besides, and `copies find --read-values` asks the same question
 as `copies verify` before it reads an AWS value. The tool is sent to AWS's own endpoint, and given
-no `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or `AWS_DATA_PATH`; a plan is not run at all where one of
-the endpoint variables is set or the profile names an `endpoint_url`, so a plan meant for a
-stand-in such as LocalStack never acts on AWS. A proxy that intercepts TLS, with its CA given to
-the tool through the profile's `ca_bundle`, can still read it.
+no `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or `AWS_DATA_PATH`; no plan, `copies` read or aws probe
+is run at all where one of the endpoint variables is set or the profile names an `endpoint_url`, a
+`services` section or a `data_path`, so what is meant for a stand-in such as LocalStack never acts
+on, or reads, AWS. A proxy that intercepts TLS, with its CA given to the tool through the profile's
+`ca_bundle`, can still read it; and a model in `~/.aws/models`, which the tool reads as it reads its
+credentials, can still name another endpoint.
 
 `gh` asks only github.com, or a GitHub Enterprise Server host you list in keylineage's own settings
 (`~/.config/keylineage/config.toml`, `[github] hosts`): a plan or graph that names another host is

@@ -288,13 +288,14 @@ def find(
     missing: list[tuple[str, str]] = []
     for candidate in found:
         how = how_to_read(candidate, options)
-        if not isinstance(how, str) and how.account:
-            reached = reaches(options) if reached is None else reached
-            how = how if reached == how.account else verify._elsewhere(how, reached)
-        # The aws tool's history would keep each value it reads (`get-secret-value`, `get-parameter --with-decryption`).
+        # Before the first aws command: an endpoint named (`http.aws_place_refusal`), or the tool's history kept, which
+        # would keep each value it reads (`get-secret-value`, `get-parameter --with-decryption`).
         if not isinstance(how, str) and how.command[0] == "aws":
             history = (kept or verify.history_kept)(options) if history is None else history
             how = history or how
+        if not isinstance(how, str) and how.account:
+            reached = reaches(options) if reached is None else reached
+            how = how if reached == how.account else verify._elsewhere(how, reached)
         held, why = ([], how) if isinstance(how, str) else run(how, key, show)
         for one in held:
             values.setdefault(one.exact, []).append(one)

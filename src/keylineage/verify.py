@@ -46,7 +46,8 @@ from dataclasses import dataclass
 from .model import bounded, scrubbed
 from .readers.written import _SSM_NAME, GCP_PROJECT, GCP_SECRET
 from .rotate import stores
-from .rotate.http import aws_environment, unshared
+from .rotate.http import aws_environment, aws_place_refusal, unset, unshared
+from .rotate.http import aws_setting as history_command
 from .rotate.plan import PlanError
 from .vault_probe import MOUNT
 
@@ -325,19 +326,6 @@ Reaches = Callable[[Options], str]
 Kept = Callable[[Options], str]
 
 
-def history_command(profile: str = "", setting: str = "cli_history") -> tuple[str, ...]:
-    """The command that prints a profile's setting, whether it keeps the aws tool's history by default: no secret, and nothing sent.
-
-    Args:
-        profile: The profile asked; the one the environment selects when empty.
-        setting: The setting asked: `cli_history`, or `endpoint_url`.
-
-    Returns:
-        The command, for the `aws` tool.
-    """
-    return ("aws", *(("--profile", profile) if profile else ()), "configure", "get", setting)
-
-
 def account_command(options: Options) -> tuple[str, ...]:
     """The command that says which AWS account the profile reaches: an id, and no secret.
 
@@ -386,10 +374,36 @@ def _aws_plain() -> dict[str, str]:
     )
 
 
-def history_kept(options: Options) -> str:
-    """Why no AWS copy is read: the profile keeps the aws tool's history, or whether it does could not be asked; empty when it does not.
+def ask_aws(command: Sequence[str], environ: Mapping[str, str]) -> tuple[int | None, str, str]:
+    """Run an `aws configure get`, and give its exit code, what it printed, and the first line it wrote to stderr.
 
-    The history would keep each value read (`get-secret-value`, `get-parameter --with-decryption`), in its answer.
+    Args:
+        command: The command (`http.aws_setting`).
+        environ: The environment the aws commands it asks for run in.
+
+    Returns:
+        The exit code (None when it did not end, or could not be run), what it printed, and what went wrong.
+    """
+    try:
+        done = subprocess.run(
+            list(command), stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT_SECONDS,
+            check=False, env=dict(environ),
+        )  # fmt: skip
+    except subprocess.TimeoutExpired:
+        return None, "", f"no answer in {TIMEOUT_SECONDS} seconds"
+    except OSError as err:
+        return None, "", f"aws could not be run: {err.strerror or err}"
+    error = next(iter(done.stderr.decode("utf-8", "replace").strip().splitlines()), "")
+    said = done.stdout[:4096].decode("utf-8", "replace").strip()
+    return done.returncode, said, bounded(error) or f"exit code {done.returncode}"
+
+
+def history_kept(options: Options) -> str:
+    """Why no AWS copy is read: an endpoint is named, the profile keeps the tool's history, or that could not be asked.
+
+    Asked before the first aws command: where this shell or the profile names an endpoint, the tool would read AWS
+    itself, not the stand-in its user means (`aws_place_refusal`). The history would keep each value read
+    (`get-secret-value`, `get-parameter --with-decryption`), in its answer.
 
     Args:
         options: The options of the comparison.
@@ -397,28 +411,20 @@ def history_kept(options: Options) -> str:
     Returns:
         Why AWS copies are not read, or an empty string.
     """
+
+    def ask(profile: str, setting: str) -> tuple[int | None, str, str]:
+        return ask_aws(history_command(profile, setting), _aws_plain())
+
+    elsewhere = aws_place_refusal([options.aws_profile], ask, os.environ)
+    if elsewhere:
+        return elsewhere
     command = history_command(options.aws_profile)
-    asked = (
-        f"whether the aws profile keeps the tool's history could not be asked ({' '.join(command)})"
-    )
-    try:
-        done = subprocess.run(
-            command,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=TIMEOUT_SECONDS,
-            check=False,
-            env=_aws_plain(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return asked
-    said = done.stdout.decode("utf-8", "replace").strip()
-    if done.returncode == 0 and said == HISTORY_ENABLED:
+    code, said, detail = ask(options.aws_profile, "cli_history")
+    if code == 0 and said == HISTORY_ENABLED:
         return "the aws profile keeps a history of what the tool is answered (cli_history = enabled), which would keep the value in ~/.aws/cli/history: turn it off to compare it"
-    # Not set: it prints nothing and ends with 1.
-    if done.returncode == 0 or (done.returncode == 1 and not said and not done.stderr.strip()):
+    if code == 0 or unset(code, said):
         return ""
-    return asked
+    return f"whether the aws profile keeps the tool's history could not be asked ({' '.join(command)}): {detail}"
 
 
 def _elsewhere(read: Read, reached: str) -> str:
@@ -573,13 +579,14 @@ def verify(
         missing: list[tuple[str, str]] = []
         for entry in entries:
             how = how_to_read(entry, options)
+            # Before the first aws command: an endpoint named, or a history kept, and no aws command is run.
+            if not isinstance(how, str) and how.command[0] == "aws":
+                history = (kept or history_kept)(options) if history is None else history
+                how = history or how
             if not isinstance(how, str) and how.account:
                 # In another account the same name is another secret: its value says nothing of this copy.
                 reached = reaches(options) if reached is None else reached
                 how = how if reached == how.account else _elsewhere(how, reached)
-            if not isinstance(how, str) and how.command[0] == "aws":
-                history = (kept or history_kept)(options) if history is None else history
-                how = history or how
             digest, why = ("", how) if isinstance(how, str) else run(how, key)
             if digest:
                 exact, trimmed = digest.split()

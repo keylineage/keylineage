@@ -19,7 +19,7 @@ def _no_vault_address(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _no_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     """No profile names an aws endpoint: a test of that asks through `run.ask_endpoint`, or its own stand-in."""
-    monkeypatch.setattr(rotate_run, "ASK_ENDPOINT", lambda profile: (False, "", "exit code 1"))
+    monkeypatch.setattr(rotate_run, "ASK", lambda profile, setting: (1, "", "exit code 1"))
     for name in [n for n in os.environ if n.startswith("AWS_ENDPOINT_URL")]:
         monkeypatch.delenv(name)
 

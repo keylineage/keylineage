@@ -362,16 +362,20 @@ disabled`. `copies verify` and `copies find --read-values` read no AWS copy unde
 Every `aws` command keylineage runs is also given `AWS_CLI_HISTORY_FILE=/dev/null`, so it keeps no
 history whatever the profile says.
 
-**A plan is never run against a stand-in for AWS.** Every `aws` command a plan runs goes to AWS's
-own endpoint. So where `AWS_ENDPOINT_URL` or `AWS_ENDPOINT_URL_<SERVICE>` is set, or a profile a
-plan's `aws` commands run under has an `endpoint_url` (`aws configure get endpoint_url`), as for
-LocalStack or moto, `rotate check` and `rotate apply` stop before the first step: run it where
-neither is set, against the account you mean to change. `probe aws`, `copies verify` and
-`copies find` go to AWS's own endpoint too: `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` and
-`AWS_DATA_PATH` (whose endpoint rule sets may name any host) are not given to the tool, and an
-`endpoint_url` in the profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`). A `ca_bundle` in
-the profile, and a proxy in `HTTPS_PROXY`, are still used: a proxy that intercepts TLS, with its CA
-given to the tool, can read what the tool sends.
+**Nothing is run against a stand-in for AWS.** Every `aws` command keylineage runs goes to AWS's
+own endpoint: `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` and `AWS_DATA_PATH` (whose endpoint rule sets
+may name any host) are not given to the tool, and an `endpoint_url` or `services` section in the
+profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`). So where `AWS_ENDPOINT_URL` or
+`AWS_ENDPOINT_URL_<SERVICE>` is set, or a profile the `aws` commands run under names an
+`endpoint_url`, a `services` section or a `data_path` (`aws configure get endpoint_url`,
+`services`, `data_path`), as for LocalStack or moto, nothing is run: `rotate check` and `rotate
+apply` stop before the first step, `copies verify` and `copies find --read-values` read no AWS
+copy (each is "not compared", with the reason), and `probe aws-secrets` and `probe
+aws-secret-reads` stop before their first `aws` command. Run them where none is set, against the
+account you mean. A question that ends with 1 and prints nothing is a setting not set, whatever the
+tool writes to stderr. A `ca_bundle` in the profile, models in `~/.aws/models`, and a proxy in
+`HTTPS_PROXY` are still used: a proxy that intercepts TLS, with its CA given to the tool, can read
+what the tool sends, and a model there can name another endpoint.
 
 #### A Parameter Store parameter
 
