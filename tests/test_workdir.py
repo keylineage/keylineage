@@ -11,11 +11,23 @@ import ast
 import collections
 import os
 import stat
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from keylineage import probe, verify, workdir
+from keylineage import (
+    aws_probe,
+    azure_probe,
+    gcp_probe,
+    github_probe,
+    probe,
+    vault_probe,
+    verify,
+    workdir,
+)
+from keylineage import tools as tool_states
+from keylineage.model import bounded
 from keylineage.rotate import run as rotate_run
 from keylineage.rotate.http import unshared
 
@@ -149,13 +161,26 @@ def test_no_program_runs_when_a_bundle_is_in_root(tools, monkeypatch):
     assert verify.history_kept(verify.Options()).startswith("whether the aws profile keeps the tool's history could not be asked")  # fmt: skip
     assert verify.run_pair(verify.Read("databricks:ml/k", ("databricks", "secrets", "get-secret", "ml", "k"), "raw"), b"k" * 32)[1].startswith("databricks could not be run: a Databricks bundle (")  # fmt: skip
     code, _, why = probe.run_tool(["databricks", "auth", "profiles"])
-    assert code == 127 and said in why
+    # Not a missing tool: its own result, and its own words, in `keylineage tools` and a probe (review-30-contract 1).
+    assert code == probe.REFUSED and why == f"{said}: remove it first"
+    shown, _ = tool_states.report(probe.run_tool)
+    # Each tool's line says it, shortened as every line is (this stand-in root's path is long; `/databricks.yml` is not).
+    assert "not installed" not in shown
+    assert shown.count("not run: a Databricks bundle (") == len(tool_states.TOOLS)
+    problems = probe.probe_scopes("", probe.run_tool, NOW, SLEEP, 0, 10, "")["problems"]
+    assert problems == [f"databricks was not run: {bounded(f'{said}: remove it first')}"]
     assert not log.exists()
 
 
-def test_a_copy_read_from_a_deleted_folder_says_why_it_was_not_read(tools, monkeypatch):
+GONE = (
+    "the folder keylineage was started in is gone, and AWS_CONFIG_FILE is relative to it: start keylineage in an "
+    "existing folder, or make the path absolute"
+)
+
+
+def test_a_deleted_start_folder_is_said_not_taken_for_a_missing_tool(tools, monkeypatch):
     # A relative path is made absolute against keylineage's own folder, which `os.getcwd` cannot give once it is
-    # deleted: the copy is not read, and says why (the security review of #30, Info).
+    # deleted: nothing is run, and each runner says so, naming the first relative variable (review-30-contract 2).
     log, tmp_path = tools
     gone = tmp_path / "gone"
     gone.mkdir()
@@ -163,9 +188,58 @@ def test_a_copy_read_from_a_deleted_folder_says_why_it_was_not_read(tools, monke
     gone.rmdir()
     with pytest.raises(FileNotFoundError):
         os.getcwd()
+    with pytest.raises(workdir.StartFolderGone) as raised:
+        workdir.anchored(dict(os.environ))
+    assert raised.value.strerror == GONE
     digest, why = verify.run_pair(verify.Read("databricks:ml/k", ("databricks", "secrets", "get-secret", "ml", "k"), "raw"), b"k" * 32)  # fmt: skip
-    assert not digest and why.startswith("databricks could not be run: ")
+    assert not digest and why == f"databricks could not be run: {GONE}"
+    ok, _, why = rotate_run.run_pipeline((("databricks", "current-user", "me"),), False)
+    assert not ok and why == f"databricks could not be run: {GONE}"
+    assert probe.run_tool(["databricks", "auth", "profiles"]) == (probe.REFUSED, b"", GONE)
+    shown, _ = tool_states.report(probe.run_tool)
+    assert "not installed" not in shown and f"not run: {GONE}" in shown
     assert not log.exists()
+    # With no relative path to make absolute, the folder is not asked for, and the tools run.
+    for name in ("AWS_CONFIG_FILE", "DATABRICKS_CONFIG_FILE", "GH_CONFIG_DIR", "KUBECONFIG"):
+        monkeypatch.delenv(name)
+    assert rotate_run.run_pipeline((("databricks", "current-user", "me"),), False)[0]
+
+
+def test_a_program_named_bare_is_looked_for_on_path_and_one_with_a_folder_is_made_absolute(
+    tmp_path, monkeypatch
+):
+    # gcloud runs `$CLOUDSDK_PYTHON`: `python3` is found on `PATH`, `.venv/bin/python` is a path.
+    monkeypatch.chdir(tmp_path)
+    assert workdir.anchored({"CLOUDSDK_PYTHON": "python3"})["CLOUDSDK_PYTHON"] == "python3"
+    assert (
+        workdir.anchored({"CLOUDSDK_PYTHON": ".venv/bin/python"})["CLOUDSDK_PYTHON"]
+        == f"{tmp_path}/.venv/bin/python"
+    )
+
+
+NOW, SLEEP = (lambda: datetime(2026, 12, 6, tzinfo=UTC)), (lambda seconds: None)
+PROBES = {
+    "databricks": lambda run: probe.probe_scopes("", run, NOW, SLEEP, 0, 10, ""),
+    "databricks profile": lambda run: probe.probe_scopes("w", run, NOW, SLEEP, 0, 10, "p"),
+    "gh": lambda run: github_probe.probe_github("github.com", ["acme/api"], run, NOW, SLEEP),
+    "aws": lambda run: aws_probe.probe_aws("default", [], run, NOW, SLEEP),
+    "gcloud": lambda run: gcp_probe.probe_gcp("", [], run, NOW, SLEEP, 0),
+    "az": lambda run: azure_probe.probe_azure(run, NOW, SLEEP, 0),
+    "vault": lambda run: vault_probe.probe_vault("prod", run, NOW, SLEEP),
+}
+
+
+@pytest.mark.parametrize("name", sorted(PROBES))
+def test_a_probe_says_why_its_tool_was_not_run_and_what_to_do(name, monkeypatch):
+    monkeypatch.delenv("DATABRICKS_HOST", raising=False)
+    tool = name.split()[0]
+    refused = PROBES[name](
+        lambda argv: (probe.REFUSED, b"", "a Databricks bundle (/databricks.yml) is in /")
+    )
+    assert refused["problems"] == [
+        f"{tool} was not run: a Databricks bundle (/databricks.yml) is in /"
+    ]
+    assert PROBES[name](lambda argv: (127, b"", "No such file"))["problems"] == [f"{tool} is not installed or cannot be run"]  # fmt: skip
 
 
 # Written out, not `workdir.BUNDLES`: each name the Databricks CLI (v1.28.0) takes for a bundle.
@@ -185,12 +259,13 @@ def test_root_is_slash():
 # Written out, not `workdir.PATHS`: each variable a tool reads a file or a folder from (the reviews of #30, F1 and N1).
 NAMED = (
     "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CA_BUNDLE", "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
     "DATABRICKS_CONFIG_FILE", "DATABRICKS_OIDC_TOKEN_FILEPATH", "DATABRICKS_CACHE_DIR", "DATABRICKS_LOG_FILE",
     "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
     "VAULT_CACERT", "VAULT_CAPATH", "VAULT_CLIENT_CERT", "VAULT_CLIENT_KEY", "VAULT_CONFIG_PATH",
     "SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
     "CLOUDSDK_CONFIG", "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
-    "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE", "GOOGLE_APPLICATION_CREDENTIALS",
+    "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE", "CLOUDSDK_PYTHON", "GOOGLE_APPLICATION_CREDENTIALS",
     "AZURE_CONFIG_DIR", "AZURE_FEDERATED_TOKEN_FILE", "AZURE_CLIENT_CERTIFICATE_PATH",
 )  # fmt: skip
 
