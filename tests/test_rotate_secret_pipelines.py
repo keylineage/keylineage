@@ -317,10 +317,14 @@ def test_a_plain_step_that_gives_its_tool_a_file_or_a_url_is_refused(command):
         assert (
             failed
             and failed[0].status == "failed"
-            # Or, for aws's own --endpoint-url, its option check, which comes first.
+            # Or, for aws's own --endpoint-url or az's @, the option / argv check in `_filled`, which comes first.
             and any(
                 said in failed[0].detail
-                for said in ("is given a file or a URL to read", "the tool's own --endpoint-url")
+                for said in (
+                    "is given a file or a URL to read",
+                    "the tool's own --endpoint-url",
+                    "no word keylineage gives az starts with @ or holds =@",
+                )
             )
         )
     assert not any(command in pipeline for pipeline in ran)
@@ -440,6 +444,7 @@ def test_a_writer_given_its_databricks_profile_is_the_plans(recipe):
     # And so does what makes the value: under another profile, or none, it is not the plan's.
     if step.pipeline[0][0] == "databricks":
         for first in (step.pipeline[0][:-2], (*step.pipeline[0][:-1], "other")):
+            assert not makes_a_value(first, "prod")
             refused(sealed(plan, replace(step, pipeline=(first, *step.pipeline[1:]))), step.id)
 
 

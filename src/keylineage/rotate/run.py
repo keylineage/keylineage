@@ -39,7 +39,7 @@ from ..verify import (
     aws_environment,
     history_command,
 )
-from . import gcp_iam, http, kubectl
+from . import argv, gcp_iam, http, kubectl
 from . import stores as store_module
 from .http import Asker, aws_place_refusal, aws_services, unset
 from .plan import (
@@ -628,6 +628,8 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
         environ |= {"KUBERC": "off", "KUBECTL_KUBERC": "false"}
     if command[:1] == ("aws",):
         environ = aws_environment(environ)
+    # gcloud's `--log-http` option comes before both the variable and the configuration below: no plan may give it
+    # (`argv.tool_refusal`, at load and again once filled in).
     # gcloud with `core/log_http` set in its configuration writes every HTTP answer to its log files: a new key's, made
     # by `keys create`, too. The variable comes before the configuration.
     # The program runs in `/` (`workdir.root`): a path the shell gave relative to where keylineage was started is made
@@ -965,6 +967,19 @@ def _filled(
         why = http.aws_option_refusal(after)
         if why:
             return f"filled in, {why}"
+    # A value filled in is one word, but it could be an option (`--log-file`), or a tool's value start with `-`.
+    at, why = argv.refused_at(filled, step.carries_secret)
+    if why:
+        # The value that broke the rule: the one that, written as a plain word, leaves the command as keylineage gives
+        # it; each of the command's when no one alone does.
+        names = list(dict.fromkeys(placeholders(step.pipeline[at])))
+        broke = [
+            name
+            for name in names
+            if not argv.tool_refusal(fill(step.pipeline[at], {**captured, name: "x"}))
+        ] or names
+        given = ", ".join(f"<<{name}>> as {bounded(captured[name])!r}" for name in broke)
+        return f"filled in ({given}), it is not a command keylineage writes: {why}"
     return ""
 
 

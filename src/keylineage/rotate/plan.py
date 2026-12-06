@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ..model import _NOT_SHOWN, MARKER_KEY, bounded
-from . import http, kubectl
+from . import argv, http, kubectl
 from . import stores as store_module
 from .base import NOT_EMPTY as NOT_EMPTY
 from .base import STRIP_NEWLINES as STRIP_NEWLINES
@@ -1168,12 +1168,17 @@ def from_document(document: object) -> Plan:
             f"the plan has schema {document['schema']}, but its steps are those of schema {plan.schema}: "
             "make the plan again with this keylineage"
         )
-    # An aws command gives the tool none of its own options that say where it goes or whom it trusts.
+    # vault, databricks, az, gcloud and pc only with the commands and options keylineage gives them (`argv.py`),
+    # databricks with the profile the plan was made with (or none), and aws with none of its global options.
+    profile = dict(plan.inputs).get("databricks_profile", "")
     for step in plan.steps:
         for inner in (step, *step.undo):
-            why = next(filter(None, (http.aws_option_refusal(c) for c in inner.pipeline)), "")
+            why = argv.refusal(inner.pipeline, inner.carries_secret, profile)
+            if not why:
+                why = next(filter(None, (http.aws_option_refusal(c) for c in inner.pipeline)), "")
             if why:
-                raise PlanError(f"step {inner.id}: {why}")
+                name = step.id if inner is step else f"{step.id}/undo/{inner.id}"
+                raise PlanError(f"step {name}: {why}")
     disallowed = next(filter(None, (_disallowed(step) for step in plan.steps)), "")
     if disallowed:
         raise PlanError(
