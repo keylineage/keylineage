@@ -476,9 +476,10 @@ def piped(read: Read, key: bytes, *asked: str) -> tuple[str, int, str]:
             for name, value in plain.items()
             if not name.startswith("DATABRICKS_") or name == "DATABRICKS_CONFIG_FILE"
         }
-    plain = anchored(plain)
     with tempfile.TemporaryFile() as said:
         try:
+            # Inside the try: a relative path is made absolute against keylineage's folder, which may have been deleted.
+            plain = anchored(plain)
             folder = root()  # `/`, where every program keylineage starts runs
             tool = subprocess.Popen(
                 read.command,

@@ -152,6 +152,21 @@ def test_no_program_runs_when_a_bundle_is_in_root(tools, monkeypatch):
     assert not log.exists()
 
 
+def test_a_copy_read_from_a_deleted_folder_says_why_it_was_not_read(tools, monkeypatch):
+    # A relative path is made absolute against keylineage's own folder, which `os.getcwd` cannot give once it is
+    # deleted: the copy is not read, and says why (the security review of #30, Info).
+    log, tmp_path = tools
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    with pytest.raises(FileNotFoundError):
+        os.getcwd()
+    digest, why = verify.run_pair(verify.Read("databricks:ml/k", ("databricks", "secrets", "get-secret", "ml", "k"), "raw"), b"k" * 32)  # fmt: skip
+    assert not digest and why.startswith("databricks could not be run: ")
+    assert not log.exists()
+
+
 # Written out, not `workdir.BUNDLES`: each name the Databricks CLI (v1.28.0) takes for a bundle.
 @pytest.mark.parametrize("name", ["databricks.yml", "databricks.yaml", "bundle.yml", "bundle.yaml"])
 def test_each_bundle_name_in_root_is_found(tmp_path, monkeypatch, name):
