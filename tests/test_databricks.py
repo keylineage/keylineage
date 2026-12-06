@@ -745,13 +745,22 @@ def test_a_token_whose_store_failed_is_named_and_not_deleted(dbx, tmp_path, capf
         f"failed   create-and-store [create] (databricks secrets failed (exit code 1): {rotate_run.MAYBE_STORED})\n"
     ) in out
     made = next(token for token in tokens(dbx) if token["token_id"] != OLD_TOKEN)
-    assert (
-        f"(nothing is deleted: a key named {made['comment']} exists (id {made['token_id']}): if this run made it, "
-        f"delete it with databricks tokens delete {made['token_id']}; look with databricks secrets list-secrets "
-        "ml-scope: its last_updated_timestamp for workspace-token says when it was last written (as the Databricks "
-        "CLI gives it, from memory): if not just now, the store was not written: delete the key, then run this plan "
-        "again; if it was, the store holds the new key: keep it)\n"
-    ) in out
+    # The logic re-check of #25, B: the run made the key, so it says to look first, and to delete only what the store
+    # was not given; the time it began is in milliseconds, as list-secrets gives last_updated_timestamp.
+    assert re.search(
+        re.escape(
+            f"(nothing is deleted: this run made the key {made['comment']} (id {made['token_id']}), and the store may "
+            "hold it: look with databricks secrets list-secrets ml-scope -o json; if its last_updated_timestamp for "
+            "workspace-token (milliseconds since the epoch) is earlier than "
+        )
+        + r"\d{13}"
+        + re.escape(
+            f", when this step began by this machine's clock, delete it with databricks tokens delete "
+            f"{made['token_id']} and run this plan again; if not, keep it: introduce is then done (retire once what "
+            "reads the store uses the new key))\n"
+        ),
+        out,
+    )
     assert "delete-the-new-token" not in out and len(tokens(dbx)) == 2
 
 

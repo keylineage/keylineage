@@ -177,7 +177,7 @@ MAYBE_MADE = "it may have made its value"
 # What a step's detail says when the write to a store that keeps no old value (`stores.NO_HISTORY`) gave no answer in
 # time: the write may have landed, so the store may hold the new value and nothing else. The value is then not undone,
 # since deleting it could leave the store holding a key that no longer works (the logic review of PR #16).
-MAYBE_STORED = "the store may now hold the new value, and keeps no old one"
+MAYBE_STORED = "the store may now hold the new value, and keeps no history of it"
 NO_ANSWER = {"curl": (16, 18, 28, 52, 55, 56, 92)}
 NOT_OF_FORM = "the output is not of the expected form"
 # What a find by name says when, after a step not known to have made its value, it answered and listed no value of that
@@ -403,7 +403,7 @@ def github_refusal(plan: Plan) -> str:
         if host not in allowed:
             return (
                 f"step {step.id}: its gh command asks {bounded(host)}, which is not github.com, nor a "
-                f"host listed in keylineage's settings ([github] hosts in {settings.path()})"
+                f"host listed in keylineage's settings ([github] hosts in {settings.shown()})"
             )
     return ""
 
@@ -602,6 +602,9 @@ class StepResult:
         status: One of `ok`, `failed`, or `not-run`.
         output: Bounded non-secret stdout captured from a `read` step.
         detail: Optional failure or skip explanation.
+        unchanged: Whether a read failed because what it printed is what an earlier read kept (`differs`). Set only
+            by `_checked`, never read from the words of a detail, which hold what a tool wrote (the logic re-check
+            of #27, 2).
     """
 
     id: str
@@ -609,6 +612,7 @@ class StepResult:
     status: str  # "ok", "failed" or "not-run"
     output: str = ""
     detail: str = ""
+    unchanged: bool = False
 
 
 def _shape(name: str, takers: Mapping[str, str] | None) -> re.Pattern[str]:
@@ -747,7 +751,16 @@ def _checked(
     if step.matches and not re.fullmatch(step.matches, output):
         return StepResult(name, step.effect, "failed", shown, NOT_OF_FORM)
     if step.differs and output == captured[step.differs]:
-        return StepResult(name, step.effect, "failed", shown, f"{UNCHANGED} <<{step.differs}>>")
+        # The value itself, as the read that kept it gave it: evidence is what was compared, not its name.
+        kept = bounded(captured[step.differs])
+        return StepResult(
+            name,
+            step.effect,
+            "failed",
+            shown,
+            f"{UNCHANGED} {kept} (kept as {step.differs})",
+            unchanged=True,
+        )
     if step.capture:
         if not capturable(output):
             return StepResult(
@@ -844,9 +857,10 @@ def _undone(
 
 
 def _proof(plan: Plan, step: Step) -> Step | None:
-    """The read of the plan that says whether the GitHub secret a step's last program writes was written.
+    """The read after a step that says whether the GitHub secret its last program writes was written.
 
-    That is its `updated_at`, against the one kept before anything was made (`recipes._github_checks`).
+    That is its `updated_at`, against the one kept before anything was made (`recipes._github_checks`): found by the
+    write, for a first store and a later one alike.
     """
     if step.pipeline[-1][:3] != store_module.NO_HISTORY["gh-secret"]:
         return None
@@ -854,48 +868,75 @@ def _proof(plan: Plan, step: Step) -> Step | None:
     if store is None:
         return None
     read = (store.described(".updated_at"),)
-    return next((later for later in plan.steps if later.pipeline == read and later.differs), None)
+    at = next((at for at, s in enumerate(plan.steps) if s == step), len(plan.steps))
+    later = plan.steps[at + 1 :]
+    return next((s for s in later if s.pipeline == read and s.differs), None)
 
 
 def _asked_again(
     owner: Step, proof: Step, captured: dict[str, str], run: Runner, takers: Mapping[str, str]
 ) -> StepResult:
-    """The read that says whether a secret was written, asked again for a while as long as it says it was not."""
+    """The read that says whether a secret was written, asked again for a while as long as it says it was not.
+
+    A read that fails otherwise (a 502) is asked once more, at once after a pause, whatever the time.
+    """
     deadline = time.monotonic() + SETTLE_SECONDS
     said = _one(proof, captured, run, prefix=f"{owner.id}/asked/", takers=takers)
-    while said.detail.startswith(UNCHANGED) and time.monotonic() < deadline:
+    once = True
+    while said.status == "failed":
+        if said.unchanged:
+            if time.monotonic() >= deadline:
+                break
+        elif once:
+            once = False
+        else:
+            break
         time.sleep(UNDO_POLL_SECONDS)
         said = _one(proof, captured, run, prefix=f"{owner.id}/asked/", takers=takers)
     return said
 
 
-def _how_to_look(step: Step, proof: Step | None, captured: dict[str, str]) -> str:
-    """How a person tells whether the store at the end of a step was written, when the run could not."""
+def _how_to_look(
+    step: Step, proof: Step | None, captured: dict[str, str], started: float
+) -> tuple[str, str]:
+    """How a person tells whether the store at the end of a step was written: the command, and what says it was not."""
     if proof is not None:
         read = shlex.join(fill(proof.pipeline[0], captured))
-        return (
-            f"; look with {read}: if it still prints {captured[proof.differs]}, the secret was not written: delete "
-            "the key, then run this plan again; if not, the secret holds the new key: keep it"
-        )
+        return f"look with {read}", f"it still prints {captured[proof.differs]}"
     writer = step.pipeline[-1]
-    listing = shlex.join((*writer[:2], "list-secrets", writer[3], *writer[5:]))
+    began = int(started)
+    store = store_module.github_store(writer) if writer[0] == "gh" else None
+    if store is not None:
+        # A plan made before the read of when the secret was written: the same read, against when the step began
+        # (the regression re-check of #25, R2).
+        when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(began))
+        return (
+            f"look with {shlex.join(store.described('.updated_at'))}",
+            f"the time it prints is earlier than {when}, when this step began by this machine's clock",
+        )
+    listing = shlex.join((*writer[:2], "list-secrets", writer[3], *writer[5:], "-o", "json"))
     return (
-        f"; look with {listing}: its last_updated_timestamp for {writer[4]} says when it was last written (as the "
-        "Databricks CLI gives it, from memory): if not just now, the store was not written: delete the key, then run "
-        "this plan again; if it was, the store holds the new key: keep it"
+        f"look with {listing}",
+        f"its last_updated_timestamp for {writer[4]} (milliseconds since the epoch) is earlier than "
+        f"{int(started * 1000)}, when this step began by this machine's clock",
     )
 
 
 def _not_known(
     step: Step,
     proof: Step | None,
-    said: list[StepResult],
     captured: dict[str, str],
     run: Runner,
     takers: Mapping[str, str],
+    started: float,
 ) -> list[StepResult]:
-    """After a write that may have landed, and no read that says whether it did: nothing is deleted, the key is named."""
-    look = _how_to_look(step, proof, captured)
+    """After a write that may have landed, and no read that says whether it did: nothing is deleted, the key is named.
+
+    This run made the key: the step reached the store's write. So the person is told to look first, and to delete the
+    key only where the store was not written (the logic re-check of #25, B).
+    """
+    look, unwritten = _how_to_look(step, proof, captured, started)
+    done = "keep it: introduce is then done (retire once what reads the store uses the new key)"
     find = next((inner for inner in step.undo if inner.effect == "read"), None)
     if find is None or not find.by_name:
         return [
@@ -903,11 +944,96 @@ def _not_known(
                 f"{step.id}/undo",
                 "read",
                 "failed",
-                detail=f"nothing is deleted{_look(step, captured)}{look}",
+                detail=f"nothing is deleted, and the store may hold the new key: {look}; if {unwritten}, the store was "
+                f"not written: delete the key{_look(step, captured).replace(': look with', ', found with')}, and run "
+                f"this plan again; if not, {done}",
             )
         ]
-    found = _reported(step, find, dict(captured), run, takers)
-    return [*said, replace(found, detail=f"nothing is deleted: {found.detail}{look}")]
+    found_captured = dict(captured)
+    found = _one(find, found_captured, run, prefix=f"{step.id}/undo/", takers=takers)
+    if found.status != "ok":
+        unknown = _may_remain(step, found, captured)
+        return [
+            replace(
+                unknown,
+                detail=f"{unknown.detail}; nothing is deleted, and the store may hold the new key: {look}; if "
+                f"{unwritten}, delete the key and run this plan again; if not, {done}",
+            )
+        ]
+    try:
+        delete = " and ".join(
+            shlex.join(fill(u.pipeline[0], found_captured)) for u in step.undo if u is not find
+        )
+    except PlanError:  # a later undo step needs what no step gave: nothing to show
+        delete = ""
+    with_ = f" with {delete}" if delete else ""
+    return [
+        replace(
+            found,
+            status="failed",
+            detail=f"nothing is deleted: this run made the key {named(find)} (id {found.output}), and the store may "
+            f"hold it: {look}; if {unwritten}, delete it{with_} and run this plan again; if not, {done}",
+        )
+    ]
+
+
+def _copied_again(writer: Step, captured: dict[str, str]) -> str:
+    """The command that copies the new key again from the first store, as the step did: it holds no value."""
+    try:
+        return " | ".join(shlex.join(fill(command, captured)) for command in writer.pipeline)
+    except PlanError:  # a value no step gave: the step's commands as the plan has them
+        return " | ".join(shlex.join(command) for command in writer.pipeline)
+
+
+def _after_written(
+    writer: Step,
+    proof: Step,
+    failed: StepResult,
+    answered: bool,
+    captured: dict[str, str],
+    run: Runner,
+    takers: Mapping[str, str],
+    started: float,
+) -> tuple[bool, list[StepResult]]:
+    """After a GitHub write that failed or said it was done, and whose secret GitHub did not say was written.
+
+    The read that says so is asked again. Written: the step is done, and the run goes on. Otherwise, a later store is
+    copied again by hand from the first, which holds the key. A first store's new key is deleted only where GitHub
+    answered the write with an error (`answered`) and still says unchanged; then read once more. After no answer, or
+    a write `gh` said was done, or a read that failed, nothing is deleted and the key is named: an unchanged read is
+    weaker evidence than either (the logic re-check of #25, A).
+    """
+    said = _asked_again(writer, proof, captured, run, takers)
+    if said.status == "ok":
+        if failed.id == writer.id:
+            kept = f"{failed.detail}; GitHub says the secret was written since the plan read it: it holds the new key, which is kept"
+            return True, [replace(failed, status="ok", detail=kept), said]
+        return True, [replace(said, id=proof.id, detail="written, at a later asking")]
+    unchanged = said.unchanged
+    if not writer.undo:
+        why = (
+            "GitHub says the secret was not written"
+            if unchanged
+            else "whether GitHub holds it could not be read"
+        )
+        again = f"{why}; the first store holds the new key: copy it again from there with {_copied_again(writer, captured)}"
+        return False, [replace(failed, detail=f"{failed.detail}; {again}"), said]
+    if unchanged and answered:
+        deleted = f"{failed.detail}; GitHub answered with an error and says the secret was not written: it keeps the old key, and the new one is deleted"
+        undone = _undone(writer, dict(captured), run, takers)
+        results = [replace(failed, detail=deleted), said, *undone]
+        if undone and all(r.status == "ok" for r in undone):
+            after = _one(proof, captured, run, prefix=f"{writer.id}/after/", takers=takers)
+            if after.status == "ok":
+                results.append(
+                    replace(
+                        after,
+                        status="failed",
+                        detail="the secret was written after all, and holds the key just deleted: run introduce again",
+                    )
+                )
+        return False, results
+    return False, [failed, said, *_not_known(writer, proof, captured, run, takers, started)]
 
 
 def _after_failure(
@@ -917,53 +1043,31 @@ def _after_failure(
     captured: dict[str, str],
     run: Runner,
     takers: Mapping[str, str],
+    started: float = 0.0,
 ) -> tuple[bool, list[StepResult]]:
     """What follows a step that failed in a run: whether the run goes on, and the results in place of the step's.
 
-    A first store's write that failed may have landed (`MAYBE_STORED`): for a GitHub secret, its `updated_at` read
-    decides (written: the step is done; not written: the new key is deleted; not known: nothing is deleted, the key
-    is named). So does that read failing as unchanged after a write that said it was done. A Databricks key has no
-    such read: nothing is deleted, the key is named, and how to look is said (the logic re-check of #20, N1).
+    A store's write that failed may have landed (`MAYBE_STORED`), and the read after a write that said it was done may
+    fail: for a GitHub secret, its `updated_at` read decides (`_after_written`). A Databricks key has no such read:
+    as a first store nothing is deleted, the key is named, and how to look is said; as a later store, the command
+    that copies it again is (the logic re-checks of #20, N1, and #25).
     """
     unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN))
     find = next((inner for inner in step.undo if inner.effect == "read"), None)
     writer = next(
-        (earlier for earlier in plan.steps if earlier.undo and _proof(plan, earlier) == step), None
+        (earlier for earlier in reversed(plan.steps) if _proof(plan, earlier) == step), None
     )
-    if writer is not None and result.detail.startswith(UNCHANGED):
-        said = _asked_again(writer, step, captured, run, takers)
-        if said.status == "ok":
-            return True, [replace(said, id=step.id, detail="written, at a later asking")]
-        if said.detail.startswith(UNCHANGED):
-            deleted = f"{result.detail}: the secret was not written, and keeps the old key; the new one is deleted"
-            return False, [
-                replace(result, detail=deleted),
-                *_undone(writer, dict(captured), run, takers),
-            ]
-        return False, [result, *_not_known(writer, step, [said], captured, run, takers)]
+    if writer is not None:
+        return _after_written(writer, step, result, False, captured, run, takers, started)
+    proof = _proof(plan, step) if MAYBE_STORED in result.detail else None
+    if proof is not None:
+        answered = "failed (exit code " in result.detail
+        return _after_written(step, proof, result, answered, captured, run, takers, started)
     if MAYBE_STORED in result.detail and step.undo:
-        proof = _proof(plan, step)
-        if proof is None:
-            return False, [result, *_not_known(step, None, [], captured, run, takers)]
-        said = _asked_again(step, proof, captured, run, takers)
-        if said.status == "ok":
-            kept = f"{result.detail}; GitHub says the secret was written since the plan read it: it holds the new key, which is kept"
-            return True, [replace(result, status="ok", detail=kept), said]
-        if said.detail.startswith(UNCHANGED):
-            deleted = f"{result.detail}; GitHub says the secret was not written: it keeps the old key, and the new one is deleted"
-            return False, [
-                replace(result, detail=deleted),
-                said,
-                *_undone(step, dict(captured), run, takers),
-            ]
-        return False, [result, *_not_known(step, proof, [said], captured, run, takers)]
+        return False, [result, *_not_known(step, None, captured, run, takers, started)]
     if MAYBE_STORED in result.detail:
-        return False, [
-            replace(
-                result,
-                detail=f"{result.detail}; the first store holds the new key: copy it again from there",
-            )
-        ]
+        again = f"the first store holds the new key: copy it again from there with {_copied_again(step, captured)}"
+        return False, [replace(result, detail=f"{result.detail}; {again}")]
     if unsure and find is not None and find.by_name:
         return False, [result, _reported(step, find, dict(captured), run, takers)]
     if unsure and step.undo:
@@ -1048,10 +1152,11 @@ def execute(
                 )
             )
             continue
+        started = time.time()
         result = _one(step, captured, run, here=here, takers=takers)
         results.append(result)
         if result.status == "failed" and not reads_only:
-            go_on, results[-1:] = _after_failure(plan, step, result, captured, run, takers)
+            go_on, results[-1:] = _after_failure(plan, step, result, captured, run, takers, started)
             if go_on:
                 continue
             done = {r.id for r in results}

@@ -60,8 +60,11 @@ def _why_not(
     try:
         store_module.parse(entry)
     except PlanError as err:
-        # A GitHub host the settings do not list is said so: listing it is how a plan comes to write there.
-        if kind == "gh-secret" and str(err).startswith(f"{entry}: "):
+        # A GitHub host the settings do not list is said so: listing it is how a plan comes to write there. Settings
+        # that could not be read are said as they are: a scan again would not mend them.
+        if isinstance(err, store_module.SettingsError) or (
+            kind == "gh-secret" and str(err).startswith(f"{entry}: ")
+        ):
             return str(err).removeprefix(f"{entry}: ")
         return WHY_NOT.get(kind, "a kind of store no recipe writes to")
     return ""

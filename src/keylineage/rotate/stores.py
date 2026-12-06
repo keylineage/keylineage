@@ -388,10 +388,11 @@ def parse(spec: str, default_kind: str = "") -> Store:
     if kind == "vault" and _VAULT.fullmatch(address):
         return Store(kind, address)
     if kind == "gh-secret" and (found := _GH_SECRET.fullmatch(address)):
-        if found["host"] not in github_hosts():
+        # github.com is always allowed: the settings are read only for another host (the contract re-check of #25).
+        if found["host"] != settings.GITHUB and found["host"] not in github_hosts():
             raise PlanError(
                 f"gh-secret:{address}: {found['host']} is not github.com, nor a host listed in keylineage's settings "
-                f"([github] hosts in {settings.path()}): a GitHub Enterprise Server host is written to only once listed there"
+                f"([github] hosts in {settings.shown()}): a GitHub Enterprise Server host is written to only once listed there"
             )
         return Store(kind, address)
     raise PlanError(
@@ -408,6 +409,10 @@ def parse(spec: str, default_kind: str = "") -> Store:
     )
 
 
+class SettingsError(PlanError):
+    """keylineage's settings are there and could not be read: said as they are, wherever a store is judged."""
+
+
 def github_hosts() -> frozenset[str]:
     """The GitHub hosts keylineage's settings allow (`settings.github_hosts`), or why they could not be read.
 
@@ -420,7 +425,7 @@ def github_hosts() -> frozenset[str]:
     try:
         return settings.github_hosts()
     except ValueError as err:
-        raise PlanError(str(err)) from None
+        raise SettingsError(str(err)) from None
 
 
 def github_host(command: tuple[str, ...]) -> str:

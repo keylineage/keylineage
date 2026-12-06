@@ -17,8 +17,9 @@ Copy the ones you agree with into your workspace file.
 
 keylineage's own settings say what only the person who runs it may say, in a file no plan, graph or
 workspace holds: `$XDG_CONFIG_HOME/keylineage/config.toml`, or `~/.config/keylineage/config.toml`
-when `XDG_CONFIG_HOME` is not set or is not an absolute path. The file is optional: without it, only
-github.com is asked. It holds one setting today, the GitHub Enterprise Server hosts a rotation may
+when `XDG_CONFIG_HOME` is not set or is not an absolute path. `~` is `$HOME` when that is an
+absolute path, else your home folder in the password database; with neither, no settings are read.
+The file is optional: without it, only github.com is asked. It holds one setting today, the GitHub Enterprise Server hosts a rotation may
 write to ([Where a rotation writes](#where-a-rotation-writes-rotate-plan-store) below):
 
 ```toml
@@ -27,7 +28,10 @@ hosts = ["ghe.example.com"]
 ```
 
 A host is lower case, with at least one dot and no port. The file is read only when it is a regular
-file (not a link), owned by you, writable by no one else (`chmod go-w`), and at most 64 KB. A
+file owned by you, writable by no one else (`chmod 600`), and at most 64 KB. It may be a link, as
+stow, chezmoi and home-manager make one, to a file that keeps to the same rules and is yours or
+root's (home-manager's, in `/nix/store`); the link's target is opened without following another
+link, and must be the file the link names when it is read. A
 setting keylineage does not know is refused, naming it (`[github] host is not a setting keylineage
 knows`), and so is a file it cannot read as these rules say: every `rotate check` and `rotate apply`
 of a plan that runs `gh` then stops, naming the file. A plan that runs no `gh` does not read it.
@@ -330,21 +334,37 @@ environment holds the name.
 The plan also keeps when the secret was last written (`updated_at`), and reads it again after the
 write: a write GitHub does not say landed since the plan read it stops the plan there. Such plans
 are schema 1.1. A write may land and still fail (`gh` exits 1 on a connection lost after the
-request was sent), or give no answer in time, and GitHub keeps no old value to go back to. So when
-the secret is the first store, the run reads `updated_at` again (for up to 30 seconds while it is
-unchanged) before it decides:
+request was sent), or give no answer in time, and GitHub keeps no history of the secret to go back
+to. So after a write that failed, or one `gh` said was done and GitHub says was not, the run reads
+`updated_at` again (for up to 30 seconds while it is unchanged; a read that fails otherwise is asked
+once more) before it decides:
 
 - **written**: the secret holds the new key, which is kept, and the run goes on;
-- **not written**: the secret keeps the old key, and the new one is deleted (the same when `gh` said
-  it wrote and GitHub says it did not);
-- **the read fails**: nothing is deleted. The run names the new key and the command that deletes it,
-  and the `gh api ... --jq .updated_at` read with the value the plan kept: if it still prints that,
-  delete the key and run the plan again; if not, keep it.
+- **not written, after `gh` exited with an error**: GitHub answered the write and refused it, so the
+  secret keeps the old key, and the new one is deleted. The run then reads `updated_at` once more:
+  if it has now changed, the write landed after all, the secret holds the key just deleted, and the
+  run says to run introduce again;
+- **not written, after no answer, or after `gh` said it wrote**: a write cut off may still land, and
+  `gh`'s own word is stronger than an unchanged read. Nothing is deleted;
+- **the read fails**: nothing is deleted.
+
+Where nothing is deleted, the run says this run made the key (its name and id), and to look with
+the `gh api ... --jq .updated_at` read: if it still prints the value the plan kept, delete the key
+with the command it gives and run the plan again; if not, keep it: introduce is then done, and the
+old key is retired once what reads the store uses the new one. A plan made before that read was
+added still loads and runs: its run says to look with the same read, and to compare the time it
+prints with the time the step began.
+
+A later store (one copied from the first) is read again the same way. Written, the run goes on;
+otherwise the first store holds the new key, and the run gives the command that copies it again,
+the step's own (`vault kv get ... | gh secret set ...`, which holds no value).
 
 A Databricks scope as the first store has no such read: after a write that failed or gave no
 answer, nothing is deleted, the run names the new key and its delete command, and says to look with
-`databricks secrets list-secrets SCOPE` (each key's `last_updated_timestamp`). As a later store,
-either one's failed write leaves the new key in the first store: copy it again from there.
+`databricks secrets list-secrets SCOPE -o json`: if the key's `last_updated_timestamp`
+(milliseconds since the epoch) is earlier than the time the run gives, when the step began by the
+machine's clock, the store was not written. As a later store, its failed write leaves the new key in
+the first store, and the run gives the command that copies it again.
 
 A credential whose writable copies are only Databricks scopes and GitHub secrets cannot be planned
 whole, since neither gives its value back to copy from: name all but one `--by-hand`, or rotate with
@@ -369,8 +389,8 @@ login needs collaborator access to the repository, whatever the token's scope, a
 | GitHub Enterprise Cloud with data residency (`*.ghe.com`) | either of the above, through `GH_TOKEN` or `gh auth login --hostname HOST`; the host must still be listed in the settings |
 
 The host is github.com, or a host listed in keylineage's [settings](#settings) (`[github] hosts`).
-A plan, a graph or a probe that names another host is refused, before any step runs and in a check
-too: `gh` sends `GH_ENTERPRISE_TOKEN` to every host but github.com and its subdomains, `*.ghe.com`
+A plan, a graph or a probe (`probe github-actions-secrets --host`) that names another host is
+refused, before any step runs and in a check too: `gh` sends `GH_ENTERPRISE_TOKEN` to every host but github.com and its subdomains, `*.ghe.com`
 and `github.localhost`, and seals the value with the public key whatever host it asks gives back.
 keylineage does not read `gh`'s own `hosts.yml`. Every `gh` command of a plan, a write or a read,
 in a step or an undo, must be the one keylineage writes for its store, whole, or the plan is refused
@@ -378,7 +398,8 @@ before any step: an option added to it (`-R`, `--repo=`, a URL given to `gh api`
 token and the value elsewhere.
 
 Only `gh` is given `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN`,
-and the enterprise ones only for a listed host. `gh` is not given `GH_HOST` or `GH_REPO`, nor
+and the enterprise ones only for a listed host, in a plan and a probe alike. `repos` gives them to
+`gh` alone, not `glab`, and to `git` only for a GitHub host, whose credential helper is `gh`. `gh` is not given `GH_HOST` or `GH_REPO`, nor
 `SSL_CERT_FILE` or `SSL_CERT_DIR`, which would let another CA answer for the host: on Linux, a
 GitHub Enterprise Server host's CA, or a proxy's, must be in the system trust store. A proxy in
 `HTTPS_PROXY` is still used: the proxy sees the host, and the sealed value only inside TLS.

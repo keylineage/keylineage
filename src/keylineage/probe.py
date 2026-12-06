@@ -30,7 +30,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 
 from .model import MARKER_KEY, PROBE_NAME, bounded, read_json
-from .rotate.http import GITHUB_TOKENS, unshared
+from .rotate.http import ENTERPRISE_TOKENS, GITHUB_TOKENS, unshared
 
 PROBE_SCHEMA = "1.0"  # the probes of other stores, which share it
 SCHEMA = "1.1"  # 1.1: the host, workspace id and profile of the workspace asked
@@ -54,12 +54,25 @@ _SLOW_DOWN = ("RESOURCE_EXHAUSTED", "Too Many Requests", "rate limit")
 Runner = Callable[[Sequence[str]], tuple[int, bytes, str]]
 
 
+# What a probe's `gh` is not given, as a plan's is not (`rotate.run.GH_UNSET`): the host and repository it asks are on
+# its command line, and the CAs it trusts are the system's (the contract re-check of #25).
+GH_UNSET = frozenset({"SSL_CERT_FILE", "SSL_CERT_DIR", "GH_HOST", "GH_REPO"})
+
+
 def _environment(argv: Sequence[str]) -> dict[str, str]:
-    """A probe's tool's environment: no admin key, and no GitHub token but to `gh`, which asks GitHub with it."""
+    """A probe's tool's environment: no admin key, and no GitHub token but to `gh`, which asks GitHub with it.
+
+    `gh` is given an enterprise token only for a command naming a host other than github.com with `--hostname`: the
+    probe asks only a host the settings list (`cli`), so that is one of them.
+    """
     plain = {**unshared(os.environ), "NO_COLOR": "1"}
-    if tuple(argv[:1]) == ("gh",):
-        return plain
-    return {name: value for name, value in plain.items() if name not in GITHUB_TOKENS}
+    if tuple(argv[:1]) != ("gh",):
+        return {name: value for name, value in plain.items() if name not in GITHUB_TOKENS}
+    words = list(argv)
+    at = words.index("--hostname") + 1 if "--hostname" in words else len(words)
+    enterprise = at < len(words) and words[at] != "github.com"
+    unset = GH_UNSET | (frozenset() if enterprise else ENTERPRISE_TOKENS)
+    return {name: value for name, value in plain.items() if name not in unset}
 
 
 def run_tool(argv: Sequence[str]) -> tuple[int, bytes, str]:
