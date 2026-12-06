@@ -30,6 +30,7 @@ from . import (
     probes,
     rendered,
     samekey,
+    settings,
     suggest,
     tools,
     unbind,
@@ -63,7 +64,7 @@ from .remote import fetch as remote_fetch
 from .remote import inventory
 from .remote.discover import discover
 from .report import explain, summary
-from .rotate import datadog, fanout, guard, kubernetes, recipes
+from .rotate import datadog, fanout, guard, http, kubernetes, recipes
 from .rotate import plan as rotate_plan
 from .rotate import run as rotate_run
 from .scan import AVP_BACKENDS, scan, to_json
@@ -502,6 +503,25 @@ def _probe(args: argparse.Namespace) -> int:
     return 0 if document["complete"] else INCOMPLETE
 
 
+def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str, ...]) -> None:
+    """Refuse an aws probe before its first aws command where this shell or the profile names an endpoint.
+
+    The probe's aws goes to AWS's own endpoint (`http.aws_environment`): where its user names a stand-in, AWS itself
+    is not asked unawares (`http.aws_place_refusal`).
+    """
+    if not aws_probe.PROFILE.fullmatch(profile) or profile.startswith("-"):
+        raise ValueError("profile must be a plain profile name")
+
+    def ask(asked: str, setting: str) -> tuple[int | None, str, str]:
+        code, out, error = run_tool(http.aws_setting(asked, setting))
+        first = next(iter(error.strip().splitlines()), "")
+        return code, out.decode("utf-8", "replace").strip(), bounded(first) or f"exit code {code}"
+
+    refused = http.aws_place_refusal([profile], ask, os.environ, services)
+    if refused:
+        raise ValueError(refused)
+
+
 def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict, str]:
     """The record of the probe asked for, and its summary as text."""
 
@@ -511,6 +531,7 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
     if args.what == aws_reads.KIND:
         pause = aws_reads.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         profile, chosen = _aws_profile(args)
+        _aws_place(profile, run_tool, ("CLOUDTRAIL", "EC2", "STS"))
         regions = aws_probe.enabled_regions(profile, run_tool) if args.all_regions else args.region
         if not regions:
             raise ValueError(
@@ -559,6 +580,7 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
     elif args.what == aws_probe.KIND:
         pause = aws_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         profile, chosen = _aws_profile(args)
+        _aws_place(profile, run_tool, ("EC2", "SECRETS_MANAGER", "SSM", "STS"))
         regions = aws_probe.enabled_regions(profile, run_tool) if args.all_regions else args.region
         document = aws_probe.probe_aws(profile, regions, run_tool, now, time.sleep, pause) | {
             "profile_from": chosen
@@ -577,8 +599,18 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
                 for one in github_probe.from_inventory(path, args.host)
             ),
         ]
+        # gh sends GH_ENTERPRISE_TOKEN to any host but github.com's: one is probed only once the settings list it, as
+        # a plan's is (the contract re-check of #25).
+        host = args.host.lower()
+        if host != settings.GITHUB and host not in settings.github_hosts():
+            raise ValueError(
+                f"{bounded(args.host)} is not github.com, nor a host listed in keylineage's settings ([github] hosts "
+                f"in {settings.shown()}): a GitHub Enterprise Server host is probed only once listed there"
+            )
+        # Its gh is given no GH_HOST (`probe._environment`); the probe reads the shell's to say why it asks no
+        # organisation where the shell's gh would ask another host.
         document = github_probe.probe_github(
-            args.host, repositories, run_tool, now, time.sleep, pause, bound
+            args.host, repositories, run_tool, now, time.sleep, pause, bound, environ=os.environ
         )
         shown = github_probe.summary(document)
     else:
@@ -978,11 +1010,37 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
             loaded[path] = _load_graph(path)
             schema = str(loaded[path].get("schema", ""))
             minor = schema.partition(".")[2]
-            if not minor.isdigit() or (1, int(minor)) < kubernetes.GRAPH_SCHEMA:
-                # An older scan names renamed objects as their files do, and planned them so.
+            # An older scan names renamed objects as their files do, and planned them so; and one before 1.9 does
+            # not record which folders are kustomizations, so a glob two environments name cannot be judged:
+            # that is asked only when two or more environments are compared.
+            compared = len(scopes) > 1
+            unnamed = not minor.isdigit() or int(minor) < 8
+            if unnamed or (compared and (1, int(minor)) < kubernetes.GRAPH_SCHEMA):
+                lacks = [
+                    *([f"record which folders hold a kustomization (the workspace declares {len(scopes)} environments)"] if compared else []),
+                    *(["list what a kustomization's namePrefix or nameSuffix renames, nor apply its namespace"] if unnamed else []),
+                ]  # fmt: skip
                 raise ValueError(
-                    f"{bounded(path)} was scanned by an earlier keylineage (schema {bounded(schema)}): it does not list "
-                    "what a kustomization's namePrefix or nameSuffix renames, nor apply its namespace: scan again"
+                    f"{bounded(path)} was scanned by an earlier keylineage (schema {bounded(schema)}): it does not "
+                    f"{', nor '.join(lacks)}: scan again"
+                )
+            folders, taking = (
+                loaded[path].get("kustomizations"),
+                loaded[path].get("kustomization_resources"),
+            )
+            if compared and not (
+                isinstance(folders, list)
+                and all(isinstance(folder, str) for folder in folders)
+                and isinstance(taking, dict)
+                and all(
+                    isinstance(taken, list) and all(isinstance(folder, str) for folder in taken)
+                    for taken in taking.values()
+                )
+            ):
+                raise ValueError(
+                    f"{bounded(path)} does not record which folders hold a kustomization, and which kustomizations "
+                    f"each takes in, as a graph of schema {bounded(schema)} does (the workspace declares "
+                    f"{len(scopes)} environments): scan again"
                 )
             overlap = kubernetes.overlapping(loaded[path], list(scopes.values()))
             if overlap:
@@ -1052,9 +1110,15 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
             }
             if scope is not None:
                 options["shared"] = kubernetes.shared(graph, scope, others)
+                options["folded"] = kubernetes.folds(graph, scope, others)
             if options.get("shared"):
                 above.append(
                     "What another environment's plan has too is listed above as shared: it is deployed to both clusters."
+                )
+            if options.get("folded"):
+                above.append(
+                    "What is taken as a base of the kustomization taking it in is listed above as folded: "
+                    "if it is deployed on its own too, name it by a glob of its own in each environment."
                 )
         else:
             above.append(
@@ -1338,13 +1402,19 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
                 *guard.environments_unlisted(graph, stores),
             ]
             if graph is not None
-            else ([guard.NOT_CHECKED] if stores else [])
+            # Nor which environments hold a repository's secret (the contract re-check of #20, B).
+            else ([guard.NOT_CHECKED, *guard.environments_unlisted({}, stores)] if stores else [])
         )
         if args.credential:
+            # A copy left out though a plan could write it is said so: the approver sees what the plan does not do.
+            could = fanout.written_by_hand(graph, by_hand) if by_hand and graph is not None else []
             above += [
                 *(
                     [f"Copies of {args.credential} replaced by hand (not part of the plan):"]
-                    + [f"  {entry}" for entry in by_hand]
+                    + [
+                        f"  {entry}" + (", though a plan could write it" if entry in could else "")
+                        for entry in by_hand
+                    ]
                     if by_hand
                     else []
                 ),
@@ -1400,15 +1470,18 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
         raise ValueError(
             f"the log {bounded(log)} cannot be opened ({why}): nothing was run"
         ) from None
-    # What the plan leaves to be done by hand, or shares with another environment's, was sealed with it: said again here.
+    # What the plan leaves to be done by hand, shares with another environment's, or takes as a base, was sealed with it: said again here.
     for name, value in plan.inputs:
-        if name.startswith(("not_handled_", "shared_")):
+        if name.startswith(("not_handled_", "shared_", "folded_")):
             shown = _NOT_SHOWN.sub(" ", value)
             sys.stderr.write(f"keylineage: {name.rsplit('_', 1)[0].replace('_', ' ')}: {shown}\n")
+    # Where the plan sends each value it makes or copies: what a person approving a plan handed to them reads.
+    for where in rotate_plan.destinations(plan):
+        sys.stderr.write(f"keylineage: writes the value to: {_NOT_SHOWN.sub(' ', where)}\n")
     with logged as handle:
         with Progress(sys.stderr) as progress:
             results = rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress)
-        sys.stdout.write(rotate_run.render(results))
+        sys.stdout.write(rotate_run.render(plan, results))
         handle.write(
             rotate_run.log_lines(
                 plan,

@@ -39,6 +39,14 @@ LIST = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _vault_here(monkeypatch):
+    # The plans are made for this Vault server, and a plan runs only where the shell asks (`run.vault_refusal`).
+    monkeypatch.setenv("VAULT_ADDR", HERE["VAULT_ADDR"])
+    monkeypatch.delenv("VAULT_AGENT_ADDR", raising=False)
+    monkeypatch.delenv("VAULT_NAMESPACE", raising=False)
+
+
 def plan_for(*specs: str, phase: str = "introduce", **more):
     options = {
         "service_account": GCP_ACCOUNT,

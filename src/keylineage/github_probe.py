@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 
 from .model import MARKER_KEY, bounded, read_json
-from .probe import MAX_OUTPUT_BYTES, PROBE_SCHEMA, Runner, _stamp
+from .probe import MAX_OUTPUT_BYTES, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
 from .readers.actions import AUTOMATIC, SECRET_NAME
 
 KIND = "github-actions-secrets"
@@ -153,8 +153,8 @@ def probe_github(
         return document
 
     code, output, error = run(("gh", "api", "--hostname", host, "user", "--jq", ".login"))
-    if code == 127:
-        document["problems"].append("gh is not installed or cannot be run")
+    if code in (127, REFUSED):
+        document["problems"].append(not_run("gh", code, error))
         return finish()
     login = output.decode("utf-8", "replace").strip() if code == 0 and len(output) <= 256 else ""
     if not OWNER.fullmatch(login):

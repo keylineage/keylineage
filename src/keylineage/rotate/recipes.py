@@ -12,7 +12,7 @@ from ..probe import PROFILE
 from ..vault_probe import asked as vault_asked
 from . import aws_iam, azure, databricks, datadog, gcp_iam, kubernetes, langsmith, openai, pinecone
 from . import stores as store_module
-from .plan import Plan, PlanError, Step
+from .plan import Plan, PlanError, Step, at_server, workspace_check
 
 PHASES = ("introduce", "retire", "remove", "create", "sync")
 
@@ -167,6 +167,7 @@ def _kubernetes_sync(phase: str, o: Mapping[str, object]) -> Plan:
         _text(o, "env"),
         _text(o, "after"),
         _texts(o, "shared"),
+        _texts(o, "folded"),
     )
 
 
@@ -196,17 +197,9 @@ def _profiled(step: Step, profile: str) -> Step:
     )
 
 
-def _at_server(command: tuple[str, ...], where: tuple[str, ...]) -> tuple[str, ...]:
-    """A `vault` command with the server and namespace written in front of its own options; any other as it is."""
-    if command[0] != "vault":
-        return command
-    at = next(i for i, word in enumerate(command) if word.startswith("-"))
-    return (*command[:at], *where, *command[at:])
-
-
 def _pinned(step: Step, where: tuple[str, ...]) -> Step:
     """The step with every `vault` command in it, and in its undo, asking the server and namespace named."""
-    pipeline = tuple(_at_server(command, where) for command in step.pipeline)
+    pipeline = tuple(at_server(command, where) for command in step.pipeline)
     return dataclasses.replace(
         step, pipeline=pipeline, undo=tuple(_pinned(undo, where) for undo in step.undo)
     )
@@ -223,7 +216,7 @@ def _parameter_checks(parameters: list[store_module.Store]) -> tuple[Step, ...]:
             Step(
                 id=f"aws-parameter-key-{number}",
                 says=bounded(
-                    f"Check that the parameter {name}{where} is a SecureString, and keep its KMS key"
+                    f"Check that the parameter {store_module.shown(name, parameter.spec)}{where} is a SecureString, and keep its KMS key"
                 ),
                 effect="read",
                 pipeline=(parameter.described(),),
@@ -233,7 +226,9 @@ def _parameter_checks(parameters: list[store_module.Store]) -> tuple[Step, ...]:
             ),
             Step(
                 id=f"aws-parameter-tier-{number}",
-                says=bounded(f"Keep the tier of the parameter {name}{where}"),
+                says=bounded(
+                    f"Keep the tier of the parameter {store_module.shown(name, parameter.spec)}{where}"
+                ),
                 effect="read",
                 pipeline=(parameter.described(),),
                 select=("", "", "", "Tier"),
@@ -281,7 +276,9 @@ def _github_checks(held: list[store_module.Store], steps: tuple[Step, ...]) -> t
         ]
         after[store.put()] = Step(
             id=f"github-secret-written-{number}",
-            says=bounded(f"Check that GitHub says {where}'s secret {name} was written just now"),
+            says=bounded(
+                f"Check that GitHub says {where}'s secret {name} was written since the plan read it"
+            ),
             effect="read",
             pipeline=(store.described(".updated_at"),),
             matches=store_module.GITHUB_WRITTEN,
@@ -445,15 +442,7 @@ def build(
         return made
     steps = tuple(_profiled(step, profile) for step in made.steps)
     if hosts:
-        check = Step(
-            id="workspace-is-the-one-named",
-            says=f"Check that the profile {profile} asks the workspace {hosts[0]}",
-            effect="read",
-            pipeline=(("databricks", "auth", "profiles", "--skip-validate", "--output", "json"),),
-            select=("profiles", "name", profile, "host"),
-            matches=rf"(?i)https://{re.escape(hosts[0])}(?::443)?/?",
-        )
-        steps = (check, *steps)
+        steps = (workspace_check(profile, hosts[0]), *steps)
     return Plan(
         made.recipe,
         made.phase,

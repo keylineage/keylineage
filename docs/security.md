@@ -42,18 +42,57 @@ never holds the new value: that moves between the vendor tools through an operat
 The value is written only to the stores the plan names: AWS Secrets Manager, Parameter Store (a
 SecureString already there, under the KMS key and tier it has), Azure Key Vault, Databricks scopes,
 Vault KV version 2 and a repository's GitHub Actions secrets. Every writer takes it on standard
-input, never as an argument; `gh` seals it with the repository's public key before it sends it. The
+input, never as an argument; `gh` seals it with the repository's public key before it sends it.
+
+A plan is a file anyone may hand over, so keylineage checks what it would do, not only its hash:
+
+- A step that carries a value starts with a create as keylineage writes it, option for option
+  (`aws iam create-access-key`, `az ... credential reset`, `pc api-key create`, a `curl` POST to the
+  path that makes a key, ...), or with the read of one of the plan's own stores. It passes the value
+  only through filters keylineage writes, to the write to one of the stores the plan names, rebuilt
+  from that store and compared word for word.
+- A step that carries no value runs only a command keylineage writes that prints none: a `curl` GET
+  only of a path keylineage reads, or a DELETE of a key; a `gh` read only of a store the plan names;
+  an Azure command only with the options and `--query` keylineage gives it. It gives no tool a file
+  or a URL to read (az `@FILE`, aws `file://`, `fileb://`, a URL), which a failed command could say back.
+- A plan that writes to a Databricks workspace it names first checks that its profile asks that
+  workspace.
+- Before any step runs, in a check too, a `vault` command goes only to the server and namespace this
+  shell asks (`VAULT_ADDR`, `VAULT_NAMESPACE`). An AWS secret named by its ARN is written only in the
+  account this shell's `aws` reaches. `rotate check` and `rotate apply` say where each value goes.
+
+A plan edited to leave the writer out, to give it another option, or to run a create or a store's
+read on its own is refused even when its hash fits, naming the step and what broke the rule. Were a
+step that may print a value ever run, what it printed would be neither shown nor logged: "(output not
+shown)" stands in its place. The
 aws tool writes it nowhere else: before any step runs, the plan asks whether the profile keeps the
 tool's history (`cli_history`, which would keep every request and answer in
-`~/.aws/cli/history/history.db`) and stops if it does, and the tool is sent to AWS's own endpoint,
-whatever `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or the profile's `endpoint_url` say. A proxy that
-intercepts TLS, with its CA given to the tool through the profile's `ca_bundle`, can still read it.
+`~/.aws/cli/history/history.db`) and stops if it does; every aws command is given
+`AWS_CLI_HISTORY_FILE=/dev/null` besides, and `copies find --read-values` asks the same question
+as `copies verify` before it reads an AWS value. The tool is sent to AWS's own endpoint, and given
+no `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or `AWS_DATA_PATH`; no plan, `copies` read or aws probe
+is run at all where one of the endpoint variables is set or the profile names an `endpoint_url`, a
+`services` section or a `data_path`, so what is meant for a stand-in such as LocalStack never acts
+on, or reads, AWS. A proxy that intercepts TLS, with its CA given to the tool through the profile's
+`ca_bundle`, could read it, so a profile that names one is refused too. Nor is any run where
+`~/.aws/cli/alias` names an alias for a command keylineage runs, or where `~/.aws/models` is there
+at all, as a model there may name any host. A plan's `aws` command may give the tool only `--profile`, `--region`, `--output`
+and `--query` of its own options, so an edited plan cannot add `--endpoint-url`, `--ca-bundle`,
+`--no-verify-ssl` or `--debug`.
 
 `gh` asks only github.com, or a GitHub Enterprise Server host you list in keylineage's own settings
-(`~/.config/keylineage/config.toml`, `[github] hosts`): a plan or graph that names another host is
-refused before any step runs, since `gh` would send `GH_ENTERPRISE_TOKEN` there and seal the value
-with whatever key that host gave. Only `gh` is given a GitHub token, the enterprise ones only for a
-listed host, and `gh` is given no CA of the shell's (`SSL_CERT_FILE`, `SSL_CERT_DIR`).
+(`$XDG_CONFIG_HOME/keylineage/config.toml`, or `~/.config/keylineage/config.toml`; `[github]
+hosts`): a plan or graph that names another host is refused before any step runs, since `gh` would
+send `GH_ENTERPRISE_TOKEN` there (it does to every host but github.com, `*.ghe.com` and
+`github.localhost`) and seal the value with whatever key that host gave. Every `gh` command of a
+plan must be the one keylineage writes for its store, whole, so no option or URL added to it reaches
+another host. The settings file is read only when it is a regular file, yours, and written by no one
+else (or a link to such a file, or to one of root's), and is looked for only under an absolute
+home folder. Only `gh` is given a GitHub token, the
+enterprise ones only for a listed host, in a plan and in a probe alike (a probe of an unlisted host
+is refused), and `gh` is given no `GH_HOST`, `GH_REPO` or CA of the shell's (`SSL_CERT_FILE`,
+`SSL_CERT_DIR`). `repos` gives a GitHub token to `gh` and to `git` with `gh` as its credential
+helper, and to no `glab`.
 
 `rotate check` and `rotate apply` add a line for each step to a log beside the plan
 (`PLAN.json.log`). The log is opened before any step runs. A link or anything but a regular file where
@@ -74,6 +113,11 @@ it goes is refused, not written through, and the run changes nothing; so is one 
   file, and never asks for a scope.
 - **No shell.** Each tool is run with an argument list, never through a shell, and only five modules
   start a process. The test suite checks both.
+- **Each tool runs in `/`.** Not in the folder keylineage was started in, where a Databricks bundle
+  (`databricks.yml`) or a Python module could change what a tool does. Each is given no `PYTHONPATH`
+  (or Python's other start-up variables) and none of the Databricks CLI's bundle variables, and a
+  path variable given relative to your folder is made absolute first. Nothing runs while `/` holds a
+  bundle. `git` and `gh`, acting on a repository, run in it, without those variables too.
 - **Read-only, unless you approve a change.** Probes and scans only read. A cleanup or rotation runs
   only when you approve its hash, and `check` runs a plan's read steps without changing anything.
 - **Copies are compared by keyed digests, and only when you ask.** With `--read-values`, `copies

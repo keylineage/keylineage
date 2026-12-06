@@ -284,6 +284,11 @@ def _github(args: list[str], state: dict, save) -> int:
     end, as gh does; `api` answers the one read of a secret's name, and 404 for one not there.
     """
     held = state.setdefault("github", {})
+    # How a write goes, by the files beside the state: `gh-hang` gives no answer and writes nothing, `gh-fail` fails
+    # and writes nothing, `gh-noop` says it wrote and did not, `gh-fail-landed` writes and then fails (a 502 after
+    # the PUT), `slow` writes and then gives no answer; `gh-read-fails` fails the `updated_at` read once written.
+    # `gh-fail-502` and `gh-fail-reset` write nothing and fail with a 5xx, and with a connection reset, as gh says them.
+    stores = Path(os.environ["FAKE_STORES"])
     if args[:2] == ["secret", "set"]:
         if "--body" in args or args[args.index("--app") + 1] != "actions":
             return 2
@@ -291,14 +296,32 @@ def _github(args: list[str], state: dict, save) -> int:
         if repository not in held:
             sys.stderr.write("HTTP 404: Not Found\n")
             return 1
+        if (stores / "gh-hang").exists():
+            time.sleep(30)
+        if (stores / "gh-fail").exists():
+            sys.stderr.write("HTTP 422\n")
+            return 1
+        if (stores / "gh-fail-502").exists():
+            sys.stderr.write(
+                "failed to set secret: HTTP 502: Bad Gateway (https://api.github.com/repos/x)\n"
+            )
+            return 1
+        if (stores / "gh-fail-reset").exists():
+            sys.stderr.write('Put "https://api.github.com/repos/x": read tcp 10.0.0.2:5000->140.82.112.6:443: connection reset by peer\n')  # fmt: skip
+            return 1
+        if (stores / "gh-noop").exists():
+            return 0
         held[repository][args[2]] = sys.stdin.read().rstrip("\r\n")
         # When each was written: a second later at each write, unless the state says writes land and change nothing.
         if not state.get("github_writes_nothing"):
             written = state.setdefault("github_written", {})
             written[f"{repository}:{args[2]}"] = written.get(f"{repository}:{args[2]}", 0) + 1
         save()
+        if (stores / "gh-fail-landed").exists():
+            sys.stderr.write("HTTP 502: Bad Gateway\n")
+            return 1
         # A write that lands, and whose answer never comes.
-        if (Path(os.environ["FAKE_STORES"]) / "slow").exists():
+        if (stores / "slow").exists():
             time.sleep(30)
         return 0
     if (
@@ -313,6 +336,9 @@ def _github(args: list[str], state: dict, save) -> int:
             sys.stderr.write("gh: Not Found (HTTP 404)\n")
             return 1
         times = state.get("github_written", {}).get(f"{args[2]}/{owner}/{repository}:{name}", 0)
+        if args[7] == ".updated_at" and times and (stores / "gh-read-fails").exists():
+            sys.stderr.write("HTTP 502: Bad Gateway\n")
+            return 1
         print(name if args[7] == ".name" else f"2026-12-05T10:00:{times:02d}Z")
         return 0
     return 2
@@ -448,12 +474,18 @@ def _ssm(args: list[str], state: dict, save) -> int:
         print(state.get("account", "123456789012"))
         return 0
     words = [a for a in args if a != "--profile" and a != arg("--profile")]
-    if words == ["configure", "get", "cli_history"]:
+    if words[:2] == ["configure", "get"] and words[2:] in (
+        ["cli_history"],
+        ["endpoint_url"],
+        ["services"],
+        ["data_path"],
+        ["ca_bundle"],
+    ):
         # As `configure get` answers: the setting of the profile asked, or nothing and 1 when it is not set.
-        histories = state.get("cli_history", {})
-        if arg("--profile") not in histories:
+        settings = state.get(words[2], {})
+        if arg("--profile") not in settings:
             return 1
-        print(histories[arg("--profile")])
+        print(settings[arg("--profile")])
         return 0
     if args[:2] == ["ssm", "describe-parameters"]:
         filters = arg("--parameter-filters")

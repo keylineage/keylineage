@@ -24,14 +24,40 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import IO
 
-from .. import settings
+from .. import settings, workdir
 from ..model import _NOT_SHOWN, bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
-from ..verify import _TRACES, HISTORY_ENABLED, PROFILE, aws_environment, history_command
-from . import gcp_iam, http, kubectl
+from ..verify import (
+    _TRACES,
+    ACCOUNT,
+    HISTORY_ENABLED,
+    PROFILE,
+    Options,
+    account_command,
+    ask_aws,
+    aws_environment,
+    history_command,
+)
+from . import argv, gcp_iam, http, kubectl
 from . import stores as store_module
-from .plan import FLAGS, Plan, PlanError, Step, capturable, choose, fill, named, placeholders
+from .http import Asker, aws_place_refusal, aws_services, unset
+from .plan import (
+    FLAGS,
+    KEY_QUERIES,
+    TOOLS,
+    VAULT_METADATA,
+    Plan,
+    PlanError,
+    Step,
+    capturable,
+    choose,
+    fill,
+    follows_a_file,
+    named,
+    placeholders,
+    prints_no_value,
+)
 from .stores import SSM_FILTER, SSM_KEY, ssm_query
 
 STEP_TIMEOUT_SECONDS = 120
@@ -65,16 +91,28 @@ _CURL_FIXED = (
     ),
 )
 _CURL_PLAIN = re.compile(r"curl: \(\d{1,3}\) [A-Za-z ,.:'-]{1,100}")
+# GitHub's answer as gh gives it in its first line of complaint (`HTTP 422: …`, or `… (HTTP 422)`). Only a 4xx is
+# taken as GitHub having answered the write: gh exits 1 on a refused proxy, a connection reset after its PUT, or a
+# 5xx from GitHub's edge too, where the write may have landed (the logic re-check of #25, d2).
+_GH_ANSWERED = re.compile(r"(?<![\w.])HTTP (4\d\d)\b")
+
 # What `curl` is not given (`http.py`): a config file's place, a file to write TLS session keys to, and a CA that a
 # machine-in-the-middle could hold. Each changes what the request does, or who can read it, in a way the plan's
 # command does not show. curl then checks the vendor's certificate against its default CA store only: a proxy that
 # intercepts TLS with a CA given through one of these is refused, one whose CA is in that store is not, and a proxy
 # named in HTTPS_PROXY is still used (docs/configuration.md).
+# What `execute` asks a profile's settings with, when set: the tests set a stand-in, as no test runs the real `aws`.
+# Unset, it is `ask_setting`.
+ASK: Asker | None = None
 CURL_UNSET = ("CURL_HOME", "SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")
 # What `gh` is not given, for the same reason: a CA that a machine-in-the-middle could hold, which Go takes from these
 # on Linux. gh seals a secret with the public key the host gives it, so who answers for the host can read the secret.
-# A proxy named in HTTPS_PROXY is still used (docs/configuration.md).
-GH_UNSET = ("SSL_CERT_FILE", "SSL_CERT_DIR")
+# A proxy named in HTTPS_PROXY is still used (docs/configuration.md). Nor a host or repository of the shell's, which
+# gh takes where a command names none (the logic re-check of #20): every gh command a plan runs names both.
+GH_UNSET = ("SSL_CERT_FILE", "SSL_CERT_DIR", "GH_HOST", "GH_REPO")
+# The GitHub hosts this run's settings list, read once, before any step, by `github_refusal`: `_environment` gives gh
+# the enterprise tokens only for one of them, and reads the settings no more.
+LISTED: set[str] = set()
 # What a value filled into a step that changes something, or into `curl`, may be: a plain id, never `.`, `/`, `@` or `:`,
 # which can change where a command acts (`_filled`).
 _PLAIN_FILLED = re.compile(r"[A-Za-z0-9_-]{1,200}")
@@ -142,8 +180,6 @@ READ_OPTIONS = {
     "pc": {"--id"},
 }
 LEADING = {"aws": {"--profile", "--region"}}  # options written before the tool's words
-# A list of keys prints the keys, unless its query keeps only their names or their number.
-KEY_QUERIES = {"join(',', sort([].keyName))", "length(@)"}
 _ID = r"'[A-Za-z0-9-]{1,128}'"
 # Every query a recipe or a cleanup gives a read, as a shape (the audit of 2026-11-29, S7): a query that would print
 # a description, a tag or a policy is none of these.
@@ -161,14 +197,10 @@ QUERIES = re.compile(
 # Any other value a read is given: a name, an id, an ARN, a region. Never a URL or a file, which the aws tool would follow
 # and send (the audit of 2026-11-29, S1): `file://`, `fileb://`, `http://`, `https://`.
 PLAIN_VALUE = re.compile(r"(?!.*://)(?!fileb?:)[A-Za-z0-9_][A-Za-z0-9_.@:/+=,-]{0,511}")
-# A KV version 2 metadata path: a mount, one `metadata` segment, a key. No part is `.` or `..`, and no part before
-# `metadata` is `data` or `metadata`: `kv/data/metadata/x` would read a secret's data (the audit of 2026-11-29, S2).
-_PART = r"(?!\.\.?(?:/|$))(?!(?:data|metadata)(?:/|$))[^/]+"
-_VAULT_METADATA = re.compile(
-    rf"{_PART}(?:/{_PART})*/metadata/(?!\.\.?(?:/|$))[^/]+(?:/(?!\.\.?(?:/|$))[^/]+)*"
-)
 
 
+# An AWS secret named by its ARN: the account is the ARN's, whatever account this shell's aws reaches.
+_ARN = re.compile(r"arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:(?P<account>[0-9]{12}):secret:.+")
 # A program whose output fills the pipe waits for a reader, and its reader starts only once it has ended.
 # The bytes waiting in the pipe are counted, never read: when at least a pipe's worth waits unchanged while the
 # program runs, it is stuck, and the step fails at once (the review of 2026-11-29). A pipe's worth is asked of the pipe
@@ -178,7 +210,7 @@ _VAULT_METADATA = re.compile(
 # a 100-byte write, Ubuntu 26.04), so within a page of its size counts as full there.
 TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when its value could not be carried
 # What a step's detail says when the first program of a secret step, the one that makes the value, failed: it is taken
-# to have made nothing. Or, when that program was stopped for giving no answer in time, or was curl that sent its
+# to have made nothing, though it ran. Or, when that program was stopped for giving no answer in time, or was curl that sent its
 # request and had no full answer (its time limit, 28; a connection lost, 52, 56; a partial answer, 18; an HTTP/2
 # error, 16, 92; a failed send, which may come after the request went out, 55): it may have made its value. Either
 # way it is not known that it did, and the vendor may have acted with its answer lost. What follows hangs on how the
@@ -188,16 +220,18 @@ TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when i
 # - otherwise (by a time, or as "the other key"): the undo is not run, and the detail gives the command that looks.
 # After a later program failed, or the first printed too much, the value was made: the undo runs (the reviews of
 # PR #11).
-NOTHING_MADE = "the first program failed or could not be run, so it is taken to have made nothing"
-# What a step's detail says when it was refused before its first program started (a value not filled in, a filled read
-# not as keylineage writes it): nothing ran, so nothing was made. `execute` takes it as NOTHING_MADE (the review of
-# PR #15): the undo of a step that surely made nothing must not delete what another run of the plan made.
-NOTHING_RUN = "nothing was run, so it made nothing"
+NOTHING_MADE = "the first program failed, so it is taken to have made nothing"
+# What a step's detail says when nothing of it ran: it was refused before its first program started (a value not filled
+# in, a filled read not as keylineage writes it), or that program could not be started. It surely made nothing, so no
+# undo step runs, not even a find by name: what that finds can only be another run's (the reviews of PRs #13 and #17).
+NOTHING_RUN = "nothing was run, so nothing is undone"
 MAYBE_MADE = "it may have made its value"
+# What is shown and logged in place of what a step that may print a value printed (`_unshown`).
+NOT_SHOWN = "(output not shown)"
 # What a step's detail says when the write to a store that keeps no old value (`stores.NO_HISTORY`) gave no answer in
 # time: the write may have landed, so the store may hold the new value and nothing else. The value is then not undone,
 # since deleting it could leave the store holding a key that no longer works (the logic review of PR #16).
-MAYBE_STORED = "the store may now hold the new value, and keeps no old one"
+MAYBE_STORED = "the store may now hold the new value, and keeps no history of it"
 NO_ANSWER = {"curl": (16, 18, 28, 52, 55, 56, 92)}
 NOT_OF_FORM = "the output is not of the expected form"
 # What a find by name says when, after a step not known to have made its value, it answered and listed no value of that
@@ -211,6 +245,10 @@ NOTHING_TO_UNDO = "nothing to undo: no key of that name is listed now (a listing
 # (`Step.retry`): once this run's key is made, IAM's limit of two keys makes it the only other one.
 UNDO_WAIT_SECONDS = 90.0
 UNDO_POLL_SECONDS = 10.0
+# A store's write cut off, or answered with an error, may still have landed: gh exits 1 on a connection lost after its
+# PUT. The read after it is asked again for this long while it says unchanged, before the new key is deleted.
+SETTLE_SECONDS = 30.0
+UNCHANGED = "unchanged: it is still"
 FULL_PIPE_BYTES = 16 * 1024
 STUCK_SECONDS = 2.0
 PAGE_BYTES = mmap.PAGESIZE
@@ -222,9 +260,8 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
     tool, words = command[0], list(command[1:])
     if tool == "vault":
         # The one Vault read keylineage writes: a metadata field, on the server and namespace this shell already sends its token to.
+        # `vault_refusal` has already stopped a plan where this shell's address or namespace is not plain.
         address, namespace = here
-        if not address or namespace is None:
-            return "this shell's Vault address or namespace is not plain"
         if words[:-1] != [
             "read",
             f"-address={address}",
@@ -232,7 +269,7 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
             f"-namespace={namespace}",
             "-field=current_version",
             "--",
-        ] or not _VAULT_METADATA.fullmatch(words[-1]):
+        ] or not VAULT_METADATA.fullmatch(words[-1]):
             return "it is not a read of a version number, on the Vault server and namespace this shell asks"
         return ""
     if tool == http.PROGRAM:
@@ -324,11 +361,14 @@ def checkable(plan: Plan, environ: dict[str, str] | None = None) -> None:
 Runner = Callable[[tuple[tuple[str, ...], ...], bool], tuple[bool, str, str]]
 
 
-def _aws_profiles(plan: Plan) -> list[str]:
-    """The aws profiles a plan's steps that carry a value run under: each `--profile` named, or the one the environment selects."""
+def _aws_profiles(plan: Plan, every: bool = False) -> list[str]:
+    """The aws profiles a plan's steps run under: each `--profile` named, or the one the environment selects.
+
+    Of the steps that carry a value; or, with `every`, of all its steps and their undo steps.
+    """
     profiles: set[str] = set()
-    for step in plan.steps:
-        for command in step.pipeline if step.carries_secret else ():
+    for step in (s for top in plan.steps for s in ((top, *top.undo) if every else (top,))):
+        for command in step.pipeline if step.carries_secret or every else ():
             if command[0] != "aws":
                 continue
             named_here = [
@@ -340,16 +380,61 @@ def _aws_profiles(plan: Plan) -> list[str]:
     return sorted(profiles)
 
 
-def history_refusal(plan: Plan, run: Runner) -> str:
+def ask_setting(profile: str, setting: str) -> tuple[int | None, str, str]:
+    """Ask a profile's setting, in the environment a plan's aws steps run in: no secret, and nothing sent.
+
+    Args:
+        profile: The profile asked; the one the environment selects when empty.
+        setting: The setting asked (`http.aws_setting`).
+
+    Returns:
+        Its exit code, what it printed, and what went wrong (`http.ask_aws`).
+    """
+    command = history_command(profile, setting)
+    # Its environment is made where a failure to make it is answered: a gone start folder says so (`anchored`).
+    try:
+        environ = _environment(command)
+    except OSError as err:
+        return None, "", f"aws could not be run: {err.strerror or err}"
+    return ask_aws(command, environ)
+
+
+def endpoint_refusal(plan: Plan, ask: Asker) -> str:
+    """Why a plan is not run: this shell, or a profile its aws commands run under, names an endpoint; empty when none does.
+
+    Every `aws` command a plan runs goes to AWS's own endpoint (`http.aws_environment`). Where an endpoint is named, as
+    for LocalStack or moto, that is not where its user means the plan to act: it is refused, not run against AWS
+    unawares (the regression review of PR #15, N2; `http.aws_place_refusal`). Asked before any step runs, in a check too.
+
+    Args:
+        plan: The plan to run.
+        ask: Asks a profile's setting (`ask_setting`).
+
+    Returns:
+        Why the plan is not run, or an empty string.
+    """
+    profiles = _aws_profiles(plan, every=True)
+    if not profiles:
+        return ""
+    # A profile filled in from an earlier step's value is refused where it would be filled (`_filled`).
+    asked = [p for p in profiles if "<<" not in p]
+    odd = next((p for p in asked if p and not PROFILE.fullmatch(p)), None)
+    if odd is not None:
+        return f"the aws profile {bounded(odd)!r} is not a plain name"
+    commands = (c for top in plan.steps for step in (top, *top.undo) for c in step.pipeline)
+    return aws_place_refusal(asked, ask, os.environ, aws_services(commands))
+
+
+def history_refusal(plan: Plan, ask: Asker) -> str:
     """Why a plan is not run: an aws profile its values pass through keeps the tool's history; empty when none does.
 
     The aws tool keeps every request and answer, a key's value in them, in `~/.aws/cli/history/history.db` when the
     profile says `cli_history = enabled`: outside every store, and after the rotation. Each profile is asked before any
-    step runs, in a check too, in the environment the steps are run in (`verify.history_command`).
+    step runs, in a check too, in the environment the steps are run in (`ask_setting`).
 
     Args:
         plan: The plan to run.
-        run: Runs one pipeline, as `execute` is given it.
+        ask: Asks a profile's setting (`ask_setting`).
 
     Returns:
         Why the plan is not run, or an empty string.
@@ -358,42 +443,125 @@ def history_refusal(plan: Plan, run: Runner) -> str:
         if profile and not PROFILE.fullmatch(profile):
             return f"the aws profile {bounded(profile)!r} is not a plain name"
         command = history_command(profile)
-        ok, said, detail = run((command,), False)
+        code, said, detail = ask(profile, "cli_history")
         which = f"the aws profile {profile}" if profile else "the aws profile this shell selects"
-        if ok and said.strip() == HISTORY_ENABLED:
+        if code == 0 and said == HISTORY_ENABLED:
             return (
                 f"{which} keeps a history of what the aws tool sends and is answered (cli_history = enabled), "
                 f"which would keep the new key's value in ~/.aws/cli/history: turn it off "
                 f"(aws {'--profile ' + profile + ' ' if profile else ''}configure set cli_history disabled) and run this again"
             )
-        # Not set: `configure get` prints nothing and ends with 1, which is all `_read_step` then says.
-        if not ok and detail != "exit code 1":
+        # Set otherwise, or not set: `configure get` prints nothing and ends with 1, whatever it writes to stderr.
+        if code != 0 and not unset(code, said):
             return f"whether {which} keeps the aws tool's history could not be asked ({shlex.join(command)}): {detail}"
+    return ""
+
+
+def _commands(plan: Plan) -> list[tuple[str, tuple[str, ...]]]:
+    """Each command of a plan, its undo steps' too, with the id of the step it is in."""
+    return [
+        (step.id, command)
+        for step in plan.steps
+        for inner in (step, *step.undo)
+        for command in inner.pipeline
+    ]
+
+
+def vault_refusal(plan: Plan, here: tuple[str, str | None]) -> str:
+    """Why a plan is not run: a `vault` command in it asks a server or namespace this shell does not.
+
+    A plan is a file anyone may hand over, and says where its `vault` commands go: `vault` sends them this shell's token,
+    and a writer the new value. So each goes only to the server and namespace this shell asks (`vault_probe.asked`),
+    as `recipes.build` pins them, in a check too (the second security review of PR #29).
+
+    Args:
+        plan: The plan to run.
+        here: The Vault address and namespace this shell asks.
+
+    Returns:
+        Why the plan is not run, or an empty string.
+    """
+    address, namespace = here
+    pins = (f"-address={address}", f"-agent-address={address}", f"-namespace={namespace}")
+    for step_id, command in _commands(plan):
+        if command[0] != "vault":
+            continue
+        if not address or namespace is None:
+            return f"step {step_id}: its vault command asks a server, and this shell's Vault address or namespace is not plain"
+        named = tuple(
+            word
+            for word in command
+            if word.startswith(("-address=", "-agent-address=", "-namespace="))
+        )
+        if named != pins:
+            return (
+                f"step {step_id}: its vault command asks {bounded(' '.join(named)) or 'no server of its own'}, and "
+                f"this shell asks {address} in the namespace {namespace or '(root)'}: a plan reads and writes Vault "
+                "only where the shell that runs it does (VAULT_ADDR, VAULT_NAMESPACE)"
+            )
+    return ""
+
+
+def account_refusal(plan: Plan, run: Runner) -> str:
+    """Why a plan is not run: an AWS secret it names by ARN is in an account this shell's aws does not reach.
+
+    A plan is a file anyone may hand over: a secret named by its ARN may be another account's, which the profile could
+    write to, if that account allows it. So the account of each is the one this shell's aws reaches, asked of AWS
+    (`verify.account_command`) under the profile the command names, before any step runs, in a check too.
+
+    Args:
+        plan: The plan to run.
+        run: Runs one pipeline, as `execute` is given it.
+
+    Returns:
+        Why the plan is not run, or an empty string.
+    """
+    reached: dict[str, str] = {}
+    for step_id, command in _commands(plan):
+        if command[0] != "aws":
+            continue
+        for word in command:
+            named = _ARN.fullmatch(word)
+            if named is None:
+                continue
+            profile = command[2] if command[1:2] == ("--profile",) and len(command) > 2 else ""
+            if profile not in reached:
+                asked = account_command(Options(aws_profile=profile))
+                ok, said, _ = run((asked,), False)
+                reached[profile] = said.strip() if ok and ACCOUNT.fullmatch(said.strip()) else ""
+            if reached[profile] != named["account"]:
+                return (
+                    f"step {step_id}: it names the secret {bounded(word)}, of the AWS account {named['account']}, and "
+                    + (
+                        f"this shell's aws reaches {reached[profile]}"
+                        if reached[profile]
+                        else f"which account this shell's aws reaches could not be asked ({shlex.join(asked)})"
+                    )
+                    + ": a plan writes AWS only in the account the shell that runs it reaches"
+                )
     return ""
 
 
 def _github_unset(command: tuple[str, ...]) -> set[str]:
     """What a command is not given of GitHub's: no token but to `gh`; to `gh`, no CA of the shell's.
 
-    Nor the enterprise tokens, unless the host it asks is one the settings list: `gh` sends them to any host but
-    github.com.
+    Nor the enterprise tokens, unless the host it asks is one this run's settings list (`LISTED`) and not github.com:
+    `gh` sends them to any host but github.com.
     """
     if command[:1] != ("gh",):
         return set(store_module.GITHUB_TOKENS)
     host = store_module.github_host(command)
-    # Settings that cannot be read list no host: a run has already said why (`github_refusal`).
-    try:
-        enterprise = host != settings.GITHUB and host in store_module.github_hosts()
-    except PlanError:
-        enterprise = False
+    enterprise = host != settings.GITHUB and host in LISTED
     return set(GH_UNSET) | (set() if enterprise else set(store_module.ENTERPRISE_TOKENS))
 
 
 def github_refusal(plan: Plan) -> str:
-    """Why a plan is not run: a `gh` command in it asks a host that is not github.com nor one the settings list.
+    """Why a plan is not run: a `gh` command in it is not one keylineage writes, whole, or asks an unlisted host.
 
     A plan is a file anyone may hand over: the host its `gh` commands ask is the plan's to say, and which hosts may be
-    asked is the person running it's (`settings.py`). Asked before any step runs, in a check too.
+    asked is the person running it's (`settings.py`). Each gh command, a write or a read, in a step or an undo, must
+    be what its store makes (`stores.github_store`). Asked before any step runs, in a check too; the settings are read
+    once, and only for a plan that runs gh.
 
     Args:
         plan: The plan to run.
@@ -404,17 +572,25 @@ def github_refusal(plan: Plan) -> str:
     Raises:
         PlanError: keylineage's settings could not be read.
     """
-    allowed = store_module.github_hosts()
-    for step in plan.steps:
-        for command in (c for inner in (step, *step.undo) for c in inner.pipeline):
-            if command[0] != "gh":
-                continue
-            host = store_module.github_host(command)
-            if host not in allowed:
-                return (
-                    f"step {step.id}: its gh command asks {bounded(host) or 'no one host'}, which is not github.com, nor a "
-                    f"host listed in keylineage's settings ([github] hosts in {settings.path()})"
-                )
+    asked = [
+        (step, command)
+        for step in plan.steps
+        for command in (c for inner in (step, *step.undo) for c in inner.pipeline)
+        if command[0] == "gh"
+    ]
+    allowed = store_module.github_hosts() if asked else frozenset()
+    LISTED.clear()
+    LISTED.update(allowed)
+    for step, command in asked:
+        store = store_module.github_store(command)
+        if store is None:
+            return f"step {step.id}: its gh command is not one keylineage writes: a plan runs gh only to write a repository's secret, or read its name or when it was written"
+        host = store.github[0]
+        if host not in allowed:
+            return (
+                f"step {step.id}: its gh command asks {bounded(host)}, which is not github.com, nor a "
+                f"host listed in keylineage's settings ([github] hosts in {settings.shown()})"
+            )
     return ""
 
 
@@ -434,9 +610,10 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     unset = (http.ADMIN_KEYS - given) | {http.KEY_LOG} | (set(CURL_UNSET) if curl else set())
     unset |= _github_unset(command)
     # No trace of a tool's HTTP traffic, which would hold the value it carries, as `copies verify` runs its tools.
+    # Nor what makes a program run other code, or read a Databricks bundle, first (`workdir.unsteered`).
     environ = {
         name: value
-        for name, value in os.environ.items()
+        for name, value in workdir.unsteered(os.environ).items()
         if name not in unset and not _TRACES.search(name)
     }
     if command[:1] == ("databricks",) and "--profile" in command:
@@ -451,15 +628,21 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
         environ |= {"KUBERC": "off", "KUBECTL_KUBERC": "false"}
     if command[:1] == ("aws",):
         environ = aws_environment(environ)
+    # gcloud's `--log-http` option comes before both the variable and the configuration below: no plan may give it
+    # (`argv.tool_refusal`, at load and again once filled in).
     # gcloud with `core/log_http` set in its configuration writes every HTTP answer to its log files: a new key's, made
     # by `keys create`, too. The variable comes before the configuration.
-    return {
-        **environ,
-        "AWS_PAGER": "",
-        "AWS_CLI_AUTO_PROMPT": "off",
-        "NO_COLOR": "1",
-        "CLOUDSDK_CORE_LOG_HTTP": "false",
-    }
+    # The program runs in `/` (`workdir.root`): a path the shell gave relative to where keylineage was started is made
+    # absolute first (`workdir.anchored`).
+    return workdir.anchored(
+        {
+            **environ,
+            "AWS_PAGER": "",
+            "AWS_CLI_AUTO_PROMPT": "off",
+            "NO_COLOR": "1",
+            "CLOUDSDK_CORE_LOG_HTTP": "false",
+        }
+    )
 
 
 def _read_step(command: tuple[str, ...]) -> tuple[bool, str, str]:
@@ -472,14 +655,20 @@ def _read_step(command: tuple[str, ...]) -> tuple[bool, str, str]:
             env=_environment(command),
             timeout=STEP_TIMEOUT_SECONDS,
             check=False,
+            cwd=workdir.root(),
         )
     except subprocess.TimeoutExpired:
         return False, "", f"no answer in {STEP_TIMEOUT_SECONDS} seconds"
     except OSError as err:
-        return False, "", f"{command[0]} could not be run: {err.strerror or err}"
+        return False, "", NothingRan(f"{command[0]} could not be run: {err.strerror or err}")
     if done.returncode != 0:
         said = done.stderr.decode("utf-8", "replace").strip().splitlines()
-        return False, "", bounded(said[0]) if said else f"exit code {done.returncode}"
+        if not said:
+            return False, "", f"exit code {done.returncode}"
+        # gh's words said as gh's, so that a GitHub read's complaint never reads as keylineage's ("unchanged: …"),
+        # beside the texts the run gives of that read (the logic re-check of #25, d3).
+        line = bounded(said[0])
+        return False, "", f"gh said: {line}" if command[0] == "gh" else line
     return True, done.stdout[:MAX_OUTPUT_BYTES].decode("utf-8", "replace").strip(), ""
 
 
@@ -544,31 +733,54 @@ def _curl_said(command: tuple[str, ...], said: bytes) -> str:
     return ""
 
 
+def _gh_answered(said: bytes) -> str:
+    """The 4xx status GitHub answered a gh write with, from gh's first line of complaint; empty for anything else."""
+    lines = said.decode("utf-8", "replace").strip().splitlines()
+    found = _GH_ANSWERED.search(lines[0]) if lines else None
+    return found[1] if found else ""
+
+
 def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]:
-    # The one program whose error line is kept: a `curl` that makes the value, whose line says why it made nothing.
-    # Its file is made only for it, before anything runs: if it cannot be, nothing is run.
-    if pipeline[0][0] != http.PROGRAM:
+    # The programs whose error line is kept: a `curl` that makes the value, whose line says why it made nothing, and
+    # a gh that writes a secret last, whose line says whether GitHub answered. Their files are made only for them,
+    # before anything runs: if one cannot be, nothing is run.
+    curl = pipeline[0][0] == http.PROGRAM
+    gh = len(pipeline) > 1 and pipeline[-1][:3] == store_module.NO_HISTORY["gh-secret"]
+    if not curl and not gh:
         return _joined(pipeline, None)
+    whose = ["curl's"] * curl + ["gh's"] * gh
+    made: list[IO[bytes]] = []
     try:
-        errors = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the `with` below, once it exists
+        for _ in whose:
+            made.append(tempfile.TemporaryFile())  # noqa: SIM115 - closed below, once made
     except OSError as err:
+        for opened in made:
+            opened.close()
+        which = whose[len(made)]
         unmade = (
-            f"no file could be made for curl's error line ({err.strerror or type(err).__name__})"
+            f"no file could be made for {which} error line ({err.strerror or type(err).__name__})"
         )
-        return False, "", f"{unmade}; {NOTHING_RUN}"
-    with errors:
-        return _joined(pipeline, errors)
+        return False, "", NothingRan(unmade)
+    try:
+        return _joined(pipeline, made[0] if curl else None, made[-1] if gh else None)
+    finally:
+        for opened in made:
+            opened.close()
 
 
 def _joined(
-    pipeline: tuple[tuple[str, ...], ...], errors: IO[bytes] | None
+    pipeline: tuple[tuple[str, ...], ...],
+    errors: IO[bytes] | None,
+    answers: IO[bytes] | None = None,
 ) -> tuple[bool, str, str]:
     """Programs joined so that each one's output is the next one's input, with none of it read here.
 
     Each program runs to its end before the next one starts, and the next starts only if it
     succeeded: a tool that failed must never hand an empty value on to be stored. Until then the
     operating system holds the bytes in the pipe. Nothing any of them prints is kept, but for the error line
-    of a `curl` that makes the value (`errors`, read by `_curl_said`): curl writes the value to the pipe, never there.
+    of a `curl` that makes the value (`errors`, read by `_curl_said`): curl writes the value to the pipe, never there;
+    and that of a gh that writes a secret last (`answers`, read by `_gh_answered`), which reads the value and prints
+    none of it.
     """
     upstream = None
     try:
@@ -579,13 +791,18 @@ def _joined(
                     list(command),
                     stdin=upstream if upstream is not None else subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL if last else subprocess.PIPE,
-                    stderr=errors if position == 0 and errors is not None else subprocess.DEVNULL,
+                    stderr=errors
+                    if position == 0 and errors is not None
+                    else answers
+                    if last and answers is not None
+                    else subprocess.DEVNULL,
                     env=_environment(command),
+                    cwd=workdir.root(),
                 )
             except OSError as err:
-                # The program that makes the value never started: it made nothing.
+                # The program that makes the value never started: nothing ran, and it made nothing.
                 unrun = f"{command[0]} could not be run: {err.strerror or err}"
-                return False, "", f"{unrun}: {NOTHING_MADE}" if position == 0 else unrun
+                return False, "", NothingRan(unrun) if position == 0 else unrun
             if upstream is not None:
                 upstream.close()  # this process's copy of the pipe: the data is never read here
             upstream = process.stdout
@@ -613,6 +830,20 @@ def _joined(
                     "  ", " "
                 )
                 unanswered = code in NO_ANSWER.get(os.path.basename(command[0]), ())
+                # An error may come after the write reached the store (the logic re-check of #20, N1a).
+                if last and position and command[:3] in store_module.NO_HISTORY.values():
+                    if answers is not None:
+                        answers.seek(0)
+                        status = _gh_answered(answers.read(512))
+                        if status:
+                            return (
+                                False,
+                                "",
+                                Answered(
+                                    f"{failed} (GitHub answered HTTP {status}): {MAYBE_STORED}"
+                                ),
+                            )
+                    return False, "", f"{failed}: {MAYBE_STORED}"
                 if position:
                     return False, "", failed
                 if errors is not None:
@@ -641,6 +872,18 @@ def run_pipeline(
     return _secret_step(pipeline) if carries_secret else _read_step(pipeline[0])
 
 
+class NothingRan(str):
+    """What a runner says when no program of a step started: the first could not be. It is the text, and a flag.
+
+    `execute` keys on the flag (`StepResult.nothing_ran`), never on the words: no text a program prints, a vendor's
+    `fails` or a tool's complaint, can make a step that ran pass for one that did not (the contract review of PR #27).
+    """
+
+
+class Answered(str):
+    """A failed gh write's detail where GitHub answered it with a 4xx: made only here, never read from words."""
+
+
 @dataclass(frozen=True)
 class StepResult:
     """Outcome of running or skipping one rotation `Step`.
@@ -651,6 +894,14 @@ class StepResult:
         status: One of `ok`, `failed`, or `not-run`.
         output: Bounded non-secret stdout captured from a `read` step.
         detail: Optional failure or skip explanation.
+        nothing_ran: The step failed before any of its programs started, so it made nothing (`NOTHING_RUN`). It
+            decides anything only for a step with an undo: what `execute` then does (no undo step runs). A step with no
+            undo ends the run the same way either way.
+        answered: Whether GitHub answered a gh write that failed with a 4xx (`Answered`), so that it was not written:
+            from gh's first line of complaint, as `_gh_answered` takes it, never from a detail's words.
+        unchanged: Whether a read failed because what it printed is what an earlier read kept (`differs`). Set only
+            by `_checked`, never read from the words of a detail, which hold what a tool wrote (the logic re-check
+            of #27, 2).
         told: What the plan says of the step's failure (`Step.fails`), when it failed: shown after `detail`, never in it.
     """
 
@@ -659,6 +910,9 @@ class StepResult:
     status: str  # "ok", "failed" or "not-run"
     output: str = ""
     detail: str = ""
+    nothing_ran: bool = False
+    answered: bool = False
+    unchanged: bool = False
     # Kept apart from `detail`, which what is undone is decided by: the words a plan gives never steer it.
     told: str = ""
 
@@ -672,7 +926,7 @@ def _filled(
     step: Step,
     filled: tuple[tuple[str, ...], ...],
     captured: dict[str, str],
-    takers: Mapping[str, str] | None = None,
+    takers: dict[str, str] | None = None,
 ) -> str:
     """Why a step's commands, filled in, may not run; empty when they may.
 
@@ -710,6 +964,22 @@ def _filled(
         why = http.refusal(after) if curl else ""
         if why:
             return f"filled in, it is not a request keylineage writes: {why}"
+        why = http.aws_option_refusal(after)
+        if why:
+            return f"filled in, {why}"
+    # A value filled in is one word, but it could be an option (`--log-file`), or a tool's value start with `-`.
+    at, why = argv.refused_at(filled, step.carries_secret)
+    if why:
+        # The value that broke the rule: the one that, written as a plain word, leaves the command as keylineage gives
+        # it; each of the command's when no one alone does.
+        names = list(dict.fromkeys(placeholders(step.pipeline[at])))
+        broke = [
+            name
+            for name in names
+            if not argv.tool_refusal(fill(step.pipeline[at], {**captured, name: "x"}))
+        ] or names
+        given = ", ".join(f"<<{name}>> as {bounded(captured[name])!r}" for name in broke)
+        return f"filled in ({given}), it is not a command keylineage writes: {why}"
     return ""
 
 
@@ -719,17 +989,16 @@ def _one(
     run: Runner,
     prefix: str = "",
     here: tuple[str, str | None] | None = None,
-    takers: Mapping[str, str] | None = None,
+    takers: dict[str, str] | None = None,
 ) -> StepResult:
     """Execute one rotation step after substituting captured placeholders.
 
-    When `here` is supplied (check mode), re-validates the substituted read command
-    against the allow-list before executing it. A read that waits is run again, every
+    Every read, filled in, is checked against the allow-list before it runs (`_unwritten`), at apply too: what a
+    failed read says is shown and logged (the second security review of PR #29). A read that waits is run again, every
     `WAIT_SECONDS`, until it passes or its `waits` seconds are over, or fails in a way asking again
     cannot change (`kubectl.lasting`). A check runs every read once: what a read waits for is a
     change the check does not make.
-    At apply, a read given a value an earlier step took is re-validated the same way: its value
-    is checked by the read's own shape there, not as an id.
+    A read given a value an earlier step took has its value checked by the read's own shape there, not as an id.
     """
     name = prefix + step.id
     try:
@@ -739,14 +1008,25 @@ def _one(
     why = _filled(step, pipeline, captured, takers)
     if why:
         return _refused(step, name, why)
-    filled = bool(placeholders(step.pipeline[0]))
+    # Every read of a program a plan may run (`plan.TOOLS`, `curl`, `kubectl`): a plan read back runs no other.
+    ours = pipeline[0][0] in (*TOOLS, http.PROGRAM, kubectl.PROGRAM)
     why = (
         _unwritten(pipeline[0], here if here is not None else vault_asked(None))
-        if step.effect == "read" and (here is not None or filled)
+        if step.effect == "read"
+        and (here is not None or ours or bool(placeholders(step.pipeline[0])))
         else ""
     )
     if why:
-        return _refused(step, name, f"filled in, it is not a read keylineage writes: {why}")
+        filled = "filled in, " if placeholders(step.pipeline[0]) else ""
+        return _refused(step, name, f"{filled}it is not a read keylineage writes: {why}")
+    # Every command of a step that carries no secret, filled in, at apply too: it gives no tool a file or a URL to read,
+    # which a failed command could say back in what is shown and logged (the third security review of PR #29). A step
+    # that carries one runs only commands compared whole with keylineage's when the plan was read back.
+    given = next((command for command in pipeline if follows_a_file(command)), None)
+    if not step.carries_secret and given is not None:
+        return _refused(
+            step, name, f"its {given[0]} is given a file or a URL to read, which it could say back"
+        )
     if step.differs and step.differs not in captured:
         return _refused(
             step, name, f"needs <<{step.differs}>>, which no earlier step that ran has given"
@@ -754,7 +1034,7 @@ def _one(
     waits = step.waits if here is None else 0
     deadline = time.monotonic() + waits
     while True:
-        result = _checked(step, name, pipeline, captured, run)
+        result = _checked(step, name, pipeline, captured, run, {} if takers is None else takers)
         if result.status == "ok" or kubectl.lasting(result.detail):
             return result
         if time.monotonic() >= deadline:
@@ -768,12 +1048,16 @@ def _one(
 
 
 def _refused(step: Step, name: str, why: str) -> StepResult:
-    """A step refused before its first program started: nothing ran, so it made nothing.
+    """A step refused before its first program started: nothing ran, so it made nothing, and nothing is undone.
 
     A step with an undo says so (`NOTHING_RUN`), since what `execute` does after it hangs on it.
     """
     return StepResult(
-        name, step.effect, "failed", detail=f"{why}; {NOTHING_RUN}" if step.undo else why
+        name,
+        step.effect,
+        "failed",
+        detail=f"{why}; {NOTHING_RUN}" if step.undo else why,
+        nothing_ran=True,
     )
 
 
@@ -783,11 +1067,18 @@ def _checked(
     pipeline: tuple[tuple[str, ...], ...],
     captured: dict[str, str],
     run: Runner,
+    takers: dict[str, str],
 ) -> StepResult:
-    """Run a step's commands once, and check what they printed as the step says."""
+    """Run a step's commands once, and check what they printed as the step says; keep what it takes, and its shape."""
     ok, output, detail = run(pipeline, step.carries_secret)
     if not ok:
-        return StepResult(name, step.effect, "failed", detail=detail)
+        # No program started: a step with an undo says that none of it runs (`execute`).
+        unrun = isinstance(detail, NothingRan)
+        said = f"{detail}: {NOTHING_RUN}" if unrun and step.undo else detail
+        answered = step.carries_secret and isinstance(detail, Answered)
+        return StepResult(
+            name, step.effect, "failed", detail=said, nothing_ran=unrun, answered=answered
+        )
     if step.select:
         try:
             output = choose(output, step.select, flag=step.expect in FLAGS)
@@ -801,11 +1092,20 @@ def _checked(
     if step.matches and not re.fullmatch(step.matches, output):
         return StepResult(name, step.effect, "failed", shown, NOT_OF_FORM)
     if step.differs and output == captured[step.differs]:
+        # The value itself, as the read that kept it gave it: evidence is what was compared, not its name.
+        kept = bounded(captured[step.differs])
         return StepResult(
-            name, step.effect, "failed", shown, f"unchanged: it is still <<{step.differs}>>"
+            name,
+            step.effect,
+            "failed",
+            shown,
+            f"{UNCHANGED} {kept} (kept as {step.differs})",
+            unchanged=True,
         )
     if step.capture:
-        if not capturable(output):
+        # A value of a shape in the table is judged by that shape (`matches`, checked above), not as a plain id: a KMS
+        # key's alias ARN may be longer than an id is (the logic re-check of PR #15, A).
+        if (step.matches or "") not in FILLED_SHAPES and not capturable(output):
             return StepResult(
                 name,
                 step.effect,
@@ -814,6 +1114,7 @@ def _checked(
                 "the output is not plain enough to use in a later step",
             )
         captured[step.capture] = output
+        takers[step.capture] = step.matches or ""
     return StepResult(name, step.effect, "ok", shown)
 
 
@@ -836,7 +1137,7 @@ def _undo(
     inner: Step,
     captured: dict[str, str],
     run: Runner,
-    takers: Mapping[str, str] | None = None,
+    takers: dict[str, str] | None = None,
 ) -> StepResult:
     """One of the undo steps of a step that made its value: a find by name, or one marked `retry`, is asked again."""
     deadline = time.monotonic() + (UNDO_WAIT_SECONDS if inner.by_name or inner.retry else 0.0)
@@ -860,7 +1161,7 @@ def _reported(
     find: Step,
     captured: dict[str, str],
     run: Runner,
-    takers: Mapping[str, str] | None = None,
+    takers: dict[str, str] | None = None,
 ) -> StepResult:
     """After a step not known to have made its value, its find by name, asked once: what it finds is reported, not deleted.
 
@@ -885,6 +1186,247 @@ def _reported(
         again = f"; look again with {_find(step, captured)} in a minute"
         return replace(found, status="ok", detail=f"{NOTHING_TO_UNDO}{again}")
     return _may_remain(step, found, captured)
+
+
+def _undone(
+    step: Step, captured: dict[str, str], run: Runner, takers: dict[str, str]
+) -> list[StepResult]:
+    """A step's undo steps, in order, to the first that fails."""
+    results = []
+    for inner in step.undo:
+        results.append(_undo(step, inner, captured, run, takers))
+        if results[-1].status == "failed":
+            break
+    return results
+
+
+def _proof(plan: Plan, step: Step) -> Step | None:
+    """The read after a step that says whether the GitHub secret its last program writes was written.
+
+    That is its `updated_at`, against the one kept before anything was made (`recipes._github_checks`): found by the
+    write, for a first store and a later one alike.
+    """
+    if step.pipeline[-1][:3] != store_module.NO_HISTORY["gh-secret"]:
+        return None
+    store = store_module.github_store(step.pipeline[-1])
+    if store is None:
+        return None
+    read = (store.described(".updated_at"),)
+    at = next((at for at, s in enumerate(plan.steps) if s == step), len(plan.steps))
+    later = plan.steps[at + 1 :]
+    return next((s for s in later if s.pipeline == read and s.differs), None)
+
+
+def _asked_again(
+    owner: Step, proof: Step, captured: dict[str, str], run: Runner, takers: dict[str, str]
+) -> StepResult:
+    """The read that says whether a secret was written, asked again for a while as long as it says it was not.
+
+    A read that fails otherwise (a 502) is asked once more, at once after a pause, whatever the time.
+    """
+    deadline = time.monotonic() + SETTLE_SECONDS
+    said = _one(proof, captured, run, prefix=f"{owner.id}/asked/", takers=takers)
+    once = True
+    while said.status == "failed":
+        if said.unchanged:
+            if time.monotonic() >= deadline:
+                break
+        elif once:
+            once = False
+        else:
+            break
+        time.sleep(UNDO_POLL_SECONDS)
+        said = _one(proof, captured, run, prefix=f"{owner.id}/asked/", takers=takers)
+    return said
+
+
+def _how_to_look(
+    step: Step, proof: Step | None, captured: dict[str, str], started: float
+) -> tuple[str, str]:
+    """How a person tells whether the store at the end of a step was written: the command, and what says it was not."""
+    if proof is not None:
+        read = shlex.join(fill(proof.pipeline[0], captured))
+        return f"look with {read}", f"it still prints {captured[proof.differs]}"
+    writer = step.pipeline[-1]
+    began = int(started)
+    store = store_module.github_store(writer) if writer[0] == "gh" else None
+    if store is not None:
+        # A plan made before the read of when the secret was written: the same read, against when the step began
+        # (the regression re-check of #25, R2).
+        when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(began))
+        return (
+            f"look with {shlex.join(store.described('.updated_at'))}",
+            f"the time it prints is earlier than {when}, when this step began by this machine's clock",
+        )
+    listing = shlex.join((*writer[:2], "list-secrets", writer[3], *writer[5:], "-o", "json"))
+    return (
+        f"look with {listing}",
+        f"its last_updated_timestamp for {writer[4]} (milliseconds since the epoch) is earlier than "
+        f"{int(started * 1000)}, when this step began by this machine's clock",
+    )
+
+
+def _not_known(
+    step: Step,
+    proof: Step | None,
+    captured: dict[str, str],
+    run: Runner,
+    takers: dict[str, str],
+    started: float,
+) -> list[StepResult]:
+    """After a write that may have landed, and no read that says whether it did: nothing is deleted, the key is named.
+
+    This run made the key: the step reached the store's write. So the person is told to look first, and to delete the
+    key only where the store was not written (the logic re-check of #25, B).
+    """
+    look, unwritten = _how_to_look(step, proof, captured, started)
+    done = "keep it: introduce is then done (retire once what reads the store uses the new key)"
+    find = next((inner for inner in step.undo if inner.effect == "read"), None)
+    if find is None or not find.by_name:
+        return [
+            StepResult(
+                f"{step.id}/undo",
+                "read",
+                "failed",
+                detail=f"nothing is deleted, and the store may hold the new key: {look}; if {unwritten}, the store was "
+                f"not written: delete the key{_look(step, captured).replace(': look with', ', found with')}, and run "
+                f"this plan again; if not, {done}",
+            )
+        ]
+    found_captured = dict(captured)
+    found = _one(find, found_captured, run, prefix=f"{step.id}/undo/", takers=takers)
+    if found.status != "ok":
+        unknown = _may_remain(step, found, captured)
+        return [
+            replace(
+                unknown,
+                detail=f"{unknown.detail}; nothing is deleted, and the store may hold the new key: {look}; if "
+                f"{unwritten}, delete the key and run this plan again; if not, {done}",
+            )
+        ]
+    try:
+        delete = " and ".join(
+            shlex.join(fill(u.pipeline[0], found_captured)) for u in step.undo if u is not find
+        )
+    except PlanError:  # a later undo step needs what no step gave: nothing to show
+        delete = ""
+    with_ = f" with {delete}" if delete else ""
+    return [
+        replace(
+            found,
+            status="failed",
+            detail=f"nothing is deleted: this run made the key {named(find)} (id {found.output}), and the store may "
+            f"hold it: {look}; if {unwritten}, delete it{with_} and run this plan again; if not, {done}",
+        )
+    ]
+
+
+def _copied_again(writer: Step, captured: dict[str, str]) -> str:
+    """The command that copies the new key again from the first store, as the step did: it holds no value."""
+    try:
+        return " | ".join(shlex.join(fill(command, captured)) for command in writer.pipeline)
+    except PlanError:  # a value no step gave: the step's commands as the plan has them
+        return " | ".join(shlex.join(command) for command in writer.pipeline)
+
+
+def _after_written(
+    writer: Step,
+    proof: Step,
+    failed: StepResult,
+    answered: bool,
+    captured: dict[str, str],
+    run: Runner,
+    takers: dict[str, str],
+    started: float,
+) -> tuple[bool, list[StepResult]]:
+    """After a GitHub write that failed or said it was done, and whose secret GitHub did not say was written.
+
+    The read that says so is asked again. Written: the step is done, and the run goes on. Otherwise, a later store is
+    copied again by hand from the first, which holds the key. A first store's new key is deleted only where GitHub
+    answered the write with an error (`answered`) and still says unchanged; then read once more. After no answer, or
+    a write `gh` said was done, or a read that failed, nothing is deleted and the key is named: an unchanged read is
+    weaker evidence than either (the logic re-check of #25, A).
+    """
+    said = _asked_again(writer, proof, captured, run, takers)
+    if said.status == "ok":
+        if failed.id == writer.id:
+            kept = f"{failed.detail}; GitHub says the secret was written since the plan read it: it holds the new key, which is kept"
+            return True, [replace(failed, status="ok", detail=kept), said]
+        return True, [replace(said, id=proof.id, detail="written, at a later asking")]
+    unchanged = said.unchanged
+    if not writer.undo:
+        why = (
+            "GitHub says the secret was not written"
+            if unchanged
+            else "whether GitHub holds it could not be read"
+        )
+        again = f"{why}; the first store holds the new key: copy it again from there with {_copied_again(writer, captured)}"
+        return False, [replace(failed, detail=f"{failed.detail}; {again}"), said]
+    if unchanged and answered:
+        deleted = f"{failed.detail}; GitHub answered with an error and says the secret was not written: it keeps the old key, and the new one is deleted"
+        undone = _undone(writer, dict(captured), run, takers)
+        results = [replace(failed, detail=deleted), said, *undone]
+        if undone and all(r.status == "ok" for r in undone):
+            after = _one(proof, captured, run, prefix=f"{writer.id}/after/", takers=takers)
+            if after.status == "ok":
+                results.append(
+                    replace(
+                        after,
+                        status="failed",
+                        detail="the secret was written after all, and holds the key just deleted: run introduce again",
+                    )
+                )
+        return False, results
+    return False, [failed, said, *_not_known(writer, proof, captured, run, takers, started)]
+
+
+def _after_failure(
+    plan: Plan,
+    step: Step,
+    result: StepResult,
+    captured: dict[str, str],
+    run: Runner,
+    takers: dict[str, str],
+    started: float = 0.0,
+) -> tuple[bool, list[StepResult]]:
+    """What follows a step that failed in a run: whether the run goes on, and the results in place of the step's.
+
+    A store's write that failed may have landed (`MAYBE_STORED`), and the read after a write that said it was done may
+    fail: for a GitHub secret, its `updated_at` read decides (`_after_written`). A Databricks key has no such read:
+    as a first store nothing is deleted, the key is named, and how to look is said; as a later store, the command
+    that copies it again is (the logic re-checks of #20, N1, and #25).
+    """
+    # First, for a step with an undo: a step none of whose programs started made nothing, so nothing of it is undone,
+    # whatever its detail says (#27). Not for one without: a proof read whose gh could not start still goes to its
+    # writer's branch, which names the key (the logic review of #25's merge, finding 1).
+    if result.nothing_ran and step.undo:
+        return False, [result]
+    unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE))
+    # Only joined programs, a step that carries a secret, say the store may hold the value: a read's detail is its
+    # tool's own words, which must not send it down the path of a store's write (the security re-check of #25, d).
+    # `unsure` only ever holds back an undo, and only a step with one has it read.
+    stored = step.carries_secret and MAYBE_STORED in result.detail
+    find = next((inner for inner in step.undo if inner.effect == "read"), None)
+    writer = next(
+        (earlier for earlier in reversed(plan.steps) if _proof(plan, earlier) == step), None
+    )
+    if writer is not None:
+        return _after_written(writer, step, result, False, captured, run, takers, started)
+    proof = _proof(plan, step) if stored else None
+    if proof is not None:
+        return _after_written(step, proof, result, result.answered, captured, run, takers, started)
+    if stored and step.undo:
+        return False, [result, *_not_known(step, None, captured, run, takers, started)]
+    if stored:
+        again = f"the first store holds the new key: copy it again from there with {_copied_again(step, captured)}"
+        return False, [replace(result, detail=f"{result.detail}; {again}")]
+    if unsure and find is not None and find.by_name:
+        return False, [result, _reported(step, find, dict(captured), run, takers)]
+    if unsure and step.undo:
+        return False, [
+            replace(result, detail=f"{result.detail}; nothing is undone{_look(step, captured)}")
+        ]
+    return False, [result, *_undone(step, dict(captured), run, takers)]
 
 
 def _unset_keys(plan: Plan) -> list[str]:
@@ -923,6 +1465,9 @@ def execute(
     elsewhere = github_refusal(plan)
     if elsewhere:
         raise PlanError(elsewhere)
+    elsewhere = vault_refusal(plan, vault_asked(None))
+    if elsewhere:
+        raise PlanError(elsewhere)
     here = vault_asked(None) if reads_only else None
     if reads_only:
         checkable(plan)
@@ -932,16 +1477,13 @@ def execute(
             f"{unset[0]} is not set (or is empty), and the plan's curl sends it: "
             f'read -rs {unset[0]}, then run {unset[0]}="${unset[0]}" keylineage ...'
         )
-    kept = history_refusal(plan, run)
+    ask = ASK or ask_setting
+    kept = endpoint_refusal(plan, ask) or history_refusal(plan, ask) or account_refusal(plan, run)
     if kept:
         raise PlanError(kept)
-    # Which read took each value a later step is given: what the value may be filled in as hangs on it (`_shape`).
-    takers = {
-        taker.capture: taker.matches or ""
-        for top in plan.steps
-        for taker in (top, *top.undo)
-        if taker.capture
-    }
+    # By the name of each value taken, the `matches` of the read that took it, kept as it is taken: what the value
+    # may be filled in as hangs on it (`_shape`), and a later read of the same name takes it with its own.
+    takers: dict[str, str] = {}
     captured: dict[str, str] = {}
     results: list[StepResult] = []
     past_a_change = False
@@ -962,31 +1504,15 @@ def execute(
                 )
             )
             continue
+        started = time.time()
         result = _one(step, captured, run, here=here, takers=takers)
         results.append(result)
         at = len(results) - 1
         if result.status == "failed" and not reads_only:
-            undo_captured = dict(captured)
-            unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN))
-            # The find the undo starts with: what it captures is what the later undo steps act on.
-            find = next((inner for inner in step.undo if inner.effect == "read"), None)
-            if MAYBE_STORED in result.detail and step.undo:
-                results[-1] = replace(
-                    result,
-                    detail=f"{result.detail}; nothing is undone, as the store may hold the new key: write the store again, or run introduce again",
-                )
-            elif unsure and find is not None and find.by_name:
-                results.append(_reported(step, find, undo_captured, run, takers))
-            elif unsure and step.undo:
-                results[-1] = replace(
-                    result, detail=f"{result.detail}; nothing is undone{_look(step, captured)}"
-                )
-            else:
-                for inner in step.undo:
-                    undone = _undo(step, inner, undo_captured, run, takers)
-                    results.append(undone)
-                    if undone.status == "failed":
-                        break
+            go_on, results[-1:] = _after_failure(plan, step, result, captured, run, takers, started)
+            if go_on:
+                continue
+            # After the undo is decided, so that the words a plan gives never change what is undone (#22's merge).
             _told(results, at, step)
             done = {r.id for r in results}
             results += [
@@ -1005,7 +1531,8 @@ def _told(results: list[StepResult], at: int, step: Step) -> None:
     It is given once the step's undo is decided, and kept apart from the detail that decision reads, so that the words
     a plan gives never change what is undone.
     """
-    if results[at].status == "failed" and step.fails:
+    # Not after a step none of whose programs started: what its plan says of its failure is of a step that ran.
+    if results[at].status == "failed" and step.fails and not results[at].nothing_ran:
         results[at] = replace(results[at], told=_NOT_SHOWN.sub(" ", step.fails))
 
 
@@ -1134,6 +1661,35 @@ def _steps_of(path: str, plan_hash: str) -> tuple[set[object] | None, str]:
     return {step.get("id") if isinstance(step, dict) else None for step in steps}, ""
 
 
+def _unshown(plan: Plan) -> dict[str, bool]:
+    """The steps, and undo steps, that run a command that may print a value, by id: what they print is not shown.
+
+    Neither shown nor logged, not even a bare value `scrubbed` would keep: in its place, `NOT_SHOWN`. Each id says
+    whether the step carries a secret: if not, what it says when it fails is a line its program printed (`_read_step`),
+    and that is not shown either. A step that carries one says only keylineage's own words, and prints nothing.
+
+    When it can fire: a command that is not one keylineage writes to print no value (`plan.prints_no_value`) is a create,
+    or a read of a store. A plan that loads runs it only first in a step that carries what it prints to a store
+    (`plan.value_refusal`), whose output is always empty. So for a plan read back it never hides anything; it holds for a
+    plan made some other way, were one to run such a command alone.
+    """
+    return {
+        (f"{step.id}/undo/{inner.id}" if inner is not step else step.id): inner.carries_secret
+        for step in plan.steps
+        for inner in (step, *step.undo)
+        if not all(prints_no_value(command) for command in inner.pipeline)
+    }
+
+
+def _shown(result: StepResult, unshown: dict[str, bool]) -> tuple[str, str]:
+    """What of a step's result is shown and logged: `NOT_SHOWN` in place of what may hold a value."""
+    if result.id not in unshown:
+        return result.output, result.detail
+    own = unshown[result.id]
+    hidden = bool(result.output) or (bool(result.detail) and not own)
+    return (NOT_SHOWN if hidden else "", result.detail if own else "")
+
+
 def log_lines(
     plan: Plan, results: list[StepResult], reads_only: bool, at: str, run_id: str = ""
 ) -> str:
@@ -1153,6 +1709,7 @@ def log_lines(
         The log lines, one JSON object per step; empty when there are no steps.
     """
     lines = []
+    unshown = _unshown(plan)
     for result in results:
         entry = {
             "at": at,
@@ -1162,9 +1719,9 @@ def log_lines(
             "step": result.id,
             "effect": result.effect,
             "status": result.status,
-            "output": scrubbed(bounded(result.output)),
+            "output": scrubbed(bounded(_shown(result, unshown)[0])),
             # The step's own detail is bounded; what its plan says of the failure is logged whole, as the plan holds it.
-            "detail": scrubbed(bounded(result.detail))
+            "detail": scrubbed(bounded(_shown(result, unshown)[1]))
             + (f"; {_NOT_SHOWN.sub(' ', result.told)}" if result.told else ""),
         }
         if run_id:
@@ -1175,20 +1732,23 @@ def log_lines(
     return "\n".join(lines) + "\n" if lines else ""
 
 
-def render(results: list[StepResult]) -> str:
+def render(plan: Plan, results: list[StepResult]) -> str:
     """Format a human-readable line-by-line report of `StepResult` entries.
 
     Args:
+        plan: The plan that was run.
         results: The results of the steps.
 
     Returns:
         The report, one line per step.
     """
     lines = []
+    unshown = _unshown(plan)
     for result in results:
         line = f"{result.status:8} {result.id} [{result.effect}]"
-        line += f": {result.output}" if result.output else ""
-        said = "; ".join(part for part in (result.detail, result.told) if part)
+        output, detail = _shown(result, unshown)
+        line += f": {output}" if output else ""
+        said = "; ".join(part for part in (detail, result.told) if part)
         line += f" ({said})" if said else ""
         lines.append(line)
     return "\n".join(lines) + "\n"
