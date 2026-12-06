@@ -102,6 +102,9 @@ AWS_OPTIONS_GIVEN = frozenset({"profile", "region", "output", "query"})
 # What a question of the aws tool's settings is given: it asks no instance metadata service (IMDS) for a region, which
 # behind a proxy fails and elsewhere waits out its time (the logic re-check of #24, 1).
 QUESTION_ENVIRONMENT = {"AWS_EC2_METADATA_DISABLED": "true"}
+# The most of `~/.aws/cli/alias` read. The tool reads the whole file, so a longer one is refused, never cut: an alias
+# past the cut would go unseen and run (the security re-check of #24, d1).
+ALIAS_BYTES = 1 << 20
 # What a profile may say that sends the aws tool elsewhere than AWS's own endpoint, each asked with `configure get`:
 # an endpoint, a `services` section of an endpoint for each service, or a data path, whose endpoint rule sets may
 # name any host. The tool is told to ignore the first two (`aws_environment`), so a profile that names one is one
@@ -568,11 +571,6 @@ def _aws_home(environ: Mapping[str, str]) -> str:
         return pwd.getpwuid(os.getuid()).pw_dir.rstrip("/")
     except KeyError:  # no entry for this user: no folder, and nothing there
         return ""
-
-
-# The most of `~/.aws/cli/alias` read. The tool reads the whole file, so a longer one is refused, never cut: an alias
-# past the cut would go unseen and run (the security re-check of #24, d1).
-ALIAS_BYTES = 1 << 20
 
 
 def _regular_text(path: str) -> str:
