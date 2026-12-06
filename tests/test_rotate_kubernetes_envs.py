@@ -1523,6 +1523,15 @@ def test_each_base_a_glob_both_name_folds_is_said_and_sealed_with_each_plan(tmp_
     assert not [k for k in json.loads((tmp_path / "own.stage.json").read_text())["inputs"] if k.startswith("folded")]  # fmt: skip
 
 
+def test_plain_files_at_the_tree_s_top_are_a_folder_of_their_own_never_a_base(tmp_path, capfd):
+    # Files at the top and a folder below, by one glob and paths that differ: the remedy's example is
+    # the folder's own glob (the top has none but `**`), and the top is not a base an overlay deploys.
+    files = {"store.yaml": STORE, "es.yaml": _es("top"), "k8s/app/es.yaml": _es_of("app", "app-creds")}  # fmt: skip
+    err = _refused(capfd, tmp_path, "top", files, '["**/*.yaml"]', '["**/*.yaml", "x/**"]')
+    assert "by the glob '**/*.yaml', which takes in the folders the top of the tree, k8s/app: each object" in err, err  # fmt: skip
+    assert "(as k8s/app/**)" in err, err
+
+
 def test_a_graph_of_schema_1_9_without_the_record_is_refused(tmp_path, capfd):
     graph, space = _tree(tmp_path, KUSTOMIZED, EVERY)
     document = json.loads(graph.read_text())
