@@ -225,7 +225,7 @@ def environments_unlisted(document: dict, stores: Sequence[str]) -> list[str]:
     or no probe listed the repository, the graph cannot say none holds the name, so it is said here.
 
     Args:
-        document: A graph document.
+        document: A graph document; empty when no graph was given, which lists none.
         stores: The stores the plan writes to, as their specs.
 
     Returns:
@@ -241,14 +241,17 @@ def environments_unlisted(document: dict, stores: Sequence[str]) -> list[str]:
         how = ((node or {}).get("attrs") or {}).get("environments")
         if how == "listed":
             continue
-        lines.append(
-            f"  {bounded(store)}: "
-            + (
-                f"its repository's environments were not all listed ({bounded(str(how))})"
-                if node is not None
-                else "no probe listed its repository"
+        if not document:
+            why = "no --graph was given"
+        elif node is None:
+            why = "no probe listed its repository"
+        elif how is None:
+            why = (
+                "its repository was probed before keylineage recorded its environments: probe again"
             )
-        )
+        else:
+            why = f"its repository's environments were not all listed ({bounded(str(how))})"
+        lines.append(f"  {bounded(store)}: {why}")
     if not lines:
         return []
     return [

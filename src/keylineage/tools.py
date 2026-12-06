@@ -23,7 +23,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from .model import bounded
-from .probe import Runner
+from .probe import REFUSED, Runner
 from .rotate import http
 
 _VERSION = re.compile(r"\d+\.\d+(?:\.\d+)?")
@@ -179,15 +179,16 @@ def check(tool: Tool, run: Runner) -> dict:
     Returns:
         The tool's state: whether it is installed, its version, and whom it is logged in as.
     """
-    code, output, _ = run(tool.version)
-    if code == 127:
+    code, output, error = run(tool.version)
+    if code in (127, REFUSED):
+        # Not started at all: not found, or keylineage did not start it (a bundle in `/`, a folder gone), and why.
         return {
             "tool": tool.name,
             "installed": False,
             "version": "",
             "logged_in": False,
             "as": "",
-            "said": "not installed",
+            "said": "not installed" if code == 127 else f"not run: {bounded(error)}",
             "too_old": False,
         }
     found = _VERSION.search(_first_line(output))
@@ -260,7 +261,10 @@ def report(
     for state in states:
         tool = BY_NAME[state["tool"]]
         used = sorted(command for command, needed in NEEDS.items() if tool.name in needed)
-        if not state["installed"]:
+        if not state["installed"] and state["said"] != "not installed":
+            # Installed or not, keylineage did not start it: what to do is what the reason says, not to install it.
+            lines.append(f"  {tool.name:10} {state['said']}")
+        elif not state["installed"]:
             trust = f" (trusts the Homebrew tap {tool.tap})" if tool.tap else ""
             lines.append(f"  {tool.name:10} not installed: {tool.install}{trust}")
         elif state["too_old"]:

@@ -13,6 +13,7 @@ import os
 import re
 import stat
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -455,7 +456,9 @@ def test_a_read_that_waits_is_run_again_until_what_it_waits_for_has_changed(monk
     monkeypatch.setattr(rotate_run.time, "monotonic", iter(range(0, 1000, 10)).__next__)
     results = rotate_run.execute(plan, False, lambda pipeline, secret: (True, "1-a", ""))
     assert results[1].status == "failed"
-    assert results[1].detail == "unchanged: it is still <<kept>>; still so after 30 seconds"
+    assert (
+        results[1].detail == "unchanged: it is still 1-a (kept as kept); still so after 30 seconds"
+    )
     # In a check, a read whose kept value an earlier failed read never gave fails at once.
     results = rotate_run.execute(plan, True, lambda pipeline, secret: (False, "", "refused"))
     assert results[1].detail == "needs <<kept>>, which no earlier step that ran has given"
@@ -582,7 +585,7 @@ def test_a_refresh_that_never_comes_stops_the_plan_before_any_restart(tools, tmp
     approved = planned(capfd, "--sync-timeout", "1", "--out", str(plan))
     assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
     out = capfd.readouterr().out
-    assert "failed   synced-1 [read]: 1-0000/True/SecretSynced (unchanged: it is still <<synced_1>>; still so after 1 seconds)\n" in out  # fmt: skip
+    assert "failed   synced-1 [read]: 1-0000/True/SecretSynced (unchanged: it is still 1-0000/True/SecretSynced (kept as synced_1); still so after 1 seconds)\n" in out  # fmt: skip
     assert "not-run  restart-1 [write] (an earlier step failed)\n" in out
     assert not any(c[:1] == ["kubectl"] and "restart" in c for c in asked(tools))
     assert [w["sees"] for w in held(tools)["k8s"]["workloads"].values()] == [{"api-key": "old"}] * 2
@@ -1587,3 +1590,17 @@ def test_a_daemonset_that_replaces_no_pod_on_a_restart_stops_the_check(strategy,
 
     results = {r.id: r for r in rotate_run.execute(plan, True, answer)}
     assert (results["restartable-1"].status == "ok") is passes
+
+
+def test_a_plan_s_lines_are_printed_with_what_would_reorder_a_terminal_s_text_blanked(tools, tmp_path, capfd, monkeypatch):  # fmt: skip
+    # A plan's inputs never hold such text (`Plan` refuses it); were one to, it is still not printed raw.
+    plan = tmp_path / "sync.json"
+    planned(capfd, "--out", str(plan))
+    built = from_document(json.loads(plan.read_text()))
+    monkeypatch.setattr("keylineage.rotate.plan._NOT_SHOWN", re.compile("(?!)"))
+    odd = replace(built, inputs=(*built.inputs, ("not_handled_01", "ok\u202eevil\x9b"), ("shared_01", "a\u2060b")))  # fmt: skip
+    plan.write_text(json.dumps(odd.document()))
+    assert main(["rotate", "check", str(plan)]) == 0
+    err = capfd.readouterr().err
+    assert "keylineage: not handled: ok evil \n" in err and "keylineage: shared: a b\n" in err
+    assert not re.search("[\u202e\x9b\u2060]", err)

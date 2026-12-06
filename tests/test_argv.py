@@ -276,7 +276,7 @@ def _altered(first: tuple[str, ...], change, *, undo: bool = False) -> tuple[Pla
                 step = dataclasses.replace(step, undo=(*step.undo[:i], u, *step.undo[i + 1 :]))
                 return dataclasses.replace(
                     plan, steps=(*plan.steps[:at], step, *plan.steps[at + 1 :])
-                ), u.id
+                ), f"{step.id}/undo/{u.id}"
             if not undo and step.carries_secret and step.pipeline[0][: len(first)] == first:
                 step = dataclasses.replace(
                     step, pipeline=(change(step.pipeline[0]), *step.pipeline[1:])
@@ -472,11 +472,8 @@ def _written_with(change) -> tuple[Plan, str]:
     raise AssertionError("no databricks writer")
 
 
-@pytest.mark.xfail(strict=True, reason="needs #29's whole-writer compare")
 def test_a_writer_keylineage_does_not_write_is_refused_at_load():
-    # The writer is not looked at here (`argv.refused_at`): #29 compares it whole against `Store.put`. On a base
-    # without #29 this fails, and is expected to; once #29 is merged in it passes, which strict xfail turns into a
-    # failure, so whoever merges drops the marker (review-31b-security 1).
+    # The writer is not looked at here (`argv.refused_at`): `value_refusal` compares it whole against `Store.put`.
     written, writing = _written_with(lambda command: command)
     assert from_document(written.document()).steps == written.steps
     logged, writing = _written_with(lambda command: (*command, "--log-file", "/tmp/x"))

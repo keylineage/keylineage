@@ -17,11 +17,13 @@ from dataclasses import dataclass
 
 from ..model import bounded
 from ..progress import QUIET, Progress
-from ..rotate.http import unshared
+from ..rotate.http import GITHUB_TOKENS, unshared
 from .config import _HOST, Source
 from .discover import Repository, plain_branch, plain_path
 
 GIT_TIMEOUT_SECONDS = 600
+# The credential helper a GitHub host is fetched with: gh's own (`gh auth setup-git` installs it).
+GITHUB_HELPER = "!gh auth git-credential"
 
 # argv after `git`, extra environment, working directory -> exit code, stdout, stderr
 GitRunner = Callable[[Sequence[str], Mapping[str, str], str | None], tuple[int, str, str]]
@@ -53,8 +55,16 @@ def run_git(
     Returns:
         The exit code, standard output and standard error.
     """
+    # gh, as git's credential helper for a GitHub host (`helper_for`), finds its token where gh does: GH_TOKEN and the
+    # rest first. So the GitHub tokens are given to git only where that helper is; the host it asks is git's, never
+    # GH_HOST's, and neither GH_HOST nor GH_REPO is given (the security re-check of #25).
+    github = GITHUB_HELPER in env.values()
     inherited = {
-        name: value for name, value in unshared(os.environ).items() if not name.startswith("GIT_")
+        name: value
+        for name, value in unshared(os.environ).items()
+        if not name.startswith("GIT_")
+        and name not in ("GH_HOST", "GH_REPO")
+        and (github or name not in GITHUB_TOKENS)
     }
     try:
         done = subprocess.run(
@@ -108,7 +118,7 @@ def helper_for(source: Source) -> str:
     Returns:
         The credential helper git is told to use for the host, for this run; empty when none is added.
     """
-    return "!gh auth git-credential" if source.kind == "github" else ""
+    return GITHUB_HELPER if source.kind == "github" else ""
 
 
 def setup_hint(source: Source) -> str:

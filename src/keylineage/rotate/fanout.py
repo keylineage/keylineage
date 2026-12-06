@@ -60,8 +60,11 @@ def _why_not(
     try:
         store_module.parse(entry)
     except PlanError as err:
-        # A GitHub host the settings do not list is said so: listing it is how a plan comes to write there.
-        if kind == "gh-secret" and str(err).startswith(f"{entry}: "):
+        # A GitHub host the settings do not list is said so: listing it is how a plan comes to write there. Settings
+        # that could not be read are said as they are: a scan again would not mend them.
+        if isinstance(err, store_module.SettingsError) or (
+            kind == "gh-secret" and str(err).startswith(f"{entry}: ")
+        ):
             return str(err).removeprefix(f"{entry}: ")
         return WHY_NOT.get(kind, "a kind of store no recipe writes to")
     return ""
@@ -75,8 +78,16 @@ def _github_why_not(levels: Sequence[str], store: dict | None, environments: set
         too = " too" if "repository" in levels else ""
         return f"a GitHub Actions secret an environment holds{too} ({bounded(held[0])}): a job there is given that one, which a plan does not write"
     # A probe asked the repository, and its own listing does not hold the name: the plan's first read would fail.
+    # Only a listing that was made says so; one that was not says nothing of the name (the logic re-check of #20, N3).
+    found = (store or {}).get("attrs") or {}
+    if store is not None and "repository" not in levels and found.get("outcome") != "listed":
+        return (
+            f"this login could not list the repository's secrets ({bounded(str(found.get('outcome')))}): name it "
+            "--by-hand, or probe with a login that can"
+        )
     if store is not None and "repository" not in levels:
-        return "the repository does not hold it: it is an organisation's, or one this login cannot list"
+        when = f" when probed ({bounded(str(found['asked_at']))})" if found.get("asked_at") else ""
+        return f"the repository did not hold it{when}: it is an organisation's, or one added since: probe again"
     listed = store is not None and (store.get("attrs") or {}).get("environments") == "listed"
     unlisted = sorted(environments) if not listed else []
     if unlisted:
@@ -85,6 +96,57 @@ def _github_why_not(levels: Sequence[str], store: dict | None, environments: set
             "listed: the job is given that environment's secret of the name, where it holds one"
         )
     return ""
+
+
+def _unwritable(document: dict, copies: Sequence[str]) -> dict[str, str]:
+    """Of these copies, those no recipe writes to, with why, as the graph tells it."""
+    nodes = {str(node.get("id", "")): node for node in document.get("nodes", [])}
+    levels: dict[str, list[str]] = {}
+    for edge in document.get("edges", []):
+        if edge.get("kind") == "in-store":
+            levels.setdefault(str(edge.get("src", "")), []).append(
+                str((edge.get("attrs") or {}).get("level", ""))
+            )
+    # A parameter's type, as the probe listed it: on its `in-store` edge.
+    types: dict[str, set[str]] = {}
+    for edge in document.get("edges", []):
+        if edge.get("kind") == "in-store" and (listed := (edge.get("attrs") or {}).get("type")):
+            types.setdefault(str(edge.get("src", "")), set()).add(str(listed))
+    # Of a GitHub secret: the environments of the jobs that read it, as the workflow reader recorded them.
+    environments: dict[str, set[str]] = {}
+    for edge in document.get("edges", []):
+        if edge.get("kind") == "reads" and (where := (edge.get("attrs") or {}).get("environment")):
+            environments.setdefault(str(edge.get("dst", "")), set()).add(str(where))
+    return {
+        entry: why
+        for entry in copies
+        if (
+            why := _why_not(
+                entry,
+                nodes.get(entry, {}),
+                levels.get(entry, ()),
+                types.get(entry, set()),
+                (
+                    nodes.get(f"gh-store:{entry.removeprefix('gh-secret:').rsplit(':', 1)[0]}"),
+                    environments.get(entry, set()),
+                ),
+            )
+        )
+    }
+
+
+def written_by_hand(document: dict, by_hand: Sequence[str]) -> list[str]:
+    """Of the copies named `--by-hand`, those a plan could write: the approver is told each is left out all the same.
+
+    Args:
+        document: A graph document.
+        by_hand: The copies named `--by-hand`.
+
+    Returns:
+        Those of them a recipe writes to.
+    """
+    unwritable = _unwritable(document, by_hand)
+    return [entry for entry in by_hand if entry not in unwritable]
 
 
 def stores_of(
@@ -112,39 +174,7 @@ def stores_of(
         raise PlanError(
             f"no copy of the credential {bounded(label)!r} is in the graph: state its copies (--copies), or tag them, and scan again"
         )
-    nodes = {str(node.get("id", "")): node for node in document.get("nodes", [])}
-    levels: dict[str, list[str]] = {}
-    for edge in document.get("edges", []):
-        if edge.get("kind") == "in-store":
-            levels.setdefault(str(edge.get("src", "")), []).append(
-                str((edge.get("attrs") or {}).get("level", ""))
-            )
-    # A parameter's type, as the probe listed it: on its `in-store` edge.
-    types: dict[str, set[str]] = {}
-    for edge in document.get("edges", []):
-        if edge.get("kind") == "in-store" and (listed := (edge.get("attrs") or {}).get("type")):
-            types.setdefault(str(edge.get("src", "")), set()).add(str(listed))
-    # Of a GitHub secret: the environments of the jobs that read it, as the workflow reader recorded them.
-    environments: dict[str, set[str]] = {}
-    for edge in document.get("edges", []):
-        if edge.get("kind") == "reads" and (where := (edge.get("attrs") or {}).get("environment")):
-            environments.setdefault(str(edge.get("dst", "")), set()).add(str(where))
-    unwritable = {
-        entry: why
-        for entry in copies
-        if (
-            why := _why_not(
-                entry,
-                nodes.get(entry, {}),
-                levels.get(entry, ()),
-                types.get(entry, set()),
-                (
-                    nodes.get(f"gh-store:{entry.removeprefix('gh-secret:').rsplit(':', 1)[0]}"),
-                    environments.get(entry, set()),
-                ),
-            )
-        )
-    }
+    unwritable = _unwritable(document, copies)
     named = list(dict.fromkeys(by_hand))
     stray = [entry for entry in named if entry not in copies]
     if stray:
@@ -171,6 +201,6 @@ def stores_of(
         raise PlanError(
             f"no copy of {bounded(label)} a plan writes to gives its value back, and each store after the first is "
             f"copied from it: {', '.join(bounded(entry) for entry in ordered)}; replace all but one of them another way "
-            "and name each with --by-hand ENTRY, or rotate with --store"
+            "and name each with --by-hand ENTRY, or rotate with --store, naming first a store that gives its value back"
         )
     return ordered, named
