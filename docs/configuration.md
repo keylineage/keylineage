@@ -814,7 +814,7 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   overlay, or a file both name. The same glob counts so only when:
   - It takes in at most one unit: a folder the graph's objects were read in (a plain folder, or an
     overlay with the bases it takes in), each as it is; or one the scan recorded as holding a
-    kustomization file (its name in any case, a link to one included, and a linked folder that leads
+    kustomization file (its name in any case where the tree's filesystem ignores case, a link to one included, and a linked folder that leads
     out of the root or to nothing) that no object was read in and that holds no unit. A base the
     glob deploys with the one kustomization taking it in is that one's: `deploy/**` over
     `deploy/base` and the one overlay `deploy/overlays/prod` that takes it in is one unit. Whether a
@@ -839,8 +839,8 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   Which folders hold a kustomization, and which kustomizations each takes in, is what the scan
   recorded in the graph (`kustomizations` and `kustomization_resources`, graph schema 1.9), never the tree as it
   is when the plan is made, so a workspace of several roots, a linked overlay folder and a graph
-  scanned elsewhere are judged alike. Where two or more environments are compared, a graph without
-  that record, or of schema 1.9 with it missing or not of folders, is refused by
+  scanned elsewhere are judged alike. Where the workspace declares two or more environments, a graph
+  without that record, or of schema 1.9 with it missing or not of folders, is refused by
   `--credential`: scan again. A render both declare is the same bytes deployed to both.
   Each such plan lists what it shares in its inputs as `shared`, naming the other environment, sealed
   with its hash.
@@ -859,8 +859,8 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with
   --external-secret". Name it by its name in the cluster, in a plan of that environment alone. A graph
   scanned by a keylineage before graph schema 1.8 does not list them, and `--credential` refuses it:
-  scan again. One before 1.9 does not record the kustomizations, and is refused where two or more
-  environments are compared. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
+  scan again. One before 1.9 does not record the kustomizations, and is refused where the workspace
+  declares two or more environments. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
   overlay of the same base) is that overlay's, never the environment's own; nor is one a renamed
   ExternalSecret writes the same as one of that name an unrenamed ExternalSecret of the environment
   writes, so the renamed one is still listed. A remote base (`git::`, `github.com/...`) is not followed, and is

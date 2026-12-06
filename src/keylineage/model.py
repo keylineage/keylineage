@@ -47,14 +47,31 @@ Attrs = tuple[tuple[str, str], ...]
 # characters; the tag characters, which can carry ASCII no terminal shows), Zl and Zp (the line and paragraph
 # separators). Written out, not worked out at each start, which takes a fifth of a second: a test holds it to
 # `unicodedata`'s categories. Beside them, what is of no such category and shows as nothing: the variation
-# selectors, the combining grapheme joiner and the Hangul fillers.
+# selectors, the combining grapheme joiner, the Hangul fillers, the Khmer inherent vowels and the braille blank.
 _NOT_SHOWN = re.compile(
     "["
     "\x00-\x1f\x7f-\x9f"
     "\xad\u0600-\u0605\u061c\u06dd\u070f\u0890-\u0891\u08e2\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb\U000110bd\U000110cd\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0001\U000e0020-\U000e007f"
-    "\u034f\u115f-\u1160\u180b-\u180d\u180f\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef"
+    "\u034f\u115f-\u1160\u17b4-\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef"
     "]"
 )
+
+
+def unshown(text: str) -> str:
+    """Why a value written in a file keylineage reads is refused, if it holds a character `_NOT_SHOWN` names.
+
+    Args:
+        text: The value.
+
+    Returns:
+        "holds a control, invisible or format character (U+FE0F): remove it", naming the first; or "".
+    """
+    found = _NOT_SHOWN.search(text)
+    return (
+        f"holds a control, invisible or format character (U+{ord(found.group()):04X}): remove it"
+        if found
+        else ""
+    )
 
 
 # What text quoted from a file never carries: a URL's user and password, a URL's query (a SAS

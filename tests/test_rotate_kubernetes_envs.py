@@ -24,6 +24,7 @@ from keylineage.model import Note
 from keylineage.rotate import kubernetes, recipes
 from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import PlanError
+from keylineage.scan import scan
 
 STORE = """apiVersion: external-secrets.io/v1
 kind: SecretStore
@@ -187,8 +188,8 @@ def test_a_workspace_declares_each_environment_with_its_context_namespaces_and_m
             "environment prod's paths are globs of the tree's files",
         ),
         (
-            '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["a/\\u0007"]\n',
-            "paths are globs",
+            '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["k8s/**\\ufe0f"]\n',
+            "environment prod's paths: an entry holds a control, invisible or format character (U+FE0F): remove it",
         ),
         (
             '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["../a/**"]\n',
@@ -1030,7 +1031,7 @@ def test_a_graph_of_an_earlier_scan_is_refused_it_does_not_list_renamed_objects(
     renames = (
         "list what a kustomization's namePrefix or nameSuffix renames, nor apply its namespace"
     )
-    record = "record which folders hold a kustomization"
+    record = "record which folders hold a kustomization (the workspace declares 3 environments)"
     for schema in ("1.8", "1.7", "1.0", "1.x", "1"):
         graph.write_text(json.dumps(document | {"schema": schema}))
         for plain in (False, True):
@@ -1357,6 +1358,49 @@ def test_an_overlay_or_a_kustomization_of_several_is_never_folded_into_what_take
     assert "which takes in the folders k/app, k/base:" in _refused(capfd, tmp_path, "apart", apart, '["k/**"]', '["k/**", "x/**"]')  # fmt: skip
 
 
+# Each overlay over one base, with an ExternalSecret of its own writing the same Secret; then what is added beside them.
+SIBLINGS = {"base/kustomization.yaml": _k("store.yaml"), "base/store.yaml": STORE} | {f"overlays/{env}/{name}": text for env in ("stage", "prod") for name, text in (("kustomization.yaml", _k("../../base", "es.yaml")), ("es.yaml", _es(f"pinecone-{env}")))}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        {"all/kustomization.yaml": _k("../overlays/stage", "../overlays/prod")},
+        {"zz/kustomization.yaml": "components:\n  - ../overlays/stage\n  - ../overlays/prod\n"},
+        {"overlays/prod/kustomization.yaml": _k("../stage", "es.yaml")},
+        {"overlays/stage/x/kustomization.yaml": _k("../../prod")},
+        {"overlays/kustomization.yaml": ""},
+        {"overlays/Kustomization": ""},
+    ],
+)
+def test_no_kustomization_beside_two_overlays_makes_them_one(tmp_path, capfd, monkeypatch, added):
+    # An aggregator outside the glob, by resources or as components; one overlay taking in the other;
+    # one nested in an overlay taking in its sibling; an empty one above them, in another spelling too.
+    monkeypatch.setattr(walk, "ignores_case", lambda path: True)
+    err = _refused(capfd, tmp_path, "t", SIBLINGS | added, '["overlays/**"]')
+    assert "overlays/prod, overlays/stage" in err, err
+
+
+def test_a_kustomization_file_kustomize_ignores_on_the_tree_s_filesystem_is_none(tmp_path, capfd, monkeypatch):  # fmt: skip
+    # An aggregator spelled as kustomize finds it only where case is ignored: each overlay its own.
+    files = SIBLINGS | {"all/KUSTOMIZATION.YAML": _k("../overlays/stage", "../overlays/prod")}
+    for ignores in (False, True):
+        monkeypatch.setattr(walk, "ignores_case", lambda path, ignores=ignores: ignores)
+        err = _refused(capfd, tmp_path, str(ignores), files, '["overlays/stage/**"]', '["overlays/prod/**"]')  # fmt: skip
+        assert bool(err) is ignores, err
+
+
+def test_a_remedy_names_a_folder_s_own_files_beside_a_folder_inside_it(tmp_path, capfd):
+    files = OWN | {f"shared/{name}es.yaml": _es_of(f"shared-{name[:-1] or 'top'}", "shared-creds") for name in ("", "apps/", "secrets/")}  # fmt: skip
+    own = '["overlays/stage/**", "shared/**"]', '["overlays/prod/**", "shared/**"]'
+    err = _refused(capfd, tmp_path, "one", files, *own)
+    assert "which takes in the folders shared, shared/apps, shared/secrets:" in err, err
+    assert "(as shared/*.yaml and shared/apps/**)" in err, err
+    named = '"shared/*.yaml", "shared/apps/**", "shared/secrets/**"]'
+    each = f'["overlays/stage/**", {named}', f'["overlays/prod/**", {named}'
+    assert not _refused(capfd, tmp_path, "each", files, *each)
+
+
 def test_a_graph_of_schema_1_9_without_the_record_is_refused(tmp_path, capfd):
     graph, space = _tree(tmp_path, KUSTOMIZED, EVERY)
     document = json.loads(graph.read_text())
@@ -1364,7 +1408,7 @@ def test_a_graph_of_schema_1_9_without_the_record_is_refused(tmp_path, capfd):
         changed = {k: v for k, v in document.items() if k != key} if value is None else document | {key: value}  # fmt: skip
         graph.write_text(json.dumps(changed))
         code, _, err = _plan(capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
-        assert code == 1 and err == f"keylineage: {graph} does not record which folders hold a kustomization, as a graph of schema 1.9 does: scan again\n", (key, err)  # fmt: skip
+        assert code == 1 and err == f"keylineage: {graph} does not record which folders hold a kustomization, and which kustomizations each takes in, as a graph of schema 1.9 does (the workspace declares 2 environments): scan again\n", (key, err)  # fmt: skip
 
 
 def test_an_overlay_is_told_in_a_workspace_of_several_roots(tmp_path, capfd):
@@ -1537,9 +1581,10 @@ def test_the_overlap_check_judges_each_glob_once_and_is_read_in_bounded_time(mon
     asked = []
     judge = kubernetes._too_broad
     monkeypatch.setattr(kubernetes, "_too_broad", lambda glob, *rest: asked.append(glob) or judge(glob, *rest))  # fmt: skip
-    started = time.perf_counter()
+    # CPU time: the clock's waiting under load does not count.
+    started = time.process_time()
     assert kubernetes.overlapping(document, scopes) == ""
-    assert time.perf_counter() - started < 5
+    assert time.process_time() - started < 5
     assert asked == ["shared/**"]
 
 
@@ -1574,20 +1619,50 @@ def test_a_kustomization_above_two_overlays_never_makes_them_one(tmp_path, capfd
     assert code == 1 and "which takes in the folders overlays/prod, overlays/stage:" in err, err
 
 
-def test_a_kustomization_file_s_name_is_taken_in_any_case(tmp_path, capfd):
+def test_a_kustomization_file_s_name_is_taken_in_any_case_where_the_tree_ignores_case(tmp_path, capfd, monkeypatch):  # fmt: skip
     files = OWN | {"overlays/stage/KUSTOMIZATION.YAML": "resources:\n  - es.yaml\n", "overlays/prod/Kustomization.yaml": "resources:\n  - es.yaml\n", "envs/qa/Kustomization.YML": "resources: []\n"}  # fmt: skip
-    (tmp_path / "tree" / "linked").mkdir(parents=True)
-    (tmp_path / "tree" / "linked" / "qa").symlink_to("../envs/qa")
-    graph, space = _tree(tmp_path, files, EVERY)
-    assert json.loads(graph.read_text())["kustomizations"] == ["envs/qa", "linked/qa", "overlays/prod", "overlays/stage"]  # fmt: skip
-    code, _, err = _plan(
-        capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json")
-    )
-    assert code == 1 and "which takes in the folders overlays/prod, overlays/stage:" in err, err
-    assert walk.is_kustomization("a/kustomization.YML") and not walk.is_kustomization(
-        "a/kustomizations.yaml"
-    )
-    assert walk.unit_roots(["a/KUSTOMIZATION.yaml", "b/Chart.yaml", "c/chart.yaml"]) == {"a", "b"}
+    for ignores, recorded, code_wanted in ((True, ["envs/qa", "linked/qa", "overlays/prod", "overlays/stage"], 1), (False, [], 0)):  # fmt: skip
+        monkeypatch.setattr(walk, "ignores_case", lambda path, ignores=ignores: ignores)
+        at = tmp_path / str(ignores)
+        (at / "tree" / "linked").mkdir(parents=True)
+        (at / "tree" / "linked" / "qa").symlink_to("../envs/qa")
+        graph, space = _tree(at, files, EVERY)
+        assert json.loads(graph.read_text())["kustomizations"] == recorded
+        code, _, err = _plan(capfd, graph, space, "--env", "stage,prod", "--out", str(at / "sync.json"))  # fmt: skip
+        # Where it does not, kustomize finds no kustomization: plain folders, deployed as they are.
+        assert code == code_wanted, err
+        if code:
+            assert "which takes in the folders overlays/prod, overlays/stage:" in err, err
+    # Outside a scan, and in one of a tree whose filesystem minds case, only kustomize's own names.
+    assert walk.is_kustomization("a/kustomization.yml") and not walk.is_kustomization("a/kustomization.YML")  # fmt: skip
+    assert walk.unit_roots(["a/KUSTOMIZATION.yaml", "b/Chart.yaml", "c/chart.yaml", "d/Kustomization"]) == {"b", "d"}  # fmt: skip
+    monkeypatch.setattr(walk, "ignores_case", lambda path: True)
+    with walk.cased([walk.Root(str(tmp_path / "True"))]):
+        assert walk.is_kustomization("a/kustomization.YML") and not walk.is_kustomization("a/kustomizations.yaml")  # fmt: skip
+        assert walk.unit_roots(["a/KUSTOMIZATION.yaml", "b/Chart.yaml", "c/chart.yaml"]) == {
+            "a",
+            "b",
+        }
+    assert not walk.is_kustomization("a/kustomization.YML")
+
+
+def test_whether_a_filesystem_ignores_case_is_asked_of_the_root_itself(tmp_path, monkeypatch):
+    real = os.path.realpath(tmp_path)
+    folds = os.path.exists(real.swapcase())
+    assert walk.ignores_case(str(tmp_path)) is folds
+    assert not walk.ignores_case(str(tmp_path / "nothing"))
+    # A path with no letter cannot be asked: taken as minding case.
+    monkeypatch.setattr(walk.os.path, "realpath", lambda path: "/")
+    assert not walk.ignores_case("/")
+    monkeypatch.undo()
+    # The scan asks it of its roots, given as one or several, by position or by name.
+    (tmp_path / "t").mkdir()
+    (tmp_path / "t" / "KUSTOMIZATION.YAML").write_text("resources: []\n")
+    for ignores in (True, False):
+        monkeypatch.setattr(walk, "ignores_case", lambda path, ignores=ignores: ignores)
+        wanted = ["."] if ignores else []
+        assert scan(str(tmp_path / "t"))["kustomizations"] == wanted
+        assert scan(root=[walk.Root(str(tmp_path / "t"))])["kustomizations"] == wanted
 
 
 def test_the_units_one_glob_takes_in_are_counted_in_bounded_time():
@@ -1600,9 +1675,10 @@ def test_the_units_one_glob_takes_in_are_counted_in_bounded_time():
         kubernetes.Scope("stage", ("apps/**",)),
         kubernetes.Scope("prod", ("apps/**", "x/**")),
     ]
-    started = time.perf_counter()
+    # CPU time: the clock's waiting under load does not count.
+    started = time.process_time()
     assert "and 23995 more" in kubernetes.overlapping(document, scopes)
-    assert time.perf_counter() - started < 5
+    assert time.process_time() - started < 5
 
 
 def test_a_unit_is_taken_in_by_its_folder_and_one_sound_glob_is_enough(tmp_path):

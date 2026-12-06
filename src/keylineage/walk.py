@@ -11,7 +11,9 @@ import os
 import posixpath
 import re
 import stat
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from .model import Note, bounded
@@ -91,20 +93,63 @@ DOTENV = re.compile(r"\.env(?:\.[A-Za-z0-9_.-]+)?|[A-Za-z0-9_.-]+\.env")
 
 KUSTOMIZATION_FILES = frozenset({"kustomization.yaml", "kustomization.yml", "Kustomization"})
 # A kustomization file's name in any case: on a filesystem that ignores case (macOS's, Windows'), kustomize
-# finds `KUSTOMIZATION.YAML` or `Kustomization.yaml` as it asks for its own names.
+# finds `KUSTOMIZATION.YAML` or `Kustomization.yaml` as it asks for its own names. On one that does not
+# (Linux's), it finds only its own names, and a file named otherwise is inert.
 _KUSTOMIZATION_NAMES = frozenset(name.casefold() for name in KUSTOMIZATION_FILES)
+# Whether the tree being scanned is on a filesystem that ignores case: set for each scan (`cased`).
+_IGNORES_CASE: ContextVar[bool] = ContextVar("keylineage_ignores_case", default=False)
+
+
+def ignores_case(path: str) -> bool:
+    """Whether the filesystem a directory is on finds it by its name in another case.
+
+    Args:
+        path: A directory.
+
+    Returns:
+        True when the directory is found by its path with every letter's case swapped; False when it
+        is not, or its path has no letter to swap.
+    """
+    real = os.path.realpath(path)
+    swapped = real.swapcase()
+    try:
+        return swapped != real and os.path.samefile(real, swapped)
+    except OSError:
+        return False
+
+
+@contextmanager
+def cased(roots: Sequence[Root]) -> Iterator[None]:
+    """Take kustomization files' names in any case while scanning roots of which one ignores case.
+
+    Asked once for each scan. Where some root is on a filesystem that ignores case, a name in another
+    case may be a kustomization there, and is taken as one in every root: more is counted, never less.
+
+    Args:
+        roots: The roots scanned.
+
+    Yields:
+        Nothing: the names are taken so until the scan ends.
+    """
+    token = _IGNORES_CASE.set(any(ignores_case(root.path) for root in roots))
+    try:
+        yield
+    finally:
+        _IGNORES_CASE.reset(token)
 
 
 def is_kustomization_name(name: str) -> bool:
-    """Whether a file's name is a kustomization file's, in any case.
+    """Whether a file's name is a kustomization file's: its own, or in any case where the tree ignores case.
 
     Args:
         name: A file's name, with no folder.
 
     Returns:
-        True when kustomize would take it as a folder's kustomization on a filesystem that ignores case.
+        True when kustomize would take it as a folder's kustomization on the scanned tree's filesystem.
     """
-    return name.casefold() in _KUSTOMIZATION_NAMES
+    return name in KUSTOMIZATION_FILES or (
+        _IGNORES_CASE.get() and name.casefold() in _KUSTOMIZATION_NAMES
+    )
 
 
 # A glob's parts: a character as written, `?` (one character of a name), `*` (any of a name), `**/`
@@ -378,14 +423,14 @@ def _twice(repository: str, first: Root, second: Root) -> ValueError:
 
 
 def is_kustomization(rel: str) -> bool:
-    """Return whether `rel` is a Kustomize manifest (`kustomization.yaml`, `.yml`, or `Kustomization`, in any case).
+    """Return whether `rel` is a Kustomize manifest (`kustomization.yaml`, `.yml`, or `Kustomization`; `is_kustomization_name`).
 
     Args:
         rel: The file's repository-relative path.
 
     Returns:
         True when the file is a Kustomize manifest: `kustomization.yaml`, `.yml`, or `Kustomization`,
-        in any case.
+        in any case where the tree ignores case.
     """
     return is_kustomization_name(posixpath.basename(rel))
 

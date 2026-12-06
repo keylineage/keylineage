@@ -461,7 +461,7 @@ def test_remote_fetch_refuses_bad_host_symlinks_and_gitdir_file(tmp_path):
 def test_what_is_never_shown_is_every_control_format_and_separator_and_what_shows_as_nothing():
     # Every code point of the categories, as this Python's Unicode knows them; beyond them, only those named, or
     # what a later Unicode may make one of them and this Python does not know yet.
-    named = {*range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0), *range(0x180B, 0x1810), 0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0}  # fmt: skip
+    named = {*range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0), *range(0x180B, 0x1810), 0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0}  # fmt: skip
     taken = {point for point in range(sys.maxunicode + 1) if _NOT_SHOWN.match(chr(point))}
     kinds = {point for point in range(sys.maxunicode + 1) if unicodedata.category(chr(point)) in {"Cc", "Cf", "Zl", "Zp"}}  # fmt: skip
     assert kinds <= taken

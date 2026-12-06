@@ -985,7 +985,7 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
             unnamed = not minor.isdigit() or int(minor) < 8
             if unnamed or (compared and (1, int(minor)) < kubernetes.GRAPH_SCHEMA):
                 lacks = [
-                    *(["record which folders hold a kustomization"] if compared else []),
+                    *([f"record which folders hold a kustomization (the workspace declares {len(scopes)} environments)"] if compared else []),
                     *(["list what a kustomization's namePrefix or nameSuffix renames, nor apply its namespace"] if unnamed else []),
                 ]  # fmt: skip
                 raise ValueError(
@@ -1006,8 +1006,9 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                 )
             ):
                 raise ValueError(
-                    f"{bounded(path)} does not record which folders hold a kustomization, as a graph of schema "
-                    f"{bounded(schema)} does: scan again"
+                    f"{bounded(path)} does not record which folders hold a kustomization, and which kustomizations "
+                    f"each takes in, as a graph of schema {bounded(schema)} does (the workspace declares "
+                    f"{len(scopes)} environments): scan again"
                 )
             overlap = kubernetes.overlapping(loaded[path], list(scopes.values()))
             if overlap:

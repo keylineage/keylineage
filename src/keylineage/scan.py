@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import ParamSpec, TypeVar, cast
 
 from . import deadcode, rendered, serving
 from .lines import LineIndex
@@ -33,6 +35,7 @@ from .readers import (
 )
 from .walk import (
     Root,
+    cased,
     is_buildkite_hook,
     is_c_family,
     is_compose,
@@ -70,6 +73,24 @@ WRITTEN = frozenset(
 )
 
 
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _cased(scanning: Callable[_P, _T]) -> Callable[_P, _T]:
+    """Scan with kustomization files' names taken as the roots' filesystems take them (`walk.cased`)."""
+
+    @functools.wraps(scanning)
+    def scan(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        root = args[0] if args else kwargs["root"]
+        roots = [Root(root)] if isinstance(root, str) else list(cast("Sequence[Root]", root))
+        with cased(roots):
+            return scanning(*args, **kwargs)
+
+    return scan
+
+
+@_cased
 def scan(
     root: str | Sequence[Root],
     exclude: Sequence[str] = (),

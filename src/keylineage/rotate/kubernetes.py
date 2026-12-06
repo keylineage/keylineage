@@ -668,7 +668,7 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
     folders = tree.folders
     plain = len([unit for unit in taken if unit in folders]) < 2
     # The folder a remedy names by a glob of its own: the tree's top has none but `**`, which takes in all.
-    example = taken[1] if taken[0] == "." else taken[0]
+    example = _own_glob(taken[1] if taken[0] == "." else taken[0], taken)
     # A kustomization the glob deploys that takes in several of what it counts, from outside its own
     # folder: if only it is deployed, a glob of its folder alone takes in none of them.
     several = sorted(
@@ -680,12 +680,12 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
         and not any(child.startswith(f"{by}/") for child in tree.takes_in[by])
     )
     if several:
-        child = min(tree.takes_in[several[0]] & set(taken))
+        child = _own_glob(min(tree.takes_in[several[0]] & set(taken)), taken)
         return (
             f"by the glob {bounded(glob)!r}, which takes in the folders {_names([bounded(unit) for unit in taken])}: "
             f"{bounded(several[0])} takes in several kustomizations, and each may be deployed on its own",
             f"if only {bounded(several[0])} is deployed, name {bounded(several[0])}/** in both; if each is, "
-            f"name each by a glob of its own in each (as {bounded(child)}/**)",
+            f"name each by a glob of its own in each (as {child})",
             plain,
         )
     # A unit taken in only by files read from outside its folder: a base, as that unit deploys it.
@@ -706,10 +706,27 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
         )
     return (
         f"by the glob {bounded(glob)!r}, which takes in the folders {_names([bounded(unit) for unit in taken])}",
-        "if both deploy each, name each by a glob of its own in each (as "
-        f"{bounded(example)}/**); if not, narrow it in each to that environment's own folder",
+        f"if both deploy each, name each by a glob of its own in each (as {example}); if not, narrow it "
+        "in each to that environment's own folder",
         plain,
     )
+
+
+def _own_glob(unit: str, taken: Sequence[str]) -> str:
+    """A glob of one unit's own: its folder's, or its own files' beside the first unit inside it.
+
+    Args:
+        unit: A unit a glob takes in.
+        taken: Every unit the glob takes in.
+
+    Returns:
+        `unit/**`; or, when another unit is inside it, `unit/*.yaml and inner/**`, as `unit/**` would
+        take that one in too.
+    """
+    inner = [other for other in taken if other.startswith(f"{unit}/")]
+    if inner:
+        return f"{bounded(unit)}/*.yaml and {bounded(inner[0])}/**"
+    return f"{bounded(unit)}/**"
 
 
 def _unread_kustomizations(every: set[str], recorded: set[str]) -> set[str]:
