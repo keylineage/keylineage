@@ -722,6 +722,7 @@ def test_every_name_a_project_is_matched_by_normalizes_to_its_segment(segment):
 # --- Standardized twins: the new key under its policy name too (part 3b) ------------------------------
 
 TWIN = "PINECONE__PROD__PROJECT_EDITOR"
+ARN = "aws-sm:arn:aws:secretsmanager:us-east-1:123456789012:secret:ml/pinecone-AbCdEf"
 
 
 def test_a_store_s_twin_is_the_same_secret_s_field_or_the_same_scope_s_key():
@@ -731,8 +732,10 @@ def test_a_store_s_twin_is_the_same_secret_s_field_or_the_same_scope_s_key():
     assert stores.standardized(hosted, TWIN).spec == f"databricks:[dbc-1.cloud.databricks.com]ml/{TWIN}"  # fmt: skip
     nested = stores.parse("vault:[team/kv]a/b/c#token")
     assert stores.standardized(nested, TWIN).spec == f"vault:[team/kv]a/b/c#{TWIN}"
-    for other in ("aws-sm:app/key", "azure-kv:kv-prod/key"):
-        assert stores.standardized(stores.parse(other), TWIN) is None
+    # Every other store's twin is beside it too, as each store spells the name (tests/test_rotate_twins.py); a secret
+    # named by its ARN has none, since the ARN of one not yet made is not known.
+    assert stores.standardized(stores.parse("azure-kv:kv-prod/key"), TWIN).spec == "azure-kv:kv-prod/PINECONE--PROD--PROJECT-EDITOR"  # fmt: skip
+    assert stores.standardized(stores.parse(ARN), TWIN) is None
 
 
 def test_introduce_writes_each_twin_once_and_says_which_stores_have_none():
@@ -740,12 +743,12 @@ def test_introduce_writes_each_twin_once_and_says_which_stores_have_none():
         VAULT,
         SCOPE,
         "databricks:ml-scope/other-key",  # the same scope: one twin for both
-        "azure-kv:kv-prod/pinecone",
+        ARN,
         link_names=True,
     )
     inputs = dict(plan.inputs)
     assert inputs["links"] == f"{VAULT} -> vault:[secret]ml/pinecone#{TWIN}, {SCOPE} -> databricks:ml-scope/{TWIN}"  # fmt: skip
-    assert inputs["not_linked"] == "azure-kv:kv-prod/pinecone"
+    assert inputs["not_linked"] == ARN
     links = [step for step in plan.steps if step.id.startswith("link-")]
     assert [step.id for step in plan.steps[-2:]] == ["link-1", "link-2"]
     assert links[0].says == f"Write the new value under its standardized name, vault:[secret]ml/pinecone#{TWIN}, beside {VAULT}"  # fmt: skip
@@ -760,7 +763,7 @@ def test_introduce_writes_each_twin_once_and_says_which_stores_have_none():
     # A store already under its name is its own twin, and is not written twice.
     named = plan_for(VAULT, f"vault:[secret]ml/pinecone#{TWIN}", link_names=True)
     assert dict(named.inputs)["links"] == "none"
-    none = plan_for("azure-kv:kv-prod/pinecone", link_names=True)
+    none = plan_for(ARN, link_names=True)
     assert dict(none.inputs)["links"] == "none"
 
 

@@ -30,7 +30,7 @@ from ..verify import _TRACES, HISTORY_ENABLED, PROFILE, aws_environment, history
 from . import gcp_iam, http, kubectl
 from . import stores as store_module
 from .plan import FLAGS, Plan, PlanError, Step, capturable, choose, fill, named, placeholders
-from .stores import SSM_FILTER, SSM_KEY, ssm_query
+from .stores import SM_KEY_QUERY, SM_NAME_FILTER, SSM_FILTER, SSM_KEY, sm_query, ssm_query
 
 STEP_TIMEOUT_SECONDS = 120
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -72,6 +72,7 @@ READS: dict[str, set[tuple[str, ...]]] = {
         ("iam", "list-access-keys"),
         ("iam", "get-access-key-last-used"),
         ("secretsmanager", "describe-secret"),
+        ("secretsmanager", "list-secrets"),
         ("ssm", "describe-parameters"),
     },
     "az": {
@@ -103,6 +104,7 @@ READ_OPTIONS = {
         "--access-key-id",
         "--secret-id",
         "--parameter-filters",
+        "--filters",
     },
     "az": {
         "--query",
@@ -133,6 +135,7 @@ QUERIES = re.compile(
     rf"|length\(\[\?keyId=={_ID}(?: \|\| keyId=={_ID})*\]\)"
     r"|join\(' in ', \[user\.name, name\]\)|join\(',', sort\(\[\]\.keyName\)\)|length\(@\)"
     rf"|\[\?name=={_ID}\]\.name \| \[0\]"
+    rf"|{re.escape(SM_KEY_QUERY)}"
 )
 # Any other value a read is given: a name, an id, an ARN, a region. Never a URL or a file, which the aws tool would follow
 # and send (the audit of 2026-11-29, S1): `file://`, `fileb://`, `http://`, `https://`.
@@ -251,16 +254,26 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
         or options.get("--output") != "json"
     ):
         return "a read of Parameter Store is of one parameter, by its exact name, for its KMS key and tier as JSON"
+    # Whether one secret is listed, by its exact name: unfiltered, `list-secrets` lists them all, with their tags.
+    secrets = path == ["secretsmanager", "list-secrets"]
+    if "--filters" in options and not secrets:
+        return "--filters is not an option keylineage gives this read"
+    if secrets and (
+        (listed := SM_NAME_FILTER.fullmatch(options.get("--filters", ""))) is None
+        or options.get("--query") != sm_query(listed["name"])
+        or options.get("--output") != "json"
+    ):
+        return "a list of Secrets Manager secrets is of one, by its exact name, for its name alone as JSON"
     if path[-2:] == ["keys", "list"] and options.get("--query") not in KEY_QUERIES:
         return (
             "a list of keys without the query that keeps only their names or number prints the keys"
         )
     for name, value in options.items():
-        # A parameter's query was checked above, whole: it is given no other read.
-        if name == "--query" and not parameters and not QUERIES.fullmatch(value):
+        # A parameter's query, or a list of secrets', was checked above, whole: it is given no other read.
+        if name == "--query" and not (parameters or secrets) and not QUERIES.fullmatch(value):
             return f"its query {bounded(value)!r} is not one a recipe writes"
         if (
-            name not in ("--query", "--parameter-filters")
+            name not in ("--query", "--parameter-filters", "--filters")
             and value
             and not PLAIN_VALUE.fullmatch(value)
         ):

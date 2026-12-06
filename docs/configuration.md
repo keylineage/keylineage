@@ -941,8 +941,36 @@ exist: a field is written alone, and the secret's other fields are kept. The nex
 
 ### Standardized store entries (`naming plan --entries`)
 
-A rotation with `--link-names` writes the new key under its standardized name beside the old one:
-a field of the same Vault secret, or a key of the same Databricks scope. Once those twins are stated
+A rotation with `--link-names` writes the new key under its standardized name beside the old one,
+in every store, as the store spells the name:
+
+| Store | Twin of the old entry | Its name |
+|---|---|---|
+| Vault | a field of the same secret | `PINECONE__PROD__PROJECT_EDITOR` |
+| Databricks | a key of the same scope | `PINECONE__PROD__PROJECT_EDITOR` |
+| Azure Key Vault | a secret of the same vault | `PINECONE--PROD--PROJECT-EDITOR` |
+| AWS Secrets Manager | a secret on the same path, account and region | `ml/PINECONE__PROD__PROJECT_EDITOR` |
+| AWS Parameter Store | a parameter on the same path, account and region | `/ml/PINECONE__PROD__PROJECT_EDITOR` |
+| GitHub Actions | a secret of the same repository | `PINECONE__PROD__PROJECT_EDITOR` |
+
+Key Vault takes no `_` in a name, so each is a `-` there; a policy's name holds no `-`, so the
+spelling is undone exactly. A Secrets Manager twin is a new secret: before anything is made, the
+plan reads the KMS key the old secret is under, and that no secret of the twin's name is there yet
+(one that is stops the plan; one scheduled for deletion is not listed, and stops the write after
+the key is made instead, so restore or delete it first). The twin is made under that key; its resource policy, tags and
+replicas are not copied. A parameter twin is a SecureString with the old parameter's KMS key and
+tier. A GitHub twin is read back by its name once written. An entry has no twin where the store
+would not take the name: a Secrets Manager secret named by its ARN, a Key Vault name over 127
+characters, a parameter led by `aws` or `ssm`, a GitHub name led by `GITHUB_`; the plan lists those
+as `not_linked`.
+
+A twin is a new place the key is read from, so whoever reads the old entry must be able to read
+it: a Vault field or a Databricks key is under the same policy as its secret or scope, but an IAM
+policy, a Key Vault role or a resource policy may name secrets one by one. Writing twins changes
+nothing that reads a key. `naming plan --entries` moves references to Vault and Databricks twins;
+for the other stores, move them by hand once the readers can read the twin.
+
+Once those twins are stated
 as copies of the credential, `naming plan --entries` moves every reference the files make to an old
 entry so it names the twin instead:
 
