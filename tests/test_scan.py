@@ -216,11 +216,13 @@ def test_globs_match_whole_paths():
 
 def test_a_glob_of_many_stars_is_matched_at_once_not_by_backtracking():
     # As a regular expression, this glob took 49 seconds on one name of 60 characters.
-    started = time.monotonic()
+    started = (
+        time.process_time()
+    )  # the time spent, not the clock's: a loaded machine does not fail it
     assert not compile_glob("**a**a**a**a**a**a**a**ab").fullmatch("a" * 60)
     assert not compile_glob("*a*a*a*a*a*a*a*ab").fullmatch("a" * 500)
     assert compile_glob("*a*a*a*a*a*a*a*a").fullmatch("a" * 500)
-    assert time.monotonic() - started < 2
+    assert time.process_time() - started < 2
 
 
 def test_a_unit_is_the_nearest_chart_or_kustomization_else_the_directory(tmp_path: Path):
@@ -271,9 +273,11 @@ def test_an_alias_heavy_manifest_costs_no_more_than_its_size(tmp_path: Path):
         encoding="utf-8",
     )
 
-    started = time.monotonic()
+    started = (
+        time.process_time()
+    )  # the time spent, not the clock's: a loaded machine does not fail it
     document = scan(str(tmp_path))
-    elapsed = time.monotonic() - started
+    elapsed = time.process_time() - started
 
     assert node_ids(document, "k8s-secret") == ["k8s-secret:.:_/registry"]
     assert elapsed < 20, f"took {elapsed:.1f}s"
