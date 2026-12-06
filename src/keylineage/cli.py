@@ -30,6 +30,7 @@ from . import (
     probes,
     rendered,
     samekey,
+    settings,
     suggest,
     tools,
     unbind,
@@ -598,8 +599,18 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
                 for one in github_probe.from_inventory(path, args.host)
             ),
         ]
+        # gh sends GH_ENTERPRISE_TOKEN to any host but github.com's: one is probed only once the settings list it, as
+        # a plan's is (the contract re-check of #25).
+        host = args.host.lower()
+        if host != settings.GITHUB and host not in settings.github_hosts():
+            raise ValueError(
+                f"{bounded(args.host)} is not github.com, nor a host listed in keylineage's settings ([github] hosts "
+                f"in {settings.shown()}): a GitHub Enterprise Server host is probed only once listed there"
+            )
+        # Its gh is given no GH_HOST (`probe._environment`); the probe reads the shell's to say why it asks no
+        # organisation where the shell's gh would ask another host.
         document = github_probe.probe_github(
-            args.host, repositories, run_tool, now, time.sleep, pause, bound
+            args.host, repositories, run_tool, now, time.sleep, pause, bound, environ=os.environ
         )
         shown = github_probe.summary(document)
     else:
@@ -1359,7 +1370,8 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
                 *guard.environments_unlisted(graph, stores),
             ]
             if graph is not None
-            else ([guard.NOT_CHECKED] if stores else [])
+            # Nor which environments hold a repository's secret (the contract re-check of #20, B).
+            else ([guard.NOT_CHECKED, *guard.environments_unlisted({}, stores)] if stores else [])
         )
         if args.credential:
             # A copy left out though a plan could write it is said so: the approver sees what the plan does not do.

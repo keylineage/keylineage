@@ -59,10 +59,18 @@ and `--query` of its own options, so an edited plan cannot add `--endpoint-url`,
 `--no-verify-ssl` or `--debug`.
 
 `gh` asks only github.com, or a GitHub Enterprise Server host you list in keylineage's own settings
-(`~/.config/keylineage/config.toml`, `[github] hosts`): a plan or graph that names another host is
-refused before any step runs, since `gh` would send `GH_ENTERPRISE_TOKEN` there and seal the value
-with whatever key that host gave. Only `gh` is given a GitHub token, the enterprise ones only for a
-listed host, and `gh` is given no CA of the shell's (`SSL_CERT_FILE`, `SSL_CERT_DIR`).
+(`$XDG_CONFIG_HOME/keylineage/config.toml`, or `~/.config/keylineage/config.toml`; `[github]
+hosts`): a plan or graph that names another host is refused before any step runs, since `gh` would
+send `GH_ENTERPRISE_TOKEN` there (it does to every host but github.com, `*.ghe.com` and
+`github.localhost`) and seal the value with whatever key that host gave. Every `gh` command of a
+plan must be the one keylineage writes for its store, whole, so no option or URL added to it reaches
+another host. The settings file is read only when it is a regular file, yours, and written by no one
+else (or a link to such a file, or to one of root's), and is looked for only under an absolute
+home folder. Only `gh` is given a GitHub token, the
+enterprise ones only for a listed host, in a plan and in a probe alike (a probe of an unlisted host
+is refused), and `gh` is given no `GH_HOST`, `GH_REPO` or CA of the shell's (`SSL_CERT_FILE`,
+`SSL_CERT_DIR`). `repos` gives a GitHub token to `gh` and to `git` with `gh` as its credential
+helper, and to no `glab`.
 
 `rotate check` and `rotate apply` add a line for each step to a log beside the plan
 (`PLAN.json.log`). The log is opened before any step runs. A link or anything but a regular file where
