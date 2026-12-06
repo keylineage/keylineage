@@ -55,6 +55,10 @@ refused before any step runs, since `gh` would send `GH_ENTERPRISE_TOKEN` there 
 with whatever key that host gave. Only `gh` is given a GitHub token, the enterprise ones only for a
 listed host, and `gh` is given no CA of the shell's (`SSL_CERT_FILE`, `SSL_CERT_DIR`).
 
+`rotate check` and `rotate apply` add a line for each step to a log beside the plan
+(`PLAN.json.log`). A link or anything but a regular file where the log goes is refused, not written
+through, and so is one where a plan goes.
+
 ## What it asks
 
 - **Vendor tools, and `curl` for a vendor with none.** `keylineage` has no network code of its own. Remote
@@ -114,6 +118,10 @@ listed host, and `gh` is given no CA of the shell's (`SSL_CERT_FILE`, `SSL_CERT_
   it could not see.
 - **Who read a secret.** keylineage learns this only from AWS CloudTrail and Vault's audit log, and only
   when you run the matching probe. Other stores keep such logs too, and keylineage does not read them.
+- **That the plans of several environments ran in order.** A plan of `--env` that runs after another
+  is applied only when the other's log shows it applied with every step ok. That is a guard against
+  applying them out of order by mistake, not a control: anyone who can write the plans' folder can
+  write a log that satisfies it, and the cluster may have changed since.
 - **Anything outside the trees and probes you gave it.** An image built elsewhere, a repository it was
   not given, or a store it was not asked about is not in the graph.
 

@@ -60,10 +60,20 @@ table, which `rotate plan kubernetes-sync --env NAME` reads (a scan does not):
     renders = ["renders/prod.yaml"]             # a chart's render for it, as `rendered` gives one
 
 `paths` are globs over the files of the tree, as `exclude`'s are: `*` stays inside one name, `**`
-crosses directories. A base an overlay takes in is read in the overlay's unit, so `overlays/prod/**`
-takes in the base too, as deployed there. A chart's templates are the same files in every
-environment, so a render is told by its own file, `renders`, from the workspace file's directory.
-Two environments may name one context only with no namespace in common.
+crosses directories. A glob of every file (`**`, `*/**`) is refused: it would take in every other
+environment's manifests. A base an overlay takes in is read in the overlay's unit, so
+`overlays/prod/**` takes in the base too, as deployed there. A chart's templates are the same files in
+every environment, so a render is told by its own file, `renders`, down from the workspace file's
+directory. Two environments may name one context only with no namespace in common.
+
+An environment of several namespaces may say which manifests each namespace's plan takes, as a table:
+
+    [environments.prod.namespaces]
+    ml = ["overlays/prod-ml/**"]
+    web = ["overlays/prod-web/**"]
+
+A manifest that states no namespace, which `paths` alone take in, is then in no plan of it: which
+namespace it is deployed to is not known.
 """
 
 from __future__ import annotations
@@ -116,6 +126,19 @@ class Environment:
     namespaces: tuple[str, ...]
     paths: tuple[str, ...]
     renders: tuple[str, ...] = field(default=())
+    # The globs each namespace's plan takes, when `namespaces` is a table; empty when it is a list.
+    mapped: tuple[tuple[str, tuple[str, ...]], ...] = field(default=())
+
+    def globs(self, namespace: str) -> tuple[str, ...]:
+        """The globs that take a manifest into `namespace`'s plan alone.
+
+        Args:
+            namespace: One of the environment's namespaces.
+
+        Returns:
+            Its globs under `[environments.NAME.namespaces]`; none when `namespaces` is a list.
+        """
+        return dict(self.mapped).get(namespace, ())
 
 
 @dataclass(frozen=True)
@@ -303,31 +326,73 @@ def _environments(name: str, tables: object, here: str) -> tuple[Environment, ..
             )
 
         def listed(
-            key: str, pattern: str, what: str, entry: dict = entry, env: str = env
+            key: str,
+            pattern: str,
+            what: str,
+            entry: dict = entry,
+            env: str = env,
+            label: str = "",
         ) -> tuple[str, ...]:
             values = entry.get(key, [])
+            if (
+                key == "namespaces"
+                and isinstance(values, dict)
+                and 0 < len(values) <= MAX_ITEMS
+                and all(isinstance(v, str) and re.fullmatch(pattern, v) for v in values)
+            ):
+                return tuple(values)
             if (
                 not isinstance(values, list)
                 or len(values) > MAX_ITEMS
                 or not all(isinstance(v, str) and re.fullmatch(pattern, v) for v in values)
                 or len(set(values)) != len(values)
             ):
-                raise ValueError(f"{name}: environment {env}'s {key} are {what}, each once")
+                raise ValueError(
+                    f"{name}: environment {env}'s {label or key} are {what}, each once"
+                )
             return tuple(values)
 
         namespaces = listed("namespaces", kubectl.NAMESPACE, "Kubernetes namespaces")
         paths = listed("paths", r"[^\x00-\x1f\x7f]{1,1024}", "globs of the tree's files")
         renders = listed("renders", r"[^\x00-\x1f\x7f]{1,1024}", "a chart's rendered files")
-        if not namespaces or not (paths or renders):
+        # `namespaces` as a table: each namespace's own manifests.
+        table = entry.get("namespaces")
+        table = table if isinstance(table, dict) else {}
+        mapped = tuple(
+            (
+                namespace,
+                listed(
+                    namespace,
+                    r"[^\x00-\x1f\x7f]{1,1024}",
+                    "globs of the tree's files",
+                    table,
+                    label=f"namespaces.{namespace}",
+                ),
+            )
+            for namespace in (namespaces if table else ())
+        )
+        if not namespaces or not (paths or renders or any(globs for _, globs in mapped)):
             raise ValueError(
                 f"{name}: environment {env} names its namespaces, and its manifests as paths or renders"
             )
-        for glob in paths:
+        for glob in [*paths, *(glob for _, globs in mapped for glob in globs)]:
             climbs = {"", ".", ".."} & set(glob.split("/"))
             if glob.startswith("/") or "\\" in glob or climbs:
                 raise ValueError(
                     f"{name}: environment {env}'s path {bounded(glob)!r} is not a glob of the tree's files: "
                     "a path down from its top, as overlays/prod/**"
+                )
+            # A glob of every file takes in every other environment's manifests too, without a word.
+            if set(glob.split("/")) <= {"*", "**"}:
+                raise ValueError(
+                    f"{name}: environment {env}'s path {bounded(glob)!r} takes in every file of the tree, every other "
+                    "environment's too: name the manifests deployed there, as overlays/prod/**"
+                )
+        for render in renders:
+            if os.path.isabs(render) or "\\" in render or ".." in render.split("/"):
+                raise ValueError(
+                    f"{name}: environment {env}'s render {bounded(render)!r} is not a file down from the "
+                    "workspace file's directory"
                 )
         for other in found:
             shared = sorted(set(other.namespaces) & set(namespaces))
@@ -343,6 +408,7 @@ def _environments(name: str, tables: object, here: str) -> tuple[Environment, ..
                 namespaces,
                 paths,
                 tuple(os.path.normpath(os.path.join(here, r)) for r in renders),
+                mapped,
             )
         )
     return tuple(found)

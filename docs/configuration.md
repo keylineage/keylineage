@@ -790,8 +790,26 @@ and prod may still hold it. Every plan before the last says so, naming the last.
 
 - **An environment.** `context` is one context of your kubeconfig. `namespaces` are one or more, one
   plan each; `--namespace` narrows that to one. `paths` are globs over the tree's files as the graph
-  names them (`*` inside one name, `**` across directories). Two environments may share a context
+  names them (`*` inside one name, `**` across directories). A glob of every file (`**`, `*/**`) is
+  refused: it would take in every other environment's manifests. Two environments may share a context
   only with no namespace in common. A table keylineage cannot take is refused, saying why.
+- **An environment of several namespaces.** A manifest that states its namespace is in that
+  namespace's plan. One that states none is in no plan of the environment, and is listed: which
+  namespace it is deployed to is not known. Say which, as a table of each namespace's own globs:
+
+  ```toml
+  [environments.prod]
+  context = "prod-eu"
+  [environments.prod.namespaces]
+  ml = ["deploy/overlays/prod-ml/**"]
+  web = ["deploy/overlays/prod-web/**"]
+  ```
+
+  `paths` may stand beside the table, for manifests that state their namespace.
+- **Overlapping environments.** Two environments whose different globs both take in one overlay are
+  refused: `deploy/**` in dev takes in prod's overlay too. Two that declare the same globs deploy one
+  overlay to two clusters, and each plan has its objects; so does a plain file both take in. Each
+  plan says so, naming the other environment.
 - **Which objects are an environment's.** An ExternalSecret or a workload is an environment's when
   its file matches one of its `paths`, or when it is read in a unit that does. Kustomize: the scan
   follows an overlay's `resources` and `bases` inside the tree, and reads a base once in the unit
@@ -802,15 +820,18 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   every object the overlay takes in, its bases' included, the outermost first. So an overlay with
   `namespace: ml-prod` deploys the base to `ml-prod`, and prod declares `namespaces = ["ml-prod"]`. A
   file taken in under two namespaces is given neither, and listed.
-- **What the scan cannot place.** `namePrefix` and `nameSuffix` are not applied, and are listed as not
-  handled: a plan uses the files' names, so under them its reads before any change find nothing, and
-  it stops. Refresh those by hand. A remote base (`git::`, `github.com/...`) is not followed, and is
+- **What the scan cannot place.** `namePrefix` and `nameSuffix` are not applied. A plan does not
+  refresh or restart an object read in a unit they rename: it lists it, "read in overlays/stage, whose
+  namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with
+  --external-secret". Name it by its name in the cluster, in a plan of that environment alone. A remote base (`git::`, `github.com/...`) is not followed, and is
   listed. A transform the scan does not apply (`patches`, `components`, `replacements` and the rest)
   is listed, as before.
 - **A chart.** A chart's templates are the same files in every environment, so a chart is told apart
-  by its render: name the render an environment deploys under `renders` (from the workspace file's
-  folder). One scan reads one render of a chart, so scan each environment's render on its own and
-  give each plan its graph: `--graph dev=graph.dev.json --graph prod=graph.prod.json`. A plain
+  by its render: name the render an environment deploys under `renders` (a file down from the
+  workspace file's folder; a link is not followed). A plan of an environment is refused unless its
+  graph was scanned with that render ("environment dev deploys renders/dev.yaml, which graph.json was
+  not scanned with"). One scan reads one render of a chart, so scan each environment's render on its
+  own and give each plan its graph: `--graph dev=graph.dev.json --graph prod=graph.prod.json`. A plain
   `--graph G` is the graph of every environment not named. The chain holds across them:
 
   ```sh
@@ -824,11 +845,14 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   to the environment it is deployed to, or plan it with `--context`. What another environment takes in
   is that environment's cluster, and left out of this plan. So is what the scan could not read in a
   file only another environment takes in: an entry is judged by the units its file is read in, or by
-  the file alone. What the scan could not read in a file no environment takes in is in every plan.
+  the file alone, and counted on one line. What the scan could not read in a file no environment
+  takes in is in every plan. A plan lists at most 20 lines of each kind, then a count of the rest,
+  and names at most 5 ExternalSecrets in one line.
 - **Files.** `--out sync.json` writes `sync.ENV.json`, or `sync.ENV.NAMESPACE.json` for an environment
-  of several namespaces. Every plan is made before any is written: if one cannot be made, none is.
-  The usual cause is a namespace an environment declares where the credential is not deployed: the
-  error names it. Remove it from the environment, or plan the others with `--namespace`.
+  of several namespaces. In a chain, a namespace with nothing of the credential to refresh is left
+  out, with a line that says so; if none has anything, the plan is refused. Every plan is made, and
+  every place it goes checked, before any is written: if one cannot be made, or a link or anything
+  but a file is where one goes, none is. Each is written beside its place and then renamed into it.
 - **The plan says which environment.** Its inputs record `env`, and each after the first records
   `after`, the hash of the plan before it. The text above the hash names the environment, its
   context and namespace, and the plan it runs after.
@@ -836,12 +860,15 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   without `--env` works as before, and its plans keep their hash.
 
 **The order, and what it rests on.** `rotate apply` writes a log beside each plan it runs
-(`sync.dev.json.log`), a line for each step. A plan that records `after` is refused unless a log in its
-own folder shows an apply of the plan of that hash in which every step was `ok`: every read, every
-change, and every wait passed. A run that failed does not count; a later run that succeeded does. A
-check changes nothing and is not held back.
+(`sync.dev.json.log`), a line for each step, each with the run's id; a link where the log goes is
+refused, not written through. A plan that records `after` is refused unless, in its own folder, the
+log beside the plan of that hash shows a run with an `ok` line for every one of that plan's steps:
+every read, every change, and every wait passed. A run that failed, or was cut short, does not
+count; a later run that succeeded does. A check changes nothing and is not held back. The refusal
+says which logs it could not read, and why.
 
-What it proves is what the log says, and no more:
+It is a guard against applying plans out of order by mistake, not a control. What it proves is what
+the log says, and no more:
 
 - the log is a file: anyone who can write that folder can write one, and a log copied from elsewhere
   counts;
@@ -849,7 +876,8 @@ What it proves is what the log says, and no more:
 - the context's name is what was checked, not the server it points to;
 - only plans made together, by one `--env A,B,C`, are ordered. A plan made alone with `--env prod`
   records no `after`, and runs whenever it is approved;
-- at most 256 logs in the folder, each at most 16 MiB, are read: a log past those is not seen.
+- only logs named `PLAN.json.log` beside a plan of that hash are read, no link followed: at most 256
+  of them, each at most 16 MiB.
 
 **One key for every environment, or one each.** When dev, stage and prod read the same store entry, it
 is one credential, and `--env dev,stage,prod` orders its refresh across the three. When each reads its

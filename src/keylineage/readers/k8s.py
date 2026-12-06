@@ -63,6 +63,8 @@ READER_AVP = "avp.secret-placeholder"
 READER_ES = "eso.external-secret"
 READER_STORE = "eso.secret-store"
 READER_VSO = "vso.vault-secret"
+# An object a kustomization renames: what a plan names it by is not its name in the cluster.
+READER_RENAMED = "kustomize.renamed"
 READER_SEALED = "sealed-secrets.sealed-secret"
 READER_CSI = "csi.secret-provider-class"
 READER_CLUSTER_ES = "eso.cluster-external-secret"
@@ -294,11 +296,14 @@ class _Context:
         facts: Facts,
         index: LineIndex,
         namespace: str = "",
+        renamed: str = "",
     ) -> None:
         self.rel = rel
         self.unit = unit
         # The namespace a kustomization gives every object of this file in this unit; empty for none.
         self.namespace = namespace
+        # What renames this file's objects in this unit, not applied (`namePrefix`); empty for none.
+        self.renamed = renamed
         self.repository = repository
         self.facts = facts
         self.index = index
@@ -341,6 +346,7 @@ def read(
     facts: Facts,
     index: LineIndex,
     namespace: str = "",
+    renamed: str = "",
 ) -> None:
     """Parse Kubernetes/ESO/Argo YAML manifests in `text` and record secret facts.
 
@@ -353,6 +359,8 @@ def read(
         index: Precomputed `LineIndex` for `text`.
         namespace: The namespace a kustomization gives the file's objects in this unit, which
             replaces theirs, as Kustomize does; empty for none.
+        renamed: The renames a kustomization sets on the file's objects in this unit, which are not
+            applied: each workload and ExternalSecret is recorded as renamed. Empty for none.
     """
     if "apiVersion" not in text or _READ_KIND.search(text) is None:
         return
@@ -362,7 +370,7 @@ def read(
         facts.notes.add(
             Note(rel, kind, "structure not read past the error; line patterns still apply")
         )
-    context = _Context(rel, unit, repository, facts, index, namespace)
+    context = _Context(rel, unit, repository, facts, index, namespace, renamed)
     for document in documents:
         if scalar(child(document, "kind")) == "List":
             for item in items(child(document, "items")):
@@ -404,6 +412,8 @@ def _object(c: _Context, obj: yaml.Node) -> None:
         c.unresolved(namespace_node, READER_OBJECT, f"{kind} namespace is templated", namespace)
         return
     namespace = c.namespace or namespace or NOT_WRITTEN
+    if c.renamed and (kind in _POD_SPEC or kind == "ExternalSecret"):
+        _renamed(c, obj, kind, namespace, name, name_node or obj)
     if kind in _POD_SPEC:
         _workload(c, obj, kind, namespace, name)
     elif kind == "Secret":
@@ -418,6 +428,32 @@ def _object(c: _Context, obj: yaml.Node) -> None:
         _provider_class(c, obj, namespace, name)
     else:
         _store(c, obj, kind, namespace, name)
+
+
+def _renamed(
+    c: _Context, obj: yaml.Node, kind: str, namespace: str, name: str, at: yaml.Node
+) -> None:
+    """A workload or ExternalSecret a kustomization renames: recorded, by its node, as not its name in the cluster.
+
+    An ExternalSecret is told by the Secret it writes, which its edges start from.
+    """
+    if kind == "ExternalSecret":
+        target = scalar(dig(obj, "spec", "target", "name")) or name
+        if not _NAME.fullmatch(target):
+            return
+        node = k8s_secret(c.unit, namespace, target).id
+    else:
+        node = workload(c.unit, kind, namespace, name).id
+    c.facts.unresolved.add(
+        Unresolved(
+            c.rel,
+            c.line(at),
+            READER_RENAMED,
+            f"read in {bounded(c.unit)}, whose {c.renamed} keylineage does not apply: its name in the cluster is not {name}",
+            bounded(name),
+            (node,),
+        )
+    )
 
 
 def _unread(c: _Context, obj: yaml.Node, kind: str, api: str) -> None:
