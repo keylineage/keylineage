@@ -27,9 +27,8 @@ from ..model import bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
 from ..verify import _TRACES, HISTORY_ENABLED, PROFILE, aws_environment, history_command
-from . import gcp_iam, http, kubectl
+from . import argv, gcp_iam, http, kubectl
 from . import stores as store_module
-from .argv import tool_refusal
 from .plan import FLAGS, Plan, PlanError, Step, capturable, choose, fill, named, placeholders
 from .stores import SSM_FILTER, SSM_KEY, ssm_query
 
@@ -643,10 +642,10 @@ def _filled(
         why = http.refusal(after) if curl else ""
         if why:
             return f"filled in, it is not a request keylineage writes: {why}"
-        # A value filled in is one word, but it could be an option (`--log-file`), or a tool's value start with `-`.
-        why = tool_refusal(after)
-        if why:
-            return f"filled in, it is not a command keylineage writes: {why}"
+    # A value filled in is one word, but it could be an option (`--log-file`), or a tool's value start with `-`.
+    why = argv.refusal(filled, step.carries_secret)
+    if why:
+        return f"filled in, it is not a command keylineage writes: {why}"
     return ""
 
 

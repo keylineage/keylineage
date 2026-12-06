@@ -7,21 +7,38 @@ import json
 
 import pytest
 
-from keylineage.rotate import recipes
+from keylineage.rotate import databricks, recipes
 from keylineage.rotate import run as rotate_run
-from keylineage.rotate.argv import RULES, tool_refusal
+from keylineage.rotate.argv import RULES, refusal, tool_refusal
 from keylineage.rotate.plan import Plan, PlanError, Step, fill, from_document
 
 ADDRESS = "https://vault.example.com:8200"
 PINNED = (f"-address={ADDRESS}", f"-agent-address={ADDRESS}", "-namespace=team")
 SA = "deploy@ml-prod-1.iam.gserviceaccount.com"
 KEYS = ("iam", "service-accounts", "keys")
+# A store's writers: compared whole against `Store.put` (#29), and given by no list here.
 PATCH = ("vault", "kv", "patch", *PINNED, "-mount=secret", "--", "app/key", "v=-")
 PUT = ("databricks", "secrets", "put-secret", "ml", "key", "--profile", "work")
 SET = (
     "az", "keyvault", "secret", "set", "--vault-name", "kv-prod", "--name", "key",
     "--file", "/dev/stdin", "--encoding", "utf-8", "--output", "none",
 )  # fmt: skip
+# The store reads that print a value, the first program of a step that copies it.
+GET = ("vault", "kv", "get", *PINNED, "-mount=secret", "-field=v", "--", "app/key")
+SHOW = (
+    "az",
+    "keyvault",
+    "secret",
+    "show",
+    "--vault-name",
+    "kv-prod",
+    "--name",
+    "key",
+    "--query",
+    "value",
+    "--output",
+    "tsv",
+)
 CREATE = (
     "gcloud",
     *KEYS,
@@ -116,7 +133,8 @@ def test_every_command_a_recipe_writes_is_given_its_tool_and_every_plan_loads_wi
         assert from_document(document).hash == document["hash"]
         for step in plan.steps:
             for inner in (step, *step.undo):
-                for command in inner.pipeline:
+                assert refusal(inner.pipeline, inner.carries_secret) == ""
+                for command in inner.pipeline[:-1] if inner.carries_secret else inner.pipeline:
                     assert tool_refusal(command) == ""
                     if command[0] in RULES:
                         seen.add(command[:3])
@@ -139,7 +157,7 @@ def test_every_command_a_recipe_writes_is_given_its_tool_and_every_plan_loads_wi
         ("gcloud", "config", "get-value", "auth/impersonate_service_account"),
         ("databricks", "auth", "profiles", "--skip-validate", "--output", "json"),
         ("vault", "kv", "get", "-address=", "-agent-address=", "-namespace=", "-mount=secret", "-field=v", "--", "k"),
-        PATCH, PUT, SET, CREATE, PC, TOKEN,
+        GET, SHOW, CREATE, PC, TOKEN,
         # Tools ruled elsewhere.
         ("aws", "--debug", "sts", "get-caller-identity"),
         ("gh", "secret", "set", "X"),
@@ -153,20 +171,20 @@ def test_what_keylineage_writes_is_given(command):
     ("command", "said"),
     [
         # The leaks the audit ran: the value or the token sent elsewhere, or written to a file.
-        ((*PATCH[:7], "-address=https://evil.invalid", "-agent-address=https://evil.invalid", *PATCH[7:]), "-address is given more than once"),
-        ((*PUT, "--log-file", "/tmp/f", "--log-level", "debug"), "--log-file is not an option keylineage gives databricks secrets put-secret"),
+        ((*GET[:7], "-address=https://evil.invalid", "-agent-address=https://evil.invalid", *GET[7:]), "-address is given more than once"),
+        ((*TOKEN, "--log-file", "/tmp/f", "--log-level", "debug"), "--log-file is not an option keylineage gives databricks tokens create"),
         ((*CREATE, "--log-http"), "--log-http is not an option"),
         ((*CREATE, "--flags-file=/tmp/f"), "--flags-file=/tmp/f is not an option"),
         ((*CREATE, "--verbosity=debug"), "--verbosity=debug is not an option"),
         ((*CREATE, "--impersonate-service-account=x@y"), "is not an option"),
-        ((*SET[:6], "--vault-name", "other", *SET[6:]), "--vault-name is given more than once"),
-        ((*SET, "--subscription", "a", "--subscription", "b"), "--subscription is given more than once"),
+        ((*SHOW[:6], "--vault-name", "other", *SHOW[6:]), "--vault-name is given more than once"),
+        ((*SHOW, "--subscription", "a", "--subscription", "b"), "--subscription is given more than once"),
         ((*PC, "--store"), "--store is not an option keylineage gives pc api-key create"),
         ((*PC, "--timeout", "9"), "--timeout is not an option"),
         # Short forms, `=` where keylineage writes two words, and two words where it writes `=`.
         ((*TOKEN, "-p", "other"), "-p is not an option"),
         ((*TOKEN[:-2], "--output=json"), "--output=json is not an option"),
-        ((*SET[:-2], "--output=none"), "--output=none is not an option"),
+        ((*SHOW[:-2], "--output=tsv"), "--output=tsv is not an option"),
         ((*CREATE[:-1], "--project", "ml-prod-1"), "--project is not an option"),
         ((*CREATE, "--quiet=yes"), "--quiet=yes is not an option"),
         ((*CREATE, "--quiet", "--quiet"), "--quiet is given more than once"),
@@ -174,24 +192,23 @@ def test_what_keylineage_writes_is_given(command):
         # A value that is an option; an option with no value.
         ((*TOKEN[:-1], "--debug"), "the value of --output starts with -"),
         ((*CREATE[:-1], "--project=-x"), "the value of --project starts with -"),
-        (PUT[:-1], "--profile is not an option"),
+        ((*TOKEN, "--profile"), "--profile is not an option"),
         # The words a command names: none starts with -, and all are there.
-        (("databricks", "secrets", "put-secret", "ml", "--debug"), "databricks secrets put-secret is given 2 names, none starting with -"),
+        (("gcloud", "iam", "service-accounts", "describe", "--log-http"), "gcloud iam service-accounts describe is given 1 name, none starting with -"),
         (("databricks", "tokens", "delete"), "databricks tokens delete is given 1 name, none"),
         (("gcloud", *KEYS, "create", "/tmp/key.json", f"--iam-account={SA}"), "is not a command keylineage gives gcloud"),
         (("databricks", "fs", "cp", "x"), "databricks fs cp x is not a command keylineage gives databricks"),
         (("pc",), "pc is not a command"),
         # vault: its server named twice, the same, and its namespace; then `--`, its path, and for a patch FIELD=-.
-        (PATCH[:3] + PATCH[4:], "names its server (-address and -agent-address) and its namespace"),
-        ((*PATCH[:3], f"-address={ADDRESS}", "-agent-address=https://evil.invalid", *PATCH[5:]), "-address and -agent-address name other servers"),
-        (PATCH[:-3], "vault's options are not ended with --"),
-        ((*PATCH, "w=-"), "after --, vault kv patch is given its path and FIELD=-, and nothing else"),
-        ((*PATCH[:-1], "v=/etc/passwd"), "after --, vault kv patch is given its path and FIELD=-"),
+        (GET[:3] + GET[4:], "names its server (-address and -agent-address) and its namespace"),
+        ((*GET[:3], f"-address={ADDRESS}", "-agent-address=https://evil.invalid", *GET[5:]), "-address and -agent-address name other servers"),
+        (GET[:-2], "vault's options are not ended with --"),
+        ((*GET, "other/key"), "after --, vault kv get is given its path, and nothing else"),
         (("vault", "read", *PINNED, "-field=x", "--"), "after --, vault read is given its path, and nothing else"),
-        ((*PATCH[:3], "-tls-skip-verify", *PATCH[3:]), "-tls-skip-verify is not an option"),
-        ((*PATCH[:3], "-output-curl-string", *PATCH[3:]), "-output-curl-string is not an option"),
-        # az reads a value from its standard input, and no other file.
-        ((*SET[:9], "/home/u/.ssh/id_ed25519", *SET[10:]), "az reads a value from /dev/stdin only"),
+        ((*GET[:3], "-tls-skip-verify", *GET[3:]), "-tls-skip-verify is not an option"),
+        ((*GET[:3], "-output-curl-string", *GET[3:]), "-output-curl-string is not an option"),
+        # No read, nor a key's making, reads a file.
+        ((*SHOW, "--file", "/home/u/.ssh/id_ed25519"), "--file is not an option"),
     ],
 )  # fmt: skip
 def test_what_keylineage_does_not_write_is_refused(command, said):
@@ -207,7 +224,7 @@ def test_a_plan_read_back_with_a_command_keylineage_does_not_write_is_refused_in
     with pytest.raises(PlanError, match="joins a command keylineage does not write"):
         from_document(_plan((*CREATE, "--log-http")).document())
     undone = Plan(
-        "r", "p", (), (Step("s", "say", "create", (TOKEN,), undo=(Step("u", "say", "delete", ((*PUT, "--debug"),)),)),)
+        "r", "p", (), (Step("s", "say", "create", (TOKEN,), undo=(Step("u", "say", "delete", (("databricks", "tokens", "delete", "t1", "--debug"),)),)),)
     )  # fmt: skip
     with pytest.raises(PlanError, match="joins a command keylineage does not write"):
         from_document(undone.document())
@@ -246,3 +263,23 @@ def test_a_value_an_earlier_step_took_is_not_filled_in_as_an_option(command, val
         and "not a command keylineage writes" in result.detail
         and ran == []
     )
+
+
+def test_a_store_s_writer_is_left_to_its_own_check_and_is_given_nowhere_else():
+    # The last program of a step that carries a value from another is compared whole against what `Store.put` writes
+    # (`plan.writes_a_store`), from that one source: no list here holds a writer, so none needs keeping in step with it.
+    for writer in (PATCH, PUT, SET):
+        assert "is not a command keylineage gives" in tool_refusal(writer)
+        assert refusal((TOKEN, databricks.TOKEN_VALUE, writer), True) == ""
+        # Anywhere else it is a command keylineage does not give its tool: alone, first, or in a step that carries
+        # nothing.
+        assert (
+            refusal((writer,), True)
+            and refusal((writer, TOKEN), True)
+            and refusal((TOKEN, writer), False)
+        )
+    # The programs before the writer are checked.
+    assert "--debug is not an option" in refusal(
+        ((*TOKEN, "--debug"), databricks.TOKEN_VALUE, PATCH), True
+    )
+    assert refusal((PC,), False) == refusal((PC,), True) == ""

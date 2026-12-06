@@ -16,8 +16,14 @@ So each tool is given only the commands keylineage writes, each followed by the 
 keylineage gives that tool, each at most once, each value not starting with `-`; no other word starts with `-`. Short
 forms (`-p`, `-o`), abbreviations and `--option=value` where keylineage writes `--option value` are not on any list.
 Applied to every step and undo when a plan is read back (`plan._allowed_programs`), and again to each command once an
-earlier step's values are filled in (`run._filled`). `aws` and `gh` are checked by rules of their own; `curl` and
-`kubectl` are matched whole (`http.refusal`, `kubectl.refusal`).
+earlier step's values are filled in (`run._filled`).
+
+The lists hold what makes a key (`pc api-key create`, `databricks tokens create`, `gcloud ... keys create -`, az's
+`credential reset`, `keys renew` and `keys regenerate`), what reads, and what deletes. A store's writer, the last
+program of a step that carries a value from another (`vault kv patch`, `databricks secrets put-secret`, `az keyvault
+secret set`), is on none: it is compared whole against what `stores.Store.put` writes, from that one source, so no
+second list of writers is kept here. `aws` and `gh` are checked by rules of their own; `curl` and `kubectl` are matched
+whole (`http.refusal`, `kubectl.refusal`).
 """
 
 from __future__ import annotations
@@ -28,8 +34,6 @@ from ..model import bounded
 
 # Each vault command names these, once each: its server, as the plan was made (both the same), and its namespace.
 _VAULT_PINNED = ("-address", "-agent-address", "-namespace")
-# The one file az reads a value from: its standard input, which the step's pipe fills.
-_AZ_FILE = "/dev/stdin"
 
 
 @dataclass(frozen=True)
@@ -57,13 +61,13 @@ class Rules:
 
 RULES: dict[str, Rules] = {
     # Every vault command names its server twice and its namespace: the three, each once, are required, so none can be
-    # given again. `--` ends the options; what follows is the secret's path and, for a patch, `FIELD=-`.
+    # given again. `--` ends the options; what follows is the secret's path.
     "vault": Rules(
-        paths={("read",): 0, ("kv", "get"): 0, ("kv", "patch"): 0, ("kv", "delete"): 0},
+        paths={("read",): 0, ("kv", "get"): 0, ("kv", "delete"): 0},
         valued=frozenset({"-address", "-agent-address", "-namespace", "-mount", "-field"}),
         joined=True,
         ends=True,
-        after={("read",): 1, ("kv", "get"): 1, ("kv", "patch"): 2, ("kv", "delete"): 1},
+        after={("read",): 1, ("kv", "get"): 1, ("kv", "delete"): 1},
     ),
     # Cobra reads an option anywhere on the line, so no word that names a scope, a key or a token starts with `-`.
     "databricks": Rules(
@@ -73,7 +77,6 @@ RULES: dict[str, Rules] = {
             ("tokens", "list"): 0,
             ("tokens", "create"): 0,
             ("tokens", "delete"): 1,
-            ("secrets", "put-secret"): 2,
         },
         valued=frozenset({"--output", "--profile", "--comment", "--lifetime-seconds"}),
         flags=frozenset({"--skip-validate"}),
@@ -84,7 +87,6 @@ RULES: dict[str, Rules] = {
             ("ad", "app", "credential", "list"): 0,
             ("ad", "app", "credential", "reset"): 0,
             ("ad", "app", "credential", "delete"): 0,
-            ("keyvault", "secret", "set"): 0,
             ("keyvault", "secret", "show"): 0,
             ("keyvault", "secret", "list"): 0,
             ("keyvault", "secret", "delete"): 0,
@@ -97,8 +99,6 @@ RULES: dict[str, Rules] = {
             {
                 "--account-name",
                 "--display-name",
-                "--encoding",
-                "--file",
                 "--id",
                 "--key",
                 "--key-id",
@@ -196,8 +196,8 @@ def tool_refusal(command: tuple[str, ...]) -> str:
             return f"{tool}'s options are not ended with --"
     if rules.ends:
         wanted = (rules.after or {})[path]
-        if len(rest) != wanted or (path == ("kv", "patch") and not rest[-1].endswith("=-")):
-            return f"after --, {tool} {' '.join(path)} is given its path{' and FIELD=-' if wanted == 2 else ''}, and nothing else"
+        if len(rest) != wanted:
+            return f"after --, {tool} {' '.join(path)} is given its path, and nothing else"
     if tool == "vault":
         if any(pinned not in given for pinned in _VAULT_PINNED):
             return (
@@ -205,6 +205,21 @@ def tool_refusal(command: tuple[str, ...]) -> str:
             )
         if given["-address"] != given["-agent-address"]:
             return "-address and -agent-address name other servers"
-    if tool == "az" and given.get("--file", _AZ_FILE) != _AZ_FILE:
-        return f"az reads a value from {_AZ_FILE} only"
     return ""
+
+
+def refusal(pipeline: tuple[tuple[str, ...], ...], carries_secret: bool) -> str:
+    """Why a step's commands are not ones keylineage gives their tools; empty when they are.
+
+    The store's writer, the last program of a step that carries a value from another, is not looked at here: it is
+    compared whole against what `stores.Store.put` writes.
+
+    Args:
+        pipeline: The step's commands.
+        carries_secret: Whether the step carries a value from its first program to its last.
+
+    Returns:
+        Why the first command refused is, or an empty string.
+    """
+    checked = pipeline[:-1] if carries_secret and len(pipeline) > 1 else pipeline
+    return next((why for command in checked if (why := tool_refusal(command))), "")
