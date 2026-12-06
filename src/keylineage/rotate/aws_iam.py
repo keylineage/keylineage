@@ -63,7 +63,7 @@ def copies(targets: Sequence[store_module.Store]) -> list[Step]:
     return [
         Step(
             id=f"copy-to-store-{position}",
-            says=f"Copy the new value from {targets[0].spec} to {target.spec}",
+            says=f"Copy the new value from {targets[0].shown} to {target.shown}",
             effect="write",
             pipeline=store_module.copy(targets[0], target),
             carries_secret=True,
@@ -128,7 +128,7 @@ def plan(
             ),
             Step(
                 id="create-and-store",
-                says=f"Make a second access key for {user} and put it in {targets[0].spec}",
+                says=f"Make a second access key for {user} and put it in {targets[0].shown}",
                 effect="create",
                 pipeline=store_module.write_from(
                     (

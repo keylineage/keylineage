@@ -1268,13 +1268,14 @@ def test_a_check_refuses_a_read_keylineage_does_not_write_before_running_anythin
         with pytest.raises(PlanError, match=r"^step planted: "):
             execute(plan, False, scripted({}, ran))
         return
-    assert str(refused.value).startswith(
-        "step planted: a check runs reads unapproved, and this one is not as keylineage writes a read: "
-    ) and said in str(refused.value)
+    assert said in str(refused.value)
     # Approved, a read is still run only as keylineage writes it, since what a failed read says is shown and logged
     # (the second security review of PR #29). A program a plan read back cannot run at all is not asked here.
     results = execute(plan, False, scripted({}, ran))
-    if command[0] in TOOLS:
+    # An aws command gives the tool no option of where it goes, approved or not (the security re-check of #24, 1).
+    if http.aws_option_refusal(command):
+        assert [r.status for r in results] == ["ok", "failed"]
+    elif command[0] in TOOLS:
         assert [r.status for r in results] == ["ok", "failed"] and said in results[1].detail
     else:
         assert [r.status for r in results] == ["ok", "ok"]

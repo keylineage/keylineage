@@ -713,9 +713,7 @@ def test_a_settings_file_that_is_not_a_regular_file_is_refused_at_once(tmp_path)
     found = tmp_path / "keylineage" / "config.toml"
     found.parent.mkdir()
     os.mkfifo(found)
-    with pytest.raises(
-        ValueError, match=f"{re.escape(str(found))}: could not be read \\(not a regular file\\)"
-    ):
+    with pytest.raises(ValueError, match=f"{re.escape(str(found))}: not a regular file"):
         keylineage_settings.github_hosts({"XDG_CONFIG_HOME": str(tmp_path)})
 
 

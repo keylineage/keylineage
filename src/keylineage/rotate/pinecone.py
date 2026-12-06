@@ -436,7 +436,7 @@ def plan(
             *(
                 Step(
                     id=f"link-{position}",
-                    says=f"Write the new value under its standardized name, {twin.spec}, beside {old.spec}",
+                    says=f"Write the new value under its standardized name, {twin.shown}, beside {old.shown}",
                     effect="write",
                     pipeline=store_module.copy(targets[0], twin),
                     carries_secret=True,
