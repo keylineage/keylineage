@@ -28,6 +28,7 @@ from keylineage.rotate import aws_iam, guard, http, recipes, stores
 from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import (
     MAX_STEPS,
+    TOOLS,
     Plan,
     PlanError,
     Step,
@@ -860,7 +861,10 @@ def test_results_print_one_line_each_with_output_and_reason():
         StepResult("quiet", "write", "ok"),
     ]
 
-    assert rotate_run.render(results) == (
+    assert rotate_run.render(
+        Plan("r", "p", (), (Step("who", "Who", "read", (("aws", "sts", "get-caller-identity"),)),)),
+        results,
+    ) == (
         "ok       who [read]: arn:x\n"
         "failed   check [read]: two (expected one)\n"
         "not-run  make [create] (an earlier step failed)\n"
@@ -1261,19 +1265,25 @@ def test_a_check_refuses_a_read_keylineage_does_not_write_before_running_anythin
     monkeypatch.setenv("VAULT_ADDR", HERE)
     ran: list = []
     plan = Plan("r", "p", (), (listed("first"), Step("planted", "a read", "read", (command,))))
-    with pytest.raises(
-        PlanError,
-        match=r"^step planted: a check runs reads unapproved, and this one is not as keylineage writes a read: ",
-    ) as refused:
+    with pytest.raises(PlanError, match=r"^step planted: ") as refused:
         execute(plan, True, scripted({}, ran))
-    assert said in str(refused.value) and ran == []
-    # Approved, a plan runs what it says: a person read it, and the hash they gave is its own. But an aws command
-    # gives the tool no option of where it goes, approved or not (the security re-check of #24, 1).
-    refused = bool(http.aws_option_refusal(command))
-    assert [r.status for r in execute(plan, False, scripted({}, ran))] == [
-        "ok",
-        "failed" if refused else "ok",
-    ]
+    assert ran == []
+    if "a plan reads and writes Vault only where" in str(refused.value):
+        # A Vault command elsewhere than this shell's server is refused first, at apply too (`vault_refusal`).
+        with pytest.raises(PlanError, match=r"^step planted: "):
+            execute(plan, False, scripted({}, ran))
+        return
+    assert said in str(refused.value)
+    # Approved, a read is still run only as keylineage writes it, since what a failed read says is shown and logged
+    # (the second security review of PR #29). A program a plan read back cannot run at all is not asked here.
+    results = execute(plan, False, scripted({}, ran))
+    # An aws command gives the tool no option of where it goes, approved or not (the security re-check of #24, 1).
+    if http.aws_option_refusal(command):
+        assert [r.status for r in results] == ["ok", "failed"]
+    elif command[0] in TOOLS:
+        assert [r.status for r in results] == ["ok", "failed"] and said in results[1].detail
+    else:
+        assert [r.status for r in results] == ["ok", "ok"]
 
 
 def test_a_planted_plan_with_its_own_hash_is_read_back_and_its_check_is_refused(
@@ -1297,20 +1307,31 @@ def test_a_planted_plan_with_its_own_hash_is_read_back_and_its_check_is_refused(
     )
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(planted.document()))
-    assert from_document(json.loads(path.read_text())) == planted
+    # A read that prints a value is not read back at all (the security review of PR #29); a check would not run it.
+    refused = "step e1-there carries no secret, and runs aws secretsmanager get-secret-value, which is not"
+    with pytest.raises(PlanError, match=refused):
+        from_document(json.loads(path.read_text()))
     assert main(["clean", "check", str(path)]) == 1
-    assert "a check runs reads unapproved" in capsys.readouterr().err
+    assert refused in capsys.readouterr().err
+    with pytest.raises(PlanError, match="a check runs reads unapproved"):
+        rotate_run.checkable(planted)
 
 
 def test_a_vault_read_is_checked_only_where_this_shell_asks(monkeypatch):
     plan = Plan("r", "p", (), (Step("a", "a read", "read", (VAULT_READ,)),))
     monkeypatch.setenv("VAULT_ADDR", "not an address")
-    with pytest.raises(PlanError, match="this shell's Vault address or namespace is not plain"):
-        execute(plan, True, scripted({}))
+    for reads_only in (True, False):
+        with pytest.raises(PlanError, match="this shell's Vault address or namespace is not plain"):
+            execute(plan, reads_only, scripted({}))
+    # Another namespace, at apply too: a plan reads and writes Vault only where this shell does (`vault_refusal`).
     monkeypatch.setenv("VAULT_ADDR", HERE)
     monkeypatch.setenv("VAULT_NAMESPACE", "team")
-    with pytest.raises(PlanError, match="not a read of a version number"):
-        execute(plan, True, scripted({}))
+    for reads_only in (True, False):
+        with pytest.raises(
+            PlanError, match=r"^step a: .* and this shell asks .* in the namespace team"
+        ):
+            execute(plan, reads_only, scripted({}))
+    assert rotate_run.vault_refusal(plan, (HERE, "")) == ""
 
 
 def test_a_databricks_command_that_names_its_profile_takes_no_other_databricks_setting(monkeypatch):

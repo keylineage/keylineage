@@ -538,18 +538,28 @@ def test_rotate_plan_rejects_control_chars_unknown_programs_and_shows_matches():
     filtered = Plan(
         "r",
         "p",
-        (),
+        (("stores", "aws-sm:app/key"),),
         (
             Step(
                 "s",
                 "say",
                 "write",
                 (
-                    ("databricks", "x"),
+                    (
+                        "databricks",
+                        "tokens",
+                        "create",
+                        "--comment",
+                        "keylineage-1",
+                        "--lifetime-seconds",
+                        "60",
+                        "--output",
+                        "json",
+                    ),
                     databricks_recipe.TOKEN_VALUE,
                     stores.NOT_EMPTY,
                     stores.STRIP_NEWLINES,
-                    ("aws", "y"),
+                    stores.parse("aws-sm:app/key").put(),
                 ),
                 carries_secret=True,
             ),

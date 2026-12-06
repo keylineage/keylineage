@@ -1055,7 +1055,8 @@ def test_what_a_step_tells_never_changes_what_is_undone(said):
     # unsure create still leave the key made deleted. (#25's review: whatever reads the detail after a failure must
     # come before what the plan tells.)
     undo = Step("delete-it", "Delete", "delete", (("tool", "del"),))
-    make = Step("make", "Make", "create", (("tool", "make"),), undo=(undo,), fails=f"see: {said}")
+    # It carries its key, as a create does: what it says on failing is keylineage's own words, which are shown.
+    make = Step("make", "Make", "create", (("tool", "make"), ("tool", "store")), carries_secret=True, undo=(undo,), fails=f"see: {said}")  # fmt: skip
     ran: list[str] = []
 
     def run(pipeline, carries_secret):
@@ -1070,7 +1071,7 @@ def test_what_a_step_tells_never_changes_what_is_undone(said):
     ]
     assert results[0].detail == "a later program failed"
     assert results[0].told == f"see: {said}"
-    assert rotate_run.render(results).startswith(
+    assert rotate_run.render(Plan("r", "p", (), (make,)), results).startswith(
         f"failed   make [create] (a later program failed; see: {said})\n"
     )
 

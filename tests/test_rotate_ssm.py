@@ -780,7 +780,8 @@ def test_a_value_is_filled_in_by_the_shape_of_the_read_that_took_it_not_of_one_d
         "kms",
         "x",
         "read",
-        (("aws", "ssm", "describe-parameters"),),
+        # As keylineage writes the read: at apply too, a read of its own tools runs only so (PR #29).
+        (stores.parse("aws-ssm:/p").described(),),
         matches=stores.SSM_KEY,
         capture="key",
     )
@@ -799,7 +800,8 @@ def test_a_kms_key_longer_than_a_plain_id_is_taken_and_filled_in_by_its_own_shap
         "kms",
         "x",
         "read",
-        (("aws", "ssm", "describe-parameters"),),
+        # As keylineage writes the read: at apply too, a read of its own tools runs only so (PR #29).
+        (stores.parse("aws-ssm:/p").described(),),
         matches=stores.SSM_KEY,
         capture="key",
     )
