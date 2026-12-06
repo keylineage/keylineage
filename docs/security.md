@@ -65,18 +65,20 @@ with whatever key that host gave. Only `gh` is given a GitHub token, the enterpr
 listed host, and `gh` is given no CA of the shell's (`SSL_CERT_FILE`, `SSL_CERT_DIR`).
 
 `rotate check` and `rotate apply` add a line for each step to a log beside the plan
-(`PLAN.json.log`). A link or anything but a regular file where the log goes is refused, not written
-through, and so is one where a plan goes.
+(`PLAN.json.log`). The log is opened before any step runs. A link or anything but a regular file where
+it goes is refused, not written through, and the run changes nothing; so is one where a plan goes.
 
 ## What it asks
 
 - **Vendor tools, and `curl` for a vendor with none.** `keylineage` has no network code of its own. Remote
   requests are made by `gh`, `glab`, `aws`, `az`, `gcloud`, `vault`, `databricks`, `pc`, `kubectl` or `git`, each
-  with the login its owner already set up. A vendor with no tool of its own (OpenAI, LangSmith) is asked with `curl`, in one
+  with the login its owner already set up. A vendor with no tool of its own (OpenAI, LangSmith, Datadog) is asked with `curl`, in one
   fixed shape that keylineage writes and checks, reading no `.curlrc`: `curl` sends that vendor's admin key,
-  which you give keylineage's process in an environment variable (`OPENAI_ADMIN_KEY`, `LANGSMITH_ADMIN_KEY`), and reads it there
+  which you give keylineage's process in an environment variable (`OPENAI_ADMIN_KEY`, `LANGSMITH_ADMIN_KEY`, Datadog's `DATADOG_ADMIN_API_KEY` and `DATADOG_ADMIN_APP_KEY`), and reads it there
   itself. keylineage's process inherits it from your shell, as any program does, never reads it, and
-  passes it to no program it starts but a plan's `curl` for that vendor. Export it, and every other program your shell
+  passes it to no program it starts but a plan's `curl` for that vendor. A plan's `GET` is only to a path that
+  vendor's recipe reads, at apply as at check, and a `GET` whose answer holds a key's value (Datadog's read of one
+  API key) is never written or run. Export it, and every other program your shell
   starts gets it too: give it to the one command instead (configuration). It never holds a token, never reads a credential
   file, and never asks for a scope.
 - **No shell.** Each tool is run with an argument list, never through a shell, and only five modules

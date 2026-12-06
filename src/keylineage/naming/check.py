@@ -122,14 +122,23 @@ def _closures(document: dict) -> dict[str, frozenset[str]]:
                 return repo
         return "." if "." in repos else ""
 
-    for pair in (document.get("stated") or {}).get("deploys", []):
-        if not isinstance(pair, dict):
-            continue
-        src_repo = _repo_of_dir(str(pair.get("directory", "")))
-        dst_repo = str(pair.get("code", ""))
-        if src_repo in neighbors and dst_repo in neighbors:
-            neighbors[src_repo].add(dst_repo)
-            neighbors[dst_repo].add(src_repo)
+    pairs = [
+        (str(pair.get("directory", "")), str(pair.get("code", "")))
+        for pair in (document.get("stated") or {}).get("deploys", [])
+        if isinstance(pair, dict)
+    ]
+    # The repositories a statement of their own covers whole: the top of the tree (`.`) says nothing of these (`serves`).
+    own = {
+        repo
+        for repo in repos
+        for directory, _ in pairs
+        if repo != "." and (repo == directory or repo.startswith(f"{directory}/"))
+    }
+    for directory, dst_repo in pairs:
+        for src_repo in sorted(repos - own) if directory == "." else [_repo_of_dir(directory)]:
+            if src_repo in neighbors and dst_repo in neighbors:
+                neighbors[src_repo].add(dst_repo)
+                neighbors[dst_repo].add(src_repo)
 
     result: dict[str, frozenset[str]] = {}
     for repo in sorted(repos):
