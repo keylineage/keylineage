@@ -34,23 +34,56 @@ WHY_NOT = {
 LATER = {"aws-ssm": 1, "databricks": 2, "gh-secret": 2}
 
 
-def _why_not(entry: str, node: dict, levels: Sequence[str], types: set[str]) -> str:
-    """Why no recipe writes to this entry; empty when one does. `levels` and `types` are as a probe listed it."""
+def _why_not(
+    entry: str,
+    node: dict,
+    levels: Sequence[str],
+    types: set[str],
+    github: tuple[dict | None, set[str]] = (None, set()),
+) -> str:
+    """Why no recipe writes to this entry; empty when one does.
+
+    `levels` and `types` are as a probe listed it. `github` is, of a GitHub secret, its repository's store node (None
+    where no probe listed the repository) and the environments of the jobs that read it.
+    """
     kind = entry.split(":", 1)[0]
     attrs = node.get("attrs") or {}
     if node.get("kind") == "azure-keyvault" and attrs.get("object_type", "secret") != "secret":
         return f"a Key Vault {attrs.get('object_type')}, which no recipe writes"
-    # A job is given an environment's secret before the repository's: a plan writes the repository's alone.
-    held = sorted(level for level in levels if level.startswith("environment "))
-    if kind == "gh-secret" and held:
-        return f"a GitHub Actions secret an environment holds too ({bounded(held[0])}): a job there is given that one, which a plan does not write"
+    if kind == "gh-secret":
+        why = _github_why_not(levels, *github)
+        if why:
+            return why
     other = sorted(types - {"SecureString"})
     if kind == "aws-ssm" and other:
         return f"a {other[0]} parameter: a plan writes only a SecureString, keeping its key"
     try:
         store_module.parse(entry)
-    except PlanError:
+    except PlanError as err:
+        # A GitHub host the settings do not list is said so: listing it is how a plan comes to write there.
+        if kind == "gh-secret" and str(err).startswith(f"{entry}: "):
+            return str(err).removeprefix(f"{entry}: ")
         return WHY_NOT.get(kind, "a kind of store no recipe writes to")
+    return ""
+
+
+def _github_why_not(levels: Sequence[str], store: dict | None, environments: set[str]) -> str:
+    """Why a repository's GitHub secret is not written: what a probe listed, or a job that reads it, says another is."""
+    # A job is given an environment's secret before the repository's: a plan writes the repository's alone.
+    held = sorted(level for level in levels if level.startswith("environment "))
+    if held:
+        too = " too" if "repository" in levels else ""
+        return f"a GitHub Actions secret an environment holds{too} ({bounded(held[0])}): a job there is given that one, which a plan does not write"
+    # A probe asked the repository, and its own listing does not hold the name: the plan's first read would fail.
+    if store is not None and "repository" not in levels:
+        return "the repository does not hold it: it is an organisation's, or one this login cannot list"
+    listed = store is not None and (store.get("attrs") or {}).get("environments") == "listed"
+    unlisted = sorted(environments) if not listed else []
+    if unlisted:
+        return (
+            f"a GitHub Actions secret a job reads in the environment {bounded(unlisted[0])}, whose secrets no probe "
+            "listed: the job is given that environment's secret of the name, where it holds one"
+        )
     return ""
 
 
@@ -91,12 +124,24 @@ def stores_of(
     for edge in document.get("edges", []):
         if edge.get("kind") == "in-store" and (listed := (edge.get("attrs") or {}).get("type")):
             types.setdefault(str(edge.get("src", "")), set()).add(str(listed))
+    # Of a GitHub secret: the environments of the jobs that read it, as the workflow reader recorded them.
+    environments: dict[str, set[str]] = {}
+    for edge in document.get("edges", []):
+        if edge.get("kind") == "reads" and (where := (edge.get("attrs") or {}).get("environment")):
+            environments.setdefault(str(edge.get("dst", "")), set()).add(str(where))
     unwritable = {
         entry: why
         for entry in copies
         if (
             why := _why_not(
-                entry, nodes.get(entry, {}), levels.get(entry, ()), types.get(entry, set())
+                entry,
+                nodes.get(entry, {}),
+                levels.get(entry, ()),
+                types.get(entry, set()),
+                (
+                    nodes.get(f"gh-store:{entry.removeprefix('gh-secret:').rsplit(':', 1)[0]}"),
+                    environments.get(entry, set()),
+                ),
             )
         )
     }
@@ -121,4 +166,11 @@ def stores_of(
         )
     # The first store is written from the tool that makes the value, and copied from: one whose value can be read back.
     # A parameter comes after the kinds a plan wrote before it, so a credential's first store is the one it was.
-    return sorted(writable, key=lambda entry: LATER.get(entry.split(":", 1)[0], 0)), named
+    ordered = sorted(writable, key=lambda entry: LATER.get(entry.split(":", 1)[0], 0))
+    if len(ordered) > 1 and ordered[0].split(":", 1)[0] in store_module.NO_HISTORY:
+        raise PlanError(
+            f"no copy of {bounded(label)} a plan writes to gives its value back, and each store after the first is "
+            f"copied from it: {', '.join(bounded(entry) for entry in ordered)}; replace all but one of them another way "
+            "and name each with --by-hand ENTRY, or rotate with --store"
+        )
+    return ordered, named

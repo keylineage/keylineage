@@ -377,16 +377,26 @@ def _environments(name: str, tables: object, here: str) -> tuple[Environment, ..
             )
         for glob in [*paths, *(glob for _, globs in mapped for glob in globs)]:
             climbs = {"", ".", ".."} & set(glob.split("/"))
-            if glob.startswith("/") or "\\" in glob or climbs:
+            # A path from `/` has an empty first part: it climbs out as `..` does.
+            if "\\" in glob or climbs:
                 raise ValueError(
                     f"{name}: environment {env}'s path {bounded(glob)!r} is not a glob of the tree's files: "
-                    "a path down from its top, as overlays/prod/**"
+                    f"a path down from its top, as overlays/{env}/**"
                 )
             # A glob of every file takes in every other environment's manifests too, without a word.
-            if set(glob.split("/")) <= {"*", "**"}:
+            parts = glob.split("/")
+            if set(parts) <= {"*", "**"}:
+                depth = len(parts) - 1
+                every = (
+                    "every file of the tree"
+                    if "**" in parts
+                    else "every top-level file and folder of the tree"
+                    if not depth
+                    else f"every file and folder {depth} down in the tree"
+                )
                 raise ValueError(
-                    f"{name}: environment {env}'s path {bounded(glob)!r} takes in every file of the tree, every other "
-                    "environment's too: name the manifests deployed there, as overlays/prod/**"
+                    f"{name}: environment {env}'s path {bounded(glob)!r} takes in {every}, every other "
+                    f"environment's too: name the manifests deployed there, as overlays/{env}/**"
                 )
         for render in renders:
             if os.path.isabs(render) or "\\" in render or ".." in render.split("/"):

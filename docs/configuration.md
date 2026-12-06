@@ -303,8 +303,53 @@ secret of that name (`gh api repos/OWNER/REPO/actions/secrets/NAME`, which gives
 and never its value), so a write never adds one. GitHub gives a job an environment's secret before
 the repository's, and the graph's name does not say which a workflow reads: a copy a probe listed
 in an environment is refused, to be replaced `--by-hand`, as is an organisation's secret, whose
-write would name the repositories it is given to. Without a probe of the repository, check that no
+write would name the repositories it is given to. So is a copy a workflow reads in a job of an
+environment whose secrets no probe listed, and a copy a probe of the repository did not find in
+the repository's own listing (an organisation's, or one the login could not list). Where no probe
+listed all the repository's environments, the plan names the secret above its hash: check that no
 environment holds the name.
+
+The plan also keeps when the secret was last written (`updated_at`), and reads it again after the
+write: a write GitHub does not say landed stops the plan there, with the new key in the stores
+before it. Such plans are schema 1.1. If `gh` gives no answer in time to the write, the write may
+have landed, and GitHub keeps no old value to go back to: the new key is not deleted, and the run
+says to write the secret again, or run `introduce` again. A Databricks scope is handled the same.
+
+A credential whose writable copies are only Databricks scopes and GitHub secrets cannot be planned
+whole, since neither gives its value back to copy from: name all but one `--by-hand`, or rotate with
+`--store`.
+
+`gh` takes the value from standard input and takes newlines and carriage returns off its end. A
+secret holds at most 48 KB. A run that Dependabot starts is given Dependabot's secrets, not Actions
+secrets, under the same names: a plan writes the Actions secret alone, so replace a Dependabot
+secret of that name another way. A workflow run queued before the write is given the old value in
+all its jobs: retire the old key once the runs queued before it have finished.
+
+If the check fails, the repository holds no secret of that name, or the login cannot see the
+repository (GitHub answers 404 to both). A check that passes shows the login may read the
+repository's secrets, not that it may write them. The login `gh` uses needs:
+
+| Token | To read and write a repository's secrets |
+| --- | --- |
+| classic personal access token | `repo` |
+| fine-grained personal access token, or a GitHub App | repository permission "Secrets: Read and write" (a fine-grained token, scoped to the repositories rotated, is the safer) |
+| GitHub Enterprise Server | either of the above, for that host, through `GH_ENTERPRISE_TOKEN` or `gh auth login --hostname HOST` |
+
+The host is github.com, or a GitHub Enterprise Server host listed in keylineage's own settings,
+`$XDG_CONFIG_HOME/keylineage/config.toml` (or `~/.config/keylineage/config.toml`):
+
+```toml
+[github]
+hosts = ["ghe.example.com"]
+```
+
+A plan, a graph or a probe that names another host is refused, before any step runs and in a check
+too: `gh` sends `GH_ENTERPRISE_TOKEN` to any host that is not github.com, and seals the value with
+the public key whatever host it asks gives back. keylineage does not read `gh`'s own `hosts.yml`.
+Only `gh` is given `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN`,
+and the enterprise ones only for a listed host. `gh` is not given `SSL_CERT_FILE` or
+`SSL_CERT_DIR`, which would let another CA answer for the host. A proxy in `HTTPS_PROXY` is still
+used: the proxy sees the host, and the sealed value only inside TLS.
 
 A store named with an account and region is written in that region, and the plan first checks that
 it runs in that account. One named without them (`aws-sm:NAME`, `aws-ssm:NAME`) is written in the
@@ -806,8 +851,9 @@ and prod may still hold it. Every plan before the last says so, naming the last.
 
 - **An environment.** `context` is one context of your kubeconfig. `namespaces` are one or more, one
   plan each; `--namespace` narrows that to one. `paths` are globs over the tree's files as the graph
-  names them (`*` inside one name, `**` across directories). A glob of every file (`**`, `*/**`) is
-  refused: it would take in every other environment's manifests. Two environments may share a context
+  names them (`*` inside one name, `**` across directories). A glob of every file (`**`, `*/**`), or
+  of every name at one depth (`*`, `*/*`), is refused: it would take in every other environment's
+  manifests. Two environments may share a context
   only with no namespace in common. A table keylineage cannot take is refused, saying why.
 - **An environment of several namespaces.** A manifest that states its namespace is in that
   namespace's plan. One that states none is in no plan of the environment, and is listed: which
@@ -822,10 +868,12 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   ```
 
   `paths` may stand beside the table, for manifests that state their namespace.
-- **Overlapping environments.** Two environments whose different globs both take in one overlay are
-  refused: `deploy/**` in dev takes in prod's overlay too. Two that declare the same globs deploy one
-  overlay to two clusters, and each plan has its objects; so does a plain file both take in. Each
-  plan says so, naming the other environment.
+- **Overlapping environments.** Two environments that take in one object only by different globs
+  are refused: `deploy/**` or `**/*.yaml` in prod takes in dev's overlay too, and so does a glob naming
+  one of dev's files. Two that name a folder by the same glob deploy it to two clusters, and each plan
+  has its objects: one overlay both declare, or plain `shared/**` manifests beside each one's own
+  overlay. A render both declare is the same bytes deployed to both. Each such plan lists them in its
+  inputs as `shared`, naming the other environment, sealed with its hash.
 - **Which objects are an environment's.** An ExternalSecret or a workload is an environment's when
   its file matches one of its `paths`, or when it is read in a unit that does. Kustomize: the scan
   follows an overlay's `resources` and `bases` inside the tree, and reads a base once in the unit
@@ -839,12 +887,15 @@ and prod may still hold it. Every plan before the last says so, naming the last.
 - **What the scan cannot place.** `namePrefix` and `nameSuffix` are not applied. A plan does not
   refresh or restart an object read in a unit they rename: it lists it, "read in overlays/stage, whose
   namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with
-  --external-secret". Name it by its name in the cluster, in a plan of that environment alone. A remote base (`git::`, `github.com/...`) is not followed, and is
+  --external-secret". Name it by its name in the cluster, in a plan of that environment alone. A graph
+  scanned by a keylineage before graph schema 1.8 does not list them, and `--credential` refuses it:
+  scan again. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
+  overlay of the same base) is that overlay's, never the environment's own. A remote base (`git::`, `github.com/...`) is not followed, and is
   listed. A transform the scan does not apply (`patches`, `components`, `replacements` and the rest)
   is listed, as before.
 - **A chart.** A chart's templates are the same files in every environment, so a chart is told apart
   by its render: name the render an environment deploys under `renders` (a file down from the
-  workspace file's folder; a link is not followed). A plan of an environment is refused unless its
+  workspace file's folder; a link is not followed, and a linked folder may not lead out of it). A plan of an environment is refused unless its
   graph was scanned with that render ("environment dev deploys renders/dev.yaml, which graph.json was
   not scanned with"). One scan reads one render of a chart, so scan each environment's render on its
   own and give each plan its graph: `--graph dev=graph.dev.json --graph prod=graph.prod.json`. A plain
@@ -865,8 +916,27 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   takes in is in every plan. A plan lists at most 20 lines of each kind, then a count of the rest,
   and names at most 5 ExternalSecrets in one line.
 - **Files.** `--out sync.json` writes `sync.ENV.json`, or `sync.ENV.NAMESPACE.json` for an environment
-  of several namespaces. In a chain, a namespace with nothing of the credential to refresh is left
-  out, with a line that says so; if none has anything, the plan is refused. Every plan is made, and
+  of several namespaces. A chain never leaves out an environment `--env` names: one that gets no plan
+  at all refuses the chain, with what it lists: "environment prod gets no plan: the graph shows no
+  ExternalSecret that copies pinecone-prod in namespace ml (what it does not plan is listed above):
+  check that its paths take in its manifests; or refresh it by hand and leave prod out with --env
+  dev,stage". A typo in its `paths` is the usual cause. Refreshing by hand does not unblock the chain:
+  it goes with leaving the environment out. A namespace of an environment that has another plan is
+  left out, with a line that says so, only when nothing of the credential is there at all. A
+  namespace that holds objects of the credential keylineage lists rather than plans (renamed, or
+  written another way), and nothing it plans, refuses the chain with them: "environment stage holds
+  objects of pinecone-prod keylineage does not plan in namespace ml2 (listed above): refresh them by
+  hand and leave stage out with --env dev,prod (its namespace ml can be planned with --env stage
+  --namespace ml)". When those objects state no namespace in an environment of several, the refusal
+  names the mapping: "map their manifests under [environments.prod.namespaces], or state their
+  namespace". The lines a refusal lists are each said once, at most 20 and a count.
+- **What a chain leaves out.** When `--env` names some of the environments the workspace declares,
+  each plan of the chain lists the others as not handled ("environment stage, which the workspace
+  declares, is not in this chain: refresh what holds the credential there before the old key is
+  retired"), sealed with its hash, and its retire line names them. `--namespace` in a chain plans that
+  namespace of each environment; each other namespace that holds anything of the credential is said,
+  with its lines ("environment stage, namespace ml2, is left out by --namespace ml, and holds objects
+  of pinecone-prod: plan it too before the old key is retired"). Every plan is made, and
   every place it goes checked, before any is written: if one cannot be made, or a link or anything
   but a file is where one goes, none is. Each is written beside its place and then renamed into it.
 - **The plan says which environment.** Its inputs record `env`, and each after the first records
@@ -876,8 +946,9 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   without `--env` works as before, and its plans keep their hash.
 
 **The order, and what it rests on.** `rotate apply` writes a log beside each plan it runs
-(`sync.dev.json.log`), a line for each step, each with the run's id; a link where the log goes is
-refused, not written through. A plan that records `after` is refused unless, in its own folder, the
+(`sync.dev.json.log`), a line for each step, each with the run's id. The log is opened before
+anything runs: a link, a FIFO or a folder where it goes is refused, not written through, and nothing
+is run. A plan that records `after` is refused unless, in its own folder, the
 log beside the plan of that hash shows a run with an `ok` line for every one of that plan's steps:
 every read, every change, and every wait passed. A run that failed, or was cut short, does not
 count; a later run that succeeded does. A check changes nothing and is not held back. The refusal
@@ -893,7 +964,8 @@ the log says, and no more:
 - only plans made together, by one `--env A,B,C`, are ordered. A plan made alone with `--env prod`
   records no `after`, and runs whenever it is approved;
 - only logs named `PLAN.json.log` beside a plan of that hash are read, no link followed: at most 256
-  of them, each at most 16 MiB.
+  of them, each at most 16 MiB. Keep each plan beside its log: when logs are there and no plan beside
+  one has the hash, as when a plan was moved, renamed or remade after it ran, the refusal says so.
 
 **One key for every environment, or one each.** When dev, stage and prod read the same store entry, it
 is one credential, and `--env dev,stage,prod` orders its refresh across the three. When each reads its
