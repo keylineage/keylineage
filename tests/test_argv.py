@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import json
 import re
@@ -257,36 +258,61 @@ def test_every_databricks_command_names_the_profile_its_plan_was_made_with_or_no
     assert "the profile work" in refusal((("databricks", "tokens", "list"),), False, "work")
 
 
-def _plan(command, effect="create"):
-    return Plan("r", "p", (), (Step("s", "say", effect, (command,)),))
+def _altered(first: tuple[str, ...], change, *, undo: bool = False) -> tuple[Plan, str]:
+    """A recipe's own plan with one command changed: the first step (or undo) whose first program starts so, with
+    the rest of its pipeline (filters, store writer) as the recipe made it. Returns the plan and that step's id."""
+    for plan in _plans():
+        for at, step in enumerate(plan.steps):
+            inner = (
+                [(i, u) for i, u in enumerate(step.undo) if u.pipeline[0][: len(first)] == first]
+                if undo
+                else []
+            )
+            if undo and inner:
+                i, u = inner[0]
+                u = dataclasses.replace(u, pipeline=(change(u.pipeline[0]), *u.pipeline[1:]))
+                step = dataclasses.replace(step, undo=(*step.undo[:i], u, *step.undo[i + 1 :]))
+                return dataclasses.replace(
+                    plan, steps=(*plan.steps[:at], step, *plan.steps[at + 1 :])
+                ), u.id
+            if not undo and step.carries_secret and step.pipeline[0][: len(first)] == first:
+                step = dataclasses.replace(
+                    step, pipeline=(change(step.pipeline[0]), *step.pipeline[1:])
+                )
+                return dataclasses.replace(
+                    plan, steps=(*plan.steps[:at], step, *plan.steps[at + 1 :])
+                ), step.id
+    raise AssertionError(first)
 
 
 def test_a_plan_read_back_with_a_command_keylineage_does_not_write_is_refused_in_a_step_and_in_an_undo():
-    # Refused with the step, the word and the rule, before anything else is said of it.
-    assert from_document(_plan(CREATE).document()).steps[0].pipeline == (CREATE,)
+    # Refused with the step, the word and the rule, before anything else is said of it. Each is a recipe's own step
+    # with one word added, so the create runs first in a step that carries the key to a store's writer (#29 refuses
+    # a plain step that prints a value).
+    created, made = _altered(CREATE[:6], lambda command: command)
+    assert from_document(created.document()).steps == created.steps
+    logged, made = _altered(CREATE[:6], lambda command: (*command, "--log-http"))
     with pytest.raises(
         PlanError,
-        match=f"^{re.escape('step s: --log-http is not an option keylineage gives gcloud iam service-accounts keys create -')}$",
+        match=f"^{re.escape(f'step {made}: --log-http is not an option keylineage gives gcloud iam service-accounts keys create -')}$",
     ):
-        from_document(_plan((*CREATE, "--log-http")).document())
-    undone = Plan(
-        "r", "p", (), (Step("s", "say", "create", (TOKEN,), undo=(Step("u", "say", "delete", (("databricks", "tokens", "delete", "t1", "--debug"),)),)),)
-    )  # fmt: skip
-    with pytest.raises(
-        PlanError,
-        match=f"^{re.escape('step u: --debug is not an option keylineage gives databricks tokens delete')}$",
-    ):
-        from_document(undone.document())
-    # A databricks command that names another profile than the plan was made with.
-    profiled = Plan(
-        "r",
-        "p",
-        (("databricks_profile", "work"),),
-        (Step("s", "say", "read", ((*TOKEN[:3], "--profile", "other"),)),),
+        from_document(logged.document())
+    undone, deleting = _altered(
+        ("databricks", "tokens", "delete"), lambda command: (*command, "--debug"), undo=True
     )
     with pytest.raises(
         PlanError,
-        match=f"^{re.escape('step s: databricks tokens create names the profile its plan was made with, the profile work')}$",
+        match=f"^{re.escape(f'step {deleting}: --debug is not an option keylineage gives databricks tokens delete')}$",
+    ):
+        from_document(undone.document())
+    # A databricks command that names another profile than the plan was made with (work).
+    profiled, creating = _altered(
+        ("databricks", "tokens", "create"),
+        lambda command: (*command[: command.index("--profile")], "--profile", "other"),
+    )
+    with pytest.raises(
+        PlanError,
+        match=f"^{re.escape(f'step {creating}: databricks tokens create names the profile its plan was made with, the profile work')}$",
     ):
         from_document(profiled.document())
 
