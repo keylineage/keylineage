@@ -832,7 +832,7 @@ def test_spans_edge_cases_yaml_json_ast_and_plan_branches(tmp_path, monkeypatch)
         build_plan(root, pol, PINECONE_POLICY, names=["a:VECTOR_STORE_PC"], mode="atomic")
     monkeypatch.undo()
 
-    # render_diff skips files whose scrubbed diff is empty
+    # A line that reads the same once scrubbed is still shown as changed, and says so.
     p_code = build_plan(root, pol, PINECONE_POLICY, names=["a:VECTOR_STORE_PC"], mode="atomic")
     monkeypatch.setattr(plan_mod, "scrubbed", lambda _line: "SAME")
-    assert render_diff(root, p_code) == ""
+    assert f"\n-SAME\n+SAME{plan_mod.CHANGED_UNSHOWN}\n" in render_diff(root, p_code)

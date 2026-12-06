@@ -181,14 +181,18 @@ def scan(
     several = not isinstance(root, str)
     roots = [Root(root)] if isinstance(root, str) else list(root)
     files, walk_notes, repositories, where = walk_roots(roots, exclude)
+
+    def _plain_dir(directory: str) -> str:
+        return re.sub(r"^(?:\./+)+", "", directory.strip("/"))
+
     stated: list[tuple[str, str]] = []
     for directory, code in deploys:
-        directory = directory.strip("/")
+        directory = _plain_dir(directory)
         if (
             not directory
             or directory.startswith("../")
             or "/../" in f"/{directory}/"
-            or not any(rel.startswith(f"{directory}/") for rel in files)
+            or not any(directory == "." or rel.startswith(f"{directory}/") for rel in files)
         ):
             raise ValueError(
                 f"nothing was read under {bounded(directory)!r}: state a directory inside the tree that was scanned"
@@ -202,8 +206,10 @@ def scan(
     for directory, at in probe_for:
         # A directory, or a file (one deployment file for each environment, side by side), that something was
         # read under: so never one above the tree's top.
-        directory = directory.strip("/")
-        if not any(rel == directory or rel.startswith(f"{directory}/") for rel in files):
+        directory = _plain_dir(directory)
+        if not directory or not any(
+            directory == "." or rel == directory or rel.startswith(f"{directory}/") for rel in files
+        ):
             raise ValueError(
                 f"nothing was read under {bounded(directory)!r}: state a directory inside the tree that was scanned"
             )

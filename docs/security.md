@@ -56,8 +56,8 @@ with whatever key that host gave. Only `gh` is given a GitHub token, the enterpr
 listed host, and `gh` is given no CA of the shell's (`SSL_CERT_FILE`, `SSL_CERT_DIR`).
 
 `rotate check` and `rotate apply` add a line for each step to a log beside the plan
-(`PLAN.json.log`). A link or anything but a regular file where the log goes is refused, not written
-through, and so is one where a plan goes.
+(`PLAN.json.log`). The log is opened before any step runs. A link or anything but a regular file where
+it goes is refused, not written through, and the run changes nothing; so is one where a plan goes.
 
 ## What it asks
 
