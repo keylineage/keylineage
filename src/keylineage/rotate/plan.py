@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from ..model import _NOT_SHOWN, MARKER_KEY, bounded
 from . import http, kubectl
+from .argv import tool_refusal
 
 PLAN_SCHEMA = "1.0"
 # A plan with a step that has any of these fields is 1.1: a build that reads only 1.0 refuses it by its
@@ -429,7 +430,8 @@ class Plan:
 
 def _allowed_programs(step: Step) -> bool:
     return all(
-        command[0] in TOOLS
+        # vault, databricks, az, gcloud and pc only with the commands and options keylineage gives them (`argv.py`).
+        (command[0] in TOOLS and not tool_refusal(command))
         or tuple(command) in FILTERS
         # `curl` only as `http.request` writes it: to a vendor's own host, sending nothing from a file.
         or (command[0] == http.PROGRAM and not http.refusal(command))

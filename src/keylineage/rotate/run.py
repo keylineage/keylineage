@@ -29,6 +29,7 @@ from ..vault_probe import asked as vault_asked
 from ..verify import _TRACES, HISTORY_ENABLED, PROFILE, aws_environment, history_command
 from . import gcp_iam, http, kubectl
 from . import stores as store_module
+from .argv import tool_refusal
 from .plan import FLAGS, Plan, PlanError, Step, capturable, choose, fill, named, placeholders
 from .stores import SSM_FILTER, SSM_KEY, ssm_query
 
@@ -428,7 +429,8 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     if command[:1] == ("aws",):
         environ = aws_environment(environ)
     # gcloud with `core/log_http` set in its configuration writes every HTTP answer to its log files: a new key's, made
-    # by `keys create`, too. The variable comes before the configuration.
+    # by `keys create`, too. The variable comes before the configuration; the `--log-http` option would come before the
+    # variable, and no plan may give it (`argv.tool_refusal`, at load and again once filled in).
     return {
         **environ,
         "AWS_PAGER": "",
@@ -641,6 +643,10 @@ def _filled(
         why = http.refusal(after) if curl else ""
         if why:
             return f"filled in, it is not a request keylineage writes: {why}"
+        # A value filled in is one word, but it could be an option (`--log-file`), or a tool's value start with `-`.
+        why = tool_refusal(after)
+        if why:
+            return f"filled in, it is not a command keylineage writes: {why}"
     return ""
 
 
