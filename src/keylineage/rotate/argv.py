@@ -196,7 +196,7 @@ def tool_refusal(command: tuple[str, ...], profile: str | None = None) -> str:
         # az reads such a word from a file, or from its input (`@-`), before it parses the line.
         found = next((word for word in words if word.startswith("@") or "=@" in word), None)
         if found is not None:
-            return f"az reads {bounded(found)} from a file or its input: no word keylineage gives az starts with @"
+            return f"az reads {bounded(found)} from a file or its input: no word keylineage gives az starts with @ or holds =@"
     path = max((p for p in rules.commands if words[: len(p)] == p), key=len, default=None)
     if path is None:
         return _unknown(tool, rules, words)
@@ -254,13 +254,52 @@ def tool_refusal(command: tuple[str, ...], profile: str | None = None) -> str:
     return ""
 
 
+def listed(command: tuple[str, ...]) -> bool:
+    """Whether a command is one of its tool's commands here (whatever its options), its tool being one ruled here.
+
+    Args:
+        command: A command, with its program first.
+
+    Returns:
+        True when its words start with one of its tool's commands.
+    """
+    rules = RULES.get(command[0])
+    return rules is not None and any(command[1 : 1 + len(path)] == path for path in rules.commands)
+
+
+def refused_at(
+    pipeline: tuple[tuple[str, ...], ...], carries_secret: bool, profile: str | None = None
+) -> tuple[int, str]:
+    """The first of a step's commands that is not one keylineage gives its tool, and why.
+
+    The last program of a step that carries a value from another is looked at only when it is one of these commands
+    (a create moved there is refused as written first). Otherwise it is the store's writer, compared whole against what
+    `stores.Store.put` writes: no other command a tool ruled here is given may run, and only there.
+
+    Args:
+        pipeline: The step's commands.
+        carries_secret: Whether the step carries a value from its first program to its last.
+        profile: The Databricks profile the plan was made with (`""` for none); not looked at when None.
+
+    Returns:
+        Its place in the pipeline and why, or (-1, "") when every command is one keylineage gives.
+    """
+    last = len(pipeline) - 1
+    for at, command in enumerate(pipeline):
+        if carries_secret and at == last and at > 0 and not listed(command):
+            continue
+        why = tool_refusal(command, profile)
+        if why.endswith(f" is not a command keylineage gives {command[0]}"):
+            why += ": a store's writer may only end a step that carries a value"
+        if why:
+            return at, why
+    return -1, ""
+
+
 def refusal(
     pipeline: tuple[tuple[str, ...], ...], carries_secret: bool, profile: str | None = None
 ) -> str:
-    """Why a step's commands are not ones keylineage gives their tools; empty when they are.
-
-    The store's writer, the last program of a step that carries a value from another, is not looked at here: it is
-    compared whole against what `stores.Store.put` writes.
+    """Why a step's commands are not ones keylineage gives their tools; empty when they are (`refused_at`).
 
     Args:
         pipeline: The step's commands.
@@ -270,5 +309,4 @@ def refusal(
     Returns:
         Why the first command refused is, or an empty string.
     """
-    checked = pipeline[:-1] if carries_secret and len(pipeline) > 1 else pipeline
-    return next((why for command in checked if (why := tool_refusal(command, profile))), "")
+    return refused_at(pipeline, carries_secret, profile)[1]

@@ -644,14 +644,17 @@ def _filled(
         if why:
             return f"filled in, it is not a request keylineage writes: {why}"
     # A value filled in is one word, but it could be an option (`--log-file`), or a tool's value start with `-`.
-    why = argv.refusal(filled, step.carries_secret)
+    at, why = argv.refused_at(filled, step.carries_secret)
     if why:
-        given = ", ".join(
-            f"<<{name}>> as {bounded(captured[name])!r}"
-            for name in dict.fromkeys(
-                name for command in step.pipeline for name in placeholders(command)
-            )
-        )
+        # The value that broke the rule: the one that, written as a plain word, leaves the command as keylineage gives
+        # it; each of the command's when no one alone does.
+        names = list(dict.fromkeys(placeholders(step.pipeline[at])))
+        broke = [
+            name
+            for name in names
+            if not argv.tool_refusal(fill(step.pipeline[at], {**captured, name: "x"}))
+        ] or names
+        given = ", ".join(f"<<{name}>> as {bounded(captured[name])!r}" for name in broke)
         return f"filled in ({given}), it is not a command keylineage writes: {why}"
     return ""
 

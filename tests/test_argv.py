@@ -210,7 +210,7 @@ def test_what_keylineage_writes_is_given(command):
         (("az", "keyvault", "secret", "show", "--vault-name", "@/tmp/vn", *SHOW[6:]), "az reads @/tmp/vn from a file"),
         (("az", "ad", "app", "credential", "reset", "--id", "a", "--display-name", "@~/.ssh/id_rsa"), "az reads @~/.ssh/id_rsa"),
         ((*SHOW[:-4], "--query", "@q.txt", *SHOW[-2:]), "az reads @q.txt"),
-        ((*SHOW, "tags=@file"), "az reads tags=@file"),
+        ((*SHOW, "tags=@file"), "az reads tags=@file from a file or its input: no word keylineage gives az starts with @ or holds =@"),
         # The words a command names: none starts with -, and all are there.
         (("gcloud", "iam", "service-accounts", "describe", "--log-http"), "gcloud iam service-accounts describe is given 1 name, none starting with -"),
         (("databricks", "tokens", "delete"), "databricks tokens delete is given 1 name, none"),
@@ -360,14 +360,89 @@ def test_a_store_s_writer_is_left_to_its_own_check_and_is_given_nowhere_else():
         assert "is not a command keylineage gives" in tool_refusal(writer)
         assert refusal((TOKEN, databricks.TOKEN_VALUE, writer), True) == ""
         # Anywhere else it is a command keylineage does not give its tool: alone, first, or in a step that carries
-        # nothing.
-        assert (
-            refusal((writer,), True)
-            and refusal((writer, TOKEN), True)
-            and refusal((TOKEN, writer), False)
+        # nothing. It says where a writer may go.
+        placed = refusal((writer,), True)
+        assert placed == refusal((writer, TOKEN), True) == refusal((TOKEN, writer), False)
+        assert placed.endswith(
+            f" is not a command keylineage gives {writer[0]}: a store's writer may only end a step that carries a value"
         )
     # The programs before the writer are checked.
     assert "--debug is not an option" in refusal(
         ((*TOKEN, "--debug"), databricks.TOKEN_VALUE, PATCH), True
     )
     assert refusal((PC,), False) == refusal((PC,), True) == ""
+
+
+@pytest.mark.parametrize(
+    ("last", "said"),
+    [
+        ((*CREATE, "--log-http"), "--log-http is not an option keylineage gives gcloud iam service-accounts keys create -"),
+        ((*PC, "--store"), "--store is not an option keylineage gives pc api-key create"),
+        ((*TOKEN, "--log-file", "/tmp/x"), "--log-file is not an option keylineage gives databricks tokens create"),
+    ],
+)  # fmt: skip
+def test_a_command_on_a_list_is_checked_last_in_a_step_that_carries_a_value_too(last, said):
+    # Only a command on no list is left last to the writer's own check: a create moved after the filters is checked as
+    # written first (the logic review of #31, 1).
+    assert refusal((GET, ("grep", "."), ("tr", "-d", "\\n"), last), True) == said
+    assert refusal((GET, ("grep", "."), last[: -1 if last[-1] != "/tmp/x" else -2]), True) == ""
+
+
+def test_at_apply_only_the_value_that_broke_the_rule_is_named():
+    command = (
+        "az",
+        "ad",
+        "app",
+        "credential",
+        "delete",
+        "--id",
+        "<<app>>",
+        "--key-id",
+        "<<orphan_key>>",
+    )
+    step = Step("s", "say", "delete", (command,))
+
+    def said(captured):
+        return rotate_run._filled(step, tuple(fill(c, captured) for c in step.pipeline), captured)
+
+    assert said({"app": "a1", "orphan_key": "--debug"}) == (
+        "filled in (<<orphan_key>> as '--debug'), it is not a command keylineage writes: the value of --key-id starts with -"
+    )
+    assert said({"app": "--debug", "orphan_key": "k1"}).startswith(
+        "filled in (<<app>> as '--debug'), "
+    )
+    # Each, when no one alone did.
+    assert said({"app": "--a", "orphan_key": "--b"}).startswith(
+        "filled in (<<app>> as '--a', <<orphan_key>> as '--b'), "
+    )
+    assert said({"app": "a1", "orphan_key": "k1"}) == ""
+
+
+def _written_with(change) -> tuple[Plan, str]:
+    """A recipe's own plan whose databricks `put-secret` writer is changed, and that step's id."""
+    for plan in _plans():
+        for at, step in enumerate(plan.steps):
+            if step.carries_secret and step.pipeline[-1][:3] == (
+                "databricks",
+                "secrets",
+                "put-secret",
+            ):
+                step = dataclasses.replace(
+                    step, pipeline=(*step.pipeline[:-1], change(step.pipeline[-1]))
+                )
+                return dataclasses.replace(
+                    plan, steps=(*plan.steps[:at], step, *plan.steps[at + 1 :])
+                ), step.id
+    raise AssertionError("no databricks writer")
+
+
+@pytest.mark.xfail(strict=True, reason="needs #29's whole-writer compare")
+def test_a_writer_keylineage_does_not_write_is_refused_at_load():
+    # The writer is not looked at here (`argv.refused_at`): #29 compares it whole against `Store.put`. On a base
+    # without #29 this fails, and is expected to; once #29 is merged in it passes, which strict xfail turns into a
+    # failure, so whoever merges drops the marker (review-31b-security 1).
+    written, writing = _written_with(lambda command: command)
+    assert from_document(written.document()).steps == written.steps
+    logged, writing = _written_with(lambda command: (*command, "--log-file", "/tmp/x"))
+    with pytest.raises(PlanError, match=f"^step {writing}"):
+        from_document(logged.document())
