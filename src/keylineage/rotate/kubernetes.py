@@ -63,7 +63,6 @@ manifests it read are listed in the plan as not handled, with why (`from_graph`)
 
 from __future__ import annotations
 
-import os
 import re
 from collections import defaultdict
 from collections.abc import Callable, Sequence
@@ -73,7 +72,7 @@ from functools import cached_property
 from ..model import NOT_WRITTEN, bounded
 from ..readers.k8s import READER_RENAMED as RENAMED
 from ..rendered import MARK
-from ..walk import KUSTOMIZATION_FILES, Glob, compile_glob
+from ..walk import Glob, compile_glob
 from . import kubectl
 from .plan import MAX_STEPS, Plan, PlanError, Step
 
@@ -115,7 +114,7 @@ MAX_LINE = 1000
 MAX_NAMES = 5
 # Why an object no environment takes in is in no plan: it is listed in every one.
 # The first graph schema that lists what a kustomization renames, and applies its `namespace:`.
-GRAPH_SCHEMA = (1, 8)
+GRAPH_SCHEMA = (1, 9)
 UNPLACED = (
     "states no namespace, and environment {name} has several: map its manifest under "
     "[environments.{name}.namespaces], or state its namespace"
@@ -509,108 +508,155 @@ class Scope:
         }
 
 
-def overlapping(document: dict, scopes: Sequence[Scope], tree: str = "") -> str:
+def overlapping(document: dict, scopes: Sequence[Scope]) -> str:
     """Why two environments take in one object, when they may not both; else "".
 
     Two environments that deploy one folder to two clusters (an overlay, or plain `shared/` manifests)
-    each name it by the same glob, and both plans have its objects. A glob is that folder's only when
-    it starts with a folder of its own, not a wildcard, and takes in at most one overlay there: one
-    glob both name, as `**/common.yaml` or `overlays/**`, may still take each one's own overlay into
-    the other's plan, and is refused as too broad. So is a glob that takes in an object another
+    each name it by the same glob, and both plans have its objects. A glob both name is that folder's
+    only when it takes in at most one unit, or the two name the same `paths` (one set of manifests
+    deployed to two clusters) and it takes in at most one kustomization: one glob both name, as `overlays/**` or
+    `**/common.yaml`, may take each one's own overlay into the other's plan. Units are what the
+    graph's objects were read in, and the folders the scan recorded as kustomizations
+    (`kustomizations`), never the tree as it is now. A glob that takes in an object another
     environment takes only by another glob (`deploy/**` over another's overlay, or one naming another's
-    file), or by another glob too. A document of a render is taken by its digest alone: the same render in two environments is
-    the same bytes deployed to both.
+    file) is refused, and so is one of the two taking it in by another glob too. A document of a
+    render is taken by its digest alone: the same render in two environments is the same bytes
+    deployed to both.
 
     Args:
         document: A graph document.
         scopes: Every environment the workspace declares.
-        tree: The folder the graph's paths are from, where a kustomization file marks an overlay; or "".
 
     Returns:
         Why the plans cannot be made, or "" when no object is taken in so.
     """
     nodes = {str(node.get("id", "")): node.get("attrs") or {} for node in document.get("nodes", [])}
     objects = _objects(document, nodes)
-    overlays = _overlays(objects, tree)
+    recorded = document.get("kustomizations")
+    # A graph without the record has none: its units are still counted.
+    folders = (
+        frozenset(str(folder) for folder in recorded) if isinstance(recorded, list) else frozenset()
+    )
+    read: dict[str, list[str]] = defaultdict(list)
+    for _, _, unit, found in objects:
+        read[unit] += found
+    # What makes each glob too broad depends on nothing but the glob: worked out once for each.
+    judged: dict[str, tuple[str, str, bool]] = {}
     for edge, source, unit, files in objects:
         taking = [(scope, scope.taking(unit, files)) for scope in scopes]
         taking = [(scope, globs) for scope, globs in taking if globs]
         for at, (first, theirs) in enumerate(taking):
             for second, globs in taking[at + 1 :]:
                 both = theirs & globs
+                # The same paths: one set of manifests, deployed to two clusters, unless it holds overlays.
+                alike = set(first.paths) == set(second.paths)
                 # Every glob both name is too broad: none of them is one folder both deploy.
-                broad = [_too_broad(glob, overlays) for glob in sorted(both)]
+                broad = [_judged(judged, glob, folders, read) for glob in sorted(both)]
                 # One that takes it in by another glob too names it as its own, not as a folder both deploy.
                 own = [
-                    (scope, mine - both)
-                    for scope, mine in ((first, theirs), (second, globs))
+                    (scope, other, mine - both)
+                    for scope, other, mine in ((first, second, theirs), (second, first, globs))
                     if mine - both
                 ]
                 if not both:
-                    why = f"by different globs ({first.name}'s {bounded(min(theirs))!r}, {second.name}'s {bounded(min(globs))!r})"
-                elif all(broad):
-                    why = broad[0]
+                    why = (
+                        f"by different globs ({first.name}'s {bounded(min(theirs))!r}, {second.name}'s "
+                        f"{bounded(min(globs))!r})",
+                        "narrow the broader glob, or name a folder both deploy by the same glob in each",
+                    )
+                elif all(why for why, _, _ in broad) and not (
+                    alike and any(plain for _, _, plain in broad)
+                ):
+                    why = broad[0][:2]
                 elif own:
-                    why = f"by the glob {bounded(min(both))!r}, and {own[0][0].name}'s {bounded(min(own[0][1]))!r} too"
+                    mine, other, extra = own[0]
+                    why = (
+                        f"by the glob {bounded(min(both))!r}, and {mine.name}'s {bounded(min(extra))!r} too",
+                        f"drop {mine.name}'s {bounded(min(extra))!r}, or name it in {other.name} too",
+                    )
                 else:
-                    why = ""
-                if why:
+                    why = ("", "")
+                if why[0]:
                     return (
                         f"environments {first.name} and {second.name} both take in {_what(edge, source)} ({_where(edge)}, "
-                        f"read in {bounded(unit)}), {why}: each object is deployed where one environment's paths "
-                        "say; narrow the broader glob, or name a folder both deploy by the same glob in each"
+                        f"read in {bounded(unit)}), {why[0]}: each object is deployed where one environment's paths "
+                        f"say; {why[1]}"
                     )
     return ""
 
 
-def _overlays(objects: list[tuple[dict, dict, str, list[str]]], tree: str) -> dict[str, list[str]]:
-    """The units that are kustomizations, each with the files of its objects.
+def _judged(
+    judged: dict[str, tuple[str, str, bool]],
+    glob: str,
+    folders: frozenset[str],
+    read: dict[str, list[str]],
+) -> tuple[str, str, bool]:
+    """`_too_broad` of a glob, worked out once in a call: each object asks it again of the same glob."""
+    if glob not in judged:
+        judged[glob] = _too_broad(glob, folders, read)
+    return judged[glob]
 
-    A unit is one when an object read in it comes from a file outside its folder (a base it takes in),
-    or when its folder in the tree holds a kustomization file. Only whether that file is there is
-    asked, never what it holds.
+
+def _too_broad(
+    glob: str, folders: frozenset[str], read: dict[str, list[str]]
+) -> tuple[str, str, bool]:
+    """Why one glob two environments name is not one folder both deploy, what to do, and whether it is plain.
+
+    It is when it takes in at most one unit: a named file, `shared/**`, or one overlay deployed to two
+    clusters. A unit is taken in when the glob takes in its folder, or a file read in it (a base it
+    takes in); a recorded kustomization when the glob takes in its folder. One inside another taken in
+    is that one's.
+
+    Args:
+        glob: A glob both environments name.
+        folders: The folders the scan recorded as holding a kustomization file.
+        read: Each unit objects were read in, with the files they were read from.
+
+    Returns:
+        Why it is too broad and what to do, or ("", ""); and whether fewer than two of what it takes
+        in are kustomizations, so two environments of the same paths may both deploy them.
     """
-    files: dict[str, list[str]] = defaultdict(list)
-    for _, _, unit, found in objects:
-        files[unit] += found
-    return {
-        unit: found
-        for unit, found in files.items()
-        if any(not file.startswith(f"{unit}/") for file in found if MARK not in file)
-        or _kustomized(tree, unit)
-    }
-
-
-def _kustomized(tree: str, unit: str) -> bool:
-    """Whether a unit's folder in the tree holds a kustomization file; False for one not down from it."""
-    parts = unit.split("/")
-    if not tree or MARK in unit or {"", ".", ".."} & set(parts):
-        return False
-    return any(os.path.lexists(os.path.join(tree, *parts, name)) for name in KUSTOMIZATION_FILES)
-
-
-def _too_broad(glob: str, overlays: dict[str, list[str]]) -> str:
-    """Why one glob two environments name is not one folder both deploy; "" when it is.
-
-    It is when the part before its first wildcard names a folder, and it takes in at most one overlay
-    there: a named file, `shared/**`, or one overlay deployed to two clusters.
-    """
-    parts = glob.split("/")
-    literal = next((at for at, part in enumerate(parts) if "*" in part or "?" in part), len(parts))
-    if not literal:
-        return f"by the glob {bounded(glob)!r}, which starts with a wildcard: it takes in each one's own files too"
     matcher = compile_glob(glob)
-    taken = sorted(
+
+    def takes(place: str) -> bool:
+        return bool(matcher.fullmatch(place) or matcher.fullmatch(f"{place}/"))
+
+    def files(unit: str) -> list[str]:
+        return [file for file in read[unit] if MARK not in file and matcher.fullmatch(file)]
+
+    units = {unit for unit in read if MARK not in unit and (takes(unit) or files(unit))}
+    taken = sorted(_outermost(units | {folder for folder in folders if takes(folder)}))
+    if len(taken) < 2:
+        return ("", "", True)
+    plain = len([unit for unit in taken if unit in folders]) < 2
+    # A unit taken in only by files read from outside its folder: a base, as that unit deploys it.
+    deploying = [
         unit
-        for unit, found in overlays.items()
-        if any(matcher.fullmatch(place) for place in (*found, unit, f"{unit}/"))
-    )
-    if len(taken) > 1:
+        for unit in taken
+        if unit in units
+        and not takes(unit)
+        and not any(file.startswith(f"{unit}/") for file in files(unit))
+    ]
+    if deploying:
         return (
-            f"by the glob {bounded(glob)!r}, which takes in the overlays {bounded(taken[0])} and {bounded(taken[1])}: "
-            "each one's own overlay too"
+            f"by the glob {bounded(glob)!r}, which takes in a base as the overlays "
+            f"{_names([bounded(unit) for unit in deploying])} each deploy it",
+            "narrow it in each to that environment's own overlay",
+            plain,
         )
-    return ""
+    return (
+        f"by the glob {bounded(glob)!r}, which takes in the folders {_names([bounded(unit) for unit in taken])}",
+        "if both deploy each, name each by a glob of its own in each (as "
+        f"{bounded(taken[0])}/**); if not, narrow it in each to that environment's own folder",
+        plain,
+    )
+
+
+def _outermost(folders: set[str]) -> set[str]:
+    """The folders that are in no other of them: a kustomization inside one taken in is that one's."""
+    return {
+        folder for folder in folders if not any(folder.startswith(f"{other}/") for other in folders)
+    }
 
 
 def _objects(document: dict, nodes: dict[str, dict]) -> list[tuple[dict, dict, str, list[str]]]:
@@ -820,7 +866,7 @@ def from_graph(
 
 
 def _names(names: Sequence[str]) -> str:
-    """ExternalSecrets' names, at most `MAX_NAMES` of them, then a count of the rest."""
+    """Names (of ExternalSecrets, of folders), at most `MAX_NAMES` of them, then a count of the rest."""
     more = f" and {len(names) - MAX_NAMES} more" if len(names) > MAX_NAMES else ""
     return ", ".join(names[:MAX_NAMES]) + more
 

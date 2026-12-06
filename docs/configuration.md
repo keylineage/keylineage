@@ -811,12 +811,25 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   are refused: `deploy/**` or `**/*.yaml` in prod takes in dev's overlay too, and so does a glob naming
   one of dev's files. Two that name a folder by the same glob deploy it to two clusters, and each plan
   has its objects: one overlay both declare, or plain `shared/**` manifests beside each one's own
-  overlay, or a file both name. The same glob counts so only when it starts with a folder, not a
-  wildcard, and takes in at most one overlay (a folder with a kustomization file, or one that takes in
-  a base) there: `**/common.yaml` in both takes in each one's own `common.yaml` too, and `overlays/**`
-  in both takes in each one's own overlay, so both are refused, "narrow the broader glob". A render
-  both declare is the same bytes deployed to both. Each such plan lists them in its inputs as
-  `shared`, naming the other environment, sealed with its hash.
+  overlay, or a file both name. The same glob counts so only when:
+  - It takes in at most one unit: a folder the graph's objects were read in (a plain folder, or an
+    overlay with the bases it takes in), or one the scan recorded as holding a kustomization file
+    (a link to one included). A unit inside another the glob takes in is that one's. `overlays/**`
+    in both takes in each one's own overlay, and `**/common.yaml` each one's own `common.yaml`. If
+    both do deploy each of several folders (`shared/app1`, `shared/app2`), name each by a glob of its
+    own in each.
+  - Or the two name the same `paths`, one set of manifests deployed to two clusters, and the glob
+    takes in at most one kustomization: `*.yaml` in a flat repo, or `k8s/**` over plain folders.
+  - And neither environment takes the object in by another glob of its own too: with `shared/**` in
+    both and `shared/es.yaml` in prod as well, prod claims that file as its own. Drop the extra glob,
+    or name it in the other environment too.
+
+  Which folders hold a kustomization is what the scan recorded in the graph (`kustomizations`, graph
+  schema 1.9), never the tree as it is when the plan is made, so a workspace of several roots, a
+  linked overlay folder and a graph scanned elsewhere are judged alike. A graph without that record
+  is refused by `--credential`: scan again. A render both declare is the same bytes deployed to both.
+  Each such plan lists what it shares in its inputs as `shared`, naming the other environment, sealed
+  with its hash.
 - **Which objects are an environment's.** An ExternalSecret or a workload is an environment's when
   its file matches one of its `paths`, or when it is read in a unit that does. Kustomize: the scan
   follows an overlay's `resources` and `bases` inside the tree, and reads a base once in the unit
@@ -831,8 +844,8 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   refresh or restart an object read in a unit they rename: it lists it, "read in overlays/stage, whose
   namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with
   --external-secret". Name it by its name in the cluster, in a plan of that environment alone. A graph
-  scanned by a keylineage before graph schema 1.8 does not list them, and `--credential` refuses it:
-  scan again. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
+  scanned by a keylineage before graph schema 1.8 does not list them, one before 1.9 does not record
+  the kustomizations, and `--credential` refuses both: scan again. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
   overlay of the same base) is that overlay's, never the environment's own; nor is one a renamed
   ExternalSecret writes the same as one of that name an unrenamed ExternalSecret of the environment
   writes, so the renamed one is still listed. A remote base (`git::`, `github.com/...`) is not followed, and is

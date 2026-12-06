@@ -943,8 +943,7 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
     plans = _environments(args)
     # The plan's own force-sync value: an ExternalSecret refreshes only when its annotations change.
     force_sync = datetime.now(UTC).strftime("keylineage-%Y%m%dT%H%M%SZ")
-    space = workspace.load(args.workspace) if plans else None
-    declared = space.environments if space else ()
+    declared = workspace.load(args.workspace).environments if plans else ()
     # A render is named as the workspace file names it: from the file's directory.
     here = os.path.dirname(os.path.abspath(args.workspace)) if plans else ""
     digests = {
@@ -982,14 +981,18 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
             schema = str(loaded[path].get("schema", ""))
             minor = schema.partition(".")[2]
             if not minor.isdigit() or (1, int(minor)) < kubernetes.GRAPH_SCHEMA:
-                # An older scan names renamed objects as their files do, and planned them so.
-                raise ValueError(
-                    f"{bounded(path)} was scanned by an earlier keylineage (schema {bounded(schema)}): it does not list "
-                    "what a kustomization's namePrefix or nameSuffix renames, nor apply its namespace: scan again"
+                # An older scan names renamed objects as their files do, and planned them so; and does not
+                # record which folders are kustomizations, so a glob two environments name cannot be judged.
+                renames = (
+                    ", nor list what a kustomization's namePrefix or nameSuffix renames, nor apply its namespace"
+                    if not minor.isdigit() or int(minor) < 8
+                    else ""
                 )
-            overlap = kubernetes.overlapping(
-                loaded[path], list(scopes.values()), space.root if space else ""
-            )
+                raise ValueError(
+                    f"{bounded(path)} was scanned by an earlier keylineage (schema {bounded(schema)}): it does not "
+                    f"record which folders hold a kustomization{renames}: scan again"
+                )
+            overlap = kubernetes.overlapping(loaded[path], list(scopes.values()))
             if overlap:
                 raise ValueError(overlap)
         graph = loaded.get(path) if args.credential else None

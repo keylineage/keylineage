@@ -47,6 +47,7 @@ from .walk import (
     is_shell,
     is_spring_config,
     is_yaml,
+    kustomizations,
     read_text,
     repository_of,
     routed,
@@ -378,6 +379,8 @@ def scan(
         graph["stated"]["var_files"] = [
             {"directory": item.directory, "sha256": item.sha256} for item in var_files
         ]
+    # Which folders are kustomizations, so a plan that takes in folders knows its overlays without the tree.
+    graph["kustomizations"] = kustomizations(files, walk_notes, roots)
     if several:
         graph["stated"]["roots"] = [
             {"as": item.name, "repositories": sorted(item.repositories)}

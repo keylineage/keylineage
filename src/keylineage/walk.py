@@ -609,6 +609,55 @@ def unit_roots(files: Sequence[str]) -> frozenset[str]:
     )
 
 
+def kustomizations(files: Sequence[str], notes: Sequence[Note], roots: Sequence[Root]) -> list[str]:
+    """Each folder of the tree that holds a kustomization file, by its name in the tree.
+
+    A kustomization file that is a link counts, unread. A link to a folder is never read through: it
+    counts when the folder it leads to, inside its root, holds a kustomization file; and when it leads
+    out of its root, as what that folder holds is not asked. A link to anything else does not count.
+
+    Args:
+        files: The files of the tree.
+        notes: What the walk set aside, the links it did not follow among them.
+        roots: The roots walked, each with its `as` name.
+
+    Returns:
+        The folders, sorted; "." for the tree's top.
+    """
+    found = {
+        posixpath.dirname(rel) or "."
+        for rel in files
+        if posixpath.basename(rel) in KUSTOMIZATION_FILES
+    }
+    for note in notes:
+        if note.kind != "symlink-not-followed":
+            continue
+        if posixpath.basename(note.file) in KUSTOMIZATION_FILES:
+            found.add(posixpath.dirname(note.file) or ".")
+        elif _linked_kustomization(note.file, roots):
+            found.add(note.file)
+    return sorted(found)
+
+
+def _linked_kustomization(rel: str, roots: Sequence[Root]) -> bool:
+    """Whether a link the walk did not follow leads to a folder that holds a kustomization, or out of its root."""
+    root = next(
+        (root for root in roots if root.name and rel.startswith(f"{root.name}/")),
+        next((root for root in roots if not root.name), None),
+    )
+    if root is None:
+        return False
+    top = os.path.realpath(root.path)
+    target = os.path.realpath(
+        os.path.join(root.path, rel[len(root.name) + 1 :] if root.name else rel)
+    )
+    if not os.path.isdir(target):
+        return False
+    if target != top and not target.startswith(top + os.sep):
+        return True
+    return any(os.path.lexists(os.path.join(target, name)) for name in KUSTOMIZATION_FILES)
+
+
 def repository_of(rel: str, repositories: frozenset[str]) -> str:
     """The nearest repository root above `rel`, else the scan root itself.
 
