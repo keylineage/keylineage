@@ -287,6 +287,7 @@ def _github(args: list[str], state: dict, save) -> int:
     # How a write goes, by the files beside the state: `gh-hang` gives no answer and writes nothing, `gh-fail` fails
     # and writes nothing, `gh-noop` says it wrote and did not, `gh-fail-landed` writes and then fails (a 502 after
     # the PUT), `slow` writes and then gives no answer; `gh-read-fails` fails the `updated_at` read once written.
+    # `gh-fail-502` and `gh-fail-reset` write nothing and fail with a 5xx, and with a connection reset, as gh says them.
     stores = Path(os.environ["FAKE_STORES"])
     if args[:2] == ["secret", "set"]:
         if "--body" in args or args[args.index("--app") + 1] != "actions":
@@ -299,6 +300,14 @@ def _github(args: list[str], state: dict, save) -> int:
             time.sleep(30)
         if (stores / "gh-fail").exists():
             sys.stderr.write("HTTP 422\n")
+            return 1
+        if (stores / "gh-fail-502").exists():
+            sys.stderr.write(
+                "failed to set secret: HTTP 502: Bad Gateway (https://api.github.com/repos/x)\n"
+            )
+            return 1
+        if (stores / "gh-fail-reset").exists():
+            sys.stderr.write('Put "https://api.github.com/repos/x": read tcp 10.0.0.2:5000->140.82.112.6:443: connection reset by peer\n')  # fmt: skip
             return 1
         if (stores / "gh-noop").exists():
             return 0

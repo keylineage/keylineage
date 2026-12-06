@@ -358,13 +358,16 @@ to. So after a write that failed, or one `gh` said was done and GitHub says was 
 once more) before it decides:
 
 - **written**: the secret holds the new key, which is kept, and the run goes on;
-- **not written, after `gh` exited with an error**: GitHub answered the write and refused it, so the
-  secret keeps the old key, and the new one is deleted. The run then reads `updated_at` once more:
-  if it has now changed, the write landed after all, the secret holds the key just deleted, and the
-  run says to run introduce again;
-- **not written, after no answer, or after `gh` said it wrote**: a write cut off may still land, and
-  `gh`'s own word is stronger than an unchanged read. Nothing is deleted;
-- **the read fails**: nothing is deleted.
+- **not written, after GitHub answered with a 4xx**: the first line `gh` writes of its failure
+  gives GitHub's status (`HTTP 422: …`), and a 4xx says GitHub refused the write, so the secret
+  keeps the old key, and the new one is deleted. The run then reads `updated_at` once more: if it
+  has now changed, the write landed after all, the secret holds the key just deleted, and the run
+  says to run introduce again. Of what `gh` writes, only that status is kept;
+- **not written, after a 5xx, a lost connection or no answer, or after `gh` said it wrote**: `gh`
+  exits 1 on any failure, and a write cut off may still land, and `gh`'s own word is stronger than
+  an unchanged read. Nothing is deleted;
+- **the read fails** (its words are shown as `gh said: …`), or its `gh` cannot start: nothing is
+  deleted.
 
 Where nothing is deleted, the run says this run made the key (its name and id), and to look with
 the `gh api ... --jq .updated_at` read: if it still prints the value the plan kept, delete the key

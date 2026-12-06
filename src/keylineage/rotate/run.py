@@ -65,6 +65,16 @@ _CURL_FIXED = (
     ),
 )
 _CURL_PLAIN = re.compile(r"curl: \(\d{1,3}\) [A-Za-z ,.:'-]{1,100}")
+# GitHub's answer as gh gives it in its first line of complaint (`HTTP 422: …`, or `… (HTTP 422)`). Only a 4xx is
+# taken as GitHub having answered the write: gh exits 1 on a refused proxy, a connection reset after its PUT, or a
+# 5xx from GitHub's edge too, where the write may have landed (the logic re-check of #25, d2).
+_GH_ANSWERED = re.compile(r"(?<![\w.])HTTP (4\d\d)\b")
+
+
+class Answered(str):
+    """A failed gh write's detail where GitHub answered it with a 4xx: made only here, never read from words."""
+
+
 # What `curl` is not given (`http.py`): a config file's place, a file to write TLS session keys to, and a CA that a
 # machine-in-the-middle could hold. Each changes what the request does, or who can read it, in a way the plan's
 # command does not show. curl then checks the vendor's certificate against its default CA store only: a proxy that
@@ -493,7 +503,12 @@ def _read_step(command: tuple[str, ...]) -> tuple[bool, str, str]:
         return False, "", f"{command[0]} could not be run: {err.strerror or err}"
     if done.returncode != 0:
         said = done.stderr.decode("utf-8", "replace").strip().splitlines()
-        return False, "", bounded(said[0]) if said else f"exit code {done.returncode}"
+        if not said:
+            return False, "", f"exit code {done.returncode}"
+        # gh's words said as gh's, so that a GitHub read's complaint never reads as keylineage's ("unchanged: …"),
+        # beside the texts the run gives of that read (the logic re-check of #25, d3).
+        line = bounded(said[0])
+        return False, "", f"gh said: {line}" if command[0] == "gh" else line
     return True, done.stdout[:MAX_OUTPUT_BYTES].decode("utf-8", "replace").strip(), ""
 
 
@@ -558,31 +573,54 @@ def _curl_said(command: tuple[str, ...], said: bytes) -> str:
     return ""
 
 
+def _gh_answered(said: bytes) -> str:
+    """The 4xx status GitHub answered a gh write with, from gh's first line of complaint; empty for anything else."""
+    lines = said.decode("utf-8", "replace").strip().splitlines()
+    found = _GH_ANSWERED.search(lines[0]) if lines else None
+    return found[1] if found else ""
+
+
 def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]:
-    # The one program whose error line is kept: a `curl` that makes the value, whose line says why it made nothing.
-    # Its file is made only for it, before anything runs: if it cannot be, nothing is run.
-    if pipeline[0][0] != http.PROGRAM:
+    # The programs whose error line is kept: a `curl` that makes the value, whose line says why it made nothing, and
+    # a gh that writes a secret last, whose line says whether GitHub answered. Their files are made only for them,
+    # before anything runs: if one cannot be, nothing is run.
+    curl = pipeline[0][0] == http.PROGRAM
+    gh = len(pipeline) > 1 and pipeline[-1][:3] == store_module.NO_HISTORY["gh-secret"]
+    if not curl and not gh:
         return _joined(pipeline, None)
+    whose = ["curl's"] * curl + ["gh's"] * gh
+    made: list[IO[bytes]] = []
     try:
-        errors = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the `with` below, once it exists
+        for _ in whose:
+            made.append(tempfile.TemporaryFile())  # noqa: SIM115 - closed below, once made
     except OSError as err:
+        for opened in made:
+            opened.close()
+        which = whose[len(made)]
         unmade = (
-            f"no file could be made for curl's error line ({err.strerror or type(err).__name__})"
+            f"no file could be made for {which} error line ({err.strerror or type(err).__name__})"
         )
         return False, "", f"{unmade}; {NOTHING_RUN}"
-    with errors:
-        return _joined(pipeline, errors)
+    try:
+        return _joined(pipeline, made[0] if curl else None, made[-1] if gh else None)
+    finally:
+        for opened in made:
+            opened.close()
 
 
 def _joined(
-    pipeline: tuple[tuple[str, ...], ...], errors: IO[bytes] | None
+    pipeline: tuple[tuple[str, ...], ...],
+    errors: IO[bytes] | None,
+    answers: IO[bytes] | None = None,
 ) -> tuple[bool, str, str]:
     """Programs joined so that each one's output is the next one's input, with none of it read here.
 
     Each program runs to its end before the next one starts, and the next starts only if it
     succeeded: a tool that failed must never hand an empty value on to be stored. Until then the
     operating system holds the bytes in the pipe. Nothing any of them prints is kept, but for the error line
-    of a `curl` that makes the value (`errors`, read by `_curl_said`): curl writes the value to the pipe, never there.
+    of a `curl` that makes the value (`errors`, read by `_curl_said`): curl writes the value to the pipe, never there;
+    and that of a gh that writes a secret last (`answers`, read by `_gh_answered`), which reads the value and prints
+    none of it.
     """
     upstream = None
     try:
@@ -593,7 +631,11 @@ def _joined(
                     list(command),
                     stdin=upstream if upstream is not None else subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL if last else subprocess.PIPE,
-                    stderr=errors if position == 0 and errors is not None else subprocess.DEVNULL,
+                    stderr=errors
+                    if position == 0 and errors is not None
+                    else answers
+                    if last and answers is not None
+                    else subprocess.DEVNULL,
                     env=_environment(command),
                 )
             except OSError as err:
@@ -629,6 +671,17 @@ def _joined(
                 unanswered = code in NO_ANSWER.get(os.path.basename(command[0]), ())
                 # An error may come after the write reached the store (the logic re-check of #20, N1a).
                 if last and position and command[:3] in store_module.NO_HISTORY.values():
+                    if answers is not None:
+                        answers.seek(0)
+                        status = _gh_answered(answers.read(512))
+                        if status:
+                            return (
+                                False,
+                                "",
+                                Answered(
+                                    f"{failed} (GitHub answered HTTP {status}): {MAYBE_STORED}"
+                                ),
+                            )
                     return False, "", f"{failed}: {MAYBE_STORED}"
                 if position:
                     return False, "", failed
@@ -668,6 +721,8 @@ class StepResult:
         status: One of `ok`, `failed`, or `not-run`.
         output: Bounded non-secret stdout captured from a `read` step.
         detail: Optional failure or skip explanation.
+        answered: Whether GitHub answered a gh write that failed with a 4xx (`Answered`), so that it was not written:
+            from gh's first line of complaint, as `_gh_answered` takes it, never from a detail's words.
         unchanged: Whether a read failed because what it printed is what an earlier read kept (`differs`). Set only
             by `_checked`, never read from the words of a detail, which hold what a tool wrote (the logic re-check
             of #27, 2).
@@ -679,6 +734,7 @@ class StepResult:
     status: str  # "ok", "failed" or "not-run"
     output: str = ""
     detail: str = ""
+    answered: bool = False
     unchanged: bool = False
     # Kept apart from `detail`, which what is undone is decided by: the words a plan gives never steer it.
     told: str = ""
@@ -808,7 +864,8 @@ def _checked(
     """Run a step's commands once, and check what they printed as the step says."""
     ok, output, detail = run(pipeline, step.carries_secret)
     if not ok:
-        return StepResult(name, step.effect, "failed", detail=detail)
+        answered = step.carries_secret and isinstance(detail, Answered)
+        return StepResult(name, step.effect, "failed", detail=detail, answered=answered)
     if step.select:
         try:
             output = choose(output, step.select, flag=step.expect in FLAGS)
@@ -1124,19 +1181,22 @@ def _after_failure(
     that copies it again is (the logic re-checks of #20, N1, and #25).
     """
     unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN))
+    # Only joined programs, a step that carries a secret, say the store may hold the value: a read's detail is its
+    # tool's own words, which must not send it down the path of a store's write (the security re-check of #25, d).
+    # `unsure` only ever holds back an undo, and only a step with one has it read.
+    stored = step.carries_secret and MAYBE_STORED in result.detail
     find = next((inner for inner in step.undo if inner.effect == "read"), None)
     writer = next(
         (earlier for earlier in reversed(plan.steps) if _proof(plan, earlier) == step), None
     )
     if writer is not None:
         return _after_written(writer, step, result, False, captured, run, takers, started)
-    proof = _proof(plan, step) if MAYBE_STORED in result.detail else None
+    proof = _proof(plan, step) if stored else None
     if proof is not None:
-        answered = "failed (exit code " in result.detail
-        return _after_written(step, proof, result, answered, captured, run, takers, started)
-    if MAYBE_STORED in result.detail and step.undo:
+        return _after_written(step, proof, result, result.answered, captured, run, takers, started)
+    if stored and step.undo:
         return False, [result, *_not_known(step, None, captured, run, takers, started)]
-    if MAYBE_STORED in result.detail:
+    if stored:
         again = f"the first store holds the new key: copy it again from there with {_copied_again(step, captured)}"
         return False, [replace(result, detail=f"{result.detail}; {again}")]
     if unsure and find is not None and find.by_name:

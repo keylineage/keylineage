@@ -26,7 +26,7 @@ from keylineage.cli import main
 from keylineage.model import SCHEMA
 from keylineage.remote import api as remote_api
 from keylineage.remote import fetch as remote_fetch
-from keylineage.rotate import fanout, guard, recipes, stores
+from keylineage.rotate import fanout, guard, http, recipes, stores
 from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import PlanError, from_document
 
@@ -316,7 +316,7 @@ def test_a_key_made_that_could_not_be_written_to_a_repository_s_secret_is_delete
     tools, tmp_path, capfd
 ):
     start(tools, {"github.com/acme/search-api": {"PINECONE_API_KEY": "old"}})
-    (tools / "fail").write_text("gh secret set")
+    (tools / "gh-fail").write_text("")
     plan, approved = planned(tmp_path, capfd, SECRET)
     assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
     assert "ok       create-and-store/undo/delete-the-new-key [delete]" in capfd.readouterr().out
@@ -633,9 +633,9 @@ def test_a_first_store_write_github_refused_has_its_key_deleted(
     code, out = first_store(tools, tmp_path, capfd, monkeypatch, "gh-fail")
     assert code == 1
     assert (
-        f"failed   create-and-store [create] (gh secret failed (exit code 1): {rotate_run.MAYBE_STORED}; GitHub "
-        "answered with an error and says the secret was not written: it keeps the old key, and the new one is "
-        "deleted)\n"
+        f"failed   create-and-store [create] (gh secret failed (exit code 1) (GitHub answered HTTP 422): "
+        f"{rotate_run.MAYBE_STORED}; GitHub answered with an error and says the secret was not written: it keeps the "
+        "old key, and the new one is deleted)\n"
     ) in out
     assert (
         "failed   create-and-store/asked/github-secret-written-1 [read]: 2026-12-05T10:00:00Z (unchanged"
@@ -645,6 +645,58 @@ def test_a_first_store_write_github_refused_has_its_key_deleted(
     assert "after/" not in out
     assert held(tools)["github"]["github.com/acme/search-api"]["PINECONE_API_KEY"] == "old"
     assert [k["id"] for k in held(tools)["keys"]] == [OLD] and deleted(tools)
+
+
+@pytest.mark.parametrize("outcome", ["gh-fail-502", "gh-fail-reset"])
+def test_a_first_store_write_github_did_not_answer_with_a_4xx_deletes_nothing(tools, tmp_path, capfd, monkeypatch, outcome):  # fmt: skip
+    # The logic re-check of #25, d2: gh exits 1 on a 5xx and on a lost connection too, where a PUT may have landed.
+    # Only a 4xx is GitHub answering that it was not written; otherwise the key is named, and nothing deleted.
+    code, out = first_store(tools, tmp_path, capfd, monkeypatch, outcome)
+    assert code == 1
+    new = next(k["id"] for k in held(tools)["keys"] if k["id"] != OLD)
+    assert (
+        f"failed   create-and-store [create] (gh secret failed (exit code 1): {rotate_run.MAYBE_STORED})\n"
+        in out
+    )
+    assert not_known(new) in out and "answered" not in out
+    assert len(held(tools)["keys"]) == 2 and not deleted(tools)
+
+
+def test_only_a_4xx_in_gh_s_first_line_is_github_answering():
+    assert rotate_run._gh_answered(b"HTTP 422\n") == "422"
+    assert (
+        rotate_run._gh_answered(b'failed to set secret "K": HTTP 403: Forbidden (https://x)\nmore')
+        == "403"
+    )
+    assert rotate_run._gh_answered(b"gh: Not Found (HTTP 404)\n") == "404"
+    for said in (
+        b"HTTP 502: Bad Gateway\n",
+        b"HTTP 500\n",
+        b"connection reset by peer\n",
+        b"first line\nHTTP 422\n",
+        b"XHTTP 422\n",
+        b"HTTP 4220\n",
+        b"",
+    ):
+        assert rotate_run._gh_answered(said) == "", said
+    assert rotate_run._gh_answered(b"\n  HTTP 422\n") == "422"
+
+
+def test_answered_is_a_flag_the_runner_sets_never_the_detail_s_words():
+    # The words of an answer, from a runner that is not gh's, are not GitHub answering: nothing is deleted.
+    plan = plan_for(SECRET)
+    create = first_write(plan)
+    worded = rotate_run._one(
+        create, {}, lambda pipeline, secret: (False, "", REFUSED + " (GitHub answered HTTP 422)")
+    )
+    assert worded.status == "failed" and not worded.answered
+    flagged = rotate_run._one(
+        create, {}, lambda pipeline, secret: (False, "", rotate_run.Answered(REFUSED))
+    )
+    assert flagged.answered
+    # A read is never answered, whatever its runner gives.
+    read = next(s for s in plan.steps if s.id == "github-secret-written-1")
+    assert not rotate_run._one(read, {"github_written_1": BEFORE}, lambda pipeline, secret: (False, "", rotate_run.Answered("x"))).answered  # fmt: skip
 
 
 def not_known(new: str) -> str:
@@ -675,7 +727,7 @@ def test_a_first_store_write_no_read_can_settle_deletes_nothing_and_names_the_ke
     assert code == 1
     new = next(k["id"] for k in held(tools)["keys"] if k["id"] != OLD)
     assert (
-        "failed   create-and-store/asked/github-secret-written-1 [read] (HTTP 502: Bad Gateway)\n"
+        "failed   create-and-store/asked/github-secret-written-1 [read] (gh said: HTTP 502: Bad Gateway)\n"
         in out
     )
     assert not_known(new) in out
@@ -691,7 +743,8 @@ def test_a_later_store_s_write_that_failed_says_to_copy_it_again(
     assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
     # The logic re-check of #25, D: asked again as a first store is; not written, the copy's own commands are given.
     assert (
-        f"failed   copy-to-store-2 [write] (gh secret failed (exit code 1): {rotate_run.MAYBE_STORED}; GitHub says "
+        f"failed   copy-to-store-2 [write] (gh secret failed (exit code 1) (GitHub answered HTTP 422): "
+        f"{rotate_run.MAYBE_STORED}; GitHub says "
         "the secret was not written; the first store holds the new key: copy it again from there with "
         f"{COPY_AGAIN})\n"
     ) in capfd.readouterr().out
@@ -1150,7 +1203,7 @@ def test_a_key_deleted_after_a_refused_write_that_then_lands_is_said_to_be_held(
     # A: after the undo's delete, the secret is read once more; written now, it holds the key just deleted.
     plan = plan_for(SECRET)
     create = first_write(plan)
-    failed = rotate_run.StepResult(create.id, "create", "failed", detail=REFUSED)
+    failed = rotate_run.StepResult(create.id, "create", "failed", detail=REFUSED, answered=True)
     later = (True, "2026-12-05T10:00:09Z", "")
     run, asked = answers((True, BEFORE, ""), FOUND, (True, '{"deleted": true}', ""), later)
     go_on, results = rotate_run._after_failure(
@@ -1176,7 +1229,7 @@ def test_a_key_deleted_after_a_refused_write_that_then_lands_is_said_to_be_held(
 def test_a_key_not_found_after_a_refused_write_is_not_read_for_again():
     plan = plan_for(SECRET)
     create = first_write(plan)
-    failed = rotate_run.StepResult(create.id, "create", "failed", detail=REFUSED)
+    failed = rotate_run.StepResult(create.id, "create", "failed", detail=REFUSED, answered=True)
     run, asked = answers((True, BEFORE, ""), (False, "", "HTTP 500"))
     go_on, results = rotate_run._after_failure(
         plan, create, failed, {"github_written_1": BEFORE}, run, {}
@@ -1399,7 +1452,7 @@ def test_a_tool_that_writes_unchanged_on_stderr_does_not_steer_the_run_to_delete
     # which here are what the tool wrote.
     plan = plan_for(SECRET)
     create = first_write(plan)
-    failed = rotate_run.StepResult(create.id, "create", "failed", detail=REFUSED)
+    failed = rotate_run.StepResult(create.id, "create", "failed", detail=REFUSED, answered=True)
     said = (False, "", f"unchanged: it is still {BEFORE}")
     run, asked = answers(said, said, FOUND)
     go_on, results = rotate_run._after_failure(
@@ -1412,3 +1465,63 @@ def test_a_tool_that_writes_unchanged_on_stderr_does_not_steer_the_run_to_delete
     proof = next(s for s in plan.steps if s.id == "github-secret-written-1")
     run, _ = answers((True, BEFORE, ""))
     assert rotate_run._asked_again(proof, proof, {"github_written_1": BEFORE}, run, {}).unchanged
+
+
+def test_a_proof_read_whose_gh_cannot_start_is_asked_again_and_names_the_key():
+    # The logic re-check of #25, d1: a read that ran nothing is still the proof of a write that ran; the key is named.
+    # (#27's merge must not return early here: its `nothing_ran` guard is for a step with an undo.)
+    plan = plan_for(SECRET)
+    proof = next(s for s in plan.steps if s.id == "github-secret-written-1")
+    unrun = "gh could not be run: Resource temporarily unavailable"
+    failed = rotate_run.StepResult(proof.id, "read", "failed", detail=unrun)
+    run, asked = answers((False, "", unrun), (False, "", unrun), FOUND)
+    go_on, results = rotate_run._after_failure(
+        plan, proof, failed, {"github_written_1": BEFORE, "new_key": "k"}, run, {}
+    )
+    assert not go_on and len(asked) == 3
+    assert results[-1].detail.startswith(f"nothing is deleted: this run made the key {NAME}")
+    assert not any(c[0][:3] == ("pc", "api-key", "delete") for c in asked)
+
+
+def test_a_read_whose_words_say_the_store_may_hold_the_key_is_not_a_store_s_write():
+    # The security re-check of #25, d: only joined programs say MAYBE_STORED; a read's words are its tool's.
+    plan = plan_for(SECRET)
+    read = next(
+        s for s in plan.steps if not s.carries_secret and not s.undo and s.id == "new-key-id"
+    )
+    said = rotate_run.StepResult(
+        read.id, "read", "failed", detail=f"gh said: {rotate_run.MAYBE_STORED}"
+    )
+    run, asked = answers()
+    go_on, results = rotate_run._after_failure(
+        plan, read, said, {"github_written_1": BEFORE}, run, {}
+    )
+    assert (go_on, results, asked) == (False, [said], [])
+
+
+def test_gh_s_error_file_is_made_before_anything_runs_and_if_it_cannot_be_nothing_runs(monkeypatch):
+    # As curl's (#22): a gh that writes a secret last has its first line kept in a file of its own.
+    started: list = []
+    made: list = []
+    real = rotate_run.tempfile.TemporaryFile
+
+    def second_fails(*args, **kwargs):
+        if made:
+            raise OSError(28, "No space left on device")
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(
+        rotate_run.subprocess, "Popen", lambda command, **k: started.append(command) or 1 / 0
+    )
+    writes = ("gh", "secret", "set", "K", "--repo", "github.com/a/b", "--app", "actions")
+    monkeypatch.setattr(rotate_run.tempfile, "TemporaryFile", second_fails)
+    said = rotate_run.run_pipeline(
+        (http.request("datadog-us1", "GET", "/api/v2/api_keys", None), writes), True
+    )
+    assert said[2].startswith("no file could be made for gh's error line (No space left on device)")
+    assert made[0].closed and started == []
+    made.clear()
+    made.append(None)
+    said = rotate_run.run_pipeline((("printf", "x"), writes), True)
+    assert said[2].startswith("no file could be made for gh's error line") and started == []
