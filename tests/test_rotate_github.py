@@ -878,7 +878,10 @@ def test_settings_that_are_a_fifo_or_another_s_are_refused(tmp_path, monkeypatch
         settings.github_hosts()
     found.unlink()
     listed("ghe.example.com").chmod(0o620)
-    with pytest.raises(ValueError, match="it must be yours alone \\(chmod 600\\)"):
+    with pytest.raises(
+        ValueError,
+        match=r": writable by its group or others: it must be yours alone \(chmod 600\)$",
+    ):
         settings.github_hosts()
     found.chmod(0o602)
     with pytest.raises(ValueError, match="it must be yours alone"):
@@ -886,7 +889,7 @@ def test_settings_that_are_a_fifo_or_another_s_are_refused(tmp_path, monkeypatch
     found.chmod(0o644)
     assert "ghe.example.com" in settings.github_hosts()
     monkeypatch.setattr(settings.os, "geteuid", lambda: os.getuid() + 1)
-    with pytest.raises(ValueError, match="owned by another user"):
+    with pytest.raises(ValueError, match=r": owned by another user: copy it in as your own$"):
         settings.github_hosts()
 
 
@@ -901,12 +904,12 @@ def test_a_link_to_settings_kept_as_carefully_is_followed(tmp_path, monkeypatch)
     found.symlink_to(real)
     assert "ghe.example.com" in settings.github_hosts()
     real.chmod(0o664)
-    with pytest.raises(ValueError, match=f"^{re.escape(str(found))} \\(a link to {re.escape(str(real.resolve()))}\\): owned by another user, or writable by its group or others: it must be yours or root's alone"):  # fmt: skip
+    with pytest.raises(ValueError, match=f"^{re.escape(str(found))} \\(a link to {re.escape(str(real.resolve()))}\\): writable by its group or others: it must be yours or root's alone \\(chmod 600\\)$"):  # fmt: skip
         settings.github_hosts()
     real.chmod(0o444)
     # Another's target is refused; root's is taken (home-manager's, in /nix/store).
     monkeypatch.setattr(settings.os, "geteuid", lambda: os.getuid() + 1)
-    with pytest.raises(ValueError, match="owned by another user"):
+    with pytest.raises(ValueError, match=r"\): owned by another user: copy it in as your own$"):
         settings.github_hosts()
     monkeypatch.setattr(settings, "ROOT", os.getuid())
     assert "ghe.example.com" in settings.github_hosts()

@@ -139,9 +139,12 @@ def _read(found: Path) -> str:
     refused = ""
     if not stat.S_ISREG(status.st_mode):
         refused = "not a regular file"
-    elif status.st_uid not in owners or status.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+    elif status.st_uid not in owners:
+        # Each cause named alone, with what mends it: chmod cannot give a file to its reader (contract re-check d, 5).
+        refused = "owned by another user: copy it in as your own"
+    elif status.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         whose = "yours or root's" if ROOT in owners else "yours"
-        refused = f"owned by another user, or writable by its group or others: it must be {whose} alone (chmod 600)"
+        refused = f"writable by its group or others: it must be {whose} alone (chmod 600)"
     if refused:
         os.close(descriptor)
         raise ValueError(f"{named}: {refused}")

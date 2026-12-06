@@ -30,8 +30,10 @@ hosts = ["ghe.example.com"]
 A host is lower case, with at least one dot and no port. The file is read only when it is a regular
 file owned by you, writable by no one else (`chmod 600`), and at most 64 KB. It may be a link, as
 stow, chezmoi and home-manager make one, to a file that keeps to the same rules and is yours or
-root's (home-manager's, in `/nix/store`); the link's target is opened without following another
-link, and must be the file the link names when it is read. A
+root's (home-manager's, in `/nix/store`). A chain of links is resolved whole, to the file at its
+end; that file is opened without following a link, and must be the file the link names when it is
+read. A file another user owns is refused (copy it in as your own), as is one its group or others may
+write (`chmod 600`). A
 setting keylineage does not know is refused, naming it (`[github] host is not a setting keylineage
 knows`), and so is a file it cannot read as these rules say: every `rotate check` and `rotate apply`
 of a plan that runs `gh` then stops, naming the file. A plan that runs no `gh` does not read it.

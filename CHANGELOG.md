@@ -99,7 +99,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Upgrading
 - Re-make GitHub plans approved before this release: every plan that writes a GitHub secret has a new hash, through one step's text. The old ones still load and run.
-- keylineage's settings file, where there is one, is now read for every plan that runs `gh`, github.com included, and refused when it is group- or other-writable or not yours: `chmod 600 ~/.config/keylineage/config.toml`. It may be a link (stow, chezmoi, home-manager) to a file that keeps to the same rules and is yours or root's.
+- keylineage's settings file, where there is one, is now read for every plan that runs `gh`, github.com included, and refused when it is group- or other-writable (`chmod 600 ~/.config/keylineage/config.toml`) or not yours (copy it in as your own). It may be a link, or a chain of links, (stow, chezmoi, home-manager) to a file that keeps to the same rules and is yours or root's.
 - A GitHub Enterprise Server user lists the host in keylineage's settings before upgrading, or every plan, graph and probe naming it is refused. In `~/.config/keylineage/config.toml` (or under `$XDG_CONFIG_HOME`), owned by you and writable by no one else:
 
   ```toml
