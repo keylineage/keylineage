@@ -452,7 +452,7 @@ def _read_step(command: tuple[str, ...]) -> tuple[bool, str, str]:
     except subprocess.TimeoutExpired:
         return False, "", f"no answer in {STEP_TIMEOUT_SECONDS} seconds"
     except OSError as err:
-        return False, "", f"{command[0]} could not be run: {err.strerror or err}"
+        return False, "", NothingRan(f"{command[0]} could not be run: {err.strerror or err}")
     if done.returncode != 0:
         said = done.stderr.decode("utf-8", "replace").strip().splitlines()
         return False, "", bounded(said[0]) if said else f"exit code {done.returncode}"
@@ -523,7 +523,7 @@ def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]
             except OSError as err:
                 # The program that makes the value never started: nothing ran, and it made nothing.
                 unrun = f"{command[0]} could not be run: {err.strerror or err}"
-                return False, "", f"{unrun}: {NOTHING_RUN}" if position == 0 else unrun
+                return False, "", NothingRan(unrun) if position == 0 else unrun
             if upstream is not None:
                 upstream.close()  # this process's copy of the pipe: the data is never read here
             upstream = process.stdout
@@ -575,6 +575,14 @@ def run_pipeline(
     return _secret_step(pipeline) if carries_secret else _read_step(pipeline[0])
 
 
+class NothingRan(str):
+    """What a runner says when no program of a step started: the first could not be. It is the text, and a flag.
+
+    `execute` keys on the flag (`StepResult.nothing_ran`), never on the words: no text a program prints, a vendor's
+    `fails` or a tool's complaint, can make a step that ran pass for one that did not (the contract review of PR #27).
+    """
+
+
 @dataclass(frozen=True)
 class StepResult:
     """Outcome of running or skipping one rotation `Step`.
@@ -585,6 +593,7 @@ class StepResult:
         status: One of `ok`, `failed`, or `not-run`.
         output: Bounded non-secret stdout captured from a `read` step.
         detail: Optional failure or skip explanation.
+        nothing_ran: The step failed before any of its programs started, so it made nothing (`NOTHING_RUN`).
     """
 
     id: str
@@ -592,6 +601,7 @@ class StepResult:
     status: str  # "ok", "failed" or "not-run"
     output: str = ""
     detail: str = ""
+    nothing_ran: bool = False
 
 
 def _shape(name: str, takers: Mapping[str, str] | None) -> re.Pattern[str]:
@@ -704,7 +714,11 @@ def _refused(step: Step, name: str, why: str) -> StepResult:
     A step with an undo says so (`NOTHING_RUN`), since what `execute` does after it hangs on it.
     """
     return StepResult(
-        name, step.effect, "failed", detail=f"{why}; {NOTHING_RUN}" if step.undo else why
+        name,
+        step.effect,
+        "failed",
+        detail=f"{why}; {NOTHING_RUN}" if step.undo else why,
+        nothing_ran=True,
     )
 
 
@@ -718,7 +732,10 @@ def _checked(
     """Run a step's commands once, and check what they printed as the step says."""
     ok, output, detail = run(pipeline, step.carries_secret)
     if not ok:
-        return StepResult(name, step.effect, "failed", detail=detail)
+        # No program started: a step with an undo says that none of it runs (`execute`).
+        unrun = isinstance(detail, NothingRan)
+        said = f"{detail}: {NOTHING_RUN}" if unrun and step.undo else detail
+        return StepResult(name, step.effect, "failed", detail=said, nothing_ran=unrun)
     if step.select:
         try:
             output = choose(output, step.select, flag=step.expect in FLAGS)
@@ -898,7 +915,9 @@ def execute(
             unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE))
             # The find the undo starts with: what it captures is what the later undo steps act on.
             find = next((inner for inner in step.undo if inner.effect == "read"), None)
-            if NOTHING_RUN in result.detail:
+            # First: whatever else its detail says, a step none of which ran made nothing, so nothing of it is undone.
+            # A merge that adds a branch here keeps this one ahead of it (the security review of PR #27).
+            if result.nothing_ran:
                 pass  # nothing ran, so nothing was made, and the detail says nothing is undone
             elif MAYBE_STORED in result.detail and step.undo:
                 results[-1] = replace(
