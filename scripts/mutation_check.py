@@ -3124,8 +3124,8 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("datadog-22 A: the old key's category is not checked", 'src/keylineage/rotate/datadog.py', '            *([of_category("old", old_key)] if category else []),\n', ''),
     ('datadog-22 D: --dd-category is taken on other recipes', 'src/keylineage/cli.py', '                ("--dd-category", args.dd_category),\n', ''),
     ("datadog-22 D: Datadog's options are taken on other recipes", 'src/keylineage/cli.py', '        if given:\n            raise ValueError(f"{given[0]} is {datadog.RECIPE}\'s', '        if False:\n            raise ValueError(f"{given[0]} is {datadog.RECIPE}\'s'),
-    ('fails-22: what a step tells is never shown', 'src/keylineage/rotate/run.py', '    if results[at].status == "failed" and step.fails:', '    if False and step.fails:'),
-    ('fails-22: what a step tells is shown on success too', 'src/keylineage/rotate/run.py', '    if results[at].status == "failed" and step.fails:', '    if step.fails:'),
+    ('fails-22: what a step tells is never shown', 'src/keylineage/rotate/run.py', '    if results[at].status == "failed" and step.fails and not results[at].nothing_ran:', '    if False and step.fails and not results[at].nothing_ran:'),
+    ('fails-22: what a step tells is shown on success too', 'src/keylineage/rotate/run.py', '    if results[at].status == "failed" and step.fails and not results[at].nothing_ran:', '    if step.fails and not results[at].nothing_ran:'),
     ('fails-22: what a step tells is told before its undo is decided', 'src/keylineage/rotate/run.py', '            _told(results, at, step)\n            done = {r.id for r in results}', '            done = {r.id for r in results}'),
     ('fails-22: a check does not tell', 'src/keylineage/rotate/run.py', '            break\n        _told(results, at, step)\n', '            break\n'),
     ('fails-22: what a step tells may be any length', 'src/keylineage/rotate/plan.py', '            or len(self.fails) > MAX_FAILS\n', ''),
@@ -3143,7 +3143,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('datadog-22c curl: its own connect or timeout line is shown, host and port', 'src/keylineage/rotate/run.py', '            return words\n', '            return lines[0]\n'),
     ('datadog-22c curl: a connect line of any host is taken', 'src/keylineage/rotate/run.py', 'r"curl: \\(7\\) Failed to connect to [A-Za-z0-9.:\\[\\]-]{1,255} port', 'r"curl: \\(7\\) Failed to connect to .{1,255} port'),
     ('datadog-22c temp: an error file that cannot be made stops the run', 'src/keylineage/rotate/run.py', '    except OSError as err:\n        unmade = (', '    except ValueError as err:\n        unmade = ('),
-    ('datadog-22c temp: an error file that cannot be made does not say nothing ran', 'src/keylineage/rotate/run.py', '        return False, "", f"{unmade}; {NOTHING_RUN}"\n', '        return False, "", unmade\n'),
+    ('datadog-22c temp: an error file that cannot be made does not say nothing ran', 'src/keylineage/rotate/run.py', '        return False, "", NothingRan(unmade)\n', '        return False, "", unmade\n'),
     ("fails-22b: curl's status is shown as its line", 'src/keylineage/rotate/run.py', '    if status:\n', '    if False:\n'),
     ("fails-22b: curl's line may read as the undo's", 'src/keylineage/rotate/run.py', '        said in lines[0] for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN, MAYBE_STORED)', '        said in lines[0] for said in ()'),
     ("fails-22b: curl's line of several lines is shown", 'src/keylineage/rotate/run.py', '    if len(lines) != 1:\n', '    if not lines:\n'),
@@ -3806,6 +3806,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("followups-27: only the first step's undo is looked at", 'src/keylineage/rotate/plan.py', 'for step in plan.steps if step.undo and not step.carries_secret', 'for step in plan.steps[:1] if step.undo and not step.carries_secret'),
     ('followups-27: an undo on a secret step is refused', 'src/keylineage/rotate/plan.py', 'if step.undo and not step.carries_secret), "")', 'if step.undo), "")'),
     ('followups-27: a runner says nothing ran in words, without the flag', 'src/keylineage/rotate/run.py', '        return False, "", NothingRan(f"{command[0]} could not be run: {err.strerror or err}")', '        return False, "", f"{command[0]} could not be run: {err.strerror or err}; {NOTHING_RUN}"'),
+    ("followups-27: what a plan tells follows a step none of which ran", 'src/keylineage/rotate/run.py', '    if results[at].status == "failed" and step.fails and not results[at].nothing_ran:', '    if results[at].status == "failed" and step.fails:'),
 ]
 
 
