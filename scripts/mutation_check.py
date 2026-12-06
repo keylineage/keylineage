@@ -263,7 +263,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("dead: a name that code reads is called unused", L, '        if any(\n            (code, name) in read or (code, name.casefold()) in read_in_any_case for code in readers\n        ):\n', '        if False:\n'),
     ("dead: a name no code could hold is called unnamed", L, '        if not _WORD.fullmatch(name):\n            kind, said = "bound-not-read", "the name is not one that can be looked for in code"\n        elif', "        if"),
     ('deploys: a stated directory is ignored', L, '    over = [\n        (0 if directory == "." else len(directory), code)\n        for directory, code in deploys\n        if directory == "." or file.startswith(f"{directory}/")\n    ]\n', '    over = []\n'),
-    ("deploys: a repository that is not there is accepted", SCAN, "        if code not in repositories:", "        if False:"),
+    ("deploys: a repository that is not there is accepted", SCAN, "        _check_repository(code)\n        stated.append((directory, code))", "        stated.append((directory, code))"),
     ("deploys: a directory nothing was read under is accepted", SCAN, '        if (\n            not directory\n            or directory.startswith("../")\n            or "/../" in f"/{directory}/"\n            or not any(directory == "." or rel.startswith(f"{directory}/") for rel in files)\n        ):\n', '        if not directory or directory.startswith("../") or "/../" in f"/{directory}/":\n'),
     ("deploys: what was stated is not kept in the graph", L, '        "stated": {\n            "avp_backend": avp_backend,\n            "deploys": [\n                {"directory": directory, "code": code} for directory, code in sorted(deploys)\n            ],\n        }\n', '        "stated": {"avp_backend": avp_backend, "deploys": []}\n'),
     ("a time out of range is written", L, " or not 0 < value < 4_102_444_800_000:", ":"),
@@ -2279,7 +2279,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('serves: an untraced side is a mismatch', 'src/keylineage/serving.py', '        if not mine or not theirs:\n', '        if not mine and not theirs:\n'),
     ('serves: the join is not run', L, '    gaps += serving.join(facts, serves)\n', ''),
     ('serves: the statement is not kept', L, '            if serves\n            else {}\n', '            if False\n            else {}\n'),
-    ('serves: a repository not in the tree is taken', 'src/keylineage/scan.py', '        if code not in (repositories or {"."}):\n', '        if False:\n'),
+    ('serves: a repository not in the tree is taken', 'src/keylineage/scan.py', '    for _, _, code in serving_stated:\n        _check_repository(code)\n', '    for _, _, code in serving_stated:\n        pass\n'),
     ('serves: a saved graph takes a statement', CLI, '                or args.same_key\n                or args.serves\n', '                or args.same_key\n'),
     ('serves: the scan command drops the statement', CLI, '        _same_key(given["same_key"]),\n        given["serves"],\n', '        _same_key(given["same_key"]),\n'),
     ('serves: a served call is no change', DIFF, '    "served-by",\n', ''),
@@ -3944,6 +3944,9 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('aws24: a ca_bundle is not asked', 'src/keylineage/rotate/http.py', '    ("ca_bundle", "a CA bundle, which the tool trusts in place of its own CAs"),\n', ''),
     ('aws24: several options a prefix begins are named as one', 'src/keylineage/rotate/http.py', '        elif len(taken) == 1:\n', '        elif True:\n'),
     ('aws24: a whole option is named as a prefix', 'src/keylineage/rotate/http.py', '        if name in taken:\n', '        if False:\n'),
+    ('xfails: an environment read after a key name is scrubbed', MODEL, '    if _ENV_READ.fullmatch(found["value"]):\n        return False\n', ''),
+    ('xfails: a passphrase with a standalone sign is cut short', MODEL, '_PIPE_TYPE = rf"\\|(?=[ \\t]+{_TYPE_PART}(?:[ \\t]+\\|[ \\t]+{_TYPE_PART}){{0,4}}[ \\t]+=(?!=))"\n_OPERATOR = rf"(?:[=!]=?=?|=>|\\|\\||\\?\\?|->|{_PIPE_TYPE})(?=\\s|$)"', '_OPERATOR = r"(?:[=!]=?=?|=>|\\|\\|?|\\?\\??|\\+|->)(?=\\s|$)"'),
+    ('xfails: dot is refused for deploys when no git repo exists', SCAN, '    known_repositories = repositories or {"."}\n    if any(routed(rel) and repository_of(rel, repositories) == "." for rel in files):\n        known_repositories = repositories | {"."}', '    known_repositories = repositories'),
 ]
 
 

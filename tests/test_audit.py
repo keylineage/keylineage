@@ -474,9 +474,13 @@ def test_a_statement_about_a_place_that_is_not_there_is_refused(gitops, deploys,
     assert "keylineage: " in capfd.readouterr().err
 
 
-def test_a_tree_with_no_repository_has_none_to_state(tmp_path):
-    with pytest.raises(ValueError, match="they are: none"):
-        scan(write_tree(tmp_path, {"a/x.yaml": "a: 1\n"}), deploys=[("a", "a")])
+def test_a_tree_with_no_repository_has_only_dot_to_state(tmp_path):
+    root = write_tree(tmp_path, {"a/x.yaml": "a: 1\n"})
+    with pytest.raises(ValueError, match=r"they are: \."):
+        scan(root, deploys=[("a", "a")])
+    assert scan(root, deploys=[("a", ".")])["stated"]["deploys"] == [
+        {"directory": "a", "code": "."}
+    ]
 
 
 # --- The audit ------------------------------------------------------------------------------------------

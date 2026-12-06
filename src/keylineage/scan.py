@@ -181,6 +181,16 @@ def scan(
     roots = [Root(root)] if isinstance(root, str) else list(root)
     files, walk_notes, repositories, where = walk_roots(roots, exclude)
 
+    known_repositories = repositories or {"."}
+    if any(routed(rel) and repository_of(rel, repositories) == "." for rel in files):
+        known_repositories = repositories | {"."}
+
+    def _check_repository(code: str) -> None:
+        if code not in known_repositories:
+            raise ValueError(
+                f"{bounded(code)!r} is not a repository in this tree; they are: {', '.join(sorted(known_repositories))}"
+            )
+
     def _plain_dir(directory: str) -> str:
         return re.sub(r"^(?:\./+)+", "", directory.strip("/"))
 
@@ -196,10 +206,7 @@ def scan(
             raise ValueError(
                 f"nothing was read under {bounded(directory)!r}: state a directory inside the tree that was scanned"
             )
-        if code not in repositories:
-            raise ValueError(
-                f"{bounded(code)!r} is not a repository in this tree; they are: {', '.join(sorted(repositories)) or 'none'}"
-            )
+        _check_repository(code)
         stated.append((directory, code))
     probes_for: dict[tuple[str, str], int] = {}
     for directory, at in probe_for:
@@ -224,10 +231,7 @@ def scan(
         probes_for[(directory, kind)] = at
     serving_stated = [serving.parse(item) for item in serves]
     for _, _, code in serving_stated:
-        if code not in (repositories or {"."}):
-            raise ValueError(
-                f"{bounded(code)!r} is not a repository in this tree; they are: {', '.join(sorted(repositories)) or '.'}"
-            )
+        _check_repository(code)
     units = unit_roots(files)
     facts = Facts()
     facts.notes.update(walk_notes)

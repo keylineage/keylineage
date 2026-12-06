@@ -1,8 +1,4 @@
-"""Review of PR #23: what its fixes broke or left open.
-
-What is left open is at the end as strict xfails. To see their traces, run
-`pytest tests/test_review_pr_23.py --runxfail`.
-"""
+"""Review of PR #23: what its fixes broke or left open, now fixed."""
 
 from __future__ import annotations
 
@@ -316,26 +312,90 @@ def test_the_page_s_rotations_take_time_in_proportion_to_the_graph():
     assert time.monotonic() - started < 2
 
 
-# --- left open ------------------------------------------------------------------------------------------
+# --- previously left open, now fixed ---------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="what follows `apiKey =` is hidden as its value, a read of the environment too: the "
-    "diff of an untyped line says it changed and does not show the new name",
-)
 def test_an_untyped_line_s_new_name_is_in_the_diff(tmp_path: Path, capsys):
     shown = _planned(tmp_path, capsys, "")
     assert "+const apiKey = process.env.PINECONE__SEMANTIC_SEARCH__PROJECT_EDITOR!;" in shown
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="a passphrase with no quotes is hidden up to a `+`, `|` or `?` that stands alone, "
-    "which is read as code going on",
+def test_an_untyped_line_s_new_name_is_in_the_introduce_diff(tmp_path: Path, capsys):
+    root = write_tree(tmp_path / "t", {"app/app.ts": APP.format("")})
+    policy = tmp_path / "policy.toml"
+    policy.write_text(POLICY, encoding="utf-8")
+    argv = ["naming", "plan", root, "--policy", str(policy), "--mode", "introduce"]
+    assert main([*argv, "--out", str(tmp_path / "plan.json")]) == 0
+    shown = capsys.readouterr().out
+    assert (
+        "+const apiKey = (process.env.PINECONE__SEMANTIC_SEARCH__PROJECT_EDITOR || process.env.VECTOR_STORE_PC)!;"
+        in shown
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "const apiKey = process.env.VECTOR_STORE_PC;",
+        "const apiKey = process.env.VECTOR_STORE_PC!;",
+        'const apiKey = process.env["VECTOR_STORE_PC"];',
+        "const apiKey = import.meta.env.VECTOR_STORE_PC;",
+        "const apiKey = Bun.env.VECTOR_STORE_PC;",
+        'const apiKey = Deno.env.get("VECTOR_STORE_PC");',
+        "const apiKey = process.env.VECTOR_STORE_PC.trim();",
+        "const apiKey = String(process.env.VECTOR_STORE_PC);",
+        'api_key = os.environ["VECTOR_STORE_PC"]',
+        'api_key = os.getenv("VECTOR_STORE_PC")',
+        'let api_key = std::env::var("VECTOR_STORE_PC");',
+        'apiKey = os.Getenv("VECTOR_STORE_PC")',
+        'apiKey = System.getenv("VECTOR_STORE_PC");',
+    ],
 )
+def test_environment_reads_assigned_to_a_key_name_stay_visible(line: str):
+    assert scrubbed(line) == line
+
+
+@pytest.mark.parametrize(
+    ("line", "shown"),
+    [
+        (
+            "api_token: str | int | None = os.environ.get(NAME)",
+            "api_token: … | int | None = os.environ.get(NAME)",
+        ),
+        (
+            'const apiKey = process.env.VECTOR_STORE_PC!; password="SENTvalue"',
+            'const apiKey = process.env.VECTOR_STORE_PC!; password="…"',
+        ),
+    ],
+)
+def test_chained_unions_and_trailing_pairs_preserve_scrubber_boundaries(line: str, shown: str):
+    assert scrubbed(line) == shown
+
+
 @pytest.mark.parametrize("sign", ["+", "|", "?"])
 def test_a_passphrase_with_a_sign_standing_alone_is_hidden_whole(sign: str):
     assert "SENTvalue" not in scrubbed(f"password: correct horse {sign} SENTvalue")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "password: process.env.X SENTvalue",
+        "password: os.getenv(SENTvalue)",
+        "password: os.environ[ SENTvalue",
+        "password: String(process.env.X SENTvalue",
+        "password: correct horse | SENTvalue foo=1",
+        "password: correct horse + process.env.X SENTvalue",
+        "password: correct horse ? process.env.X SENTvalue",
+    ],
+)
+def test_adversarial_words_after_an_env_read_or_sign_remain_hidden(line: str):
+    assert "SENTvalue" not in scrubbed(line)
+
+
+def test_long_passphrase_with_repeated_signs_is_scrubbed_in_good_time():
+    started = time.monotonic()
+    for sign in ("+", "|", "?"):
+        out = scrubbed("password: " + f"a {sign} " * 4000 + "SENTvalue")
+        assert "SENTvalue" not in out
+    assert time.monotonic() - started < 10
