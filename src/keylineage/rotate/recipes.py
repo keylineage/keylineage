@@ -167,6 +167,7 @@ def _kubernetes_sync(phase: str, o: Mapping[str, object]) -> Plan:
         _text(o, "env"),
         _text(o, "after"),
         _texts(o, "shared"),
+        _texts(o, "folded"),
     )
 
 

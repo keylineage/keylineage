@@ -249,10 +249,10 @@ def test_a_statement_s_entry_names_an_address_and_may_be_as_long_as_the_bound(tm
 
 
 def test_a_statement_s_entry_past_the_bound_or_with_a_control_is_refused(tmp_path):
-    for item in ("aws-sm:" + "a" * copies.MAX_ENTRY, "aws-sm:a\\u202eb"):
+    for item, why in (("aws-sm:" + "a" * copies.MAX_ENTRY, "is not a store entry"), ("aws-sm:a\\u202eb", r"holds a control, invisible or format character \(U\+202E\)")):  # fmt: skip
         statement = tmp_path / "copies.toml"
         statement.write_text(f'[copies]\nopenai = ["{item}", "aws-sm:b"]\n')
-        with pytest.raises(ValueError, match="is not a store entry"):
+        with pytest.raises(ValueError, match=why):
             copies.load(str(statement))
 
 

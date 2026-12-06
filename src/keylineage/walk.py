@@ -11,7 +11,7 @@ import os
 import posixpath
 import re
 import stat
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from .model import Note, bounded
@@ -90,7 +90,84 @@ DOCKERFILE = re.compile(
 DOTENV = re.compile(r"\.env(?:\.[A-Za-z0-9_.-]+)?|[A-Za-z0-9_.-]+\.env")
 
 KUSTOMIZATION_FILES = frozenset({"kustomization.yaml", "kustomization.yml", "Kustomization"})
-UNIT_MARKERS = frozenset({"Chart.yaml"}) | KUSTOMIZATION_FILES
+# A kustomization file named otherwise (`KUSTOMIZATION.YAML`, `Kustomization.yaml`) is one kustomize finds
+# where its folder's filesystem gives it for one of kustomize's own names (macOS's, Windows', a casefolded
+# folder), by whatever rule that filesystem folds names by; elsewhere (Linux's) it is inert. So each folder is
+# asked (`kustomize_finds`), never a rule of case.
+
+
+def identity(path: str) -> tuple[int, int] | None:
+    """The entry a path names on its folder's own filesystem (its device and inode), or None for none.
+
+    Args:
+        path: A path on disk.
+
+    Returns:
+        The entry's device and inode; None when the path names nothing, or cannot be asked.
+    """
+    try:
+        found = os.lstat(path)
+    except OSError:
+        return None
+    return (found.st_dev, found.st_ino)
+
+
+def _own_entries(folder: str) -> set[tuple[int, int]]:
+    """What a folder gives for kustomize's own names, each asked once: the entries kustomize finds there."""
+    return {
+        found
+        for own in sorted(KUSTOMIZATION_FILES)
+        if (found := identity(os.path.join(folder, own))) is not None
+    }
+
+
+def kustomize_finds(folder: str, name: str) -> bool:
+    """Whether kustomize, asking a folder for its kustomization by its own names, finds this file.
+
+    One of its own names is found as it is. Any other is found when the folder gives that very file
+    for one of its own names: a question of the folder's own filesystem, whatever rule it folds
+    names by and whatever the folders above it are on.
+
+    Args:
+        folder: The folder on disk.
+        name: A file's name in it.
+
+    Returns:
+        True when kustomize takes the file as the folder's kustomization.
+    """
+    if name in KUSTOMIZATION_FILES:
+        return True
+    owns = _own_entries(folder)
+    return bool(owns) and identity(os.path.join(folder, name)) in owns
+
+
+def kustomization_files(
+    files: Sequence[str], where: Mapping[str, tuple[str, str]]
+) -> frozenset[str]:
+    """The files of a tree kustomize takes as their folder's kustomization (`kustomize_finds`).
+
+    Each folder on disk is asked once for kustomize's own names; a file in one that gives none is
+    not asked.
+
+    Args:
+        files: The files of the tree.
+        where: Where each is on disk, as the walk gives it: its root, and its path from it.
+
+    Returns:
+        Those files, by their names in the tree.
+    """
+    found = {rel for rel in files if posixpath.basename(rel) in KUSTOMIZATION_FILES}
+    folders: dict[str, list[tuple[str, str]]] = {}
+    for rel in files:
+        if rel in found or rel not in where:
+            continue
+        place = os.path.join(*where[rel])
+        folders.setdefault(os.path.dirname(place), []).append((rel, place))
+    for folder, placed in folders.items():
+        owns = _own_entries(folder)
+        if owns:
+            found |= {rel for rel, place in placed if identity(place) in owns}
+    return frozenset(found)
 
 
 # A glob's parts: a character as written, `?` (one character of a name), `*` (any of a name), `**/`
@@ -363,19 +440,21 @@ def _twice(repository: str, first: Root, second: Root) -> ValueError:
     )
 
 
-def is_kustomization(rel: str) -> bool:
-    """Return whether `rel` is a Kustomize manifest (`kustomization.yaml`, `.yml`, or `Kustomization`).
+def is_kustomization(rel: str, found: Collection[str] = frozenset()) -> bool:
+    """Return whether `rel` is a Kustomize manifest: `kustomization.yaml`, `.yml`, or `Kustomization`.
 
     Args:
         rel: The file's repository-relative path.
+        found: The files kustomize finds under another name, as the scan asked each folder
+            (`kustomization_files`).
 
     Returns:
-        True when the file is a Kustomize manifest: `kustomization.yaml`, `.yml`, or `Kustomization`.
+        True when kustomize takes the file as its folder's kustomization.
     """
-    return posixpath.basename(rel) in KUSTOMIZATION_FILES
+    return posixpath.basename(rel) in KUSTOMIZATION_FILES or rel in found
 
 
-def routed(rel: str) -> bool:
+def routed(rel: str, found: Collection[str] = frozenset()) -> bool:
     """Return whether any scanner reader handles `rel`.
 
     Go, Rust, Java, C/C++, and shell files match exact extension case just as their
@@ -383,6 +462,7 @@ def routed(rel: str) -> bool:
 
     Args:
         rel: The file's repository-relative path.
+        found: The files kustomize finds under another name (`is_kustomization`).
 
     Returns:
         True when some reader reads the file.
@@ -395,7 +475,7 @@ def routed(rel: str) -> bool:
         or is_dockerfile(rel)
         or is_dotenv(rel)
         or is_buildkite_hook(rel)
-        or is_kustomization(rel)
+        or is_kustomization(rel, found)
     )
 
 
@@ -595,18 +675,92 @@ def read_text(root: str, rel: str, inner: str = "") -> str | Note:
         return Note(rel, "not-utf8")
 
 
-def unit_roots(files: Sequence[str]) -> frozenset[str]:
+def unit_roots(files: Sequence[str], found: Collection[str] = frozenset()) -> frozenset[str]:
     """Directories that hold a chart or a kustomization: each is one unit.
 
     Args:
         files: The files of the tree.
+        found: The files kustomize finds under another name (`is_kustomization`).
 
     Returns:
         The directories that hold a chart or a kustomization: each is one unit.
     """
     return frozenset(
-        posixpath.dirname(f) or "." for f in files if posixpath.basename(f) in UNIT_MARKERS
+        posixpath.dirname(f) or "."
+        for f in files
+        if posixpath.basename(f) == "Chart.yaml" or is_kustomization(f, found)
     )
+
+
+def kustomizations(
+    files: Sequence[str],
+    notes: Sequence[Note],
+    roots: Sequence[Root],
+    kustomized: Collection[str] = frozenset(),
+) -> list[str]:
+    """Each folder of the tree that holds a kustomization file, by its name in the tree.
+
+    A kustomization file that is a link counts, unread. A link to a folder is never read through: it
+    counts when the folder it leads to, inside its root, holds a kustomization file; and when it leads
+    out of its root or to nothing, as what is there is not asked. A link to a file does not count.
+
+    Args:
+        files: The files of the tree.
+        notes: What the walk set aside, the links it did not follow among them.
+        roots: The roots walked, each with its `as` name.
+        kustomized: The files kustomize finds under another name (`is_kustomization`).
+
+    Returns:
+        The folders, sorted; "." for the tree's top.
+    """
+    found = {posixpath.dirname(rel) or "." for rel in files if is_kustomization(rel, kustomized)}
+    for note in notes:
+        if note.kind != "symlink-not-followed":
+            continue
+        place = _on_disk(note.file, roots)
+        name = posixpath.basename(note.file)
+        if name in KUSTOMIZATION_FILES or (place and kustomize_finds(os.path.dirname(place), name)):
+            found.add(posixpath.dirname(note.file) or ".")
+        elif _linked_kustomization(note.file, roots):
+            found.add(note.file)
+    return sorted(found)
+
+
+def _linked_kustomization(rel: str, roots: Sequence[Root]) -> bool:
+    """Whether a link the walk did not follow leads to a folder that holds a kustomization, out of its root, or to nothing."""
+    root = _root_of(rel, roots)
+    place = _on_disk(rel, roots)
+    if root is None or place is None:
+        return False
+    top = os.path.realpath(root.path)
+    target = os.path.realpath(place)
+    # A link to nothing (a folder not checked out, or made later) is not asked either.
+    if not os.path.exists(target):
+        return True
+    if not os.path.isdir(target):
+        return False
+    if target != top and not target.startswith(top + os.sep):
+        return True
+    try:
+        return any(kustomize_finds(target, name) for name in os.listdir(target))
+    except OSError:
+        return False
+
+
+def _root_of(rel: str, roots: Sequence[Root]) -> Root | None:
+    """The root a path of the tree is read from: the one whose `as` it is under, else the unnamed one."""
+    return next(
+        (root for root in roots if root.name and rel.startswith(f"{root.name}/")),
+        next((root for root in roots if not root.name), None),
+    )
+
+
+def _on_disk(rel: str, roots: Sequence[Root]) -> str | None:
+    """Where a path of the tree is on disk, by its root; None for one of no root."""
+    root = _root_of(rel, roots)
+    if root is None:
+        return None
+    return os.path.join(root.path, rel[len(root.name) + 1 :] if root.name else rel)
 
 
 def repository_of(rel: str, repositories: frozenset[str]) -> str:
