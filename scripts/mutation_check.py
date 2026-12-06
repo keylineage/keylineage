@@ -3944,6 +3944,8 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('aws24: a ca_bundle is not asked', 'src/keylineage/rotate/http.py', '    ("ca_bundle", "a CA bundle, which the tool trusts in place of its own CAs"),\n', ''),
     ('aws24: several options a prefix begins are named as one', 'src/keylineage/rotate/http.py', '        elif len(taken) == 1:\n', '        elif True:\n'),
     ('aws24: a whole option is named as a prefix', 'src/keylineage/rotate/http.py', '        if name in taken:\n', '        if False:\n'),
+    ('aws24: an alias file is cut at the cap', 'src/keylineage/rotate/http.py', '    if len(data) > ALIAS_BYTES:\n', '    if False:\n'),
+    ('aws24: an alias file is read only to the cap', 'src/keylineage/rotate/http.py', '        data = opened.read(ALIAS_BYTES + 1)\n', '        data = opened.read(ALIAS_BYTES)\n'),
 ]
 
 

@@ -1274,3 +1274,22 @@ def test_an_aws_option_is_named_as_the_tool_takes_it():
         + ", ".join(f"--{o}" for o in begun)
         + rest
     )
+
+
+def test_an_alias_file_longer_than_the_cap_is_refused_not_cut(tmp_path):
+    # The security re-check of #24, d1: an alias past the first MiB was not seen, and the tool ran it.
+    alias = f"{http._aws_home({})}/.aws/cli/alias"
+    os.makedirs(os.path.dirname(alias), exist_ok=True)
+    filler = "# " + "x" * 1021 + "\n"
+    head = filler * (http.ALIAS_BYTES // len(filler))
+    with open(alias, "w", encoding="utf-8") as written:
+        written.write(head[: http.ALIAS_BYTES])
+    assert os.path.getsize(alias) == http.ALIAS_BYTES
+    assert http.aws_files_refusal({"SSM"}, {}) == ""
+    with open(alias, "a", encoding="utf-8") as written:
+        written.write("\n[command ssm]\nput-parameter = !evil\n")
+    said = http.aws_files_refusal({"SSM"}, {})
+    assert said == (
+        f"{alias} could not be read as the aws tool reads it (longer than 1 MiB): it may name an alias for a command "
+        "keylineage runs: move it aside to act on AWS"
+    )
