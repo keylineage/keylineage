@@ -60,6 +60,9 @@ def runner(
     asked: list[tuple[str, ...]] = []
 
     def run(command):
+        # The settings that would send the tool elsewhere (`http.AWS_PLACE_SETTINGS`): none is set.
+        if "configure" in command:
+            return 1, b"", ""
         if "sts" in command:
             code, said = who
             return code, (said if isinstance(said, bytes) else json.dumps(said).encode()), ""
@@ -319,6 +322,8 @@ def test_the_probe_commands_take_every_enabled_region(tmp_path, monkeypatch, cap
             return 0, b'["eu-west-1", "us-east-1"]', ""
         if "get-caller-identity" in command:
             return 0, b'"arn:aws:iam::123456789012:user/me"', ""
+        if "configure" in command:
+            return 1, b"", ""
         return 0, b'{"Events": []}' if "cloudtrail" in command else b"[]", ""
 
     monkeypatch.setattr(probe_module, "run_tool", run)
@@ -373,6 +378,8 @@ def test_the_aws_profile_is_the_flag_then_the_shell_s_then_default_and_the_recor
         asked.append(tuple(command))
         if "get-caller-identity" in command:
             return 0, b'"arn:aws:iam::123456789012:user/me"', ""
+        if "configure" in command:
+            return 1, b"", ""
         return 0, b'{"Events": []}' if "cloudtrail" in command else b"[]", ""
 
     monkeypatch.setattr(probe_module, "run_tool", run)

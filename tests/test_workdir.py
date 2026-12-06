@@ -158,7 +158,8 @@ def test_no_program_runs_when_a_bundle_is_in_root(tools, monkeypatch):
     ok, _, why = rotate_run.run_pipeline((("databricks", "current-user", "me"),), False)
     assert not ok and rotate_run.NOTHING_MADE not in why and said in why
     assert verify.account_reached(verify.Options()) == ""
-    assert verify.history_kept(verify.Options()).startswith("whether the aws profile keeps the tool's history could not be asked")  # fmt: skip
+    asked = verify.history_kept(verify.Options())
+    assert "could not be asked" in asked and "a Databricks bundle (" in asked
     assert verify.run_pair(verify.Read("databricks:ml/k", ("databricks", "secrets", "get-secret", "ml", "k"), "raw"), b"k" * 32)[1].startswith("databricks could not be run: a Databricks bundle (")  # fmt: skip
     code, _, why = probe.run_tool(["databricks", "auth", "profiles"])
     # Not a missing tool: its own result, and its own words, in `keylineage tools` and a probe (review-30-contract 1).
@@ -196,6 +197,10 @@ def test_a_deleted_start_folder_is_said_not_taken_for_a_missing_tool(tools, monk
     ok, _, why = rotate_run.run_pipeline((("databricks", "current-user", "me"),), False)
     assert not ok and why == f"databricks could not be run: {GONE}"
     assert probe.run_tool(["databricks", "auth", "profiles"]) == (probe.REFUSED, b"", GONE)
+    # aws's settings, asked before a copy is read or a plan runs: not asked, and why (review-30-contract 4).
+    assert rotate_run.ask_setting("", "cli_history") == (None, "", f"aws could not be run: {GONE}")
+    asked = verify.history_kept(verify.Options())
+    assert "could not be asked" in asked and asked.endswith(f"aws could not be run: {GONE}")
     shown, _ = tool_states.report(probe.run_tool)
     assert "not installed" not in shown and f"not run: {GONE}" in shown
     assert not log.exists()

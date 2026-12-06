@@ -51,6 +51,8 @@ def tools(tmp_path: Path, monkeypatch) -> Path:
         program.chmod(program.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("PATH", f"{programs}{os.pathsep}/usr/bin{os.pathsep}/bin")
     (state / "aws.out").write_text(VALUE + "\n")
+    # `configure get`: no setting is set, as the real tool says when it prints nothing.
+    (state / "aws.configure.out").write_text("")
     (state / "aws.secretsmanager.out").write_text(json.dumps(VALUE) + "\n")
     (state / "az.out").write_text(VALUE + "\r\n")
     (state / "databricks.out").write_text(

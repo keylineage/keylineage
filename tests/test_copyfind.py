@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 import pytest
-from test_verify import KEY, VALUE
+from test_verify import KEY, VALUE, no_history
 from test_verify import tools as tools
 
 from keylineage import copies, copyfind, verify
@@ -453,6 +453,7 @@ def test_what_is_stated_already_is_said_and_only_what_is_new_is_written():
         stated,
         run=run,
         key=KEY,
+        kept=no_history,
     )
     assert code == 0
     assert (
@@ -487,7 +488,12 @@ def test_values_that_differ_only_at_their_ends_are_said_so_and_nothing_found_is_
         }
     )
     text, code = copyfind.find(
-        each("aws-sm:b", "aws-sm:d", "aws-sm:a", "aws-sm:c"), OPTIONS, {}, run=run, key=KEY
+        each("aws-sm:b", "aws-sm:d", "aws-sm:a", "aws-sm:c"),
+        OPTIONS,
+        {},
+        run=run,
+        key=KEY,
+        kept=no_history,
     )
     assert code == 0
     assert text == (
@@ -502,7 +508,12 @@ def test_values_that_differ_only_at_their_ends_are_said_so_and_nothing_found_is_
         '[copies]\ncredential-1 = [\n  "aws-sm:a",\n  "aws-sm:d",\n]\n'
     )
     nothing, code = copyfind.find(
-        each("aws-sm:a"), OPTIONS, {}, run=holding({"aws-sm:a": "aws failed (no)"}), key=KEY
+        each("aws-sm:a"),
+        OPTIONS,
+        {},
+        run=holding({"aws-sm:a": "aws failed (no)"}),
+        key=KEY,
+        kept=no_history,
     )
     assert code == 3
     assert nothing == "Not compared: aws-sm:a: aws failed (no)\nNo two candidates hold one value.\n"
@@ -518,12 +529,24 @@ def test_a_candidate_named_by_its_account_is_read_only_where_the_profile_reaches
 
     run = holding({there: [("", "d1", "t1", "", "")], "aws-sm:plain": [("", "d1", "t1", "", "")]})
     text, code = copyfind.find(
-        each(there, there, "aws-sm:plain"), OPTIONS, {}, run=run, key=KEY, reaches=reaches
+        each(there, there, "aws-sm:plain"),
+        OPTIONS,
+        {},
+        run=run,
+        key=KEY,
+        reaches=reaches,
+        kept=no_history,
     )
     assert code == 3 and len(asked) == 1  # asked once, whatever the number of candidates
     assert text.count(f"Not compared: {there}: the aws profile reaches account 999999999999") == 2
     text, code = copyfind.find(
-        each(there, "aws-sm:plain"), OPTIONS, {}, run=run, key=KEY, reaches=lambda _: "123456789012"
+        each(there, "aws-sm:plain"),
+        OPTIONS,
+        {},
+        run=run,
+        key=KEY,
+        reaches=lambda _: "123456789012",
+        kept=no_history,
     )
     assert code == 0 and text.startswith("One value, held by 2 entries:\n")
     assert "only where the profile reaches account 123456789012: aws sts get-caller-identity" in (
@@ -539,8 +562,8 @@ def test_each_run_makes_a_key_of_its_own():
         keys.append(key)
         return [Held(how.entry, "d", "t")], ""
 
-    copyfind.find(each("aws-sm:a", "aws-sm:b"), OPTIONS, {}, run=run)
-    copyfind.find(each("aws-sm:a"), OPTIONS, {}, run=run)
+    copyfind.find(each("aws-sm:a", "aws-sm:b"), OPTIONS, {}, run=run, kept=no_history)
+    copyfind.find(each("aws-sm:a"), OPTIONS, {}, run=run, kept=no_history)
     assert keys[0] == keys[1] != keys[2] and len(keys[0]) == 32
 
 
