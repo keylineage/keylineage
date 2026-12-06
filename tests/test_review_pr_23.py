@@ -1,4 +1,8 @@
-"""Review of PR #23: what its fixes broke or left open."""
+"""Review of PR #23: what its fixes broke or left open.
+
+What is left open is at the end as strict xfails. To see their traces, run
+`pytest tests/test_review_pr_23.py --runxfail`.
+"""
 
 from __future__ import annotations
 
@@ -120,15 +124,20 @@ APP = (
 )
 
 
-@pytest.mark.parametrize("typed", [": string", ""])
-def test_a_line_renamed_after_a_key_s_name_is_in_the_diff(tmp_path: Path, capsys, typed: str):
+def _planned(tmp_path: Path, capsys, typed: str) -> str:
+    """What `naming plan` shows of the app, its key's variable annotated with `typed`."""
     root = write_tree(tmp_path / "t", {"app/app.ts": APP.format(typed)})
     policy = tmp_path / "policy.toml"
     policy.write_text(POLICY, encoding="utf-8")
     argv = ["naming", "plan", root, "--policy", str(policy), "--mode", "atomic"]
 
     assert main([*argv, "--out", str(tmp_path / "plan.json")]) == 0
-    shown = capsys.readouterr().out
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize("typed", [": string", ""])
+def test_a_line_renamed_after_a_key_s_name_is_in_the_diff(tmp_path: Path, capsys, typed: str):
+    shown = _planned(tmp_path, capsys, typed)
     assert "\n-const apiKey" in shown and "\n+const apiKey" in shown
     if typed:  # what the line reads is not hidden with the type
         assert "+const apiKey: … = process.env.PINECONE__SEMANTIC_SEARCH__PROJECT_EDITOR!;" in shown
@@ -305,3 +314,28 @@ def test_the_page_s_rotations_take_time_in_proportion_to_the_graph():
     started = time.monotonic()
     assert len(rotations({"nodes": nodes, "edges": edges, "gaps": []})) == 4000
     assert time.monotonic() - started < 2
+
+
+# --- left open ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="what follows `apiKey =` is hidden as its value, a read of the environment too: the "
+    "diff of an untyped line says it changed and does not show the new name",
+)
+def test_an_untyped_line_s_new_name_is_in_the_diff(tmp_path: Path, capsys):
+    shown = _planned(tmp_path, capsys, "")
+    assert "+const apiKey = process.env.PINECONE__SEMANTIC_SEARCH__PROJECT_EDITOR!;" in shown
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="a passphrase with no quotes is hidden up to a `+`, `|` or `?` that stands alone, "
+    "which is read as code going on",
+)
+@pytest.mark.parametrize("sign", ["+", "|", "?"])
+def test_a_passphrase_with_a_sign_standing_alone_is_hidden_whole(sign: str):
+    assert "SENTvalue" not in scrubbed(f"password: correct horse {sign} SENTvalue")
