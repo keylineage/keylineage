@@ -1328,7 +1328,8 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
                 *guard.environments_unlisted(graph, stores),
             ]
             if graph is not None
-            else ([guard.NOT_CHECKED] if stores else [])
+            # Nor which environments hold a repository's secret (the contract re-check of #20, B).
+            else ([guard.NOT_CHECKED, *guard.environments_unlisted({}, stores)] if stores else [])
         )
         if args.credential:
             above += [

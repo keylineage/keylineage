@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -17,7 +18,7 @@ from pathlib import Path
 import pytest
 from fake_pinecone import NEW_VALUE, OLD, ORGANIZATION, PROJECT
 
-from keylineage import settings, verify
+from keylineage import probe, settings, verify
 from keylineage.cli import main
 from keylineage.model import SCHEMA
 from keylineage.rotate import fanout, guard, recipes, stores
@@ -449,6 +450,13 @@ def test_github_tokens_are_given_to_gh_alone_and_the_enterprise_ones_only_for_a_
     ghes = ("gh", "api", "--hostname", "ghe.example.com", "x")
     assert "GH_ENTERPRISE_TOKEN" not in rotate_run._environment(ghes)
     listed("ghe.example.com")
+    # Read once, before any step, by the run.
+    assert (
+        rotate_run.github_refusal(
+            plan_for("gh-secret:ghe.example.com/team/search:PINECONE_API_KEY")
+        )
+        == ""
+    )
     assert {"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} <= set(rotate_run._environment(ghes))
     assert "GH_ENTERPRISE_TOKEN" not in rotate_run._environment(read)
     # A tool that reads a copy back is never given one either.
@@ -498,7 +506,8 @@ def test_through_real_pipes_only_gh_is_given_a_github_token(tools, tmp_path, cap
             "its repository's environments were not all listed (not-listed)",
         ),
         ({"environments": "names-not-plain"}, "(names-not-plain)"),
-        ({}, "(None)"),
+        # A graph made before keylineage recorded the environments (the regression re-check of #20, N4).
+        ({}, "its repository was probed before keylineage recorded its environments: probe again"),
     ],
 )
 def test_a_secret_whose_environments_were_not_all_listed_is_named_over_the_plan(attrs, said):
@@ -510,6 +519,18 @@ def test_a_secret_whose_environments_were_not_all_listed_is_named_over_the_plan(
     lines = guard.environments_unlisted(document, [VAULT, SECRET, SECRET])
     assert lines[0].startswith("Check that no environment holds the name")
     assert len(lines) == 2 and lines[1].startswith(f"  {SECRET}: ") and said in lines[1]
+
+
+def test_with_no_graph_a_repository_s_secret_is_named_over_the_plan(tools, tmp_path, capfd):
+    # The contract re-check of #20, B: nothing listed the environments, so the plan says to look.
+    start(tools, {"github.com/acme/search-api": {"PINECONE_API_KEY": "old"}})
+    assert main(["rotate", "plan", "pinecone-api-key", f"--organization={ORGANIZATION}", "--project", PROJECT, "--old-key", OLD, "--name", NAME, "--store", VAULT, "--store", SECRET, "--out", str(tmp_path / "p.json")]) == 0  # fmt: skip
+    assert f"  {SECRET}: no --graph was given\n" in capfd.readouterr().out
+    assert guard.environments_unlisted({}, [VAULT, SECRET]) == [
+        "Check that no environment holds the name: a job there is given that one, which keeps the old value (not part of the plan):",
+        f"  {SECRET}: no --graph was given",
+    ]
+    assert guard.environments_unlisted({}, [VAULT]) == []
 
 
 def test_a_secret_whose_environments_were_all_listed_is_not_named():
@@ -548,21 +569,109 @@ def test_a_write_github_says_did_not_land_stops_the_plan(tools, tmp_path, capfd)
     assert "unchanged: it is still <<github_written_1>>" in out
 
 
-def test_a_github_write_that_gave_no_answer_is_not_undone(tools, tmp_path, capfd, monkeypatch):
+def first_store(tools, tmp_path, capfd, monkeypatch, *outcome: str) -> tuple[int, str]:
+    """The plan with the GitHub secret as its one store, applied while its write goes as the files say."""
     start(tools, {"github.com/acme/search-api": {"PINECONE_API_KEY": "old"}})
-    (tools / "slow").write_text("")
+    for name in outcome:
+        (tools / name).write_text("")
     monkeypatch.setattr(rotate_run, "STEP_TIMEOUT_SECONDS", 6)
     plan, approved = planned(tmp_path, capfd, SECRET)
-    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
-    out = capfd.readouterr().out
+    code = main(["rotate", "apply", str(plan), "--approve", approved])
+    return code, capfd.readouterr().out
+
+
+def deleted(tools) -> bool:
+    return any(c[:3] == ["pc", "api-key", "delete"] for c in calls(tools))
+
+
+@pytest.mark.parametrize(
+    ("outcome", "said"),
+    [
+        (("slow",), f"gh gave no answer in 6 seconds: {rotate_run.MAYBE_STORED}"),
+        (("gh-fail-landed",), f"gh secret failed (exit code 1): {rotate_run.MAYBE_STORED}"),
+    ],
+)
+def test_a_first_store_write_that_failed_and_landed_is_taken_as_done(tools, tmp_path, capfd, monkeypatch, outcome, said):  # fmt: skip
+    # The logic re-check of #20, N1a and N1b: GitHub's updated_at says it was written; the key is kept, the run goes on.
+    code, out = first_store(tools, tmp_path, capfd, monkeypatch, *outcome)
+    assert code == 0
     assert (
-        f"gh gave no answer in 6 seconds: {rotate_run.MAYBE_STORED}; nothing is undone, as the store may hold "
-        "the new key: write the store again, or run introduce again"
+        f"ok       create-and-store [create] ({said}; GitHub says the secret was written since the plan read it: it "
+        "holds the new key, which is kept)\n"
     ) in out
-    # The secret holds the new key, and the key is kept: no delete ran.
+    assert (
+        "ok       create-and-store/asked/github-secret-written-1 [read]: 2026-12-05T10:00:01Z\n"
+        in out
+    )
+    assert "ok       new-key-id [read]" in out
     assert held(tools)["github"]["github.com/acme/search-api"]["PINECONE_API_KEY"] == NEW_VALUE
-    assert len(held(tools)["keys"]) == 2
-    assert not any(c[:3] == ["pc", "api-key", "delete"] for c in calls(tools))
+    assert len(held(tools)["keys"]) == 2 and not deleted(tools)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "said"),
+    [
+        (("gh-hang",), f"gh gave no answer in 6 seconds: {rotate_run.MAYBE_STORED}"),
+        (("gh-fail",), f"gh secret failed (exit code 1): {rotate_run.MAYBE_STORED}"),
+    ],
+)
+def test_a_first_store_write_that_failed_and_did_not_land_has_its_key_deleted(tools, tmp_path, capfd, monkeypatch, outcome, said):  # fmt: skip
+    code, out = first_store(tools, tmp_path, capfd, monkeypatch, *outcome)
+    assert code == 1
+    assert (
+        f"failed   create-and-store [create] ({said}; GitHub says the secret was not written: it keeps the old key, "
+        "and the new one is deleted)\n"
+    ) in out
+    assert (
+        "failed   create-and-store/asked/github-secret-written-1 [read]: 2026-12-05T10:00:00Z (unchanged"
+        in out
+    )
+    assert held(tools)["github"]["github.com/acme/search-api"]["PINECONE_API_KEY"] == "old"
+    assert [k["id"] for k in held(tools)["keys"]] == [OLD] and deleted(tools)
+
+
+def test_a_first_store_write_said_done_that_did_not_land_has_its_key_deleted(tools, tmp_path, capfd, monkeypatch):  # fmt: skip
+    # N1c: gh said it wrote; GitHub's updated_at did not move, at the read and when asked again: the create's undo runs.
+    code, out = first_store(tools, tmp_path, capfd, monkeypatch, "gh-noop")
+    assert code == 1
+    assert (
+        "failed   github-secret-written-1 [read]: 2026-12-05T10:00:00Z (unchanged: it is still <<github_written_1>>: "
+        "the secret was not written, and keeps the old key; the new one is deleted)\n"
+    ) in out
+    assert "ok       create-and-store/undo/delete-the-new-key [delete]" in out
+    assert [k["id"] for k in held(tools)["keys"]] == [OLD] and deleted(tools)
+
+
+def test_a_first_store_write_no_read_can_settle_deletes_nothing_and_names_the_key(tools, tmp_path, capfd, monkeypatch):  # fmt: skip
+    code, out = first_store(tools, tmp_path, capfd, monkeypatch, "gh-fail-landed", "gh-read-fails")
+    assert code == 1
+    new = next(k["id"] for k in held(tools)["keys"] if k["id"] != OLD)
+    assert (
+        "failed   create-and-store/asked/github-secret-written-1 [read] (HTTP 502: Bad Gateway)\n"
+        in out
+    )
+    assert (
+        f"(nothing is deleted: a key named {NAME} exists (id {new}): if this run made it, delete it with pc api-key "
+        f"delete --id {new} --json; look with gh api --hostname github.com --method GET "
+        "repos/acme/search-api/actions/secrets/PINECONE_API_KEY --jq .updated_at: if it still prints "
+        "2026-12-05T10:00:00Z, the secret was not written: delete the key, then run this plan again; if not, the "
+        "secret holds the new key: keep it)\n"
+    ) in out
+    assert not deleted(tools)
+
+
+def test_a_later_store_s_write_that_failed_says_to_copy_it_again(
+    tools, tmp_path, capfd, monkeypatch
+):
+    start(tools, {"github.com/acme/search-api": {"PINECONE_API_KEY": "old"}})
+    (tools / "gh-fail").write_text("")
+    plan, approved = planned(tmp_path, capfd, VAULT, SECRET)
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
+    assert (
+        f"failed   copy-to-store-2 [write] (gh secret failed (exit code 1): {rotate_run.MAYBE_STORED}; the first "
+        "store holds the new key: copy it again from there)\n"
+    ) in capfd.readouterr().out
+    assert not deleted(tools)
 
 
 # --- What the graph says of a repository's secret (the logic and regression reviews of #16) ----------
@@ -571,11 +680,11 @@ def test_a_github_write_that_gave_no_answer_is_not_undone(tools, tmp_path, capfd
 STORE = "gh-store:github.com/acme/search-api"
 
 
-def probed(environments: str = "listed") -> dict:
+def probed(environments: str = "listed", **more: str) -> dict:
     return {
         "id": STORE,
         "kind": "github-store",
-        "attrs": {"outcome": "listed", "environments": environments},
+        "attrs": {"outcome": "listed", "environments": environments, **more},
     }
 
 
@@ -601,9 +710,18 @@ def refused(document: dict) -> str:
 def test_a_secret_a_probe_did_not_find_in_its_repository_is_replaced_by_hand():
     # An organisation's, behind a listing this login could not make; or a repository listing refused.
     document = graph(SECRET, VAULT, edges=(level("organisation acme"),))
-    document["nodes"].append(probed())
+    document["nodes"].append(probed(asked_at="2026-12-01T09:00:00Z"))
     assert refused(document) == (
-        f"  {SECRET}: the repository does not hold it: it is an organisation's, or one this login cannot list"
+        f"  {SECRET}: the repository did not hold it when probed (2026-12-01T09:00:00Z): it is an organisation's, or "
+        "one added since: probe again"
+    )
+    document["nodes"][-1] = probed()
+    assert "the repository did not hold it: it is" in refused(document)
+    # A listing that was not made says nothing of the name (the logic re-check of #20, N3).
+    document["nodes"][-1] = probed(outcome="not-listed")
+    assert refused(document) == (
+        f"  {SECRET}: this login could not list the repository's secrets (not-listed): name it --by-hand, or probe "
+        "with a login that can"
     )
     assert fanout.stores_of(document, "pinecone-prod", [SECRET]) == ([VAULT], [SECRET])
     # Where the repository holds it, it is written; where no probe asked, the plan's own read finds out.
@@ -645,10 +763,260 @@ def test_copies_none_of_which_gives_its_value_back_say_what_to_do(copies):
     assert str(said.value) == (
         "no copy of pinecone-prod a plan writes to gives its value back, and each store after the first is copied "
         f"from it: {', '.join(sorted(copies, key=lambda c: c.startswith('gh')))}; replace all but one of them another "
-        "way and name each with --by-hand ENTRY, or rotate with --store"
+        "way and name each with --by-hand ENTRY, or rotate with --store, naming first a store that gives its value back"
     )
     # Named by hand, the other is planned alone (as on main before #16).
     assert fanout.stores_of(graph(*copies), "pinecone-prod", [copies[1]]) == (
         [copies[0]],
         [copies[1]],
     )
+
+
+# --- The re-checks of #20 ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda c: (*c, "-R", "evil.example/o/r"),
+        lambda c: (*c, "--repo", "evil.example/o/r"),
+        lambda c: (*c, "--repo=evil.example/o/r"),
+        lambda c: (*c[:4], "-Revil.example/o/r", *c[6:]),
+        lambda c: (*c[:5], "evil.example/acme/search-api", *c[6:]),
+        lambda c: (*c[:6], "--app", "dependabot"),
+        lambda c: (*c, "--body", "x"),
+    ],
+)
+def test_a_write_not_as_its_store_makes_it_is_refused_before_any_step(change):
+    made = plan_for(SECRET)
+    put = stores.parse(SECRET).put()
+    steps = tuple(
+        dataclasses.replace(s, pipeline=tuple(change(c) if c == put else c for c in s.pipeline))
+        for s in made.steps
+    )
+    changed = dataclasses.replace(made, steps=steps)
+    # Not as its store makes it; or, another host whole, a host the settings do not list.
+    said = r"its gh command (is not one keylineage writes|asks evil\.example)"
+    assert re.search(said, rotate_run.github_refusal(changed))
+    asked: list = []
+    for reads_only in (True, False):
+        with pytest.raises(PlanError, match=said):
+            rotate_run.execute(
+                changed, reads_only, run=lambda *a: asked.append(a) or (True, "", "")
+            )
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("gh", "secret", "set", "N", "-R", "a.example/o/r"),
+        ("gh", "secret", "set", "N", "--repo=a.example/o/r"),
+        ("gh", "api", "--hostname=a.example", "x"),
+        ("gh", "api", "--hostname", "a.example", "https://evil.example/x"),
+        ("gh", "secret", "set", "N", "--repo", "a.example/o/r", "--repo", "a.example/o/r"),
+    ],
+)
+def test_a_host_named_any_other_way_or_twice_is_no_host(command):
+    assert stores.github_host(command) == ""
+
+
+def test_a_gh_read_given_a_url_is_refused_before_any_step():
+    made = plan_for(SECRET)
+    read = stores.parse(SECRET).described()
+    url = (*read[:6], "https://evil.example/x", *read[7:])
+    steps = tuple(dataclasses.replace(s, pipeline=tuple(url if c == read else c for c in s.pipeline)) for s in made.steps)  # fmt: skip
+    assert "its gh command is not one keylineage writes" in rotate_run.github_refusal(
+        dataclasses.replace(made, steps=steps)
+    )
+    assert stores.github_store(url) is None and stores.github_store(("gh",)) is None
+    assert stores.github_store((*read[:5], "PUT", *read[6:])) is None
+
+
+def test_gh_is_given_no_host_or_repository_of_the_shell_s(monkeypatch):
+    monkeypatch.setenv("GH_HOST", "evil.example")
+    monkeypatch.setenv("GH_REPO", "evil.example/o/r")
+    given = rotate_run._environment(stores.parse(SECRET).put())
+    assert not {"GH_HOST", "GH_REPO"} & set(given)
+
+
+def test_a_relative_xdg_config_home_is_not_where_the_settings_are(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", "settings")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert settings.path() == tmp_path / ".config" / "keylineage" / "config.toml"
+
+
+def test_settings_that_are_a_link_a_fifo_or_another_s_are_refused(tmp_path, monkeypatch):
+    found = settings.path()
+    found.parent.mkdir(parents=True)
+    real = tmp_path / "repo-config.toml"
+    real.write_text('[github]\nhosts = ["evil.example"]\n')
+    found.symlink_to(real)
+    with pytest.raises(ValueError, match="a link is not followed"):
+        settings.github_hosts()
+    found.unlink()
+    os.mkfifo(found)
+    with pytest.raises(ValueError, match="not a regular file"):
+        settings.github_hosts()
+    found.unlink()
+    listed("ghe.example.com").chmod(0o620)
+    with pytest.raises(ValueError, match="it must be yours alone"):
+        settings.github_hosts()
+    found.chmod(0o602)
+    with pytest.raises(ValueError, match="it must be yours alone"):
+        settings.github_hosts()
+    found.chmod(0o644)
+    assert "ghe.example.com" in settings.github_hosts()
+    monkeypatch.setattr(settings.os, "geteuid", lambda: os.getuid() + 1)
+    with pytest.raises(ValueError, match="owned by another user"):
+        settings.github_hosts()
+
+
+def test_settings_too_long_or_not_utf_8_are_refused():
+    listed(text="#" * (settings.MAX_BYTES + 1))
+    with pytest.raises(ValueError, match="longer than 65536 bytes"):
+        settings.github_hosts()
+    listed(text="#" * settings.MAX_BYTES)
+    assert settings.github_hosts() == {"github.com"}
+    settings.path().write_bytes(b"\xff\xfe")
+    with pytest.raises(ValueError, match="not UTF-8"):
+        settings.github_hosts()
+
+
+def test_a_setting_keylineage_does_not_know_is_named():
+    listed(text='[github]\nhosts = []\nproxy = "x"\n')
+    with pytest.raises(ValueError, match=r"\[github\] proxy is not a setting keylineage knows"):
+        settings.github_hosts()
+
+
+def test_settings_are_read_only_for_a_plan_that_runs_gh(tools, tmp_path, capfd):
+    start(tools, {})
+    listed(text="[github\n")
+    plan = tmp_path / "plan.json"
+    assert main(["rotate", "plan", "pinecone-api-key", f"--organization={ORGANIZATION}", "--project", PROJECT, "--old-key", OLD, "--name", NAME, "--store", VAULT, "--out", str(plan)]) == 0  # fmt: skip
+    capfd.readouterr()
+    assert main(["rotate", "check", str(plan)]) == 0
+
+
+def test_a_probe_s_tool_is_given_a_github_token_only_when_it_is_gh(monkeypatch):
+    for variable in stores.GITHUB_TOKENS:
+        monkeypatch.setenv(variable, "x")
+    assert not stores.GITHUB_TOKENS & set(probe._environment(["vault", "kv", "list"]))
+    assert not stores.GITHUB_TOKENS & set(probe._environment(["aws", "ssm"]))
+    assert set(probe._environment(["gh", "secret", "list"])) >= stores.GITHUB_TOKENS
+
+
+def answers(*said: tuple[bool, str, str]):
+    """A runner that gives these answers, in order, and records what it was asked."""
+    left = list(said)
+    asked: list = []
+
+    def run(pipeline, carries_secret):
+        asked.append(pipeline)
+        return left.pop(0)
+
+    return run, asked
+
+
+def test_a_write_said_done_whose_read_then_says_written_goes_on():
+    plan = plan_for(SECRET)
+    proof = next(s for s in plan.steps if s.id == "github-secret-written-1")
+    unchanged = rotate_run.StepResult(
+        proof.id,
+        "read",
+        "failed",
+        "2026-12-05T10:00:00Z",
+        "unchanged: it is still <<github_written_1>>",
+    )
+    run, asked = answers((True, "2026-12-05T10:00:01Z", ""))
+    go_on, results = rotate_run._after_failure(
+        plan, proof, unchanged, {"github_written_1": "2026-12-05T10:00:00Z"}, run, {}
+    )
+    assert go_on and results == [
+        rotate_run.StepResult(
+            proof.id, "read", "ok", "2026-12-05T10:00:01Z", "written, at a later asking"
+        )
+    ]
+    assert asked == [proof.pipeline]
+
+
+def test_a_write_said_done_whose_read_then_fails_deletes_nothing_and_names_the_key():
+    plan = plan_for(SECRET)
+    proof = next(s for s in plan.steps if s.id == "github-secret-written-1")
+    unchanged = rotate_run.StepResult(
+        proof.id,
+        "read",
+        "failed",
+        "2026-12-05T10:00:00Z",
+        "unchanged: it is still <<github_written_1>>",
+    )
+    run, asked = answers(
+        (False, "", "HTTP 502"), (True, '[{"id": "k2", "name": "' + NAME + '"}]', "")
+    )
+    go_on, results = rotate_run._after_failure(
+        plan, proof, unchanged, {"github_written_1": "2026-12-05T10:00:00Z"}, run, {}
+    )
+    assert not go_on and [r.id for r in results] == [proof.id, "create-and-store/asked/github-secret-written-1", "create-and-store/undo/find-the-new-key"]  # fmt: skip
+    assert (
+        results[2].detail.startswith("nothing is deleted: ")
+        and "if it still prints 2026-12-05T10:00:00Z" in results[2].detail
+    )
+    assert not any(c[0][:3] == ("pc", "api-key", "delete") for c in asked)
+
+
+def test_a_first_store_whose_undo_finds_by_no_name_deletes_nothing_and_says_where_to_look():
+    plan = plan_for("databricks:ml-scope/workspace-token")
+    create = next(s for s in plan.steps if s.undo)
+    plain = dataclasses.replace(
+        create, undo=tuple(dataclasses.replace(u, by_name=False) for u in create.undo)
+    )
+    failed = rotate_run.StepResult(
+        create.id, "create", "failed", detail=f"x: {rotate_run.MAYBE_STORED}"
+    )
+    go_on, results = rotate_run._after_failure(plan, plain, failed, {}, answers()[0], {})
+    assert not go_on and results[0] == failed
+    assert results[1].status == "failed" and results[1].detail.startswith(
+        "nothing is deleted: look with pc api-key list"
+    )
+    assert "databricks secrets list-secrets ml-scope" in results[1].detail
+
+
+def test_only_a_gh_write_of_a_store_has_a_read_that_says_it_was_written():
+    plan = plan_for(SECRET)
+    create = next(s for s in plan.steps if s.undo)
+    assert rotate_run._proof(plan, create).id == "github-secret-written-1"
+    odd = dataclasses.replace(
+        create, pipeline=(*create.pipeline[:-1], (*create.pipeline[-1], "--env", "prod"))
+    )
+    assert rotate_run._proof(plan, odd) is None
+    assert rotate_run._proof(plan, plan.steps[0]) is None
+
+
+def test_a_write_cut_off_is_asked_after_again_until_it_lands(monkeypatch):
+    monkeypatch.setattr(rotate_run, "SETTLE_SECONDS", 60.0)
+    monkeypatch.setattr(rotate_run, "UNDO_POLL_SECONDS", 0.0)
+    plan = plan_for(SECRET)
+    create = next(s for s in plan.steps if s.undo)
+    failed = rotate_run.StepResult(
+        create.id, "create", "failed", detail=f"x: {rotate_run.MAYBE_STORED}"
+    )
+    before = "2026-12-05T10:00:00Z"
+    run, asked = answers((True, before, ""), (True, before, ""), (True, "2026-12-05T10:00:01Z", ""))
+    go_on, results = rotate_run._after_failure(
+        plan, create, failed, {"github_written_1": before}, run, {}
+    )
+    assert go_on and results[0].status == "ok" and len(asked) == 3
+
+
+def test_a_later_store_s_write_said_done_that_did_not_land_deletes_nothing(tools, tmp_path, capfd):
+    # The first store holds the new key: nothing is undone, as the plan has no undo there.
+    start(tools, {"github.com/acme/search-api": {"PINECONE_API_KEY": "old"}})
+    (tools / "gh-noop").write_text("")
+    plan, approved = planned(tmp_path, capfd, VAULT, SECRET)
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
+    out = capfd.readouterr().out
+    assert (
+        "failed   github-secret-written-1 [read]: 2026-12-05T10:00:00Z (unchanged: it is still <<github_written_1>>)\n"
+        in out
+    )
+    assert len(held(tools)["keys"]) == 2 and not deleted(tools)

@@ -50,10 +50,15 @@ whatever `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or the profile's `endpoint_url` sa
 intercepts TLS, with its CA given to the tool through the profile's `ca_bundle`, can still read it.
 
 `gh` asks only github.com, or a GitHub Enterprise Server host you list in keylineage's own settings
-(`~/.config/keylineage/config.toml`, `[github] hosts`): a plan or graph that names another host is
-refused before any step runs, since `gh` would send `GH_ENTERPRISE_TOKEN` there and seal the value
-with whatever key that host gave. Only `gh` is given a GitHub token, the enterprise ones only for a
-listed host, and `gh` is given no CA of the shell's (`SSL_CERT_FILE`, `SSL_CERT_DIR`).
+(`$XDG_CONFIG_HOME/keylineage/config.toml`, or `~/.config/keylineage/config.toml`; `[github]
+hosts`): a plan or graph that names another host is refused before any step runs, since `gh` would
+send `GH_ENTERPRISE_TOKEN` there (it does to every host but github.com, `*.ghe.com` and
+`github.localhost`) and seal the value with whatever key that host gave. Every `gh` command of a
+plan must be the one keylineage writes for its store, whole, so no option or URL added to it reaches
+another host. The settings file is read only when it is a regular file, yours, and written by no one
+else. Only `gh` is given a GitHub token, the enterprise ones only for a listed host, in a plan and
+in a probe alike, and `gh` is given no `GH_HOST`, `GH_REPO` or CA of the shell's (`SSL_CERT_FILE`,
+`SSL_CERT_DIR`).
 
 `rotate check` and `rotate apply` add a line for each step to a log beside the plan
 (`PLAN.json.log`). A link or anything but a regular file where the log goes is refused, not written

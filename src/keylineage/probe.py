@@ -30,7 +30,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 
 from .model import MARKER_KEY, PROBE_NAME, bounded, read_json
-from .rotate.http import unshared
+from .rotate.http import GITHUB_TOKENS, unshared
 
 PROBE_SCHEMA = "1.0"  # the probes of other stores, which share it
 SCHEMA = "1.1"  # 1.1: the host, workspace id and profile of the workspace asked
@@ -54,6 +54,14 @@ _SLOW_DOWN = ("RESOURCE_EXHAUSTED", "Too Many Requests", "rate limit")
 Runner = Callable[[Sequence[str]], tuple[int, bytes, str]]
 
 
+def _environment(argv: Sequence[str]) -> dict[str, str]:
+    """A probe's tool's environment: no admin key, and no GitHub token but to `gh`, which asks GitHub with it."""
+    plain = {**unshared(os.environ), "NO_COLOR": "1"}
+    if tuple(argv[:1]) == ("gh",):
+        return plain
+    return {name: value for name, value in plain.items() if name not in GITHUB_TOKENS}
+
+
 def run_tool(argv: Sequence[str]) -> tuple[int, bytes, str]:
     """Run an external CLI tool with bounded stdout capture and timeout.
 
@@ -65,7 +73,7 @@ def run_tool(argv: Sequence[str]) -> tuple[int, bytes, str]:
     """
     try:
         done = subprocess.run(
-            list(argv), stdin=subprocess.DEVNULL, capture_output=True, env={**unshared(os.environ), "NO_COLOR": "1"},
+            list(argv), stdin=subprocess.DEVNULL, capture_output=True, env=_environment(argv),
             timeout=TOOL_TIMEOUT_SECONDS, check=False,
         )  # fmt: skip
     except subprocess.TimeoutExpired:

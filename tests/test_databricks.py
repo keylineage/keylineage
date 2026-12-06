@@ -22,6 +22,7 @@ from keylineage.diagram import markdown
 from keylineage.probe import load, probe_scopes, run_tool, summary
 from keylineage.report import summary as graph_summary
 from keylineage.rotate import databricks, recipes
+from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import Plan, PlanError, Step, choose, from_document, render
 from keylineage.rotate.run import NOTHING_MADE, NOTHING_TO_UNDO, execute
 from keylineage.rotate.stores import Store, parse
@@ -734,16 +735,24 @@ def test_output_of_an_unexpected_shape_stores_nothing_and_the_token_is_deleted_a
     assert tokens(dbx) == [{"token_id": OLD_TOKEN, "comment": "made by hand"}]
 
 
-def test_a_token_that_could_not_be_stored_is_deleted_again(dbx, tmp_path, capfd):
+def test_a_token_whose_store_failed_is_named_and_not_deleted(dbx, tmp_path, capfd):
+    # The logic re-check of #20, N1.3: put-secret may fail after the write landed, and nothing in the plan can tell.
     (dbx / "fail").write_text("put-secret")
     code, out = applied(tmp_path, capfd, "--store", "databricks:ml-scope/workspace-token")
 
+    assert code == 1
     assert (
-        code == 1
-        and "failed   create-and-store [create] (databricks secrets failed (exit code 1))\n" in out
-    )
-    assert "ok       create-and-store/undo/delete-the-new-token [delete]\n" in out
-    assert tokens(dbx) == [{"token_id": OLD_TOKEN, "comment": "made by hand"}]
+        f"failed   create-and-store [create] (databricks secrets failed (exit code 1): {rotate_run.MAYBE_STORED})\n"
+    ) in out
+    made = next(token for token in tokens(dbx) if token["token_id"] != OLD_TOKEN)
+    assert (
+        f"(nothing is deleted: a key named {made['comment']} exists (id {made['token_id']}): if this run made it, "
+        f"delete it with databricks tokens delete {made['token_id']}; look with databricks secrets list-secrets "
+        "ml-scope: its last_updated_timestamp for workspace-token says when it was last written (as the Databricks "
+        "CLI gives it, from memory): if not just now, the store was not written: delete the key, then run this plan "
+        "again; if it was, the store holds the new key: keep it)\n"
+    ) in out
+    assert "delete-the-new-token" not in out and len(tokens(dbx)) == 2
 
 
 @pytest.mark.parametrize("mode", ["lost", "other-run"])

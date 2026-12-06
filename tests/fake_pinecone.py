@@ -243,6 +243,10 @@ def _github(args: list[str], state: dict, save) -> int:
     end, as gh does; `api` answers the one read of a secret's name, and 404 for one not there.
     """
     held = state.setdefault("github", {})
+    # How a write goes, by the files beside the state: `gh-hang` gives no answer and writes nothing, `gh-fail` fails
+    # and writes nothing, `gh-noop` says it wrote and did not, `gh-fail-landed` writes and then fails (a 502 after
+    # the PUT), `slow` writes and then gives no answer; `gh-read-fails` fails the `updated_at` read once written.
+    stores = Path(os.environ["FAKE_STORES"])
     if args[:2] == ["secret", "set"]:
         if "--body" in args or args[args.index("--app") + 1] != "actions":
             return 2
@@ -250,14 +254,24 @@ def _github(args: list[str], state: dict, save) -> int:
         if repository not in held:
             sys.stderr.write("HTTP 404: Not Found\n")
             return 1
+        if (stores / "gh-hang").exists():
+            time.sleep(30)
+        if (stores / "gh-fail").exists():
+            sys.stderr.write("HTTP 422\n")
+            return 1
+        if (stores / "gh-noop").exists():
+            return 0
         held[repository][args[2]] = sys.stdin.read().rstrip("\r\n")
         # When each was written: a second later at each write, unless the state says writes land and change nothing.
         if not state.get("github_writes_nothing"):
             written = state.setdefault("github_written", {})
             written[f"{repository}:{args[2]}"] = written.get(f"{repository}:{args[2]}", 0) + 1
         save()
+        if (stores / "gh-fail-landed").exists():
+            sys.stderr.write("HTTP 502: Bad Gateway\n")
+            return 1
         # A write that lands, and whose answer never comes.
-        if (Path(os.environ["FAKE_STORES"]) / "slow").exists():
+        if (stores / "slow").exists():
             time.sleep(30)
         return 0
     if (
@@ -272,6 +286,9 @@ def _github(args: list[str], state: dict, save) -> int:
             sys.stderr.write("gh: Not Found (HTTP 404)\n")
             return 1
         times = state.get("github_written", {}).get(f"{args[2]}/{owner}/{repository}:{name}", 0)
+        if args[7] == ".updated_at" and times and (stores / "gh-read-fails").exists():
+            sys.stderr.write("HTTP 502: Bad Gateway\n")
+            return 1
         print(name if args[7] == ".name" else f"2026-12-05T10:00:{times:02d}Z")
         return 0
     return 2

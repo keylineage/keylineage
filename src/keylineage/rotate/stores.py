@@ -45,8 +45,8 @@ made. A read that fails may also be a repository the login cannot see, which Git
 that is not there.
 
 The host is github.com, or one the person running keylineage listed in its settings (`settings.py`):
-never one only a plan or a graph names, since `gh` sends `GH_ENTERPRISE_TOKEN` to any host but
-github.com, and seals the value with whatever public key the host it asks gives back. `gh` alone is
+never one only a plan or a graph names, since `gh` sends `GH_ENTERPRISE_TOKEN` to every host but
+github.com (its subdomains, `*.ghe.com` and `github.localhost` take `GH_TOKEN`), and seals the value with whatever public key the host it asks gives back. `gh` alone is
 given the GitHub tokens, and the enterprise ones only for a listed host (`run._environment`).
 
 A Parameter Store parameter is written with `put-parameter --overwrite --value file:///dev/stdin`.
@@ -78,6 +78,8 @@ from dataclasses import dataclass
 
 from .. import settings
 from ..vault_probe import MOUNT
+from .http import ENTERPRISE_TOKENS as ENTERPRISE_TOKENS
+from .http import GITHUB_TOKENS as GITHUB_TOKENS
 from .plan import NOT_EMPTY, STRIP_NEWLINES, PlanError
 
 _AWS_ID = re.compile(r"[A-Za-z0-9/_+=.@:][A-Za-z0-9/_+=.@:-]{0,2047}")
@@ -115,12 +117,6 @@ _GH_SECRET = re.compile(
     r"/(?P<name>(?!\.\.?:)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99})):(?P<secret>(?!GITHUB_)[A-Z_][A-Z0-9_]{0,254})"
 )
 KINDS = ("aws-sm", "aws-ssm", "azure-kv", "databricks", "gh-secret", "vault")
-# The variables `gh` takes a token from: github.com's (and its tenancies'), then every other host's. No other program a
-# plan runs is given any, and `gh` is given the enterprise ones only for a host the settings list (`run._environment`).
-GITHUB_TOKENS = frozenset(
-    {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
-)
-ENTERPRISE_TOKENS = frozenset({"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"})
 # What a read of a GitHub secret prints: its name, or when it was last written (`updated_at`), never more.
 GITHUB_FIELDS = (".name", ".updated_at")
 # When a GitHub secret was last written, as GitHub's REST API gives it.
@@ -430,18 +426,55 @@ def github_hosts() -> frozenset[str]:
 def github_host(command: tuple[str, ...]) -> str:
     """The host a `gh` command asks, as a plan writes one: its `--hostname`, or the host of its `--repo`; else empty.
 
+    Empty, too, where the command names a host any other way gh takes one (`-R`, `--repo=`, `--hostname=`, a URL),
+    or names one twice: gh takes the last, which a check of the first would not see (the security re-check of #20).
+
     Args:
         command: A command starting with `gh`.
 
     Returns:
-        The host, or an empty string when the command names none, or names it twice.
+        The host, or an empty string when the command names none, names it twice, or names it otherwise.
     """
+    if any(
+        word.startswith(("-R", "--repo=", "--hostname=", "https:", "http:")) for word in command
+    ):
+        return ""
     named = [
         value if option == "--hostname" else value.split("/", 1)[0]
         for option, value in itertools.pairwise(command)
         if option in ("--hostname", "--repo")
     ]
     return named[0] if len(named) == 1 else ""
+
+
+def _github_store(repository: str, name: str) -> Store | None:
+    """A GitHub secret's store as its commands name it, by its shape alone: the host is checked once, apart."""
+    found = _GH_SECRET.fullmatch(f"{repository}:{name}")
+    return Store("gh-secret", found.group(0)) if found else None
+
+
+def github_store(command: tuple[str, ...]) -> Store | None:
+    """The store a `gh` command a plan makes writes or reads, when it is one of them, whole; else None.
+
+    Every `gh` command is compared whole with what its store makes (`Store.put`, `Store.described`), the writes too:
+    an option a plan adds (`-R evil.example/o/r`, a URL for `api`) would send the token, and the value sealed with
+    another host's key, elsewhere (the security and logic re-checks of #20).
+
+    Args:
+        command: A command starting with `gh`.
+
+    Returns:
+        The store, or None.
+    """
+    if len(command) == 8 and command[1:3] == ("secret", "set"):
+        store = _github_store(command[5], command[3])
+        return store if store is not None and store.put() == tuple(command) else None
+    if len(command) == 9 and command[6].count("/") == 5:
+        _, owner, repository, _, _, name = command[6].split("/")
+        store = _github_store(f"{command[3]}/{owner}/{repository}", name)
+        if store is not None and any(store.described(f) == tuple(command) for f in GITHUB_FIELDS):
+            return store
+    return None
 
 
 def github_read_refusal(command: tuple[str, ...]) -> str:
@@ -453,14 +486,8 @@ def github_read_refusal(command: tuple[str, ...]) -> str:
     Returns:
         Why a check may not run it unapproved; empty when it may.
     """
-    if len(command) == 9 and command[6].count("/") == 5:
-        _, owner, repository, _, _, name = command[6].split("/")
-        try:
-            store = parse(f"gh-secret:{command[3]}/{owner}/{repository}:{name}")
-        except PlanError:
-            store = None
-        if store is not None and any(store.described(f) == tuple(command) for f in GITHUB_FIELDS):
-            return ""
+    if command[1:2] == ("api",) and github_store(command) is not None:
+        return ""
     return "a gh read is only of whether a repository holds one secret, by its name or when it was written, as a plan writes it"
 
 

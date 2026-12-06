@@ -48,6 +48,12 @@ _PLAIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .-]{0,199}")
 # The one value a vendor's scope header carries: a UUID, in lower case as the vendor writes it.
 SCOPE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _SCOPE = re.compile(SCOPE)
+# The variables `gh` takes a token from: github.com's (and its tenancies'), then every other host's. No other program a
+# plan runs is given any, and `gh` is given the enterprise ones only for a host the settings list (`run._environment`).
+GITHUB_TOKENS = frozenset(
+    {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+)
+ENTERPRISE_TOKENS = frozenset({"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"})
 
 
 @dataclass(frozen=True)
