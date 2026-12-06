@@ -772,7 +772,7 @@ def test_an_external_secret_that_pins_a_version_stops_the_check(tools, tmp_path,
     plan = tmp_path / "sync.json"
     planned(capfd, "--out", str(plan))
     assert main(["rotate", "check", str(plan)]) == 1
-    assert "failed   not-pinned-1 [read]: 2 (expected )\n" in capfd.readouterr().out
+    assert "failed   not-pinned-1 [read]: 2 (expected nothing)\n" in capfd.readouterr().out
 
 
 def test_the_cli_refuses_what_a_sync_does_not_take(tools, tmp_path, capfd):
