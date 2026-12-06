@@ -814,9 +814,12 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   overlay, or a file both name. The same glob counts so only when:
   - It takes in at most one unit: a folder the graph's objects were read in (a plain folder, or an
     overlay with the bases it takes in), each as it is; or one the scan recorded as holding a
-    kustomization file (its name in any case, a link to one included) that no object was read in and
-    that is in no unit. A kustomization file above two overlays that takes neither in (an empty one,
-    a link to nothing) does not make them one. `overlays/**`
+    kustomization file (its name in any case, a link to one included, and a linked folder that leads
+    out of the root or to nothing) that no object was read in, that holds no unit, and that no other
+    kustomization takes in. A base is its overlay's: `deploy/**` over `deploy/base` and the one
+    overlay `deploy/overlays/prod` that takes it in is one unit. A kustomization file above two
+    overlays never makes them one, whether it takes them in, is taken in by them (`k8s/` a base,
+    `k8s/stage` and `k8s/prod` each taking `..`), or neither (an empty one, a link to nothing). `overlays/**`
     in both takes in each one's own overlay, and `**/common.yaml` each one's own `common.yaml`. If
     both do deploy each of several folders (`shared/app1`, `shared/app2`), name each by a glob of its
     own in each.
@@ -826,10 +829,11 @@ and prod may still hold it. Every plan before the last says so, naming the last.
     both and `shared/es.yaml` in prod as well, prod claims that file as its own. Drop the extra glob,
     or name it in the other environment too.
 
-  Which folders hold a kustomization is what the scan recorded in the graph (`kustomizations`, graph
-  schema 1.9), never the tree as it is when the plan is made, so a workspace of several roots, a
-  linked overlay folder and a graph scanned elsewhere are judged alike. A graph without that record
-  is refused by `--credential`: scan again. A render both declare is the same bytes deployed to both.
+  Which folders hold a kustomization, and which of them another takes in, is what the scan recorded
+  in the graph (`kustomizations` and `kustomization_bases`, graph schema 1.9), never the tree as it
+  is when the plan is made, so a workspace of several roots, a linked overlay folder and a graph
+  scanned elsewhere are judged alike. A graph without that record, or of schema 1.9 with it missing
+  or not a list of folders, is refused by `--credential`: scan again. A render both declare is the same bytes deployed to both.
   Each such plan lists what it shares in its inputs as `shared`, naming the other environment, sealed
   with its hash.
 - **Which objects are an environment's.** An ExternalSecret or a workload is an environment's when

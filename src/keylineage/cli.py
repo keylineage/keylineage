@@ -990,6 +990,15 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                     f"{bounded(path)} was scanned by an earlier keylineage (schema {bounded(schema)}): it does not "
                     f"record which folders hold a kustomization{renames}: scan again"
                 )
+            if not all(
+                isinstance(loaded[path].get(key), list)
+                and all(isinstance(folder, str) for folder in loaded[path][key])
+                for key in ("kustomizations", "kustomization_bases")
+            ):
+                raise ValueError(
+                    f"{bounded(path)} does not record which folders hold a kustomization, as a graph of schema "
+                    f"{bounded(schema)} does: scan again"
+                )
             overlap = kubernetes.overlapping(loaded[path], list(scopes.values()))
             if overlap:
                 raise ValueError(overlap)

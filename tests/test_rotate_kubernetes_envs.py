@@ -1255,13 +1255,56 @@ def test_an_overlay_that_takes_in_no_base_is_told_by_the_scan_s_record_without_t
 
 
 def test_a_kustomization_inside_one_a_glob_takes_in_is_that_one_s(tmp_path, capfd):
-    # One overlay with a component of its own, both deployed by both: one kustomization taken in.
-    files = KUSTOMIZED | {"overlays/stage/part/kustomization.yaml": "resources: []\n", "overlays/stage/part/x.yaml": "a: 1\n"}  # fmt: skip
-    graph, space = _tree(tmp_path, files, _two('["overlays/stage/**"]', '["overlays/stage/**"]'))
+    # One overlay with a component it takes in, both deployed by both: one unit.
+    files = OWN | {"overlays/stage/kustomization.yaml": "resources:\n  - es.yaml\n  - part\n", "overlays/stage/part/kustomization.yaml": "resources:\n  - x.yaml\n", "overlays/stage/part/x.yaml": "a: 1\n"}  # fmt: skip
+    one = _two('["overlays/stage/**"]', '["overlays/stage/**"]')
+    graph, space = _tree(tmp_path, files, one)
+    assert json.loads(graph.read_text())["kustomization_bases"] == ["overlays/stage/part"]
     code, _, err = _plan(
         capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json")
     )
     assert code == 0, err
+    # One it does not take in may be deployed on its own: two.
+    files["overlays/stage/kustomization.yaml"] = "resources:\n  - es.yaml\n"
+    graph, space = _tree(tmp_path / "apart", files, one)
+    code, _, err = _plan(
+        capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json")
+    )
+    assert code == 1 and "which takes in the folders overlays/stage, overlays/stage/part:" in err, (
+        err
+    )
+
+
+def test_a_base_is_its_overlay_s_and_a_kustomization_above_overlays_never_joins_them(
+    tmp_path, capfd
+):
+    # One overlay and its base, deployed to two clusters: one unit.
+    files = {"deploy/base/kustomization.yaml": "resources:\n  - es.yaml\n", "deploy/base/es.yaml": STORE + "---\n" + _es("pinecone"), "deploy/overlays/prod/kustomization.yaml": "resources:\n  - ../../base\n"}  # fmt: skip
+    for at, (stage, prod) in enumerate((('["deploy/**"]', '["deploy/**"]'), ('["deploy/**"]', '["deploy/**", "extra/**"]'))):  # fmt: skip
+        graph, space = _tree(tmp_path / f"one{at}", files, _two(stage, prod))
+        code, _, err = _plan(
+            capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json")
+        )
+        assert code == 0, err
+    # A base at the top, each overlay below it taking it in: two units.
+    files = {"k8s/kustomization.yaml": "resources:\n  - es.yaml\n", "k8s/es.yaml": STORE + "---\n" + _es("app"), "k8s/stage/kustomization.yaml": "resources:\n  - ..\n  - es.yaml\n", "k8s/stage/es.yaml": _es_of("stage-only", "stage-creds"), "k8s/prod/kustomization.yaml": "resources:\n  - ..\n  - es.yaml\n", "k8s/prod/es.yaml": _es_of("prod-only", "prod-creds")}  # fmt: skip
+    for at, (stage, prod) in enumerate((('["k8s/**"]', '["k8s/**"]'), ('["k8s/**"]', '["k8s/**", "extra/**"]'))):  # fmt: skip
+        graph, space = _tree(tmp_path / f"top{at}", files, _two(stage, prod))
+        assert json.loads(graph.read_text())["kustomization_bases"] == ["k8s"]
+        code, _, err = _plan(
+            capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json")
+        )
+        assert code == 1 and "which takes in the folders k8s/prod, k8s/stage:" in err, err
+
+
+def test_a_graph_of_schema_1_9_without_the_record_is_refused(tmp_path, capfd):
+    graph, space = _tree(tmp_path, KUSTOMIZED, EVERY)
+    document = json.loads(graph.read_text())
+    for key, value in (("kustomizations", None), ("kustomization_bases", None), ("kustomizations", "overlays"), ("kustomization_bases", [1])):  # fmt: skip
+        changed = {k: v for k, v in document.items() if k != key} if value is None else document | {key: value}  # fmt: skip
+        graph.write_text(json.dumps(changed))
+        code, _, err = _plan(capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
+        assert code == 1 and err == f"keylineage: {graph} does not record which folders hold a kustomization, as a graph of schema 1.9 does: scan again\n", (key, err)  # fmt: skip
 
 
 def test_an_overlay_is_told_in_a_workspace_of_several_roots(tmp_path, capfd):
@@ -1305,7 +1348,7 @@ def test_a_linked_overlay_is_recorded_by_its_name_in_the_tree_and_never_read_thr
     (tree / "overlays" / "qa").symlink_to(outside)  # out of it: what it holds is not asked
     (tree / "overlays" / "plain").symlink_to("../envs/plain")  # in the tree, no kustomization
     (tree / "overlays" / "file.yaml").symlink_to(tmp_path / "outside" / "file.yaml")  # not a folder
-    (tree / "overlays" / "gone").symlink_to("../nowhere")  # leads nowhere
+    (tree / "overlays" / "gone").symlink_to("../nowhere")  # leads nowhere: not asked
     (tree / "linked").mkdir()
     (tree / "linked" / "kustomization.yaml").symlink_to(
         "../kz/kustomization.yaml"
@@ -1316,6 +1359,7 @@ def test_a_linked_overlay_is_recorded_by_its_name_in_the_tree_and_never_read_thr
         "envs/prod",
         "kz",
         "linked",
+        "overlays/gone",
         "overlays/prod",
         "overlays/qa",
         "overlays/stage",
@@ -1323,9 +1367,11 @@ def test_a_linked_overlay_is_recorded_by_its_name_in_the_tree_and_never_read_thr
     code, _, err = _plan(
         capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json")
     )
-    assert code == 1 and "which takes in the folders overlays/prod, overlays/qa, overlays/stage" in err, err  # fmt: skip
+    assert code == 1 and "which takes in the folders overlays/gone, overlays/prod, overlays/qa, overlays/stage" in err, err  # fmt: skip
     # A root that is itself reached by a link: what is in it is in it.
-    assert walk.kustomizations([], [Note("x", "symlink-not-followed")], [walk.Root(str(tmp_path / "nothing"))]) == []  # fmt: skip
+    (tmp_path / "via").symlink_to(tree)
+    notes = [Note(name, "symlink-not-followed") for name in ("overlays/plain", "overlays/prod")]
+    assert walk.kustomizations([], notes, [walk.Root(str(tmp_path / "via"))]) == ["overlays/prod"]
     assert walk.kustomizations([], [Note("a/x", "symlink-not-followed")], [walk.Root(str(tree), "b")]) == []  # fmt: skip
 
 
@@ -1437,13 +1483,13 @@ def test_the_overlap_check_judges_each_glob_once_and_is_read_in_bounded_time(mon
     assert asked == ["shared/**"]
 
 
-def test_a_kustomization_no_object_was_read_in_counts_only_when_it_is_in_no_unit_and_holds_none():
-    units = {"overlays/stage"}
-    recorded = {"overlays", "overlays/stage/part", "linked/prod", "linked/prod/x", "linked/prod-b", "other"}  # fmt: skip
-    assert kubernetes._unread_kustomizations(units, recorded) == {
-        "linked/prod",
-        "linked/prod-b",
+def test_a_kustomization_no_object_was_read_in_counts_only_when_it_holds_no_unit():
+    every = {"overlays/stage", "apps/a/x"}
+    recorded = {"overlays", "overlays/stage", "overlays/stage/part", "apps", "other", "other/x"}
+    assert kubernetes._unread_kustomizations(every, recorded) == {
+        "overlays/stage/part",
         "other",
+        "other/x",
     }
 
 
@@ -1495,7 +1541,7 @@ def test_the_units_one_glob_takes_in_are_counted_in_bounded_time():
         kubernetes.Scope("prod", ("apps/**", "x/**")),
     ]
     started = time.perf_counter()
-    assert "and 15995 more" in kubernetes.overlapping(document, scopes)
+    assert "and 23995 more" in kubernetes.overlapping(document, scopes)
     assert time.perf_counter() - started < 5
 
 

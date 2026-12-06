@@ -478,6 +478,7 @@ def plan_units(
                 reachable.add(child_dir)
                 walk_queue.append(child_dir)
     top_levels = sorted(set(roots_only) | (set(parsed) - reachable))
+    facts.kustomize_taken_in |= set(parsed) - set(top_levels)
 
     pulling_units: dict[str, list[str]] = {}
     for top in top_levels:

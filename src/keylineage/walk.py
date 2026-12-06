@@ -631,7 +631,7 @@ def kustomizations(files: Sequence[str], notes: Sequence[Note], roots: Sequence[
 
     A kustomization file that is a link counts, unread. A link to a folder is never read through: it
     counts when the folder it leads to, inside its root, holds a kustomization file; and when it leads
-    out of its root, as what that folder holds is not asked. A link to anything else does not count.
+    out of its root or to nothing, as what is there is not asked. A link to a file does not count.
 
     Args:
         files: The files of the tree.
@@ -653,7 +653,7 @@ def kustomizations(files: Sequence[str], notes: Sequence[Note], roots: Sequence[
 
 
 def _linked_kustomization(rel: str, roots: Sequence[Root]) -> bool:
-    """Whether a link the walk did not follow leads to a folder that holds a kustomization, or out of its root."""
+    """Whether a link the walk did not follow leads to a folder that holds a kustomization, out of its root, or to nothing."""
     root = next(
         (root for root in roots if root.name and rel.startswith(f"{root.name}/")),
         next((root for root in roots if not root.name), None),
@@ -664,6 +664,9 @@ def _linked_kustomization(rel: str, roots: Sequence[Root]) -> bool:
     target = os.path.realpath(
         os.path.join(root.path, rel[len(root.name) + 1 :] if root.name else rel)
     )
+    # A link to nothing (a folder not checked out, or made later) is not asked either.
+    if not os.path.exists(target):
+        return True
     if not os.path.isdir(target):
         return False
     if target != top and not target.startswith(top + os.sep):

@@ -639,6 +639,9 @@ class Facts:
     kustomize_namespaces: dict[tuple[str, str], str] = field(default_factory=dict)
     # The renames (namePrefix, nameSuffix) a top-level kustomization sets on a file's objects, unapplied.
     kustomize_renamed: dict[tuple[str, str], str] = field(default_factory=dict)
+    # Kustomize: the folders of the kustomizations another one takes in (a base, a component): each is read in
+    # the unit of what takes it in, never deployed on its own.
+    kustomize_taken_in: set[str] = field(default_factory=set)
     # Python, JavaScript and TypeScript: the clients each file makes for others to import, the calls each makes on a
     # name it imports, and (by file, then name) what each file hands on from another module: the module as written,
     # and the name there (`*` for all of them). Joined in `crossfile.py` once every file is read.

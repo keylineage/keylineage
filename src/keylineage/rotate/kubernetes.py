@@ -533,10 +533,12 @@ def overlapping(document: dict, scopes: Sequence[Scope]) -> str:
     nodes = {str(node.get("id", "")): node.get("attrs") or {} for node in document.get("nodes", [])}
     objects = _objects(document, nodes)
     recorded = document.get("kustomizations")
-    # A graph without the record has none: its units are still counted.
+    # A graph without the record is refused before it is judged; here it has none. A kustomization
+    # another takes in (a base, a component) is read in the unit of what takes it in: never one of its own.
+    based = document.get("kustomization_bases")
     folders = (
         frozenset(str(folder) for folder in recorded) if isinstance(recorded, list) else frozenset()
-    )
+    ) - (frozenset(str(folder) for folder in based) if isinstance(based, list) else frozenset())
     read: dict[str, list[str]] = defaultdict(list)
     for _, _, unit, found in objects:
         read[unit] += found
@@ -604,8 +606,8 @@ def _too_broad(
 
     It is when it takes in at most one unit: a named file, `shared/**`, or one overlay deployed to two
     clusters. A unit is taken in when the glob takes in its folder, or a file read in it (a base it
-    takes in); a recorded kustomization no object was read in when the glob takes in its folder
-    (`_unread_kustomizations`).
+    takes in); a recorded kustomization no object was read in, and no other takes in, when the glob
+    takes in its folder (`_unread_kustomizations`).
 
     Args:
         glob: A glob both environments name.
@@ -626,7 +628,7 @@ def _too_broad(
 
     units = {unit for unit in read if MARK not in unit and (takes(unit) or files(unit))}
     taken = sorted(
-        units | _unread_kustomizations(units, {folder for folder in folders if takes(folder)})
+        units | _unread_kustomizations(set(read), {folder for folder in folders if takes(folder)})
     )
     if len(taken) < 2:
         return ("", "", True)
@@ -654,33 +656,24 @@ def _too_broad(
     )
 
 
-def _unread_kustomizations(units: set[str], recorded: set[str]) -> set[str]:
+def _unread_kustomizations(every: set[str], recorded: set[str]) -> set[str]:
     """The recorded kustomizations that count as units of their own: those no object was read in.
 
     A unit objects were read in counts as it is, whatever kustomization file is above it: one that
     takes it in reads it in its own unit, and one that does not (an empty file, a link to nothing)
-    deploys nothing of it. A kustomization no object was read in counts when it is in no unit (a
-    component an overlay takes in is that overlay's), holds none, and is in no other that counts.
+    deploys nothing of it. A kustomization no object was read in, and no other takes in (`recorded`
+    holds none such: a base is its overlay's), counts when it holds no unit: an overlay of nothing
+    but its kustomization file, or a linked one.
 
     Args:
-        units: The units objects were read in that a glob takes in.
-        recorded: The folders the scan recorded as kustomizations that it takes in.
+        every: Every unit objects were read in.
+        recorded: The folders the scan recorded as kustomizations no other takes in, that a glob takes in.
 
     Returns:
         Those of `recorded` that count as units.
     """
-    holding = {"/".join(parts[:end]) for unit in units for parts in [unit.split("/")] for end in range(1, len(parts))}  # fmt: skip
-    kept: set[str] = set()
-    last: list[str] | None = None
-    for folder in sorted(recorded - units, key=lambda folder: tuple(folder.split("/"))):
-        parts = folder.split("/")
-        if folder in holding or any("/".join(parts[:end]) in units for end in range(1, len(parts))):
-            continue
-        if last is not None and parts[: len(last)] == last:
-            continue
-        kept.add(folder)
-        last = parts
-    return kept
+    holding = {"/".join(parts[:end]) for unit in every for parts in [unit.split("/")] for end in range(1, len(parts))}  # fmt: skip
+    return {folder for folder in recorded if folder not in every and folder not in holding}
 
 
 def _objects(document: dict, nodes: dict[str, dict]) -> list[tuple[dict, dict, str, list[str]]]:
