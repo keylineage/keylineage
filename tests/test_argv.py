@@ -388,6 +388,40 @@ def test_a_command_on_a_list_is_checked_last_in_a_step_that_carries_a_value_too(
     assert refusal((GET, ("grep", "."), last[: -1 if last[-1] != "/tmp/x" else -2]), True) == ""
 
 
+@pytest.mark.parametrize(
+    ("last", "said"),
+    [
+        # An option before the path: gcloud and the databricks CLI read it anywhere (the short re-check of #31, 1).
+        (("gcloud", "--log-http", *CREATE[1:]), "gcloud --log-http is not a command keylineage gives gcloud"),
+        (("databricks", "--profile", "p", *TOKEN[1:], "--log-file", "/tmp/x"), "databricks --profile is not a command keylineage gives databricks"),
+        (("pc", "--json", *PC[1:], "--store"), "pc --json is not a command keylineage gives pc"),
+        # Another path: the key written to a file.
+        (("gcloud", *KEYS, "create", "/tmp/key.json", *CREATE[6:]), "gcloud iam service-accounts keys create /tmp/key.json is not a command keylineage gives gcloud"),
+        # A read in a writer's place is checked as a read; that it writes no store is #29's to refuse.
+        ((*GET[:3], "-tls-skip-verify", *GET[3:]), "-tls-skip-verify is not an option keylineage gives vault kv get"),
+        # A writer's path with an option before it is no writer's.
+        (("databricks", "--debug", *PUT[1:]), "databricks --debug is not a command keylineage gives databricks"),
+    ],
+)  # fmt: skip
+def test_only_a_writer_s_own_path_ends_a_carrying_step_unchecked(last, said):
+    assert refusal((GET, ("grep", "."), ("tr", "-d", "\\n"), last), True) == said
+    assert refusal((GET, ("grep", "."), GET), True) == ""
+
+
+def test_only_a_writer_is_told_where_a_writer_may_go():
+    hint = ": a store's writer may only end a step that carries a value"
+    for writer in (PATCH, PUT, SET):
+        assert refusal((writer,), False).endswith(hint)
+    for command in (
+        ("pc", "target", "--org", "o"),
+        ("vault", "kv", "put", *PINNED),
+        ("databricks", "fs", "cp", "x"),
+    ):
+        assert refusal((command,), False) == tool_refusal(command) and hint not in tool_refusal(
+            command
+        )
+
+
 def test_at_apply_only_the_value_that_broke_the_rule_is_named():
     command = (
         "az",

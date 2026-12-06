@@ -43,6 +43,17 @@ _UNPROFILED = ("auth", "profiles")
 # The options every vault command names, and those every az command that lists or prints may be given.
 _VAULT = "-address -agent-address -namespace"
 _AZ_LIST = "--query --output"
+# The paths of the commands that write a store (`stores.Store.put`), each first in its command: only such a command,
+# ending a step that carries a value, is left to the writer's own check (#29 compares it whole). aws and gh are ruled
+# elsewhere, and pass here as their own.
+WRITERS = (
+    ("vault", "kv", "patch"),
+    ("databricks", "secrets", "put-secret"),
+    ("az", "keyvault", "secret", "set"),
+    ("aws", "secretsmanager", "put-secret-value"),
+    ("aws", "ssm", "put-parameter"),
+    ("gh", "secret", "set"),
+)
 
 
 @dataclass(frozen=True)
@@ -254,17 +265,16 @@ def tool_refusal(command: tuple[str, ...], profile: str | None = None) -> str:
     return ""
 
 
-def listed(command: tuple[str, ...]) -> bool:
-    """Whether a command is one of its tool's commands here (whatever its options), its tool being one ruled here.
+def writes_a_store(command: tuple[str, ...]) -> bool:
+    """Whether a command starts with a store writer's path, nothing before it (`WRITERS`).
 
     Args:
         command: A command, with its program first.
 
     Returns:
-        True when its words start with one of its tool's commands.
+        True when its first words are a writer's.
     """
-    rules = RULES.get(command[0])
-    return rules is not None and any(command[1 : 1 + len(path)] == path for path in rules.commands)
+    return any(command[: len(path)] == path for path in WRITERS)
 
 
 def refused_at(
@@ -272,9 +282,9 @@ def refused_at(
 ) -> tuple[int, str]:
     """The first of a step's commands that is not one keylineage gives its tool, and why.
 
-    The last program of a step that carries a value from another is looked at only when it is one of these commands
-    (a create moved there is refused as written first). Otherwise it is the store's writer, compared whole against what
-    `stores.Store.put` writes: no other command a tool ruled here is given may run, and only there.
+    The last program of a step that carries a value from another is left out only when its first words are a store
+    writer's path (`WRITERS`), compared whole against what `stores.Store.put` writes: anything else there is checked
+    as written first, a create moved there or one with an option before its path too.
 
     Args:
         pipeline: The step's commands.
@@ -286,10 +296,10 @@ def refused_at(
     """
     last = len(pipeline) - 1
     for at, command in enumerate(pipeline):
-        if carries_secret and at == last and at > 0 and not listed(command):
+        if carries_secret and at == last and at > 0 and writes_a_store(command):
             continue
         why = tool_refusal(command, profile)
-        if why.endswith(f" is not a command keylineage gives {command[0]}"):
+        if why and writes_a_store(command):
             why += ": a store's writer may only end a step that carries a value"
         if why:
             return at, why
