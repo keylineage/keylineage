@@ -141,7 +141,8 @@ def test_no_program_runs_when_a_bundle_is_above_the_folder_it_would_run_in(tools
     ]
 
 
-@pytest.mark.parametrize("name", workdir.BUNDLES)
+# Written out, not `workdir.BUNDLES`: each name the Databricks CLI (v1.28.0) takes for a bundle.
+@pytest.mark.parametrize("name", ["databricks.yml", "databricks.yaml", "bundle.yml", "bundle.yaml"])
 def test_a_bundle_is_found_in_the_folder_or_any_above_it(tmp_path, name):
     deep = tmp_path / "a" / "b"
     deep.mkdir(parents=True)
