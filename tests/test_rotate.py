@@ -6,6 +6,7 @@ secret is a planted string: no test may ever find it in anything keylineage prin
 
 from __future__ import annotations
 
+import ast
 import fcntl
 import json
 import os
@@ -2163,3 +2164,25 @@ def test_a_step_none_of_which_ran_is_judged_before_anything_else_its_detail_says
         f"curl could not be run: {rotate_run.MAYBE_STORED}: {rotate_run.NOTHING_RUN}"
     )
     assert asked[-1] == create.pipeline[0] and create.undo[0].pipeline[0] not in asked
+
+
+def test_that_nothing_ran_is_said_only_where_the_flag_is_set():
+    # `execute` keys on `StepResult.nothing_ran`, never on the words. The words are written only where the flag is set:
+    # a runner's text that held them would read "nothing is undone" while the undo ran in full (the logic review of
+    # PR #27, against #22's tempfile site). So `NOTHING_RUN` is named in run.py only where it is defined, in `_refused`
+    # and in `_checked`.
+    tree = ast.parse(Path(rotate_run.__file__).read_text(encoding="utf-8"))
+    where = {
+        function.name
+        for function in ast.walk(tree)
+        if isinstance(function, ast.FunctionDef)
+        for node in ast.walk(function)
+        if isinstance(node, ast.Name) and node.id == "NOTHING_RUN"
+    }
+    defined = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(getattr(t, "id", "") == "NOTHING_RUN" for t in node.targets)
+    ]
+    assert where == {"_refused", "_checked"} and len(defined) == 1

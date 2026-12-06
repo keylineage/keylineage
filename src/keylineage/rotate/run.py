@@ -593,7 +593,9 @@ class StepResult:
         status: One of `ok`, `failed`, or `not-run`.
         output: Bounded non-secret stdout captured from a `read` step.
         detail: Optional failure or skip explanation.
-        nothing_ran: The step failed before any of its programs started, so it made nothing (`NOTHING_RUN`).
+        nothing_ran: The step failed before any of its programs started, so it made nothing (`NOTHING_RUN`). It
+            decides anything only for a step with an undo: what `execute` then does (no undo step runs). A step with no
+            undo ends the run the same way either way.
     """
 
     id: str
