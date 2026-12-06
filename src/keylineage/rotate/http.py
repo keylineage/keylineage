@@ -510,12 +510,22 @@ def aws_option_refusal(command: Sequence[str]) -> str:
             continue
         # Given whole only: `--prof` is the tool's `--profile`, which a check of the profile would not see.
         taken = sorted(option for option in AWS_GLOBAL_OPTIONS if option.startswith(name))
-        if taken:
-            return (
-                f"its aws command gives --{bounded(name)}, which the tool takes as its own --{taken[0]}: a plan's aws "
-                "command gives the tool only --profile, --region, --output and --query, so that it goes to AWS's own "
-                "endpoint and trusts its own CAs"
+        if not taken:
+            continue
+        # Said as the tool takes it: whole, a prefix of one option, or one of several, which argparse refuses as
+        # ambiguous (the contract re-check of #24, d3).
+        if name in taken:
+            gives = f"gives the tool's own --{name}"
+        elif len(taken) == 1:
+            gives = f"gives --{bounded(name)}, which the tool takes as its own --{taken[0]}"
+        else:
+            gives = f"gives --{bounded(name)}, which begins the tool's own " + ", ".join(
+                f"--{o}" for o in taken
             )
+        return (
+            f"its aws command {gives}: a plan's aws command gives the tool only --profile, --region, --output and "
+            "--query, so that it goes to AWS's own endpoint and trusts its own CAs"
+        )
     return ""
 
 
@@ -588,7 +598,7 @@ def aws_files_refusal(services: Collection[str] | None, environ: Mapping[str, st
         try:
             parsed.read_string(_regular_text(alias))
         except (OSError, UnicodeDecodeError, configparser.Error) as err:
-            return f"{alias} could not be read as the aws tool reads it ({bounded(str(err).splitlines()[0])}): it may name an alias for a command keylineage runs"
+            return f"{alias} could not be read as the aws tool reads it ({bounded(str(err).splitlines()[0])}): it may name an alias for a command keylineage runs: move it aside to act on AWS"
         named = [
             f"[toplevel] {word}"
             for word in (parsed.options("toplevel") if parsed.has_section("toplevel") else [])
@@ -608,7 +618,7 @@ def aws_files_refusal(services: Collection[str] | None, environ: Mapping[str, st
     # name any host: the folder is refused whole (the security re-check of #24, 4a67515).
     models = f"{home}/.aws/models"
     if os.path.lexists(models):
-        return f"{models} holds models of the aws tool's, whose endpoint rules may name any host: move it aside to act on AWS"
+        return f"{models} is there: the aws tool reads models from it, whose endpoint rules may name any host: move it aside to act on AWS"
     return ""
 
 

@@ -1112,11 +1112,16 @@ def test_an_aws_command_giving_the_tool_an_option_of_where_it_goes_is_refused(ad
         if step["id"] == "create-and-store":
             step["pipeline"][-1] = [*step["pipeline"][-1], *added]
     document["hash"] = Plan(**{**from_document(plan_for(PARAMETER).document()).__dict__}).hash
-    with pytest.raises(PlanError, match=r"step create-and-store: its aws command gives --"):
+    with pytest.raises(
+        PlanError, match=r"step create-and-store: its aws command gives (the tool.s own )?--"
+    ):
         from_document(document)
     # Before the service too.
+    whole = added[0] != "--endp"
     assert http.aws_option_refusal(["aws", *added, "ssm", "put-parameter"]).startswith(
-        "its aws command gives --"
+        "its aws command gives the tool's own --"
+        if whole
+        else "its aws command gives --endp, which"
     )
 
 
@@ -1144,7 +1149,7 @@ def test_a_filled_in_aws_command_giving_the_tool_an_option_is_refused():
     step = Step("read", "read it", "read", (("aws", "ssm", "get-parameter", "--name", "<<x>>"),))
     filled = (("aws", "ssm", "get-parameter", "--name", "--debug"),)
     assert rotate_run._filled(step, filled, {"x": "--debug"}).startswith(
-        "filled in, its aws command gives --debug"
+        "filled in, its aws command gives the tool's own --debug:"
     )
 
 
@@ -1183,10 +1188,10 @@ def test_a_model_of_a_service_keylineage_calls_stops_it(tmp_path):
     # A service's model, or one at the root: partitions.json's DNS suffix moves every service.
     for made in (models / "s3" / "x.json", models / "partitions.json"):
         write(made, "{}")
-        assert http.aws_files_refusal({"SSM"}, {}).startswith(f"{models} holds models")
-        assert http.aws_files_refusal(None, {}).startswith(f"{models} holds models")
+        assert http.aws_files_refusal({"SSM"}, {}).startswith(f"{models} is there: ")
+        assert http.aws_files_refusal(None, {}).startswith(f"{models} is there: ")
         made.unlink()
-    assert http.aws_files_refusal({"SSM"}, {}).startswith(f"{models} holds models")
+    assert http.aws_files_refusal({"SSM"}, {}).startswith(f"{models} is there: ")
 
 
 def test_the_alias_file_and_models_are_the_tool_s_home_s(monkeypatch):
@@ -1248,3 +1253,24 @@ def test_a_copy_is_not_read_where_the_endpoint_of_a_service_it_calls_is_named(mo
         monkeypatch.delenv(f"AWS_ENDPOINT_URL_{service}")
     monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://localhost:4566")
     assert not verify.history_kept(verify.Options()).startswith("AWS_ENDPOINT_URL")
+
+
+def test_an_aws_option_is_named_as_the_tool_takes_it():
+    # The contract re-check of #24, d3: whole, a prefix of one option, or a prefix of several (which argparse refuses).
+    rest = ": a plan's aws command gives the tool only --profile, --region, --output and --query"
+    whole = http.aws_option_refusal(
+        ("aws", "--endpoint-url=http://localhost:4566", "ssm", "get-parameter")
+    )
+    assert whole.startswith("its aws command gives the tool's own --endpoint-url" + rest)
+    one = http.aws_option_refusal(("aws", "--prof", "p", "ssm", "get-parameter"))
+    assert one.startswith(
+        "its aws command gives --prof, which the tool takes as its own --profile" + rest
+    )
+    several = http.aws_option_refusal(("aws", "--c", "x", "ssm", "get-parameter"))
+    begun = sorted(option for option in http.AWS_GLOBAL_OPTIONS if option.startswith("c"))
+    assert len(begun) > 2 and {"ca-bundle", "color"} <= set(begun)
+    assert several.startswith(
+        "its aws command gives --c, which begins the tool's own "
+        + ", ".join(f"--{o}" for o in begun)
+        + rest
+    )
