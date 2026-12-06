@@ -859,7 +859,10 @@ def test_results_print_one_line_each_with_output_and_reason():
         StepResult("quiet", "write", "ok"),
     ]
 
-    assert rotate_run.render(Plan("r", "p", (), (read("who"),)), results) == (
+    assert rotate_run.render(
+        Plan("r", "p", (), (Step("who", "Who", "read", (("aws", "sts", "get-caller-identity"),)),)),
+        results,
+    ) == (
         "ok       who [read]: arn:x\n"
         "failed   check [read]: two (expected one)\n"
         "not-run  make [create] (an earlier step failed)\n"
@@ -1287,9 +1290,14 @@ def test_a_planted_plan_with_its_own_hash_is_read_back_and_its_check_is_refused(
     )
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(planted.document()))
-    assert from_document(json.loads(path.read_text())) == planted
+    # A read that prints a value is not read back at all (the security review of PR #29); a check would not run it.
+    refused = "step e1-there carries no secret, and runs aws secretsmanager get-secret-value, which is not"
+    with pytest.raises(PlanError, match=refused):
+        from_document(json.loads(path.read_text()))
     assert main(["clean", "check", str(path)]) == 1
-    assert "a check runs reads unapproved" in capsys.readouterr().err
+    assert refused in capsys.readouterr().err
+    with pytest.raises(PlanError, match="a check runs reads unapproved"):
+        rotate_run.checkable(planted)
 
 
 def test_a_vault_read_is_checked_only_where_this_shell_asks(monkeypatch):

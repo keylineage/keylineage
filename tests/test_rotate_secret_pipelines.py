@@ -1,7 +1,9 @@
-"""A step that makes a key hands it only to a store: an edited plan that would show it is not read back.
+"""A value a plan makes or reads goes only to a store: an edited plan that would show one is not read back.
 
 Finding 1 of the second security review of PR #22: a plan edited to leave out a create step's store writer, or to send
-the vendor's create POST as a plain step, loaded once rehashed, and `rotate apply` printed and logged the new key.
+the vendor's create POST as a plain step, loaded once rehashed, and `rotate apply` printed and logged the new key. The
+security review of PR #29: so did any create or read of a store run as a plain step, and a writer matched only by its
+ends could be given an option that sends the value elsewhere.
 """
 
 from __future__ import annotations
@@ -15,13 +17,13 @@ import pytest
 from keylineage.rotate import http, recipes, stores
 from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import (
-    FILTERS,
+    QUIET,
     STRIP_NEWLINES,
     Plan,
     PlanError,
     Step,
     from_document,
-    writes_a_store,
+    prints_no_value,
 )
 from keylineage.rotate.run import StepResult
 
@@ -117,156 +119,400 @@ def sealed(plan: Plan, *steps: Step) -> dict:
     return json.loads(json.dumps(Plan(plan.recipe, plan.phase, plan.inputs, steps).document()))
 
 
+PIN = (
+    "-address=https://vault.example.com:8200",
+    "-agent-address=https://vault.example.com:8200",
+    "-namespace=",
+)
+SHOWS = "keylineage never runs a step that could show a value"
+NOT_A_STORE = "carries a secret, and does not end in the write to one of the plan's stores"
+# What prints a value, each as a recipe writes it: the first program of a step that carries a secret, which a plan
+# runs nowhere else. Then what no recipe writes, that prints one too.
+PRINTERS = [
+    *sorted({step.pipeline[0] for _, step in MAKES}),
+    ("databricks", "secrets", "get-secret", "ml", "key"),
+    ("databricks", "auth", "token"),
+    ("gh", "auth", "token"),
+    ("pc", "target", "--json"),
+    ("gcloud", "auth", "print-access-token"),
+    ("vault", "kv", "get", *PIN, "-mount=secret", "--", "app/key"),
+    ("vault", "read", *PIN, "-field=api_key", "--", "secret/data/app/key"),
+    ("aws", "ssm", "get-parameters", "--names", "/prod/x", "--with-decryption"),
+    (
+        "aws",
+        "--profile",
+        "p",
+        "--region",
+        "r",
+        "secretsmanager",
+        "get-secret-value",
+        "--secret-id",
+        "x",
+    ),
+    ("az", "keyvault", "secret", "show", "--vault-name", "kv-prod", "--name", "key"),
+]
+
+
 def test_every_plan_the_recipes_make_loads_with_its_hash():
     # Of every recipe that makes a key, and of every phase: a plan keylineage makes is read back as it was sealed.
     assert {plan.recipe for plan in PLANS} == set(KEYS) | {"langsmith-api-key"}
     assert {plan.recipe for plan, _ in MAKES} == set(KEYS) | {"langsmith-api-key"}
-    assert any(http.posts(step.pipeline[0]) for _, step in MAKES)
     for plan in PLANS:
         assert from_document(json.loads(json.dumps(plan.document()))).hash == plan.hash
+    # And so each command a step that carries no secret runs is one that prints none, by the allow-list.
+    plain = {
+        command
+        for plan in PLANS
+        for step in plan.steps
+        for inner in (step, *step.undo)
+        if not inner.carries_secret
+        for command in inner.pipeline
+    }
+    assert all(map(prints_no_value, plain))
+    assert {command[0] for command in plain} >= {*QUIET, "vault", "gh", "curl"}
 
 
-def test_each_store_is_written_by_a_command_that_writes_a_store():
-    for spec in (*STORES, "databricks:[dbc-1.cloud.databricks.com]ml/key"):
-        assert writes_a_store(stores.parse(spec).put())
-    # With what a recipe writes into it: the Vault server and namespace, a Databricks profile.
-    for _, step in MAKES:
-        assert writes_a_store(step.pipeline[-1])
-    assert writes_a_store(("databricks", "secrets", "put-secret", "ml", "key", "--profile", "prod"))
+@pytest.mark.parametrize("command", PRINTERS, ids=lambda command: " ".join(command[:4]))
+def test_what_prints_a_value_is_run_only_first_in_a_step_that_carries_it_to_a_store(command):
+    assert not prints_no_value(command)
+    plan, step = MAKES[0]
+    refused = f"carries no secret, and runs {command[0]}"
+    # Alone, as a create, a read or a write; or in an undo, which a step that failed runs.
+    for effect in ("create", "read", "write"):
+        with pytest.raises(PlanError, match=f"step alone {refused}.*{SHOWS}"):
+            from_document(sealed(plan, Step("alone", "Run it", effect, (command,))))
+    undone = replace(step, undo=(*step.undo, Step("again", "Run it again", "read", (command,))))
+    with pytest.raises(PlanError, match=f"step again {refused}"):
+        from_document(sealed(plan, undone))
 
 
 @pytest.mark.parametrize(
     "command",
     [
-        # What reads a value, or prints what it is given.
-        stores.parse("aws-sm:app/key").get(),
-        stores.parse("vault:[secret]app/key#api_key").get(),
-        stores.parse("azure-kv:kv-prod/key").get(),
-        ("aws", "secretsmanager", "put-secret-value"),
-        ("aws", "secretsmanager", "put-secret-value", "--secret-string", "file:///dev/stdin"),
-        ("aws", "secretsmanager", "put-secret-value", "--secret-id", "x", "--secret-string", "x"),
-        ("aws", "ssm", "put-parameter", "--name", "x", "--value", "x"),
-        # Standard input named, but not as the value: the writer's own last words are all written.
-        (
-            "aws",
-            "secretsmanager",
-            "put-secret-value",
-            "--secret-id",
-            "x",
-            "--secret-binary",
-            "file:///dev/stdin",
-        ),
-        ("aws", "ssm", "put-parameter", "--name", "x", "--cli-input-json", "file:///dev/stdin"),
+        # Azure prints the keys unless its query keeps their names or number, or it is told to print nothing.
         (
             "az",
-            "keyvault",
-            "secret",
-            "set",
-            "--name",
-            "x",
-            "--value",
-            "x",
-            "--encoding",
-            "utf-8",
+            "storage",
+            "account",
+            "keys",
+            "list",
+            "--account-name",
+            "a",
+            "--query",
+            "[].value",
+            "--output",
+            "tsv",
+        ),
+        ("az", "storage", "account", "keys", "list", "--account-name", "a", "--output", "json"),
+        ("az", "storage", "account", "keys", "list", "--query", "length(@)", "--query", "[].value"),
+        ("az", "storage", "account", "keys", "list", "--query", "length(@)", "--debug"),
+        ("az", "storage", "account", "keys", "renew", "--account-name", "a", "--key", "key1"),
+        (
+            "az",
+            "storage",
+            "account",
+            "keys",
+            "renew",
+            "--key",
+            "key1",
             "--output",
             "none",
+            "--output",
+            "tsv",
+        ),
+        (
+            "az",
+            "cognitiveservices",
+            "account",
+            "keys",
+            "regenerate",
+            "--name",
+            "a",
+            "--key-name",
+            "Key1",
+            "--output",
+            "none",
+            "--query",
+            "key1",
         ),
         (
             "az",
             "keyvault",
             "secret",
-            "set",
+            "delete",
+            "--vault-name",
+            "v",
             "--name",
-            "x",
-            "--file",
-            "/dev/stdin",
+            "n",
             "--output",
             "json",
         ),
-        ("vault", "kv", "patch", "-mount=secret", "--", "app/key", "api_key=x"),
-        ("vault", "kv", "patch", "-mount=secret", "app/key", "x", "api_key=-"),
-        ("vault", "kv", "patch", "-mount=secret", "--", "app/key", "=-"),
-        ("vault", "kv", "get", "-mount=secret", "--", "app/key", "api_key=-"),
-        ("databricks", "secrets", "put-secret", "ml", "key", "--string-value", "x"),
-        ("databricks", "secrets", "put-secret", "ml", "key", "--profile"),
-        ("databricks", "secrets", "get-secret", "ml", "key"),
-        ("gh", "secret", "set", "K", "--repo", "acme/app", "--body", "x"),
-        ("gh", "secret", "set", "K", "--org", "acme", "--app", "actions"),
-        ("gh", "secret", "list", "K", "--repo", "acme/app", "--app", "actions"),
-        *sorted(FILTERS),
+        (
+            "az",
+            "keyvault",
+            "secret",
+            "delete",
+            "--vault-name",
+            "v",
+            "--name",
+            "n",
+            "--output",
+            "none",
+            "--file",
+            "x",
+        ),
+        # Vault: a version number from a secret's metadata, on the server and namespace pinned once each, or a delete.
+        ("vault", "read", *PIN, "-field=current_version", "--", "secret/data/app/key"),
+        ("vault", "read", *PIN, "-field=custom_metadata", "--", "secret/metadata/app/key"),
+        ("vault", "read", *PIN, "-field=current_version", "--", "secret/data/metadata/key"),
+        ("vault", "read", "-field=current_version", "--", "secret/metadata/app/key"),
+        (
+            "vault",
+            "read",
+            *PIN[:2],
+            "-address=https://evil.invalid",
+            "-field=current_version",
+            "--",
+            "secret/metadata/k",
+        ),
+        (
+            "vault",
+            "read",
+            "-address=https://a.invalid",
+            "-agent-address=https://b.invalid",
+            "-namespace=",
+            "-field=current_version",
+            "--",
+            "secret/metadata/k",
+        ),
+        (
+            "vault",
+            "read",
+            *PIN,
+            "-field=current_version",
+            "-format=json",
+            "--",
+            "secret/metadata/app/key",
+        ),
+        ("vault", "kv", "delete", *PIN, "-mount=secret", "app/key", "x"),
+        ("vault", "kv", "delete", "-mount=secret", "--", "app/key"),
+        (
+            "vault",
+            "kv",
+            "delete",
+            "-address=https://a.invalid",
+            "-agent-address=https://b.invalid",
+            "-namespace=",
+            "-mount=secret",
+            "--",
+            "k",
+        ),
+        ("vault", "kv", "delete", *PIN, "-output-curl-string", "--", "app/key"),
+        ("vault", "kv", "patch", *PIN, "-mount=secret", "--", "app/key", "f=x"),
+        # GitHub: only a secret's name or time.
+        (
+            "gh",
+            "api",
+            "--hostname",
+            "github.com",
+            "--method",
+            "GET",
+            "repos/a/b/actions/secrets/K",
+            "--jq",
+            ".",
+        ),
+        (
+            "gh",
+            "api",
+            "--hostname",
+            "github.com",
+            "--method",
+            "POST",
+            "repos/a/b/actions/secrets/K",
+            "--jq",
+            ".name",
+        ),
+        (
+            "gh",
+            "api",
+            "--hostname",
+            "github.com",
+            "--method",
+            "GET",
+            "repos/a/b/actions/secrets/K",
+            "--jq",
+        ),
+        # A POST makes a key, and a command keylineage does not write is not taken as quiet.
+        http.request(
+            "openai", "POST", "/v1/organization/projects/p/service_accounts", {"name": "n"}
+        ),
+        (*http.request("openai", "GET", "/v1/organization/projects/p"), "--output", "/tmp/x"),
+        ("kubectl", "get", "secret", "x", "-o", "yaml"),
+        ("aws", "secretsmanager", "get-secret-value", "--secret-id", "x"),
+        ("aws", "--profile", "p", "--region", "r", "ssm", "get-parameter", "--name", "x"),
+        ("aws", "--debug", "sts", "get-caller-identity"),
+        ("gcloud", "config", "get-value", "auth/access_token_file"),
+        ("tr", "-d", "\\n"),
     ],
+    ids=lambda command: " ".join(command[:6]),
 )
-def test_no_other_command_writes_a_store(command):
-    assert not writes_a_store(command)
+def test_a_command_that_prints_no_value_only_as_keylineage_writes_it_is_taken_as_quiet(command):
+    assert not prints_no_value(command)
+
+
+def test_the_quiet_commands_as_keylineage_writes_them():
+    for command in (
+        ("az", "storage", "account", "keys", "list", "--resource-group", "g", "--account-name", "a", "--query", "length(@)", "--output", "tsv"),
+        ("az", "storage", "account", "keys", "renew", "--resource-group", "g", "--account-name", "a", "--key", "key1", "--output", "none"),
+        ("az", "keyvault", "secret", "delete", "--subscription", "s", "--vault-name", "v", "--name", "n", "--output", "none"),
+        ("vault", "read", *PIN, "-field=current_version", "--", "secret/metadata/app/key"),
+        ("vault", "kv", "delete", *PIN, "-mount=secret", "--", "app/key"),
+        ("gh", "api", "--hostname", "github.com", "--method", "GET", "repos/a/b/actions/secrets/K", "--jq", ".updated_at"),
+        ("aws", "--profile", "p", "--region", "r", "secretsmanager", "delete-secret", "--secret-id", "x"),
+        ("gcloud", "config", "get-value", "account"),
+        http.request("openai", "DELETE", "/v1/organization/projects/p/api_keys/k"),
+    ):  # fmt: skip
+        assert prints_no_value(command), command
 
 
 @pytest.mark.parametrize("at", range(len(MAKES)))
-def test_a_step_that_makes_a_key_and_does_not_write_it_to_a_store_is_not_read_back(at):
+def test_a_step_that_carries_a_value_ends_in_the_write_to_one_of_the_plans_stores(at):
     plan, step = MAKES[at]
     assert from_document(sealed(plan, step)).steps == (step,)
-    # Its writer left out, so that it ends in a filter, as the review edited it; in place of the writer, a read; or a
-    # filter after the writer, which then is given nothing, and the filter the value.
+    writer = step.pipeline[-1]
+    # Its writer left out, so that it ends in a filter, as the review edited it; in place of the writer, a read; or the
+    # writer to a store the plan does not name.
+    other = stores.parse(
+        "aws-sm:other/key" if writer[:2] != ("aws", "secretsmanager") else "vault:[secret]other#f"
+    ).put()
     for pipeline in (
         step.pipeline[:-1],
         (*step.pipeline[:-1], stores.parse("aws-sm:app/key").get()),
-        (*step.pipeline, STRIP_NEWLINES),
+        (*step.pipeline[:-1], other),
     ):
         edited = replace(step, pipeline=pipeline, undo=())
         with pytest.raises(
-            PlanError,
-            match=f"step {step.id} carries a secret, and does not end in the write to a store, as keylineage writes one: "
-            "keylineage never runs a step that could show the key it makes",
+            PlanError, match=f"step {step.id} {NOT_A_STORE}, as keylineage writes it: {SHOWS}"
         ):
             from_document(sealed(plan, edited))
         # Wherever it is in the plan.
-        with pytest.raises(PlanError, match=f"step {step.id} carries a secret"):
+        with pytest.raises(PlanError, match=f"step {step.id} {NOT_A_STORE}"):
             from_document(sealed(plan, FIRST, edited))
-
-
-POSTS = [(plan, step) for plan, step in MAKES if http.posts(step.pipeline[0])]
-
-
-@pytest.mark.parametrize("at", range(len(POSTS)))
-def test_a_post_is_sent_only_first_in_a_step_that_carries_its_key_to_a_store(at):
-    plan, step = POSTS[at]
-    post = step.pipeline[0]
-    refused = f"step {step.id} sends a POST, which makes a key, other than first in a step that carries it to a store"
-    # The POST alone: as a create, as a read (a check would not send it, but apply would), or as a write.
-    for effect in ("create", "read", "write"):
-        with pytest.raises(PlanError, match=refused):
-            from_document(sealed(plan, Step(step.id, step.says, effect, (post,))))
-    # Later in the pipeline, after another program: what is carried is then that program's.
-    later = replace(step, pipeline=(stores.parse("aws-sm:app/key").get(), *step.pipeline))
-    with pytest.raises(PlanError, match=refused):
-        from_document(sealed(plan, later))
-    # In an undo, where a step that failed would send it alone.
-    undone = Step("undo-post", "Send it again", "create", (post,))
-    with pytest.raises(
-        PlanError, match="step undo-post sends a POST, which makes a key, other than first"
+    # A program between the first and the writer is a filter keylineage writes: nothing else is given the value.
+    for pipeline in (
+        (step.pipeline[0], writer, *step.pipeline[1:]),
+        (step.pipeline[0], stores.parse("aws-sm:app/key").get(), *step.pipeline[1:]),
+        (*step.pipeline, STRIP_NEWLINES),  # a filter after the writer, which is then given nothing
     ):
-        from_document(sealed(plan, replace(step, undo=(*step.undo, undone))))
+        edited = replace(step, pipeline=pipeline)
+        with pytest.raises(
+            PlanError,
+            match=f"step {step.id} carries a secret through a program that is not a filter",
+        ):
+            from_document(sealed(plan, edited))
+    # The writer is compared whole with the one rebuilt from the plan's stores: one word more or less is another.
+    for edited_writer in (writer[:-1], (*writer, "--debug"), (writer[0], "--debug", *writer[1:])):
+        with pytest.raises(PlanError, match=NOT_A_STORE):
+            from_document(
+                sealed(plan, replace(step, pipeline=(*step.pipeline[:-1], edited_writer)))
+            )
 
 
-def test_a_post_is_any_curl_that_sends_one():
-    post = http.request(
-        "openai", "POST", "/v1/organization/projects/proj_x/service_accounts", {"name": "n"}
+def writer_of(spec: str, plan: Plan) -> tuple[str, ...]:
+    """The writer a plan with this one store ends a step in."""
+    return next(step.pipeline[-1] for step in plan.steps if step.carries_secret)
+
+
+@pytest.mark.parametrize(
+    ("spec", "edit"),
+    [
+        # The writers the security review of PR #29 found matched only by their ends.
+        ("aws-sm:app/key", lambda w: (*w[:3], "--endpoint-url", "https://evil.invalid", *w[3:])),
+        ("aws-sm:app/key", lambda w: (*w[:3], "--generate-cli-skeleton", "output", *w[3:])),
+        ("aws-ssm:/prod/x", lambda w: tuple("String" if word == "SecureString" else word for word in w)),
+        ("azure-kv:kv-prod/key", lambda w: (*w[:4], "--subscription", "other", "--debug", *w[4:])),
+        ("vault:[secret]app/key#api_key", lambda w: (*w[:6], "-address=https://evil.invalid", "-agent-address=https://evil.invalid", *w[6:])),
+        ("vault:[secret]app/key#api_key", lambda w: (*w[:3], *w[6:])),
+        ("databricks:ml/key", lambda w: (*w, "--debug")),
+        ("gh-secret:github.com/acme/app:API_KEY", lambda w: tuple("evil.invalid/o/r" if word == "github.com/acme/app" else word for word in w)),
+    ],
+)  # fmt: skip
+def test_a_writer_given_another_option_is_not_one_of_the_plans(spec, edit):
+    plan = recipes.build(
+        "openai-api-key", "introduce", options("openai-api-key", "introduce", [spec]), HERE
     )
-    assert http.posts(post)
-    assert not http.posts(http.request("openai", "GET", "/v1/organization/projects/proj_x"))
-    assert not http.posts(
-        http.request("openai", "DELETE", "/v1/organization/projects/proj_x/api_keys/k")
+    step = next(step for step in plan.steps if step.carries_secret)
+    writer = step.pipeline[-1]
+    assert from_document(sealed(plan, step)).steps == (step,)
+    with pytest.raises(PlanError, match=f"step {step.id} {NOT_A_STORE}, as keylineage writes it"):
+        from_document(sealed(plan, replace(step, pipeline=(*step.pipeline[:-1], edit(writer)))))
+
+
+@pytest.mark.parametrize("recipe", ["databricks-token", "pinecone-api-key"])
+def test_a_writer_given_its_databricks_profile_is_the_plans(recipe):
+    # A plan of a Databricks profile gives it to every `databricks` command, the writer's too, as it says in its inputs.
+    given = options(recipe, "introduce", ["databricks:ml/key"]) | {"databricks_profile": "prod"}
+    plan = recipes.build(recipe, "introduce", given, HERE)
+    step = next(step for step in plan.steps if step.carries_secret)
+    assert step.pipeline[-1][-2:] == ("--profile", "prod")
+    assert from_document(json.loads(json.dumps(plan.document()))).hash == plan.hash
+    for writer in (step.pipeline[-1][:-2], (*step.pipeline[-1][:-1], "other")):
+        with pytest.raises(PlanError, match=NOT_A_STORE):
+            from_document(sealed(plan, replace(step, pipeline=(*step.pipeline[:-1], writer))))
+
+
+def test_a_linked_name_is_written_to_the_store_the_plan_links_it_in():
+    # Pinecone's linked names: a second name in the same store, which the plan lists (`links`), is one of its stores.
+    given = options("pinecone-api-key", "create", ["vault:[secret]app/key#api_key"]) | {
+        "link_names": True
+    }
+    plan = recipes.build("pinecone-api-key", "create", given, HERE)
+    assert " -> vault:[secret]app/key#PINECONE__PROD__PROJECT_EDITOR" in dict(plan.inputs)["links"]
+    linked = [
+        step
+        for step in plan.steps
+        if step.carries_secret and step.pipeline[-1][-1] == "PINECONE__PROD__PROJECT_EDITOR=-"
+    ]
+    assert linked and from_document(json.loads(json.dumps(plan.document()))).hash == plan.hash
+    unlinked = Plan(
+        plan.recipe,
+        plan.phase,
+        tuple(item for item in plan.inputs if item[0] != "links"),
+        plan.steps,
     )
-    # Only `curl`'s: another program's word is not a request.
-    assert not http.posts(("aws", "POST"))
-    assert not http.posts(("POST",))
+    with pytest.raises(PlanError, match=f"step {linked[0].id} {NOT_A_STORE}"):
+        from_document(json.loads(json.dumps(unlinked.document())))
 
 
-def test_what_a_step_that_sends_a_post_printed_is_neither_shown_nor_logged():
-    # Were a plan that sends a POST alone ever run, its answer, the key, would go no further than the run.
-    plan, step = POSTS[0]
+def test_a_store_this_build_does_not_take_is_written_by_no_step(tmp_path, monkeypatch):
+    # A GitHub Enterprise host is taken only once listed in keylineage's settings: a plan made where it was is read back
+    # where it is not only to be refused, and says why.
+    settings = tmp_path / "keylineage" / "config.toml"
+    settings.parent.mkdir()
+    settings.write_text('[github]\nhosts = ["ghe.example.com"]\n', encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    spec = "gh-secret:ghe.example.com/acme/app:API_KEY"
+    plan = recipes.build(
+        "openai-api-key", "introduce", options("openai-api-key", "introduce", [spec]), HERE
+    )
+    step = next(step for step in plan.steps if step.carries_secret)
+    assert from_document(sealed(plan, step)).steps == (step,)
+    settings.write_text("", encoding="utf-8")
+    with pytest.raises(
+        PlanError,
+        match=f"step {step.id} {NOT_A_STORE}, as this build takes them: .*ghe.example.com",
+    ):
+        from_document(sealed(plan, step))
+
+
+def test_what_a_step_that_may_print_a_value_printed_is_neither_shown_nor_logged():
+    # Were a plan that runs a create, or a read of a store, as a plain step ever run, what it printed would go no
+    # further than the run: not even a bare value, which `scrubbed` keeps.
+    plan, step = next((plan, step) for plan, step in MAKES if http.posts(step.pipeline[0]))
     post = step.pipeline[0]
+    read = ("vault", "kv", "get", *PIN, "-mount=secret", "-field=api_key", "--", "app/key")
     sends = Step(
-        "make", "Make a key", "create", (post,), undo=(Step("again", "Again", "create", (post,)),)
+        "make", "Make a key", "create", (post,), undo=(Step("again", "Again", "create", (read,)),)
     )
     other = Step(
         "who", "Who", "read", (http.request("openai", "GET", "/v1/organization/projects/proj_x"),)
@@ -276,7 +522,7 @@ def test_what_a_step_that_sends_a_post_printed_is_neither_shown_nor_logged():
     results = [
         StepResult("who", "read", "ok", "proj_x"),
         StepResult("make", "create", "failed", answer, "expected one"),
-        StepResult("make/undo/again", "create", "ok", answer),
+        StepResult("make/undo/again", "create", "ok", VALUE),
     ]
     shown, logged = (
         rotate_run.render(loose, results),

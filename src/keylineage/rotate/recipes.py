@@ -12,7 +12,7 @@ from ..probe import PROFILE
 from ..vault_probe import asked as vault_asked
 from . import aws_iam, azure, databricks, gcp_iam, kubernetes, langsmith, openai, pinecone
 from . import stores as store_module
-from .plan import Plan, PlanError, Step
+from .plan import Plan, PlanError, Step, at_server
 
 PHASES = ("introduce", "retire", "remove", "create", "sync")
 
@@ -181,17 +181,9 @@ def _profiled(step: Step, profile: str) -> Step:
     )
 
 
-def _at_server(command: tuple[str, ...], where: tuple[str, ...]) -> tuple[str, ...]:
-    """A `vault` command with the server and namespace written in front of its own options; any other as it is."""
-    if command[0] != "vault":
-        return command
-    at = next(i for i, word in enumerate(command) if word.startswith("-"))
-    return (*command[:at], *where, *command[at:])
-
-
 def _pinned(step: Step, where: tuple[str, ...]) -> Step:
     """The step with every `vault` command in it, and in its undo, asking the server and namespace named."""
-    pipeline = tuple(_at_server(command, where) for command in step.pipeline)
+    pipeline = tuple(at_server(command, where) for command in step.pipeline)
     return dataclasses.replace(
         step, pipeline=pipeline, undo=tuple(_pinned(undo, where) for undo in step.undo)
     )

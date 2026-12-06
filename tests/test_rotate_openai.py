@@ -250,7 +250,8 @@ def test_a_check_sends_only_a_get_to_a_path_the_recipe_reads():
     # Since a POST makes a key, and is answered with it, such a plan is not read back at all; were it run, a check
     # would still send no POST.
     with pytest.raises(
-        PlanError, match="step project sends a POST, which makes a key, other than first"
+        PlanError,
+        match="step project carries no secret, and runs curl POST, which is not a command",
     ):
         from_document(doctored.document())
     with pytest.raises(PlanError, match="a check runs reads unapproved"):

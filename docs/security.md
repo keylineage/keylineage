@@ -43,10 +43,13 @@ The value is written only to the stores the plan names: AWS Secrets Manager, Par
 SecureString already there, under the KMS key and tier it has), Azure Key Vault, Databricks scopes,
 Vault KV version 2 and a repository's GitHub Actions secrets. Every writer takes it on standard
 input, never as an argument; `gh` seals it with the repository's public key before it sends it. A
-plan is read back only if each step that carries a value ends in the write to a store, and each
-request that makes a key (a `curl` POST) is the first program of such a step: a plan edited to leave
-the writer out, or to send the POST on its own, is refused even when its hash fits, and what any step
-that sends a POST prints is neither shown nor logged. The
+plan is read back only if each step that carries a value passes it through filters keylineage writes
+to the write to one of the stores the plan names, rebuilt from that store and compared word for word.
+A step that carries no value runs only a command keylineage writes that prints none. So a create or a
+read of a store (a `curl` POST, `pc api-key create`, `vault kv get`, `get-secret-value`) runs only as
+the first program of a step that carries what it prints to a store. A plan edited to leave the writer
+out, to give it another option, or to run such a command on its own is refused even when its hash
+fits. What any step that may print a value prints is neither shown nor logged. The
 aws tool writes it nowhere else: before any step runs, the plan asks whether the profile keeps the
 tool's history (`cli_history`, which would keep every request and answer in
 `~/.aws/cli/history/history.db`) and stops if it does, and the tool is sent to AWS's own endpoint,

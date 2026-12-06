@@ -29,7 +29,20 @@ from ..vault_probe import asked as vault_asked
 from ..verify import _TRACES, HISTORY_ENABLED, PROFILE, aws_environment, history_command
 from . import gcp_iam, http, kubectl
 from . import stores as store_module
-from .plan import FLAGS, Plan, PlanError, Step, capturable, choose, fill, named, placeholders
+from .plan import (
+    FLAGS,
+    KEY_QUERIES,
+    VAULT_METADATA,
+    Plan,
+    PlanError,
+    Step,
+    capturable,
+    choose,
+    fill,
+    named,
+    placeholders,
+    prints_no_value,
+)
 from .stores import SSM_FILTER, SSM_KEY, ssm_query
 
 STEP_TIMEOUT_SECONDS = 120
@@ -118,8 +131,6 @@ READ_OPTIONS = {
     "pc": {"--id"},
 }
 LEADING = {"aws": {"--profile", "--region"}}  # options written before the tool's words
-# A list of keys prints the keys, unless its query keeps only their names or their number.
-KEY_QUERIES = {"join(',', sort([].keyName))", "length(@)"}
 _ID = r"'[A-Za-z0-9-]{1,128}'"
 # Every query a recipe or a cleanup gives a read, as a shape (the audit of 2026-11-29, S7): a query that would print
 # a description, a tag or a policy is none of these.
@@ -137,12 +148,6 @@ QUERIES = re.compile(
 # Any other value a read is given: a name, an id, an ARN, a region. Never a URL or a file, which the aws tool would follow
 # and send (the audit of 2026-11-29, S1): `file://`, `fileb://`, `http://`, `https://`.
 PLAIN_VALUE = re.compile(r"(?!.*://)(?!fileb?:)[A-Za-z0-9_][A-Za-z0-9_.@:/+=,-]{0,511}")
-# A KV version 2 metadata path: a mount, one `metadata` segment, a key. No part is `.` or `..`, and no part before
-# `metadata` is `data` or `metadata`: `kv/data/metadata/x` would read a secret's data (the audit of 2026-11-29, S2).
-_PART = r"(?!\.\.?(?:/|$))(?!(?:data|metadata)(?:/|$))[^/]+"
-_VAULT_METADATA = re.compile(
-    rf"{_PART}(?:/{_PART})*/metadata/(?!\.\.?(?:/|$))[^/]+(?:/(?!\.\.?(?:/|$))[^/]+)*"
-)
 
 
 # A program whose output fills the pipe waits for a reader, and its reader starts only once it has ended.
@@ -208,7 +213,7 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
             f"-namespace={namespace}",
             "-field=current_version",
             "--",
-        ] or not _VAULT_METADATA.fullmatch(words[-1]):
+        ] or not VAULT_METADATA.fullmatch(words[-1]):
             return "it is not a read of a version number, on the Vault server and namespace this shell asks"
         return ""
     if tool == http.PROGRAM:
@@ -1050,17 +1055,20 @@ def _steps_of(path: str, plan_hash: str) -> tuple[set[object] | None, str]:
     return {step.get("id") if isinstance(step, dict) else None for step in steps}, ""
 
 
-def _posting(plan: Plan) -> frozenset[str]:
-    """The ids of the steps, and undo steps, that send a POST: what one prints is never shown or logged.
+def _unshown(plan: Plan) -> frozenset[str]:
+    """The ids of the steps, and undo steps, that run a command that may print a value: what they print is not shown.
 
-    A POST makes a key and is answered with it (`http.posts`). A plan that loads sends it only into a store
-    (`plan._shows_a_value`); this holds even were one to send it alone.
+    Neither shown nor logged, not even a bare value `scrubbed` would keep.
+
+    A command that is not one keylineage writes to print no value (`plan.prints_no_value`) is a create, or a read of a
+    store. A plan that loads runs it only first in a step that carries what it prints to a store (`plan.value_refusal`);
+    this holds even were one to run it alone.
     """
     return frozenset(
         f"{step.id}/undo/{inner.id}" if inner is not step else step.id
         for step in plan.steps
         for inner in (step, *step.undo)
-        if any(http.posts(command) for command in inner.pipeline)
+        if not all(prints_no_value(command) for command in inner.pipeline)
     )
 
 
@@ -1083,7 +1091,7 @@ def log_lines(
         The log lines, one JSON object per step; empty when there are no steps.
     """
     lines = []
-    unshown = _posting(plan)
+    unshown = _unshown(plan)
     for result in results:
         entry = {
             "at": at,
@@ -1115,7 +1123,7 @@ def render(plan: Plan, results: list[StepResult]) -> str:
         The report, one line per step.
     """
     lines = []
-    unshown = _posting(plan)
+    unshown = _unshown(plan)
     for result in results:
         line = f"{result.status:8} {result.id} [{result.effect}]"
         line += f": {result.output}" if result.output and result.id not in unshown else ""

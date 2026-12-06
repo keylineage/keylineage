@@ -78,7 +78,7 @@ from dataclasses import dataclass
 
 from .. import settings
 from ..vault_probe import MOUNT
-from .plan import NOT_EMPTY, STRIP_NEWLINES, PlanError
+from .base import NOT_EMPTY, STRIP_NEWLINES, PlanError
 
 _AWS_ID = re.compile(r"[A-Za-z0-9/_+=.@:][A-Za-z0-9/_+=.@:-]{0,2047}")
 # A secret one of several AWS probes listed, named by its account and region (`aws-sm:[ACCOUNT/REGION]NAME`).

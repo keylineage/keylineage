@@ -11,6 +11,10 @@ from dataclasses import dataclass
 
 from ..model import _NOT_SHOWN, MARKER_KEY, bounded
 from . import http, kubectl
+from . import stores as store_module
+from .base import NOT_EMPTY as NOT_EMPTY
+from .base import STRIP_NEWLINES as STRIP_NEWLINES
+from .base import PlanError as PlanError
 
 PLAN_SCHEMA = "1.0"
 # A plan with a step that has any of these fields is 1.1: a build that reads only 1.0 refuses it by its
@@ -23,12 +27,10 @@ EFFECTS = ("read", "create", "write", "disable", "delete")
 # unapproved, and `sed` with any script can write a file (its `w`), so a plan read back may hold nothing else.
 # `curl` is the one other program, and only in the shape `http.request` writes (`_allowed_programs`).
 TOOLS = frozenset({"aws", "az", "databricks", "gcloud", "gh", "pc", "vault"})
-STRIP_NEWLINES = ("tr", "-d", "\\n")
 # The lists a vendor's API leaves out when they are empty, answering `{}`: Databricks' token list, with no token
 # (`choose`). Any other listing that answers `{}` is no listing, so a find after a create that may have made its key
 # fails, and says where to look, rather than finding nothing to undo.
 LEFT_OUT_WHEN_EMPTY = frozenset({"token_infos"})
-NOT_EMPTY = ("grep", ".")
 TOKEN_VALUE = (
     "sed",
     "-n",
@@ -74,16 +76,81 @@ FLAGS = ("true", "false")
 FILTERS = frozenset(
     {STRIP_NEWLINES, NOT_EMPTY, TOKEN_VALUE, KEY_VALUE, JSON_VALUE, JSON_KEY, ONE_LINE}
 )
-# How a store is written (`stores.Store.put`): its first words, and its last, which tell it to read the value from
-# standard input. A `vault`, `databricks` or `gh` writer is matched in `writes_a_store`.
-_WRITERS = (
-    (("aws", "secretsmanager", "put-secret-value"), ("--secret-string", "file:///dev/stdin")),
-    (("aws", "ssm", "put-parameter"), ("--value", "file:///dev/stdin")),
-    (
-        ("az", "keyvault", "secret", "set"),
-        ("--file", "/dev/stdin", "--encoding", "utf-8", "--output", "none"),
+# What a step that carries no secret may run: the commands keylineage writes that print no value, each by its tool's
+# words (after `aws`'s `--profile` and `--region`). Everything else a plan runs, a create or a read of a store, prints a
+# value, so it runs only first in a step that carries what it prints to a store (`value_refusal`). A command missed here
+# is refused, not shown (the security review of PR #29). Some print a value unless given the options keylineage gives
+# them; those are taken only so (`_quiet_as_written`).
+QUIET: dict[str, tuple[tuple[str, ...], ...]] = {
+    "aws": (
+        ("sts", "get-caller-identity"),
+        ("iam", "list-access-keys"),
+        ("iam", "get-access-key-last-used"),
+        ("iam", "update-access-key"),
+        ("iam", "delete-access-key"),
+        ("secretsmanager", "describe-secret"),
+        ("secretsmanager", "delete-secret"),
+        ("ssm", "describe-parameters"),
     ),
+    "az": (
+        ("account", "show"),
+        ("ad", "app", "credential", "list"),
+        ("ad", "app", "credential", "delete"),
+        ("keyvault", "secret", "list"),
+        ("keyvault", "secret", "delete"),
+        ("storage", "account", "keys", "list"),
+        ("storage", "account", "keys", "renew"),
+        ("cognitiveservices", "account", "keys", "list"),
+        ("cognitiveservices", "account", "keys", "regenerate"),
+    ),
+    "databricks": (
+        ("current-user", "me"),
+        ("auth", "profiles"),
+        ("tokens", "list"),
+        ("tokens", "delete"),
+    ),
+    "gcloud": (
+        ("config", "get-value", "account"),
+        ("config", "get-value", "auth/impersonate_service_account"),
+        ("iam", "service-accounts", "describe"),
+        ("iam", "service-accounts", "keys", "list"),
+        ("iam", "service-accounts", "keys", "disable"),
+        ("iam", "service-accounts", "keys", "delete"),
+    ),
+    "pc": (
+        ("auth", "whoami"),
+        ("project", "describe"),
+        ("api-key", "list"),
+        ("api-key", "describe"),
+        ("api-key", "delete"),
+    ),
+}
+# A list of keys prints the keys, unless its query keeps only their names or their number.
+KEY_QUERIES = {"join(',', sort([].keyName))", "length(@)"}
+# The Azure commands that print a value unless told not to: a list of keys prints them, a renew or a regenerate the
+# new ones, and the delete of a secret the secret. Each is taken only with the options keylineage gives it, once each.
+_AZ_LOUD = (("keys", "list"), ("keys", "renew"), ("keys", "regenerate"), ("secret", "delete"))
+_AZ_OPTIONS = frozenset(
+    {
+        "--resource-group",
+        "--account-name",
+        "--name",
+        "--key",
+        "--key-name",
+        "--query",
+        "--output",
+        "--subscription",
+        "--vault-name",
+    }
 )
+# A KV version 2 metadata path: a mount, one `metadata` segment, a key. No part is `.` or `..`, and no part before
+# `metadata` is `data` or `metadata`: `kv/data/metadata/x` would read a secret's data (the audit of 2026-11-29, S2).
+_PART = r"(?!\.\.?(?:/|$))(?!(?:data|metadata)(?:/|$))[^/]+"
+VAULT_METADATA = re.compile(
+    rf"{_PART}(?:/{_PART})*/metadata/(?!\.\.?(?:/|$))[^/]+(?:/(?!\.\.?(?:/|$))[^/]+)*"
+)
+# Where keylineage pins a `vault` command (`recipes.build`): the server and namespace, in this order, each once.
+_PINS = ("-address=", "-agent-address=", "-namespace=")
 MAX_STEPS = 64
 MAX_ARGUMENT = 4096
 # The longest a read step may be run again until it passes: an hour.
@@ -110,10 +177,6 @@ _CAPTURED = re.compile(r"[A-Za-z0-9_+=,.@/:][A-Za-z0-9_+=,.@/:-]{0,199}")
 
 def _no_controls(text: str) -> bool:
     return all(ord(c) >= 32 and ord(c) != 127 for c in text)
-
-
-class PlanError(ValueError):
-    """A plan that cannot be made, read or run as written."""
 
 
 @dataclass(frozen=True)
@@ -437,52 +500,6 @@ class Plan:
         return self._body() | {"hash": self.hash}
 
 
-def writes_a_store(command: tuple[str, ...]) -> bool:
-    """Whether a command writes what it reads from standard input to a store, as `stores.Store.put` writes one.
-
-    `aws` and `az` are told so by their last words. `vault` is by its last, `FIELD=-`, after `--`. `databricks` and
-    `gh` are given no value, so read it there, with no word but those `put` writes and a `databricks` profile.
-
-    Args:
-        command: A command from a plan.
-
-    Returns:
-        Whether it is the write to a store of a value read from standard input.
-    """
-    if command[:3] == ("vault", "kv", "patch"):
-        return (
-            len(command) >= 7
-            and command[-3] == "--"
-            and bool(re.fullmatch(r"[^=]+=-", command[-1]))
-        )
-    if command[:3] == ("databricks", "secrets", "put-secret"):
-        return len(command) == 5 or (len(command) == 7 and command[5] == "--profile")
-    if command[:3] == ("gh", "secret", "set"):
-        return len(command) == 8 and command[4] == "--repo" and command[6:] == ("--app", "actions")
-    return any(
-        command[: len(first)] == first
-        and command[-len(last) :] == last
-        and len(command) > len(first) + len(last)
-        for first, last in _WRITERS
-    )
-
-
-def _shows_a_value(step: Step) -> str:
-    """Why a step could hand a key it makes to keylineage, which prints and logs what a step prints; empty when none.
-
-    A POST makes a key and is answered with it (`http.posts`): it is sent only as the first program of a step that
-    carries a secret, and such a step ends in the write to a store, so the value goes there and nowhere else. A plan
-    edited to leave the writer out, or to send the POST alone, is refused (finding 1 of the second security review of
-    PR #22).
-    """
-    for at, command in enumerate(step.pipeline):
-        if http.posts(command) and (at or not step.carries_secret):
-            return f"step {step.id} sends a POST, which makes a key, other than first in a step that carries it to a store"
-    if step.carries_secret and not writes_a_store(step.pipeline[-1]):
-        return f"step {step.id} carries a secret, and does not end in the write to a store, as keylineage writes one"
-    return next(filter(None, map(_shows_a_value, step.undo)), "")
-
-
 def _allowed_programs(step: Step) -> bool:
     return all(
         command[0] in TOOLS
@@ -493,6 +510,176 @@ def _allowed_programs(step: Step) -> bool:
         or (command[0] == kubectl.PROGRAM and not kubectl.refusal(command))
         for command in step.pipeline
     ) and all(_allowed_programs(inner) for inner in step.undo)
+
+
+def at_server(command: tuple[str, ...], where: tuple[str, ...]) -> tuple[str, ...]:
+    """A `vault` command with the server and namespace written in front of its own options; any other as it is.
+
+    Args:
+        command: A command of a plan.
+        where: The `-address=`, `-agent-address=` and `-namespace=` words, in that order.
+
+    Returns:
+        The command, pinned there if it is `vault`.
+    """
+    if command[0] != "vault":
+        return command
+    at = next(i for i, word in enumerate(command) if word.startswith("-"))
+    return (*command[:at], *where, *command[at:])
+
+
+def _pinned(words: tuple[str, ...]) -> bool:
+    """Whether three words are a `vault` command's server and namespace, as `at_server` writes them: one server."""
+    return (
+        len(words) == len(_PINS)
+        and all(word.startswith(pin) for word, pin in zip(words, _PINS, strict=True))
+        and words[0].removeprefix(_PINS[0]) == words[1].removeprefix(_PINS[1])
+    )
+
+
+def _quiet_as_written(tool: str, path: tuple[str, ...], rest: tuple[str, ...]) -> bool:
+    """Whether a command that prints a value unless told not to is given only what keylineage gives it."""
+    if tool == "az" and path[-2:] in _AZ_LOUD:
+        if len(rest) % 2:
+            return False
+        options = dict(zip(rest[::2], rest[1::2], strict=True))
+        if len(options) * 2 != len(rest) or not set(options) <= _AZ_OPTIONS:
+            return False
+        if path[-1] == "list":  # it keeps only the keys' names, or their number
+            return options.get("--query") in KEY_QUERIES
+        return options.get("--output") == "none" and "--query" not in options
+    return True
+
+
+def prints_no_value(command: tuple[str, ...]) -> bool:
+    """Whether a command is one keylineage writes that prints no value: what a step that carries no secret may run.
+
+    Args:
+        command: A command of a plan.
+
+    Returns:
+        Whether it is on `QUIET` (as its options are written, where those matter), a `vault` read of a version number,
+        a `gh` read of a secret's name or time, a `curl` that sends no POST, or a `kubectl` command as keylineage writes.
+    """
+    tool, words = command[0], command[1:]
+    if tool == "vault":
+        # The one Vault read keylineage writes: the version number in a secret's metadata, never its data.
+        if words[:1] == ("read",):
+            return (
+                len(words) == 7
+                and _pinned(words[1:4])
+                and words[4:6] == ("-field=current_version", "--")
+                and bool(VAULT_METADATA.fullmatch(words[6]))
+            )
+        # The delete of a secret's latest version (`clean.py`): it prints that it was deleted.
+        return (
+            len(words) == 8
+            and words[:2] == ("kv", "delete")
+            and _pinned(words[2:5])
+            and words[5].startswith("-mount=")
+            and words[6] == "--"
+        )
+    if tool == "gh":
+        # A read of whether a repository holds a secret: its name, or when it was written. GitHub never gives a value.
+        return (
+            len(words) == 8
+            and words[:2] == ("api", "--hostname")
+            and words[3:5] == ("--method", "GET")
+            and words[6] == "--jq"
+            and words[7] in store_module.GITHUB_FIELDS
+        )
+    if tool == http.PROGRAM:
+        return not http.posts(command) and not http.refusal(command)
+    if tool == kubectl.PROGRAM:
+        return not kubectl.refusal(command)
+    while tool == "aws" and len(words) >= 2 and words[0] in ("--profile", "--region"):
+        words = words[2:]
+    return any(
+        words[: len(path)] == path and _quiet_as_written(tool, path, words[len(path) :])
+        for path in QUIET.get(tool, ())
+    )
+
+
+def _writers(plan: Plan) -> tuple[frozenset[tuple[str, ...]], str]:
+    """The commands that write a value to the plan's stores, as `recipes.build` writes them: what a secret step ends in.
+
+    Each is rebuilt from a store the plan names (`stores`, and the names `links` writes), pinned to the plan's Vault
+    server and namespace and given its Databricks profile, as the plan was. A store the plan does not name is written to
+    by no step; nor is one this build does not take (a GitHub host not in its settings), and why is kept.
+    """
+    inputs = dict(plan.inputs)
+    specs = [spec for spec in inputs.get("stores", "").split(", ") if spec]
+    specs += [
+        link.rpartition(" -> ")[2] for link in inputs.get("links", "").split(", ") if " -> " in link
+    ]
+    where = (
+        f"{_PINS[0]}{inputs.get('vault_address', '')}",
+        f"{_PINS[1]}{inputs.get('vault_address', '')}",
+        f"{_PINS[2]}{inputs.get('vault_namespace', '')}",
+    )
+    profile = inputs.get("databricks_profile", "")
+    found, unread = set(), ""
+    for spec in specs:
+        try:
+            command = store_module.parse(spec).put()
+        except PlanError as err:
+            unread = unread or str(err)
+            continue
+        if command[0] == "vault" and "vault_address" in inputs:
+            command = at_server(command, where)
+        if command[0] == "databricks" and profile:
+            command = (*command, "--profile", profile)
+        found.add(command)
+    return frozenset(found), unread
+
+
+def _what(command: tuple[str, ...]) -> str:
+    """A command, as a refusal names it: its tool's words, or for `curl` its method."""
+    if command[0] == http.PROGRAM:
+        return "curl POST" if http.posts(command) else "curl"
+    words = command[1:]
+    while command[0] == "aws" and len(words) >= 2 and words[0] in ("--profile", "--region"):
+        words = words[2:]
+    named = next((at for at, word in enumerate(words) if word.startswith("-")), len(words))
+    return bounded(" ".join((command[0], *words[: min(named, 4)])))
+
+
+def _step_shows(step: Step, writers: frozenset[tuple[str, ...]], unread: str) -> str:
+    """Why a step could show a value; empty when it cannot. Each of its undo steps is asked the same."""
+    if not step.carries_secret:
+        command = step.pipeline[0]
+        if not prints_no_value(command):
+            return (
+                f"step {step.id} carries no secret, and runs {_what(command)}, which is not a command keylineage "
+                "writes that prints no value: what prints one runs only first in a step that carries it to a store"
+            )
+    elif any(command not in FILTERS for command in step.pipeline[1:-1]):
+        return f"step {step.id} carries a secret through a program that is not a filter keylineage writes"
+    elif step.pipeline[-1] not in writers:
+        return (
+            f"step {step.id} carries a secret, and does not end in the write to one of the plan's stores, as "
+            + (f"this build takes them: {unread}" if unread else "keylineage writes it")
+        )
+    return next(filter(None, (_step_shows(inner, writers, unread) for inner in step.undo)), "")
+
+
+def value_refusal(plan: Plan) -> str:
+    """Why a plan could show a value it makes or reads, which keylineage prints and logs as a step prints it; empty when none.
+
+    A step that carries no secret runs only a command that prints no value (`prints_no_value`). A step that carries one
+    passes it only through filters, to the write to one of the plan's own stores, as keylineage writes it (`_writers`):
+    so a value goes there and nowhere else. A plan edited to leave the writer out, to give it another option, to send
+    the vendor's create alone, or to read a store back as a step of its own, is refused (finding 1 of the second
+    security review of PR #22, and the security review of PR #29).
+
+    Args:
+        plan: A plan read back.
+
+    Returns:
+        Why it is refused, or an empty string.
+    """
+    writers, unread = _writers(plan)
+    return next(filter(None, (_step_shows(step, writers, unread) for step in plan.steps)), "")
 
 
 def from_document(document: object) -> Plan:
@@ -534,11 +721,11 @@ def from_document(document: object) -> Plan:
             "a step runs a program keylineage does not run, or joins a command keylineage does not write "
             "(or a command an older or a newer keylineage writes: make the plan again with this one)"
         )
-    shown = next(filter(None, map(_shows_a_value, plan.steps)), "")
-    if shown:
-        raise PlanError(f"{shown}: keylineage never runs a step that could show the key it makes")
     if document.get("hash") != plan.hash:
         raise PlanError("the plan's hash does not fit its steps: it was changed after it was made")
+    shown = value_refusal(plan)
+    if shown:
+        raise PlanError(f"{shown}: keylineage never runs a step that could show a value")
     return plan
 
 
