@@ -396,7 +396,8 @@ account you mean. A question that ends with 0 or 1 and prints nothing is a setti
 the tool writes to stderr; it is asked with `AWS_EC2_METADATA_DISABLED=true`, so the tool asks no
 instance metadata service for a region. The same holds where `~/.aws/cli/alias` names an alias for
 a command keylineage runs (a top-level one, such as `ssm`, or a `[command ssm]` section, or one of
-`configure`), which the tool would run in its place, or is not a regular file or cannot be read;
+`configure`), which the tool would run in its place, or is not a regular file, cannot be read or
+is longer than 1 MiB (the tool reads all of it, so keylineage never reads it in part);
 and where `~/.aws/models` is there at all: a service's model there, or `partitions.json` at its root,
 may name any host. Both are under
 `$HOME`, whatever `AWS_CONFIG_FILE` says. A plugin the config's `[plugins]` section loads is not

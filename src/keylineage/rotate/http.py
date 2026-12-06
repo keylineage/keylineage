@@ -564,14 +564,22 @@ def _aws_home(environ: Mapping[str, str]) -> str:
         return ""
 
 
+# The most of `~/.aws/cli/alias` read. The tool reads the whole file, so a longer one is refused, never cut: an alias
+# past the cut would go unseen and run (the security re-check of #24, d1).
+ALIAS_BYTES = 1 << 20
+
+
 def _regular_text(path: str) -> str:
-    """A file's text, read only when it is a regular file: a FIFO would hold the read open (`O_NONBLOCK`)."""
+    """A file's text, read only when it is a regular file (a FIFO would hold the read open) of `ALIAS_BYTES` at most."""
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     if not stat.S_ISREG(os.fstat(descriptor).st_mode):
         os.close(descriptor)
         raise OSError(f"not a regular file: {path}")
     with os.fdopen(descriptor, "rb") as opened:
-        return opened.read(1 << 20).decode("utf-8")
+        data = opened.read(ALIAS_BYTES + 1)
+    if len(data) > ALIAS_BYTES:
+        raise OSError("longer than 1 MiB")
+    return data.decode("utf-8")
 
 
 def aws_files_refusal(services: Collection[str] | None, environ: Mapping[str, str]) -> str:
