@@ -791,7 +791,10 @@ def test_the_same_plan_makes_no_second_token_and_an_unknown_old_token_stops_it(
 ):
     assert applied(tmp_path, capfd, "--store", "databricks:ml-scope/t")[0] == 0
     code, out = applied(tmp_path, capfd, "--store", "databricks:ml-scope/t")
-    assert code == 1 and f"failed   not-already-made [read]: {NEW_TOKEN_ID} (expected )\n" in out
+    assert (
+        code == 1
+        and f"failed   not-already-made [read]: {NEW_TOKEN_ID} (expected nothing)\n" in out
+    )
     assert len(tokens(dbx)) == 2
 
     (dbx / "tokens.json").write_text("[]")

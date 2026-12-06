@@ -140,7 +140,7 @@ def test_introduce_proves_the_old_key_then_makes_one_named_by_the_policy_serving
     assert steps["new-key-id"].fails == f"the key was made and is stored in {VAULT}; its id is the one named {NAME} in the listing (curl … GET https://api.datadoghq.com/api/v2/api_keys?page%5Bsize%5D=100&sort=name). No copy was made: copy it, then plan retire"  # fmt: skip
     held_name = "Datadog may hold a deleted key's name for 7 days: plan the next generation (--name DATADOG__PROD__AGENT__V3)"  # fmt: skip
     assert create.fails == f"if the create was refused for its name, or the undo deleted the key, {held_name}"  # fmt: skip
-    assert steps["not-already-made"].fails == f"if this plan ran before, its key is listed; if that key was deleted, {held_name}"  # fmt: skip
+    assert steps["not-already-made"].fails == f"if this plan ran before and made its key, plan retire with --new-key and the id shown; if that key was deleted, {held_name}"  # fmt: skip
     assert steps["old-key-is-in-the-organization"].fails == "if the old key is no longer listed, it may already be deleted; or the admin keys reach another organization or site"  # fmt: skip
     first = {s.id: s for s in plan_for(name="DATADOG__PROD__AGENT__V1").steps}
     assert first["old-key-generation"].matches == "(?!DATADOG__PROD__AGENT__V[0-9]+$).*"
@@ -707,11 +707,13 @@ def test_a_store_that_fails_tells_that_the_name_may_be_held_once_the_key_is_dele
     assert "failed   create-and-store [create] (" in out and f"; {told})\n" in out
     # Told after the undo is decided: the undo ran as before, and the delete was made.
     assert "ok       create-and-store/undo/delete-the-new-key [delete]" in out
-    # The log bounds each detail, as it always has: what is told is there as far as the bound, and whole in the plan.
+    # The log bounds the step's own detail, as it always has, and logs what the plan tells whole after it.
     logged = [
         json.loads(line) for line in Path(f"{tmp_path / 'p.json'}.log").read_text().splitlines()
     ]
-    assert next(e for e in logged if e["step"] == "create-and-store")["detail"].endswith("…")
+    assert next(e for e in logged if e["step"] == "create-and-store")["detail"].endswith(
+        f"; {told}"
+    )
 
 
 def test_a_listing_behind_the_create_is_asked_again_for_the_new_key_s_id(tools, tmp_path, capfd, monkeypatch):  # fmt: skip
@@ -731,7 +733,8 @@ def test_a_new_key_never_listed_is_told_as_made_and_stored_and_not_copied(tools,
     found = {result.id: result for result in results}
     assert found["create-and-store"].status == "ok"
     assert found["new-key-id"].status == "failed"
-    assert found["new-key-id"].detail == f"the output is not of the expected form; the key was made and is stored in {VAULT}; its id is the one named {NAME} in the listing (curl … GET https://api.datadoghq.com/api/v2/api_keys?page%5Bsize%5D=100&sort=name). No copy was made: copy it, then plan retire"  # fmt: skip
+    assert found["new-key-id"].detail == "the output is not of the expected form"
+    assert found["new-key-id"].told == f"the key was made and is stored in {VAULT}; its id is the one named {NAME} in the listing (curl … GET https://api.datadoghq.com/api/v2/api_keys?page%5Bsize%5D=100&sort=name). No copy was made: copy it, then plan retire"  # fmt: skip
     assert found["copy-to-store-2"].status == "not-run"
     assert held(tools)["vault"]["secret/ml/datadog"]["api_key"] == DATADOG_VALUE
 
@@ -766,7 +769,7 @@ def test_introduce_leaves_room_on_the_page_for_the_key_it_makes(tools, tmp_path,
     approved = planned(capfd, *more, "--out", str(tmp_path / "p.json"))
     assert main(["rotate", "check", str(tmp_path / "p.json")]) == (0 if ok else 1)
     out = capfd.readouterr().out
-    assert (f"ok       keys-on-one-page [read]: {count}\n" if ok else f"failed   keys-on-one-page [read]: {count} (the output is not of the expected form)") in out  # fmt: skip
+    assert (f"ok       keys-on-one-page [read]: {count}\n" if ok else f"failed   keys-on-one-page [read]: {count} (the output is not of the expected form; {datadog.CROWDED})\n") in out  # fmt: skip
     assert approved
 
 
@@ -778,7 +781,10 @@ def test_a_count_too_low_is_caught_by_the_second_page(tools, tmp_path, capfd):
     assert main(["rotate", "check", str(tmp_path / "p.json")]) == 1
     out = capfd.readouterr().out
     assert "ok       keys-on-one-page [read]: 60\n" in out
-    assert "failed   no-second-page [read] (more than one item has that type)" in out
+    assert (
+        f"failed   no-second-page [read] (more than one item has that type; {datadog.CROWDED})\n"
+        in out
+    )
 
 
 def test_a_burnt_generation_is_passed_over_and_the_next_follows_any_earlier_one(tools, tmp_path, capfd):  # fmt: skip
@@ -966,7 +972,7 @@ def test_what_a_step_tells_on_failure_is_sealed_and_shown_in_the_plan():
     assert (
         next(s for s in document["steps"] if s["id"] == "create-and-store")["fails"] == create.fails
     )
-    assert "fails" not in next(s for s in document["steps"] if s["id"] == "keys-on-one-page")
+    assert "fails" not in next(s for s in document["steps"] if s["id"] == "old-key-generation")
     assert from_document(json.loads(json.dumps(document))) == built
     assert f"    if it fails: {create.fails}\n" in render_plan(built)
     # A plan with it is 1.1: a build before this refuses the field rather than drop what it tells.
@@ -996,9 +1002,11 @@ def test_an_undo_step_tells_nothing_of_its_own():
         Step("s", "Make", "create", (("tool", "make"),), undo=(inner,))
 
 
-@pytest.mark.parametrize("said", [rotate_run.NOTHING_MADE, rotate_run.MAYBE_MADE, rotate_run.NOTHING_RUN, rotate_run.MAYBE_STORED])  # fmt: skip
+@pytest.mark.parametrize("said", [rotate_run.NOTHING_MADE, rotate_run.MAYBE_MADE, rotate_run.NOTHING_RUN, rotate_run.MAYBE_STORED, "it may have made its key", "unchanged: it is still <<old>>"])  # fmt: skip
 def test_what_a_step_tells_never_changes_what_is_undone(said):
-    # Told once the undo is decided: words in the plan that read as an unsure create still leave the key made deleted.
+    # Told once the undo is decided, and kept apart from the detail that decides it: words in the plan that read as an
+    # unsure create still leave the key made deleted. (#25's review: whatever reads the detail after a failure must
+    # come before what the plan tells.)
     undo = Step("delete-it", "Delete", "delete", (("tool", "del"),))
     make = Step("make", "Make", "create", (("tool", "make"),), undo=(undo,), fails=f"see: {said}")
     ran: list[str] = []
@@ -1013,7 +1021,11 @@ def test_what_a_step_tells_never_changes_what_is_undone(said):
         ("make", "failed"),
         ("make/undo/delete-it", "ok"),
     ]
-    assert results[0].detail == f"a later program failed; see: {said}"
+    assert results[0].detail == "a later program failed"
+    assert results[0].told == f"see: {said}"
+    assert rotate_run.render(results).startswith(
+        f"failed   make [create] (a later program failed; see: {said})\n"
+    )
 
 
 def test_a_step_that_passes_tells_nothing():
@@ -1079,3 +1091,56 @@ def test_only_the_find_by_its_name_of_the_key_a_step_made_waits_beside_a_refresh
 def test_a_json_key_field_s_value_is_never_logged(text, shown):
     # The security review of #22, 1: Datadog answers with a key's value in `"key"`.
     assert scrubbed(text) == shown
+
+
+# --- Why a create made nothing (the contract re-check of #22, 1) -----------------------------------------------
+
+
+@pytest.mark.parametrize("status", [409, 403])
+def test_a_refused_create_says_the_status_its_api_answered(tools, tmp_path, capfd, status):
+    # The name hint can be weighed: a 403 for a missing permission does not read as a name Datadog holds.
+    change(tools, refuse_create=status)
+    approved = planned(capfd, "--store", VAULT, "--out", str(tmp_path / "p.json"))
+    assert main(["rotate", "apply", str(tmp_path / "p.json"), "--approve", approved]) == 1
+    out = capfd.readouterr().out
+    assert f"failed   create-and-store [create] (curl --disable failed (exit code 22) (api.datadoghq.com answered {status}): the first program failed" in out  # fmt: skip
+    assert DATADOG_VALUE not in out
+
+
+@pytest.mark.parametrize(
+    ("said", "shown"),
+    [
+        (b"curl: (22) The requested URL returned error: 409\n", "api.datadoghq.com answered 409"),
+        (b"curl: (6) Could not resolve host: api.datadoghq.com\n", "curl: (6) Could not resolve host: api.datadoghq.com"),
+        # Anything else is not shown: two lines, a line with digits or other marks, or one that reads as the undo's.
+        (b"curl: (22) The requested URL returned error: 409\ncurl: (22) again\n", ""),
+        (b"curl: (28) Operation timed out after 60001 milliseconds\n", ""),
+        (b"curl: (56) Recv failure: <script>\n", ""),
+        (b"curl: (22) it may have made its value\n", ""),
+        (b"curl: (22) nothing was run, so it made nothing\n", ""),
+        (b"", ""),
+        (b"x" * 600, ""),
+    ],
+)  # fmt: skip
+def test_only_curl_s_own_plain_error_line_is_shown(said, shown):
+    command = http.request("datadog-us1", "POST", "/api/v2/api_keys", json.loads(body()))
+    assert rotate_run._curl_said(command, said) == shown
+
+
+def test_no_other_program_s_error_line_is_kept(tmp_path):
+    # Only a curl that makes the value: any other first program's stderr goes nowhere, as before.
+    noisy = (sys.executable, "-c", "import sys; sys.stderr.write('curl: (22) The requested URL returned error: 409\\n'); sys.exit(3)")  # fmt: skip
+    ok, output, detail = rotate_run.run_pipeline((noisy, ("cat",)), True)
+    assert (ok, output) == (False, "")
+    assert "answered" not in detail and "409" not in detail
+
+
+@pytest.mark.parametrize(
+    "text", ["a  b", "check the key" + " " * 150 + "ok       new-key-id [read]: 6666"]
+)
+def test_two_spaces_in_a_row_are_refused_in_what_a_step_says_or_tells(text):
+    # The security re-check of #22, Info 2: spaces could push a fake result line onto a terminal's next row.
+    with pytest.raises(PlanError, match="fails must be one line of plain text, at most 300 characters, with no two spaces in a row"):  # fmt: skip
+        Step("s", "Say", "read", (("tool",),), fails=text)
+    with pytest.raises(PlanError, match="says must be one short line"):
+        Step("s", text[:100], "read", (("tool",),))

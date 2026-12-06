@@ -285,16 +285,19 @@ undo is not run, and the step's message gives the command that looks. A plan of 
 by name or AWS's find of the other key, which only an unreleased build made, is refused: plan again.
 
 **What a step tells when it fails (`fails`, a plan-format addition).** A step may hold one line, at most
-300 characters of plain text (no control, bidi or zero-width character, as an input), that says what its
-failure may mean and what to do: `datadog-api-key`'s say, for one, "if the create was refused for its name,
-... plan the next generation (--name ...__V3)". It is sealed under the plan's hash, shown in the plan under
-its step ("if it fails: ..."), and added to the step's report line after the step's own error, at check
-and apply, only when that step fails, and only once its undo is decided, so it never changes what is undone.
-It cannot know which failure it follows, so it is worded "if". The log bounds each detail at 200 characters,
-as it always has, so the plan holds it whole. A plan with one is schema 1.1; a build before this refuses it
-("a step has an unknown field 'fails'"). An undo step holds none. A read may wait for the key an earlier
-step made, by the name the plan gives it (`datadog-api-key`'s `new-key-id`), as well as for a refresh or a
-rollout.
+300 characters of plain text (no control, bidi or zero-width character, as an input, and no two spaces in a
+row), that says what its failure may mean and what to do: `datadog-api-key`'s say, for one, "if the create
+was refused for its name, ... plan the next generation (--name ...__V3)". It is sealed under the plan's hash,
+shown in the plan under its step ("if it fails: ..."), and shown after the step's own error in its report
+line and its log line, at check and apply, only when that step fails, and only once its undo is decided. It
+is kept apart from the error the undo is decided by, so it never changes what is undone. It is worded "if"
+where it cannot know which failure it follows. The log bounds the step's own error at 200 characters, as it
+always has, and logs this whole after it. A plan with one is schema 1.1. A build before this refuses it: a
+Datadog plan at its select check ("select is a list key, a field, a value and the field to take"), another
+plan holding one with "a step has an unknown field 'fails'", and keylineage 0.1.0 either by its schema. An
+undo step holds none. A step's `says` may not hold two spaces in a row either. A read may wait for the key an
+earlier step made, by the name the plan gives it (`datadog-api-key`'s `new-key-id`), as well as for a
+refresh or a rollout.
 
 ### Where a rotation writes (`rotate plan --store`)
 
@@ -639,12 +642,13 @@ Which keys to give it:
 - **The API key must not be the one being rotated:** retire deletes that one, and every request after it
   would fail. Use a low-value key of the same organization. keylineage cannot tell which key it is sent, since
   it never reads it; retire's delete step says so.
-- **An access token may stand in the application key.** Datadog's documentation says a Personal or Service
-  Access Token (`ddpat_…`, `ddsat_…`) is taken in `DD-APPLICATION-KEY`, and that the API key is then not
-  checked: any value that is not empty does, though `DATADOG_ADMIN_API_KEY` must still be set. Not run here.
-- **Why not `Authorization: Bearer`:** Datadog's own curl examples for listing, making and deleting API keys
-  all send a token as `Authorization: Bearer`, but its API reference lists no Bearer scheme on those requests
-  and no `api_keys_*` scope a token could be given. keylineage sends the pair until the scopes are confirmed.
+- **An access token, and why not `Authorization: Bearer`.** Datadog's documentation says a Personal or
+  Service Access Token (`ddpat_…`, `ddsat_…`) is taken in `DD-APPLICATION-KEY`, and that the API key is then
+  not checked: any value that is not empty does, though `DATADOG_ADMIN_API_KEY` must still be set. Such a
+  token must be given scopes, and whether any scope reaches the API-key endpoints is not confirmed: Datadog's
+  own curl examples for listing, making and deleting API keys send a token as `Authorization: Bearer`, but its
+  API reference lists no Bearer scheme on those requests and no `api_keys_*` scope. Not run here; keylineage
+  sends the key pair until the scopes are confirmed.
 
 Nothing of an API key is carried over but two settings, each given as the key listing gives it for the old
 key: whether it serves Remote Configuration, `--dd-remote-config true` or `false`
@@ -685,13 +689,17 @@ What to know before you run it:
   with its value (a plan that asks for one is refused, at apply as at check). The plan's first Datadog reads
   stop it when one page would not hold every key: the count Datadog gives (`meta.page.total_filtered_count`)
   and the page after, which must be empty. Introduce needs room for the key it makes, so 99 keys at most.
+  Either failing says so: delete unused keys first.
   An organization holds as many keys as the listing's `meta.max_allowed` says, 50 unless Datadog has raised it.
 - **Names are unique** in an organization, Datadog says, so a run that already made its key stops at
   `not-already-made`, and a key made but not stored is found by its name and deleted.
 - **A deleted key's name may be held.** Datadog's UI keeps a revoked key, listed, for 7 days. If the name of
   a key that was deleted is still taken (the plan stops at `not-already-made`, or Datadog refuses the create),
   plan the next generation: `--name DATADOG__PROD__AGENT__V3` follows `V1` when `V2` was deleted. The old key
-  may be any earlier generation of the name. The run's report says so where it applies.
+  may be any earlier generation of the name. If `not-already-made` stops a plan that already ran to its end,
+  its key is the one listed: plan retire with `--new-key` and that id. The run's report says so where it
+  applies, and a refused create shows the status Datadog answered (`api.datadoghq.com answered 409`), so a
+  name refused can be told from a permission missing (403).
 - **A new or deleted key takes a few seconds** to reach all of Datadog: until then a new key may be refused
   with a 401 or 403, and a deleted one may still be taken. `new-key-id` asks the listing again for a minute.
   If it still does not show the key, the report says the key was made and stored in the first store, and not

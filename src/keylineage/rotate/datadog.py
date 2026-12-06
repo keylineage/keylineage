@@ -94,6 +94,10 @@ LISTED_WITHIN = 60
 # What a failure may mean, told after it (`Step.fails`). A step cannot know why it failed, so each says "if".
 GONE = "it may already be deleted"
 HELD = "Datadog may hold a deleted key's name for 7 days: plan the next generation"
+CROWDED = (
+    "if this fails, the organization has more API keys than one page of 100 holds (introduce needs room for one "
+    "more): delete unused keys first"
+)
 
 _ID = re.compile(ID)
 # A key's category, as the listing gives it: the values Datadog uses are not documented, so any plain word.
@@ -241,6 +245,7 @@ def plan(
         pipeline=(http.request(vendor, "GET", LISTING),),
         select=("", "", "", "meta.page.total_filtered_count"),
         matches=ROOM_ON_PAGE if room else ONE_PAGE,
+        fails=CROWDED,
     )
     # Each key listed is of the type `api_keys`: one gives its type, and two fail the select.
     no_second_page = Step(
@@ -254,6 +259,7 @@ def plan(
         ),
         select=("data", "type", "api_keys", "type"),
         expect="",
+        fails=CROWDED,
     )
     # The old key's id is found only in the organization the admin keys reach: this proves it is that one.
     in_organization = replace(
@@ -289,9 +295,9 @@ def plan(
     if phase == "introduce":
         targets = store_module.parse_all(stores)
         inputs["stores"] = ", ".join(t.spec for t in targets)
-        # The policy's longest name fits whole in what a step tells (`MAX_FAILS`); a store's place may not, and the id's
-        # find is shortened where it would not fit.
-        held = f"{HELD} (--name {base}__V{number + 1})"
+        # Each says what to do in full where it fits what a step tells (`MAX_FAILS`), and is shortened where a long name
+        # or store's place would not.
+        held = [f"{HELD} (--name {shown}__V{number + 1})" for shown in (base, "…")]
         look = f"curl … GET https://{host}{LISTING}"
         unlisted = [
             f"the key was made and is stored in {store}; its id is the one named {named} in the listing ({look}). "
@@ -330,7 +336,11 @@ def plan(
                     "id",
                     expect="",
                 ),
-                fails=f"if this plan ran before, its key is listed; if that key was deleted, {held}",
+                fails=_fit(
+                    "if this plan ran before and made its key, plan retire with --new-key and the id shown; if that "
+                    f"key was deleted, {h}"
+                    for h in held
+                ),
             ),
             Step(
                 id="create-and-store",
@@ -341,7 +351,10 @@ def plan(
                     http.request(vendor, "POST", KEYS, body), targets[0], JSON_KEY, ONE_LINE
                 ),
                 carries_secret=True,
-                fails=f"if the create was refused for its name, or the undo deleted the key, {held}",
+                fails=_fit(
+                    f"if the create was refused for its name, or the undo deleted the key, {h}"
+                    for h in held
+                ),
                 undo=(
                     # Found by the key's name, which no key had before (`not-already-made`) and Datadog lets no two keys
                     # share. After a create taken to have made nothing, the find runs and reports what it finds, and
@@ -388,8 +401,9 @@ def plan(
     if not _ID.fullmatch(new_key) or new_key == old_key:
         raise PlanError("retire needs new-key, the id of the key made in the introduce phase")
     inputs["new_key"] = new_key
-    # The new key must be the one introduce made: named by the plan's name, the generation after the old key, and
-    # serving Remote Configuration as the old key does. A mistyped id naming any other key stops here, before the delete.
+    # The new key must be the one introduce made: named by the plan's name, a later generation than the old key, and
+    # serving Remote Configuration (and in the category, when one is given) as the plan says. A mistyped id naming any
+    # other key stops here, before the delete.
     # The old key's Remote Configuration is not checked again: it is about to be deleted, and a setting changed since
     # introduce would leave no input both keys pass.
     steps = [

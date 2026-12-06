@@ -195,7 +195,8 @@ class Step:
             raise PlanError(f"step id {bounded(self.id)!r} is not a plain name")
         if self.effect not in EFFECTS:
             raise PlanError(f"step {self.id}: effect must be one of {', '.join(EFFECTS)}")
-        if not self.says or self.says != bounded(self.says):
+        # Nor two spaces in a row, with which a line printed after the step's could be pushed onto a row of its own.
+        if not self.says or self.says != bounded(self.says) or "  " in self.says:
             raise PlanError(f"step {self.id}: says must be one short line")
         if not self.pipeline or not all(
             command
@@ -249,9 +250,11 @@ class Step:
             not isinstance(self.fails, str)
             or len(self.fails) > MAX_FAILS
             or _NOT_SHOWN.search(self.fails)
+            or "  " in self.fails
         ):
             raise PlanError(
-                f"step {self.id}: fails must be one line of plain text, at most {MAX_FAILS} characters"
+                f"step {self.id}: fails must be one line of plain text, at most {MAX_FAILS} characters, with no two"
+                " spaces in a row"
             )
         if self.differs and not _PLACEHOLDER.fullmatch(f"<<{self.differs}>>"):
             raise PlanError(f"step {self.id}: differs must be a plain name")

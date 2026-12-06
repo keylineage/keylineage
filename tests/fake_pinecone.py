@@ -755,8 +755,13 @@ def _datadog(args: list[str], state: dict, save) -> int:
     if method == "POST" and path == "/api/v2/api_keys":
         asked = json.loads(args[args.index("--json") + 1])["data"]
         attributes = asked["attributes"]
-        if any(key["attributes"]["name"] == attributes["name"] for key in keys):
-            return 22  # curl --fail on a 400: Datadog lets no two keys share a name
+        refused = held.get("refuse_create") or (
+            409 if any(key["attributes"]["name"] == attributes["name"] for key in keys) else 0
+        )
+        if refused:
+            # curl --fail: Datadog lets no two keys share a name; or a status the state names (a 403, a 429).
+            sys.stderr.write(f"curl: (22) The requested URL returned error: {refused}\n")
+            return 22
         key = datadog_key(
             f"0f0f0f0f-0000-4000-8000-{len(keys):012d}",
             attributes["name"],
