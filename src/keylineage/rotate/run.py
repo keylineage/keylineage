@@ -71,11 +71,6 @@ _CURL_PLAIN = re.compile(r"curl: \(\d{1,3}\) [A-Za-z ,.:'-]{1,100}")
 # 5xx from GitHub's edge too, where the write may have landed (the logic re-check of #25, d2).
 _GH_ANSWERED = re.compile(r"(?<![\w.])HTTP (4\d\d)\b")
 
-
-class Answered(str):
-    """A failed gh write's detail where GitHub answered it with a 4xx: made only here, never read from words."""
-
-
 # What `curl` is not given (`http.py`): a config file's place, a file to write TLS session keys to, and a CA that a
 # machine-in-the-middle could hold. Each changes what the request does, or who can read it, in a way the plan's
 # command does not show. curl then checks the vendor's certificate against its default CA store only: a proxy that
@@ -756,6 +751,10 @@ def run_pipeline(
         Tuple of `(ok, output, error_detail)`.
     """
     return _secret_step(pipeline) if carries_secret else _read_step(pipeline[0])
+
+
+class Answered(str):
+    """A failed gh write's detail where GitHub answered it with a 4xx: made only here, never read from words."""
 
 
 @dataclass(frozen=True)
