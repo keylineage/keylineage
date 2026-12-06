@@ -275,6 +275,20 @@ def test_only_a_regular_file_is_cut_before_it_is_written(tmp_path, monkeypatch):
     assert len(cut) == 1
 
 
+def test_a_log_is_added_to_only_when_it_is_a_regular_file_and_not_a_link(tmp_path):
+    log = tmp_path / "plan.json.log"
+    for _ in range(2):
+        with model.open_to_append(str(log)) as handle:
+            handle.write("line\n")
+    assert log.read_text() == "line\nline\n"
+    with pytest.raises(ValueError, match="null is not a regular file"):
+        model.open_to_append(os.devnull)
+    os.symlink(log, tmp_path / "link.log")
+    with pytest.raises(OSError):
+        model.open_to_append(str(tmp_path / "link.log"))
+    assert log.read_text() == "line\nline\n"
+
+
 @pytest.mark.parametrize("namespace", ["..", "team/..", "./team", "a/./b"])
 def test_a_vault_namespace_or_address_has_no_dot_parts(namespace):
 

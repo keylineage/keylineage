@@ -38,6 +38,8 @@ WAIT_SECONDS = 5.0
 # The apply logs read for a plan that runs after another: at most this many, each at most this large.
 MAX_LOGS = 256
 MAX_LOG_BYTES = 16 * 1024 * 1024
+# A plan beside a log is read to learn its hash and steps: one larger is not a plan keylineage wrote.
+MAX_PLAN_BYTES = 1024 * 1024
 # What `curl` is not given (`http.py`): a config file's place, a file to write TLS session keys to, and a CA that a
 # machine-in-the-middle could hold. Each changes what the request does, or who can read it, in a way the plan's
 # command does not show. curl then checks the vendor's certificate against its default CA store only: a proxy that
@@ -867,33 +869,50 @@ def succeeded(results: list[StepResult], reads_only: bool) -> bool:
     return all(r.status == "ok" or (reads_only and r.status == "not-run") for r in results)
 
 
-def applied(plan_hash: str, directory: str) -> bool:
-    """Whether an apply log in `directory` shows the plan of `plan_hash` applied, every step ok.
+def applied(plan_hash: str, directory: str) -> tuple[bool, list[str]]:
+    """Whether a plan's own apply log in `directory` shows it applied: every one of its steps, ok.
 
-    `rotate apply` writes a line for each step of a run beside the plan it ran (`PLAN.log`), the
-    steps not run and the undo steps included, so a run whose every line is `ok` ran every step, and
-    each wait passed. Any one such run will do: a rerun of a plan that changes nothing may fail and
-    leaves the first one as it was. Runs are told apart by their log and their time.
+    `rotate apply` writes `PLAN.json.log` beside `PLAN.json`, a line for each step of a run, each line
+    with the run's id. A log is read only when the plan beside it is the plan of `plan_hash`, and a run
+    counts only when it has an `ok` line for every step of that plan and no other: so a run cut short,
+    or one whose wait failed, does not. Any one such run will do: a rerun that changes nothing may fail.
+    A log of an older keylineage has no run id, and its runs are told apart by their time.
 
-    What it shows is what the log says, and no more: a log is a file, which anyone who can write the
-    directory can write, and the cluster may have been changed by hand since.
+    What it shows is what the log says, and no more. It is a guard against applying plans out of
+    order by mistake, not a control: anyone who can write the directory can write a log, and the
+    cluster may have been changed by hand since. No link is followed.
 
     Args:
         plan_hash: The hash of the plan that must have run.
         directory: Where the plans and their logs are.
 
     Returns:
-        True when some apply run of that plan logged every step ok.
+        Whether some apply run of that plan logged every step ok; and what was not read, and why.
     """
-    runs: dict[tuple[str, str], list[object]] = {}
-    for name in sorted(n for n in os.listdir(directory) if n.endswith(".log"))[:MAX_LOGS]:
+    names = sorted(name for name in os.listdir(directory) if name.endswith(".json.log"))
+    skipped: list[str] = []
+    read = 0
+    for name in names:
+        steps = _steps_of(os.path.join(directory, name.removesuffix(".log")), plan_hash)
+        if steps is None:
+            continue
+        # Only the logs of that plan are read, and at most so many: a log may be large.
+        read += 1
+        if read > MAX_LOGS:
+            skipped.append(f"its logs past the first {MAX_LOGS}")
+            break
         try:
-            with open_regular(os.path.join(directory, name)) as handle:
+            with open_regular(os.path.join(directory, name), follow=False) as handle:
                 data = handle.read(MAX_LOG_BYTES + 1)
         except (OSError, ValueError):
+            skipped.append(f"{bounded(name)}, which cannot be read")
             continue
         if len(data) > MAX_LOG_BYTES:
+            skipped.append(
+                f"{bounded(name)}, which is larger than {MAX_LOG_BYTES // (1024 * 1024)} MiB"
+            )
             continue
+        runs: dict[str, list[tuple[object, object]]] = {}
         for line in data.decode("utf-8", "replace").splitlines():
             try:
                 entry = json.loads(line)
@@ -904,11 +923,32 @@ def applied(plan_hash: str, directory: str) -> bool:
                 and entry.get("plan") == plan_hash
                 and entry.get("run") == "apply"
             ):
-                runs.setdefault((name, str(entry.get("at"))), []).append(entry.get("status"))
-    return any(all(status == "ok" for status in statuses) for statuses in runs.values())
+                run = str(entry.get("run_id") or entry.get("at"))
+                runs.setdefault(run, []).append((entry.get("step"), entry.get("status")))
+        for lines in runs.values():
+            if all(status == "ok" for _, status in lines) and steps <= {step for step, _ in lines}:
+                return True, skipped
+    return False, skipped
 
 
-def log_lines(plan: Plan, results: list[StepResult], reads_only: bool, at: str) -> str:
+def _steps_of(path: str, plan_hash: str) -> set[object] | None:
+    """The ids of the steps of the plan at `path`, when it is the plan of `plan_hash`; else None."""
+    try:
+        with open_regular(path, follow=False) as handle:
+            document = json.loads(handle.read(MAX_PLAN_BYTES))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict) or document.get("hash") != plan_hash:
+        return None
+    steps = document.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return None
+    return {step.get("id") if isinstance(step, dict) else None for step in steps}
+
+
+def log_lines(
+    plan: Plan, results: list[StepResult], reads_only: bool, at: str, run_id: str = ""
+) -> str:
     """One JSON line for each step of a run: when, which plan, which step, and how it ended. Never a value.
 
     What a step printed is in its line only as the run showed it: a value taken from a step is checked
@@ -919,6 +959,7 @@ def log_lines(plan: Plan, results: list[StepResult], reads_only: bool, at: str) 
         results: The results of the steps.
         reads_only: Whether this was a check.
         at: The time of the run, as UTC text.
+        run_id: What tells this run apart from another of the same plan; none when empty.
 
     Returns:
         The log lines, one JSON object per step; empty when there are no steps.
@@ -936,6 +977,8 @@ def log_lines(plan: Plan, results: list[StepResult], reads_only: bool, at: str) 
             "output": scrubbed(bounded(result.output)),
             "detail": scrubbed(bounded(result.detail)),
         }
+        if run_id:
+            entry["run_id"] = run_id
         if TOO_LARGE in result.detail:
             entry["reason"] = "too-large-for-a-pipe"
         lines.append(json.dumps(entry, sort_keys=True))

@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from test_rotate_kubernetes import change, held, tools  # noqa: F401
 
-from keylineage import rendered, workspace
+from keylineage import cli, rendered, workspace
 from keylineage.cli import main
 from keylineage.rotate import kubernetes, recipes
 from keylineage.rotate import run as rotate_run
@@ -203,6 +203,57 @@ def test_a_workspace_declares_each_environment_with_its_context_namespaces_and_m
             '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\nrenders = [""]\n',
             "renders are a chart's rendered files",
         ),
+        # A glob of every file takes in every other environment's manifests.
+        (
+            '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["**"]\n',
+            "environment prod's path '**' takes in every file of the tree, every other environment's too: name the manifests deployed there",
+        ),
+        (
+            '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["*/**"]\n',
+            "takes in every file",
+        ),
+        (
+            '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["*"]\n',
+            "takes in every file",
+        ),
+        # A render is a file down from the workspace file's directory.
+        (
+            '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\nrenders = ["/etc/hosts"]\n',
+            "environment prod's render '/etc/hosts' is not a file down from the workspace file's directory",
+        ),
+        (
+            '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\nrenders = ["r/../../x.yaml"]\n',
+            "is not a file down from",
+        ),
+        (
+            '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\nrenders = ["r\\\\x.yaml"]\n',
+            "is not a file down from",
+        ),
+        # Namespaces as a table: each namespace's own globs.
+        (
+            '[environments.prod]\ncontext = "prod"\n[environments.prod.namespaces]\nml = "overlays/**"\n',
+            "environment prod's namespaces.ml are globs of the tree's files, each once",
+        ),
+        (
+            '[environments.prod]\ncontext = "prod"\n[environments.prod.namespaces]\nML = []\n',
+            "namespaces are Kubernetes namespaces",
+        ),
+        (
+            '[environments.prod]\ncontext = "prod"\n[environments.prod.namespaces]\nml = ["../a/**"]\n',
+            "path '../a/**' is not a glob",
+        ),
+        (
+            '[environments.prod]\ncontext = "prod"\n[environments.prod.namespaces]\nml = ["**"]\n',
+            "takes in every file",
+        ),
+        (
+            '[environments.prod]\ncontext = "prod"\n[environments.prod.namespaces]\nml = []\n',
+            "names its namespaces, and its manifests",
+        ),
+        (
+            '[environments.prod]\ncontext = "prod"\nnamespaces = {}\npaths = ["a/**"]\n',
+            "namespaces are Kubernetes namespaces",
+        ),
         # One namespace of one cluster is one environment: which plan an object is in would be a guess.
         (
             '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml", "api"]\npaths = ["a/**"]\n[environments.prod2]\ncontext = "prod"\nnamespaces = ["api"]\npaths = ["b/**"]\n',
@@ -308,12 +359,32 @@ def test_env_writes_one_sealed_plan_per_environment_each_after_the_one_before(tm
 
 
 def test_an_environment_of_several_namespaces_gives_a_plan_each_and_namespace_narrows_it(tmp_path, capfd):  # fmt: skip
-    graph, space = _tree(tmp_path, environments='[environments.prod]\ncontext = "prod"\nnamespaces = ["ml", "api"]\npaths = ["overlays/prod/**"]\n')  # fmt: skip
-    code, _, err = _plan(capfd, graph, space, "--env", "prod", "--out", str(tmp_path / "sync"))
-    # A manifest that states no namespace is in each plan's: here, both.
+    # The base states no namespace; one ExternalSecret of prod's overlay states `api`.
+    api = STORE.replace("{name: vault}", "{name: vault, namespace: api}") + "---\n" + _es("pinecone-api").replace("  name: pinecone-api\n", "  name: pinecone-api\n  namespace: api\n")  # fmt: skip
+    files = TREE | {"overlays/prod/api.yaml": api, "overlays/prod/kustomization.yaml": "resources:\n  - ../../base\n  - index.yaml\n  - api.yaml\n"}  # fmt: skip
+    listed = '[environments.prod]\ncontext = "prod"\nnamespaces = ["ml", "api"]\npaths = ["overlays/prod/**"]\n'
+    graph, space = _tree(tmp_path, files, listed)
+    # What states no namespace is in neither plan: which of the two it is deployed to is not known.
+    code, printed, err = _plan(
+        capfd, graph, space, "--env", "prod", "--out", str(tmp_path / "sync")
+    )
     assert code == 0, err
-    ml, api = (json.loads((tmp_path / f"sync.prod.{n}.json").read_text()) for n in ("ml", "api"))
+    assert "Environment prod, namespace ml: the graph shows no ExternalSecret there that copies cred, so no plan is made for it.\n" in printed  # fmt: skip
+    only = json.loads((tmp_path / "sync.prod.api.json").read_text())["inputs"]
+    assert only["external_secrets"] == "pinecone-api" and "after" not in only
+    assert "the ExternalSecret pinecone (base/es.yaml:10, read in overlays/prod) copies the credential, but states no namespace, and environment prod has several: map its manifest under [environments.prod.namespaces], or state its namespace" in only.values()  # fmt: skip
+    # Mapped, it is in its namespace's plan alone; the other plan does not list it.
+    mapped = '[environments.prod]\ncontext = "prod"\n[environments.prod.namespaces]\nml = ["overlays/prod/**"]\napi = []\n'  # fmt: skip
+    space.write_text(HEAD + mapped)
+    code, _, err = _plan(capfd, graph, space, "--env", "prod", "--out", str(tmp_path / "map"))
+    assert code == 0, err
+    ml, api = (json.loads((tmp_path / f"map.prod.{n}.json").read_text()) for n in ("ml", "api"))
     assert (ml["inputs"]["namespace"], api["inputs"]["namespace"], api["inputs"]["after"]) == ("ml", "api", ml["hash"])  # fmt: skip
+    assert (ml["inputs"]["external_secrets"], api["inputs"]["external_secrets"]) == ("pinecone", "pinecone-api")  # fmt: skip
+    # Neither lists prod's own objects: the other namespace's are the other plan's.
+    for plan in (ml, api):
+        lines = [v for k, v in plan["inputs"].items() if k.startswith("not_handled_")]
+        assert lines and not any("overlays/prod" in line or "pinecone-api" in line for line in lines), lines  # fmt: skip
     code, _, err = _plan(capfd, graph, space, "--env", "prod", "--namespace", "api", "--out", str(tmp_path / "one.json"))  # fmt: skip
     assert code == 0, err
     one = json.loads((tmp_path / "one.prod.api.json").read_text())
@@ -358,29 +429,55 @@ def test_env_and_workspace_come_together_and_a_context_that_agrees_is_taken(tmp_
 
 
 def test_a_chain_is_written_whole_or_not_at_all(tmp_path, capfd):
-    # Prod has no ExternalSecret of the credential: no plan is written, the earlier ones neither.
+    # Prod has no ExternalSecret of the credential: the chain goes on without it, and says so.
     files = {k: v for k, v in TREE.items() if k != "overlays/prod/kustomization.yaml"} | {"overlays/prod/kustomization.yaml": "resources:\n  - index.yaml\n"}  # fmt: skip
     graph, space = _tree(tmp_path, files)
-    code, _, err = _plan(capfd, graph, space, "--env", "dev,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
-    assert code == 1 and "the graph shows no ExternalSecret in environment prod, namespace ml that copies cred: nothing for this plan to refresh; namespace ml is declared in environment prod: if the credential is not deployed there, remove it from the environment\n" in err  # fmt: skip
-    assert not list(tmp_path.glob("sync*.json"))
+    code, printed, err = _plan(capfd, graph, space, "--env", "dev,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
+    assert code == 0, err
+    assert "Environment prod, namespace ml: the graph shows no ExternalSecret there that copies cred, so no plan is made for it.\n" in printed  # fmt: skip
+    assert "plan 1 of 1" in printed and "Retire the old key only once this plan has run to its end" in printed  # fmt: skip
+    assert sorted(p.name for p in tmp_path.glob("sync*.json")) == ["sync.dev.json"]
+    # Alone, an environment with nothing to refresh is refused; so is a chain of such.
+    code, _, err = _plan(capfd, graph, space, "--env", "prod")
+    assert code == 1 and "the graph shows no ExternalSecret in environment prod, namespace ml that copies cred: nothing for this plan to refresh\n" in err  # fmt: skip
+    files = files | {"overlays/stage/kustomization.yaml": "resources:\n  - ../prod\n"}
+    graph, space = _tree(tmp_path, files)
+    code, _, err = _plan(capfd, graph, space, "--env", "stage,prod")
+    assert code == 1 and "the graph shows no ExternalSecret that copies cred in any environment --env plans: nothing to refresh" in err  # fmt: skip
+    # A link where a plan goes is refused before any plan is written: the file it names is left as it was.
+    for old in tmp_path.glob("sync*.json"):
+        old.unlink()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious\n")
+    os.symlink(victim, tmp_path / "sync.stage.json")
+    graph, space = _tree(tmp_path)
+    code, _, err = _plan(capfd, graph, space, "--env", "dev,stage", "--out", str(tmp_path / "sync.json"))  # fmt: skip
+    assert code == 1 and f"{tmp_path / 'sync.stage.json'} is there and is not a regular file: nothing is written" in err  # fmt: skip
+    assert victim.read_text() == "precious\n" and not (tmp_path / "sync.dev.json").exists()
+    assert not list(tmp_path.glob(".sync*"))
 
 
-def test_a_declared_namespace_with_nothing_in_it_is_named_as_why_the_chain_stops(tmp_path, capfd):
+def test_a_declared_namespace_with_nothing_in_it_is_left_out_of_the_chain_with_a_line(tmp_path, capfd):  # fmt: skip
     # The base deploys to `ml` alone; stage also declares `ml2`, where nothing of the credential is.
     files = TREE | {"base/kustomization.yaml": "namespace: ml\n" + TREE["base/kustomization.yaml"]}
     stage = ENVIRONMENTS.replace('namespaces = ["ml"]\npaths = ["overlays/stage/**"]', 'namespaces = ["ml", "ml2"]\npaths = ["overlays/stage/**"]')  # fmt: skip
     graph, space = _tree(tmp_path, files, stage)
-    code, _, err = _plan(capfd, graph, space, "--env", "dev,stage,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
-    assert code == 1 and "namespace ml2 that copies cred: nothing for this plan to refresh; namespace ml2 is declared in environment stage: if the credential is not deployed there, remove it from the environment, or plan the others with --namespace\n" in err  # fmt: skip
-    assert _plan(capfd, graph, space, "--env", "stage", "--namespace", "ml")[0] == 0
+    code, printed, err = _plan(capfd, graph, space, "--env", "dev,stage,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
+    assert code == 0, err
+    assert printed.startswith("Environment stage, namespace ml2: the graph shows no ExternalSecret there that copies cred, so no plan is made for it.\n")  # fmt: skip
+    stage_ml, prod = (json.loads((tmp_path / n).read_text()) for n in ("sync.stage.ml.json", "sync.prod.json"))  # fmt: skip
+    assert prod["inputs"]["after"] == stage_ml["hash"] and not (tmp_path / "sync.stage.ml2.json").exists()  # fmt: skip
+    assert "Environment prod: context prod, namespace ml; plan 3 of 3.\n" in printed
 
 
 def test_a_plan_before_the_last_names_the_last_and_its_namespace_when_it_has_several(tmp_path, capfd):  # fmt: skip
-    graph, space = _tree(tmp_path, TREE, ENVIRONMENTS.replace('namespaces = ["ml"]\npaths = ["overlays/prod/**"]', 'namespaces = ["ml", "ml3"]\npaths = ["overlays/prod/**"]'))  # fmt: skip
+    files = TREE | {"base/kustomization.yaml": "namespace: ml\n" + TREE["base/kustomization.yaml"]}
+    graph, space = _tree(tmp_path, files, ENVIRONMENTS.replace('namespaces = ["ml"]\npaths = ["overlays/prod/**"]', 'namespaces = ["ml3", "ml"]\npaths = ["overlays/prod/**"]'))  # fmt: skip
     code, printed, err = _plan(capfd, graph, space, "--env", "dev,prod")
     assert code == 0, err
-    assert printed.count("Retire the old key only once the last plan of the chain (prod, namespace ml3) has run to its end") == 2  # fmt: skip
+    # Prod's `ml3` has nothing of the credential: the last plan made is prod's `ml`.
+    assert printed.count("Retire the old key only once the last plan of the chain (prod, namespace ml) has run to its end") == 1  # fmt: skip
+    assert printed.count("Retire the old key only once this plan has run to its end") == 1
 
 
 def test_an_overlay_s_namespace_is_the_one_its_environment_plans(tmp_path, capfd):
@@ -426,10 +523,24 @@ def test_a_render_is_its_environment_s_by_its_file(tmp_path, capfd, monkeypatch)
     assert json.loads((tmp_path / "sync.prod.json").read_text())["inputs"]["external_secrets"] == "pinecone"  # fmt: skip
     monkeypatch.setattr(rendered, "MAX_BYTES", 10)
     code, _, err = _plan(capfd, graph, space, "--env", "prod")
-    assert code == 1 and "prod.yaml is larger than a render can be" in err
+    assert (
+        code == 1 and "environment prod's renders: prod.yaml is larger than a render can be" in err
+    )
     monkeypatch.undo()
+    # A graph scanned with another render than the one an environment deploys is not that environment's.
     code, _, err = _plan(capfd, graph, space, "--env", "dev")
-    assert code == 1 and "the graph shows no ExternalSecret in environment dev" in err
+    assert code == 1 and f"environment dev deploys dev.yaml, which {graph} was not scanned with: scan with --rendered CHART=FILE for that render, and plan from that graph" in err  # fmt: skip
+    code, _, err = _plan(capfd, graph, space, "--env", "prod,dev")
+    assert code == 1 and "environment dev deploys dev.yaml" in err and not list(tmp_path.glob("sync.dev*"))  # fmt: skip
+    # A render that cannot be read is named by its environment, whichever environments are planned.
+    (tmp_path / "dev.yaml").rename(tmp_path / "gone.yaml")
+    code, _, err = _plan(capfd, graph, space, "--env", "prod")
+    assert code == 1 and "environment dev's renders: dev.yaml cannot be read (No such file or directory)" in err  # fmt: skip
+    os.symlink(tmp_path / "gone.yaml", tmp_path / "dev.yaml")
+    code, _, err = _plan(capfd, graph, space, "--env", "prod")
+    assert code == 1 and "environment dev's renders: dev.yaml cannot be read" in err
+    (tmp_path / "dev.yaml").unlink()
+    (tmp_path / "gone.yaml").rename(tmp_path / "dev.yaml")
     # One scan reads one render of a chart: each environment is found in a graph of its own, in one chain.
     dev_graph = tmp_path / "graph.dev.json"
     assert main(["scan", str(tmp_path / "tree"), "--copies", str(copies), "--rendered", f"charts/api={tmp_path / 'dev.yaml'}", "--json", str(dev_graph)]) == 0  # fmt: skip
@@ -526,39 +637,80 @@ def test_a_plan_before_that_failed_or_another_plan_s_log_does_not_let_a_later_on
     assert _apply(capfd, stage)[0] == 1
 
 
-def test_what_an_apply_log_shows(tmp_path):
+def test_what_an_apply_log_shows(tmp_path, monkeypatch):
     plan = "a" * 64
+    (tmp_path / "p.json").write_text(
+        json.dumps({"hash": plan, "steps": [{"id": "s"}, {"id": "t"}]})
+    )
 
     def line(**fields) -> str:
         return json.dumps({"at": "2026-12-05T00:00:00Z", "plan": plan, "run": "apply", "step": "s", "status": "ok"} | fields) + "\n"  # fmt: skip
 
+    def run(at: str = "2026-12-05T00:00:00Z", **fields) -> str:
+        return line(at=at, **fields) + line(at=at, step="t", **fields)
+
     log = tmp_path / "p.json.log"
-    log.write_text(line(run="check") + "not json\n" + "[1]\n" + line(plan="b" * 64))
-    assert not rotate_run.applied(plan, str(tmp_path))
-    log.write_text(line() + line(status="failed"))
-    assert not rotate_run.applied(plan, str(tmp_path))
+    log.write_text(run(run="check") + "not json\n" + "[1]\n" + run(plan="b" * 64))
+    assert rotate_run.applied(plan, str(tmp_path)) == (False, [])
+    log.write_text(run() + line(step="t", status="failed"))
+    assert not rotate_run.applied(plan, str(tmp_path))[0]
+    # A run cut short, with no line for a step, did not run it.
+    log.write_text(line(at="2026-12-05T00:02:00Z"))
+    assert not rotate_run.applied(plan, str(tmp_path))[0]
     # A later run, at another time, that ran every step ok.
-    log.write_text(line() + line(status="failed") + line(at="2026-12-05T00:01:00Z"))
-    assert rotate_run.applied(plan, str(tmp_path))
-    # Only a plain file: a directory named as a log, or one too large, shows nothing.
+    log.write_text(run() + line(step="t", status="failed") + run(at="2026-12-05T00:01:00Z"))
+    assert rotate_run.applied(plan, str(tmp_path))[0]
+    # Runs in one second are told apart by their id.
+    log.write_text(run(run_id="1") + line(run_id="2", status="failed") + line(run_id="2", step="t"))
+    assert rotate_run.applied(plan, str(tmp_path))[0]
+    log.write_text(line(run_id="1") + line(run_id="2", step="t"))
+    assert not rotate_run.applied(plan, str(tmp_path))[0]
+    # Only the log beside the plan of that hash: not one beside no plan, another plan, or a link.
+    log.write_text(run())
+    for name in ("q.json.log", "p.log", "other.log"):
+        (tmp_path / name).write_text(run())
     log.unlink()
-    (tmp_path / "dir.log").mkdir()
-    assert not rotate_run.applied(plan, str(tmp_path))
-    (tmp_path / "big.log").write_text(line() + " " * rotate_run.MAX_LOG_BYTES)
-    assert not rotate_run.applied(plan, str(tmp_path))
-    (tmp_path / "ok.txt").write_text(line())
-    assert not rotate_run.applied(plan, str(tmp_path))
-    (tmp_path / "ok.log").write_text(line())
-    assert rotate_run.applied(plan, str(tmp_path))
+    assert not rotate_run.applied(plan, str(tmp_path))[0]
+    (tmp_path / "q.json").write_text(json.dumps({"hash": "b" * 64, "steps": [{"id": "s"}]}))
+    assert not rotate_run.applied(plan, str(tmp_path))[0]
+    os.symlink(tmp_path / "p.json", tmp_path / "r.json")
+    (tmp_path / "r.json.log").write_text(run())
+    assert not rotate_run.applied(plan, str(tmp_path))[0]
+    (tmp_path / "r.json.log").unlink()
+    os.symlink(tmp_path / "q.json.log", log)
+    assert rotate_run.applied(plan, str(tmp_path)) == (False, ["p.json.log, which cannot be read"])
+    log.unlink()
+    log.mkdir()
+    assert rotate_run.applied(plan, str(tmp_path)) == (False, ["p.json.log, which cannot be read"])
+    log.rmdir()
+    log.write_text(run() + " " * rotate_run.MAX_LOG_BYTES)
+    assert rotate_run.applied(plan, str(tmp_path)) == (False, ["p.json.log, which is larger than 16 MiB"])  # fmt: skip
+    log.write_text(run())
+    assert rotate_run.applied(plan, str(tmp_path)) == (True, [])
     # A log it cannot read shows nothing either.
-    os.chmod(tmp_path / "ok.log", 0)
+    os.chmod(log, 0)
     try:
-        assert not rotate_run.applied(plan, str(tmp_path))
+        assert rotate_run.applied(plan, str(tmp_path)) == (False, ["p.json.log, which cannot be read"])  # fmt: skip
     finally:
-        os.chmod(tmp_path / "ok.log", 0o600)
-
-
-# --- What a plan of an environment holds, and what every other plan keeps ----------------------------------
+        os.chmod(log, 0o600)
+    # Only so many logs of the plan are read, and the refusal says the rest were not.
+    (tmp_path / "o.json").write_text((tmp_path / "p.json").read_text())
+    (tmp_path / "o.json.log").write_text(line())
+    monkeypatch.setattr(rotate_run, "MAX_LOGS", 1)
+    assert rotate_run.applied(plan, str(tmp_path)) == (False, ["its logs past the first 1"])
+    # A plan of no steps, or larger than keylineage writes one, is not read as one.
+    monkeypatch.setattr(rotate_run, "MAX_LOGS", 256)
+    for steps in ([], "s"):
+        (tmp_path / "o.json").write_text(json.dumps({"hash": plan, "steps": steps}))
+        assert rotate_run.applied(plan, str(tmp_path)) == (True, [])
+        log.write_text(line())
+        assert rotate_run.applied(plan, str(tmp_path)) == (False, [])
+        log.write_text(run())
+    monkeypatch.setattr(rotate_run, "MAX_LOGS", 256)
+    (tmp_path / "o.json").write_text(json.dumps({"hash": plan, "steps": [{"id": "s"}], "pad": " " * rotate_run.MAX_PLAN_BYTES}))  # fmt: skip
+    (tmp_path / "o.json.log").write_text(line())
+    log.unlink()
+    assert rotate_run.applied(plan, str(tmp_path)) == (False, [])
 
 
 def test_env_and_after_are_inputs_of_a_plan_of_an_environment_only():
@@ -572,3 +724,143 @@ def test_env_and_after_are_inputs_of_a_plan_of_an_environment_only():
     for wrong, said in (({"env": "Prod"}, "Prod is not an environment's name"), ({"after": "f" * 64}, "only in a plan of an environment"), ({"env": "prod", "after": "f" * 63}, "a plan runs after another by its hash")):  # fmt: skip
         with pytest.raises(PlanError, match=re.escape(said)):
             recipes.build("kubernetes-sync", "sync", options | wrong)
+
+
+# --- Review of #18: placement, bounds, renames, the log, the other recipes --------------------------------
+
+
+def test_a_namespace_table_gives_each_namespace_its_own_globs(tmp_path):
+    (tmp_path / "space.toml").write_text(HEAD + '[environments.prod]\ncontext = "prod"\npaths = ["shared/**"]\n[environments.prod.namespaces]\nml = ["overlays/prod-ml/**"]\nweb = ["overlays/prod-web/**", "web/*.yaml"]\n')  # fmt: skip
+    (prod,) = workspace.load(str(tmp_path / "space.toml")).environments
+    assert (prod.namespaces, prod.paths) == (("ml", "web"), ("shared/**",))
+    assert (prod.globs("ml"), prod.globs("web"), prod.globs("api")) == (("overlays/prod-ml/**",), ("overlays/prod-web/**", "web/*.yaml"), ())  # fmt: skip
+    (tmp_path / "list.toml").write_text(HEAD + ENVIRONMENTS)
+    assert workspace.load(str(tmp_path / "list.toml")).environments[0].globs("ml") == ()
+
+
+def test_two_environments_whose_different_globs_take_in_one_overlay_are_refused(tmp_path, capfd):
+    broad = ENVIRONMENTS.replace('paths = ["overlays/dev/**"]', 'paths = ["overlays/**"]')
+    graph, space = _tree(tmp_path, TREE, broad)
+    code, _, err = _plan(capfd, graph, space, "--env", "dev", "--out", str(tmp_path / "sync.json"))
+    assert code == 1 and "environments dev and prod both take in overlays/prod by their paths, which differ: each overlay is deployed where one environment's paths say; narrow the broader glob" in err  # fmt: skip
+    assert not list(tmp_path.glob("sync*"))
+
+
+def test_an_overlay_two_environments_declare_alike_is_in_both_plans_and_each_says_so(
+    tmp_path, capfd
+):
+    twins = '[environments.eu]\ncontext = "prod-eu"\nnamespaces = ["ml"]\npaths = ["overlays/prod/**"]\n[environments.us]\ncontext = "prod-us"\nnamespaces = ["ml"]\npaths = ["overlays/prod/**"]\n'  # fmt: skip
+    graph, space = _tree(tmp_path, TREE, twins)
+    code, printed, err = _plan(capfd, graph, space, "--env", "eu,us")
+    assert code == 0, err
+    assert printed.count("the ExternalSecret pinecone (base/es.yaml:10) is in environment us's plan too: their paths both take it in\n") == 1  # fmt: skip
+    assert printed.count("the StatefulSet index (overlays/prod/index.yaml:11) is in environment eu's plan too: their paths both take it in\n") == 1  # fmt: skip
+
+
+def test_a_plain_file_two_environments_take_in_is_named_in_both_plans_and_the_lines_are_bounded(tmp_path, capfd, monkeypatch):  # fmt: skip
+    files = {"deploy/store.yaml": STORE, "deploy/es.yaml": _es("pinecone"), "deploy/search.yaml": _reader("search"), "deploy/index.yaml": _reader("index")}  # fmt: skip
+    envs = '[environments.dev]\ncontext = "dev"\nnamespaces = ["ml"]\npaths = ["deploy/*.yaml"]\n[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = ["deploy/es.yaml", "deploy/s*.yaml"]\n'  # fmt: skip
+    graph, space = _tree(tmp_path, files, envs)
+    code, printed, err = _plan(capfd, graph, space, "--env", "dev")
+    assert code == 0, err
+    assert "the ExternalSecret pinecone (deploy/es.yaml:10) is in environment prod's plan too: their paths both take it in\n" in printed  # fmt: skip
+    assert (
+        "the Deployment search (deploy/search.yaml:11) is in environment prod's plan too" in printed
+    )
+    assert "the Deployment index (deploy/index.yaml" not in printed
+    monkeypatch.setattr(kubernetes, "MAX_UNREAD", 1)
+    code, printed, err = _plan(capfd, graph, space, "--env", "dev")
+    assert code == 0 and "1 more object in another environment's plan too\n" in printed
+    assert "the Deployment search (deploy/search.yaml:11) is in" not in printed
+
+
+def test_what_a_plan_lists_is_at_most_so_many_lines_and_a_count(tmp_path, capfd, monkeypatch):
+    graph, _ = _tree(tmp_path, TREE | {"extra/kustomization.yaml": "resources:\n  - ../base\n  - worker.yaml\n", "extra/worker.yaml": _reader("worker")})  # fmt: skip
+    document = json.loads(graph.read_text())
+    monkeypatch.setattr(kubernetes, "MAX_UNREAD", 2)
+    prod = kubernetes.Scope("prod", ("overlays/prod/**",))
+    not_handled = kubernetes.from_graph(document, "cred", "ml", prod, [kubernetes.Scope("dev", ("overlays/dev/**",)), kubernetes.Scope("stage", ("overlays/stage/**",))])[2]  # fmt: skip
+    assert len(not_handled) == 3 and not_handled[2] == "2 more lines not handled: see `keylineage scan`"  # fmt: skip
+    # Without environments too, by what the graph lists.
+    many = TREE | {f"more/es{n}.yaml": STORE.replace("{name: vault}", f"{{name: vault, namespace: o{n}}}") + "---\n" + _es(f"e{n}").replace(f"  name: e{n}\n", f"  name: e{n}\n  namespace: o{n}\n") for n in range(4)}  # fmt: skip
+    graph, _ = _tree(tmp_path, many)
+    lines = kubernetes.from_graph(json.loads(graph.read_text()), "cred", "ml")[2]
+    assert lines[-1] == "2 more lines not handled: see `keylineage scan`" and len(lines) == 3
+
+
+def test_a_name_a_kustomization_prefixes_or_suffixes_is_listed_not_planned(tmp_path, capfd):
+    # Stage's overlay renames every object it takes in: what the plan would name is not in the cluster.
+    plain = {k: v for k, v in TREE.items() if not k.startswith("legacy/")}
+    files = plain | {"overlays/stage/kustomization.yaml": "namePrefix: stage-\nresources:\n  - ../../base\n"}  # fmt: skip
+    graph, space = _tree(tmp_path, files)
+    code, _, err = _plan(capfd, graph, space, "--env", "stage")
+    assert code == 1 and "nothing for this plan to refresh" in err
+    assert "not handled: Deployment search (base/search.yaml:11) reads the Secret pinecone-creds, made by the ExternalSecret pinecone (base/es.yaml:10), read in overlays/stage, whose namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with --external-secret\n" in err  # fmt: skip
+    # Said once, where the plan would have taken it: not again among what the scan could not read.
+    assert err.count("whose namePrefix keylineage does not apply") == 1
+    # The others are as they were; a chain goes on without stage, and says so.
+    code, printed, err = _plan(capfd, graph, space, "--env", "dev,stage,prod")
+    assert code == 0 and "Environment stage, namespace ml: the graph shows no ExternalSecret there" in printed  # fmt: skip
+    # A workload renamed where its ExternalSecret is not: the refresh is planned, the restart listed.
+    app = {"overlays/prod/app/kustomization.yaml": "nameSuffix: -v2\nresources:\n  - worker.yaml\n", "overlays/prod/app/worker.yaml": _reader("worker"), "overlays/prod/kustomization.yaml": "resources:\n  - ../../base\n  - index.yaml\n  - app\n"}  # fmt: skip
+    graph, space = _tree(tmp_path, plain | app)
+    code, _, err = _plan(capfd, graph, space, "--env", "prod", "--out", str(tmp_path / "sync.json"))
+    assert code == 0, err
+    prod = json.loads((tmp_path / "sync.prod.json").read_text())["inputs"]
+    assert (prod["external_secrets"], prod["workloads"]) == ("pinecone", "Deployment/search, StatefulSet/index")  # fmt: skip
+    assert "Deployment worker (overlays/prod/app/worker.yaml:11) reads the Secret pinecone-creds, but was read in overlays/prod, whose nameSuffix keylineage does not apply: its name in the cluster is not worker; name it with --workload" in prod.values()  # fmt: skip
+
+
+def test_an_object_in_a_namespace_its_environment_does_not_declare_says_how_to_plan_it(
+    tmp_path, capfd
+):
+    batch = STORE.replace("{name: vault}", "{name: vault, namespace: batch}") + "---\n" + _es("batch").replace("  name: batch\n", "  name: batch\n  namespace: batch\n")  # fmt: skip
+    files = TREE | {"overlays/prod/batch.yaml": batch, "overlays/prod/kustomization.yaml": "resources:\n  - ../../base\n  - index.yaml\n  - batch.yaml\n"}  # fmt: skip
+    graph, space = _tree(tmp_path, files)
+    code, _, err = _plan(capfd, graph, space, "--env", "prod", "--out", str(tmp_path / "sync.json"))
+    assert code == 0, err
+    prod = json.loads((tmp_path / "sync.prod.json").read_text())["inputs"]
+    assert "the Secret pinecone-creds, made by the ExternalSecret batch (overlays/prod/batch.yaml:18) in namespace batch: add batch to environment prod's namespaces, or plan it with --context; no workload in the graph reads it" in prod.values()  # fmt: skip
+
+
+def test_what_the_scan_could_not_read_in_another_environment_s_files_is_counted(tmp_path, capfd):
+    files = TREE | {"overlays/prod/kustomization.yaml": "resources:\n  - ../../base\n  - index.yaml\npatches:\n  - path: patch.yaml\n"}  # fmt: skip
+    graph, space = _tree(tmp_path, files)
+    code, _, err = _plan(capfd, graph, space, "--env", "dev", "--out", str(tmp_path / "sync.json"))
+    assert code == 0, err
+    dev = json.loads((tmp_path / "sync.dev.json").read_text())["inputs"]
+    assert "1 more unresolved entry elsewhere in the graph, in another environment's files or namespace, or reading other Secrets: see `keylineage scan`" in dev.values()  # fmt: skip
+
+
+def test_options_of_kubernetes_sync_are_refused_on_every_other_recipe(capfd):
+    for option, value in (("--env", "prod"), ("--workspace", "w.toml"), ("--context", "prod"), ("--namespace", "ml"), ("--external-secret", "x"), ("--workload", "Deployment/x")):  # fmt: skip
+        capfd.readouterr()
+        assert main(["rotate", "plan", "pinecone-api-key", option, value]) == 1
+        assert f"keylineage: {option} is kubernetes-sync's: pinecone-api-key takes no {option}\n" == capfd.readouterr().err  # fmt: skip
+
+
+def test_a_later_plan_s_refusal_says_which_logs_were_not_read(tools, tmp_path, capfd, monkeypatch):  # noqa: F811  # fmt: skip
+    graph, space = _tree(tmp_path)
+    change(tools, _fresh)
+    assert _plan(capfd, graph, space, "--env", "dev,stage", "--sync-timeout", "3", "--rollout-timeout", "3", "--out", str(tmp_path / "sync.json"))[0] == 0  # fmt: skip
+    dev, stage = tmp_path / "sync.dev.json", tmp_path / "sync.stage.json"
+    assert _apply(capfd, dev)[0] == 0
+    monkeypatch.setattr(rotate_run, "MAX_LOG_BYTES", 10)
+    code, err = _apply(capfd, stage)
+    assert code == 1 and "shows that plan applied with every step ok (not read: sync.dev.json.log, which is larger than 0 MiB): apply it first" in err  # fmt: skip
+
+
+def test_a_chain_half_written_leaves_nothing_behind(tmp_path, capfd, monkeypatch):
+    graph, space = _tree(tmp_path)
+    opened = []
+
+    def failing(path: str):
+        opened.append(path)
+        if len(opened) == 2:
+            raise OSError("disk full")
+        return open(path, "w", encoding="utf-8")
+
+    monkeypatch.setattr(cli, "open_to_write", failing)
+    code, _, err = _plan(capfd, graph, space, "--env", "dev,stage", "--out", str(tmp_path / "sync.json"))  # fmt: skip
+    assert code == 1 and "disk full" in err
+    assert not list(tmp_path.glob("*sync*"))

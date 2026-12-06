@@ -128,40 +128,60 @@ def bounded(text: str) -> str:
     return text if len(text) <= MAX_TEXT else text[: MAX_TEXT - 1] + "…"
 
 
-def open_regular(path: str) -> IO[bytes]:
+def open_regular(path: str, follow: bool = True) -> IO[bytes]:
     """A file opened to read, refused unless it is a regular file: a FIFO or a device would block or never end.
 
     Args:
         path: The file to open.
+        follow: Whether a link is followed; when not, a link is refused (`OSError`).
 
     Returns:
         The file, opened for reading in binary mode.
     """
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | (0 if follow else os.O_NOFOLLOW)
+    descriptor = os.open(path, flags)
     if not stat.S_ISREG(os.fstat(descriptor).st_mode):
         os.close(descriptor)
         raise ValueError(f"{bounded(os.path.basename(path))} is not a regular file")
     return os.fdopen(descriptor, "rb")
 
 
-def open_to_write(path: str, append: bool = False) -> IO[str]:
+def open_to_write(path: str) -> IO[str]:
     """A file keylineage writes, opened without following a link: a link planted where an output goes is refused, not written through.
 
     Args:
         path: The file to write.
-        append: When True, append to the file rather than emptying it first.
 
     Returns:
-        The file, opened for writing (or appending) as UTF-8 text.
+        The file, opened for writing as UTF-8 text, emptied first.
     """
     # Not blocking: a FIFO with no reader is refused at once (ENXIO), not waited on. A device (`/dev/null`) is written, not cut.
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-    if append:
-        flags |= os.O_APPEND
-    descriptor = os.open(path, flags, 0o644)
-    if not append and stat.S_ISREG(os.fstat(descriptor).st_mode):
+    descriptor = os.open(
+        path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), 0o644
+    )
+    if stat.S_ISREG(os.fstat(descriptor).st_mode):
         os.ftruncate(descriptor, 0)
-    return os.fdopen(descriptor, "a" if append else "w", encoding="utf-8")
+    return os.fdopen(descriptor, "w", encoding="utf-8")
+
+
+def open_to_append(path: str) -> IO[str]:
+    """A file keylineage adds lines to, opened without following a link, and refused unless it is a regular file.
+
+    Args:
+        path: The file to add to; made when it is not there.
+
+    Returns:
+        The file, opened to append UTF-8 text.
+    """
+    descriptor = os.open(
+        path,
+        os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+        0o644,
+    )
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise ValueError(f"{bounded(os.path.basename(path))} is not a regular file")
+    return os.fdopen(descriptor, "a", encoding="utf-8")
 
 
 def literal_shape(value: str) -> str:
@@ -562,6 +582,8 @@ class Facts:
     kustomize_uncertain: dict[str, tuple[str, tuple[str, ...], bool]] = field(default_factory=dict)
     # Kustomize: the namespace a kustomization's `namespace:` gives each file's objects, by (unit, file).
     kustomize_namespaces: dict[tuple[str, str], str] = field(default_factory=dict)
+    # The renames (namePrefix, nameSuffix) a top-level kustomization sets on a file's objects, unapplied.
+    kustomize_renamed: dict[tuple[str, str], str] = field(default_factory=dict)
     # Python, JavaScript and TypeScript: the clients each file makes for others to import, the calls each makes on a
     # name it imports, and (by file, then name) what each file hands on from another module: the module as written,
     # and the name there (`*` for all of them). Joined in `crossfile.py` once every file is read.
