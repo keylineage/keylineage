@@ -4226,6 +4226,8 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('followups-27: an undo on a secret step is refused', 'src/keylineage/rotate/plan.py', 'if step.undo and not step.carries_secret), "")', 'if step.undo), "")'),
     ('followups-27: a runner says nothing ran in words, without the flag', 'src/keylineage/rotate/run.py', '        return False, "", NothingRan(f"{command[0]} could not be run: {err.strerror or err}")', '        return False, "", f"{command[0]} could not be run: {err.strerror or err}; {NOTHING_RUN}"'),
     ("followups-27: what a plan tells follows a step none of which ran", 'src/keylineage/rotate/run.py', '    if results[at].status == "failed" and step.fails and not results[at].nothing_ran:', '    if results[at].status == "failed" and step.fails:'),
+    ('aws24: an alias file is cut at the cap', 'src/keylineage/rotate/http.py', '    if len(data) > ALIAS_BYTES:\n', '    if False:\n'),
+    ('aws24: an alias file is read only to the cap', 'src/keylineage/rotate/http.py', '        data = opened.read(ALIAS_BYTES + 1)\n', '        data = opened.read(ALIAS_BYTES)\n'),
 ]
 
 
