@@ -427,9 +427,10 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
         environ |= {"KUBERC": "off", "KUBECTL_KUBERC": "false"}
     if command[:1] == ("aws",):
         environ = aws_environment(environ)
+    # gcloud's `--log-http` option comes before both the variable and the configuration below: no plan may give it
+    # (`argv.tool_refusal`, at load and again once filled in).
     # gcloud with `core/log_http` set in its configuration writes every HTTP answer to its log files: a new key's, made
-    # by `keys create`, too. The variable comes before the configuration; the `--log-http` option would come before the
-    # variable, and no plan may give it (`argv.tool_refusal`, at load and again once filled in).
+    # by `keys create`, too. The variable comes before the configuration.
     return {
         **environ,
         "AWS_PAGER": "",
