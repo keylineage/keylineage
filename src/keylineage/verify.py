@@ -49,6 +49,7 @@ from .rotate import stores
 from .rotate.http import unshared
 from .rotate.plan import PlanError
 from .vault_probe import MOUNT
+from .workdir import BundleAbove, empty
 
 TIMEOUT_SECONDS = 60
 MAX_VALUE_BYTES = 1024 * 1024
@@ -374,15 +375,17 @@ def account_reached(options: Options) -> str:
         The account's twelve digits, or an empty string.
     """
     try:
-        done = subprocess.run(
-            account_command(options),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=TIMEOUT_SECONDS,
-            check=False,
-            env=_aws_plain(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        with empty() as folder:
+            done = subprocess.run(
+                account_command(options),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=TIMEOUT_SECONDS,
+                check=False,
+                env=_aws_plain(),
+                cwd=folder,
+            )
+    except (OSError, subprocess.TimeoutExpired):  # `BundleAbove` among them
         return ""
     said = done.stdout.decode("ascii", "replace").strip()
     return said if done.returncode == 0 and ACCOUNT.fullmatch(said) else ""
@@ -415,15 +418,17 @@ def history_kept(options: Options) -> str:
         f"whether the aws profile keeps the tool's history could not be asked ({' '.join(command)})"
     )
     try:
-        done = subprocess.run(
-            command,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=TIMEOUT_SECONDS,
-            check=False,
-            env=_aws_plain(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        with empty() as folder:
+            done = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=TIMEOUT_SECONDS,
+                check=False,
+                env=_aws_plain(),
+                cwd=folder,
+            )
+    except (OSError, subprocess.TimeoutExpired):  # `BundleAbove` among them
         return asked
     said = done.stdout.decode("utf-8", "replace").strip()
     if done.returncode == 0 and said == HISTORY_ENABLED:
@@ -471,63 +476,68 @@ def piped(read: Read, key: bytes, *asked: str) -> tuple[str, int, str]:
             for name, value in plain.items()
             if not name.startswith("DATABRICKS_") or name == "DATABRICKS_CONFIG_FILE"
         }
-    with tempfile.TemporaryFile() as said:
-        try:
-            tool = subprocess.Popen(
-                read.command,
-                stdin=subprocess.DEVNULL,
+    try:
+        with tempfile.TemporaryFile() as said, empty() as folder:
+            try:
+                tool = subprocess.Popen(
+                    read.command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=said,
+                    cwd=folder,
+                    env={
+                        **(aws_environment(plain) if read.command[0] == "aws" else plain),
+                        "NO_COLOR": "1",
+                    },
+                )
+            except OSError as err:
+                return (
+                    "",
+                    0,
+                    f"{read.command[0]} could not be run: {bounded(err.strerror or str(err))}",
+                )
+            hasher = subprocess.Popen(
+                [sys.executable, "-I", "-c", HASHER, read.mode, read.field, *asked],
+                stdin=tool.stdout,
                 stdout=subprocess.PIPE,
-                stderr=said,
-                env={
-                    **(aws_environment(plain) if read.command[0] == "aws" else plain),
-                    "NO_COLOR": "1",
-                },
+                stderr=subprocess.DEVNULL,
+                cwd=folder,
+                env={**plain, "KEYLINEAGE_HMAC_KEY": key.hex()},
             )
-        except OSError as err:
-            return (
-                "",
-                0,
-                f"{read.command[0]} could not be run: {bounded(err.strerror or str(err))}",
-            )
-        hasher = subprocess.Popen(
-            [sys.executable, "-I", "-c", HASHER, read.mode, read.field, *asked],
-            stdin=tool.stdout,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env={**plain, "KEYLINEAGE_HMAC_KEY": key.hex()},
-        )
-        tool.stdout.close()  # type: ignore[union-attr]  # keylineage's own end: the value is never read here
-        try:
-            printed, _ = hasher.communicate(timeout=TIMEOUT_SECONDS)
-            code = tool.wait(timeout=TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            tool.kill()
-            hasher.kill()
-            tool.wait()
-            hasher.wait()
-            return "", 0, f"no answer in {TIMEOUT_SECONDS} seconds"
-        # A value too large stops the digest, and so breaks the tool's pipe: that is what is said, not the tool's failure.
-        if hasher.returncode == 3:
-            return "", 3, HASHER_SAYS[3]
-        if code != 0:
-            said.seek(0)
-            first = next(
-                (
-                    line
-                    for line in said.read(4096).decode("utf-8", "replace").splitlines()
-                    if line.strip()
-                ),
-                "",
-            )
-            text = " ".join(
-                first.split()
-            )  # the first line only: what a tool says after it is no business of this
-            return (
-                "",
-                0,
-                f"{read.command[0]} failed ({scrubbed(bounded(text)) if text else f'exit code {code}'})",
-            )
-        return printed.decode("ascii", "replace").strip(), hasher.returncode, ""
+            tool.stdout.close()  # type: ignore[union-attr]  # keylineage's own end: the value is never read here
+            try:
+                printed, _ = hasher.communicate(timeout=TIMEOUT_SECONDS)
+                code = tool.wait(timeout=TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                tool.kill()
+                hasher.kill()
+                tool.wait()
+                hasher.wait()
+                return "", 0, f"no answer in {TIMEOUT_SECONDS} seconds"
+            # A value too large stops the digest, and so breaks the tool's pipe: that is what is said, not the tool's failure.
+            if hasher.returncode == 3:
+                return "", 3, HASHER_SAYS[3]
+            if code != 0:
+                said.seek(0)
+                first = next(
+                    (
+                        line
+                        for line in said.read(4096).decode("utf-8", "replace").splitlines()
+                        if line.strip()
+                    ),
+                    "",
+                )
+                text = " ".join(
+                    first.split()
+                )  # the first line only: what a tool says after it is no business of this
+                return (
+                    "",
+                    0,
+                    f"{read.command[0]} failed ({scrubbed(bounded(text)) if text else f'exit code {code}'})",
+                )
+            return printed.decode("ascii", "replace").strip(), hasher.returncode, ""
+    except BundleAbove as err:
+        return "", 0, f"{read.command[0]} could not be run: {bounded(err.strerror or str(err))}"
 
 
 def run_pair(read: Read, key: bytes) -> tuple[str, str]:

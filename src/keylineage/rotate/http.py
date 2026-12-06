@@ -30,6 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from ..model import bounded
+from ..workdir import unsteered
 
 PROGRAM = "curl"
 MAX_SECONDS = "60"
@@ -114,11 +115,16 @@ def unshared(environ: Mapping[str, str]) -> dict[str, str]:
         environ: The environment the program would be given.
 
     Returns:
-        The environment without the variables in `ADMIN_KEYS` and `KEY_LOG`.
+        The environment without the variables in `ADMIN_KEYS` and `KEY_LOG`, nor those that make a program run other
+        code, or read a Databricks bundle, first (`workdir.unsteered`).
     """
-    return {
-        name: value for name, value in environ.items() if name not in ADMIN_KEYS and name != KEY_LOG
-    }
+    return unsteered(
+        {
+            name: value
+            for name, value in environ.items()
+            if name not in ADMIN_KEYS and name != KEY_LOG
+        }
+    )
 
 
 def request(

@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
-from .. import settings
+from .. import settings, workdir
 from ..model import bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
@@ -410,9 +410,10 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     unset = (http.ADMIN_KEYS - given) | {http.KEY_LOG} | (set(CURL_UNSET) if curl else set())
     unset |= _github_unset(command)
     # No trace of a tool's HTTP traffic, which would hold the value it carries, as `copies verify` runs its tools.
+    # Nor what makes a program run other code, or read a Databricks bundle, first (`workdir.unsteered`).
     environ = {
         name: value
-        for name, value in os.environ.items()
+        for name, value in workdir.unsteered(os.environ).items()
         if name not in unset and not _TRACES.search(name)
     }
     if command[:1] == ("databricks",) and "--profile" in command:
@@ -438,8 +439,8 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     }
 
 
-def _read_step(command: tuple[str, ...]) -> tuple[bool, str, str]:
-    """One program whose output is not a secret: what it printed, or the first line of its complaint."""
+def _read_step(command: tuple[str, ...], folder: str) -> tuple[bool, str, str]:
+    """One program whose output is not a secret, run in `folder`: what it printed, or the first line of its complaint."""
     try:
         done = subprocess.run(
             list(command),
@@ -448,6 +449,7 @@ def _read_step(command: tuple[str, ...]) -> tuple[bool, str, str]:
             env=_environment(command),
             timeout=STEP_TIMEOUT_SECONDS,
             check=False,
+            cwd=folder,
         )
     except subprocess.TimeoutExpired:
         return False, "", f"no answer in {STEP_TIMEOUT_SECONDS} seconds"
@@ -501,8 +503,8 @@ def _wait(process: subprocess.Popen, output: object | None) -> int | None:
                 return None
 
 
-def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]:
-    """Programs joined so that each one's output is the next one's input, with none of it read here.
+def _secret_step(pipeline: tuple[tuple[str, ...], ...], folder: str) -> tuple[bool, str, str]:
+    """Programs joined so that each one's output is the next one's input, with none of it read here, all run in `folder`.
 
     Each program runs to its end before the next one starts, and the next starts only if it
     succeeded: a tool that failed must never hand an empty value on to be stored. Until then the
@@ -519,6 +521,7 @@ def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]
                     stdout=subprocess.DEVNULL if last else subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     env=_environment(command),
+                    cwd=folder,
                 )
             except OSError as err:
                 # The program that makes the value never started: it made nothing.
@@ -572,7 +575,16 @@ def run_pipeline(
     Returns:
         Tuple of `(ok, output, error_detail)`.
     """
-    return _secret_step(pipeline) if carries_secret else _read_step(pipeline[0])
+    # Every program runs in a fresh, empty folder, never the one keylineage was started in (`workdir`).
+    try:
+        with workdir.empty() as folder:
+            if carries_secret:
+                return _secret_step(pipeline, folder)
+            return _read_step(pipeline[0], folder)
+    except workdir.BundleAbove as err:
+        unrun = f"{pipeline[0][0]} could not be run: {err.strerror}"
+        # Nothing ran, so a step that would make a value made none.
+        return False, "", f"{unrun}: {NOTHING_MADE}" if carries_secret else unrun
 
 
 @dataclass(frozen=True)

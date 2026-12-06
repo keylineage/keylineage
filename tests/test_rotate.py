@@ -1332,8 +1332,8 @@ def test_a_databricks_command_that_names_its_profile_takes_no_other_databricks_s
         "run",
         lambda *a, **k: type("D", (), {"returncode": 0, "stdout": b"", "stderr": b""})(),
     )
-    rotate_run._read_step(("databricks", "tokens", "list", "--profile", "one"))
-    rotate_run._secret_step((("true",), ("databricks", "x", "--profile", "one")))
+    rotate_run._read_step(("databricks", "tokens", "list", "--profile", "one"), "/")
+    rotate_run._secret_step((("true",), ("databricks", "x", "--profile", "one")), "/")
     assert seen == [
         ("databricks", "tokens", "list", "--profile", "one"),
         ("true",),
