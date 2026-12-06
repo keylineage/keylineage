@@ -63,7 +63,7 @@ from .remote import fetch as remote_fetch
 from .remote import inventory
 from .remote.discover import discover
 from .report import explain, summary
-from .rotate import datadog, fanout, guard, kubernetes, recipes
+from .rotate import datadog, fanout, guard, http, kubernetes, recipes
 from .rotate import plan as rotate_plan
 from .rotate import run as rotate_run
 from .scan import AVP_BACKENDS, scan, to_json
@@ -502,6 +502,25 @@ def _probe(args: argparse.Namespace) -> int:
     return 0 if document["complete"] else INCOMPLETE
 
 
+def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str, ...]) -> None:
+    """Refuse an aws probe before its first aws command where this shell or the profile names an endpoint.
+
+    The probe's aws goes to AWS's own endpoint (`http.aws_environment`): where its user names a stand-in, AWS itself
+    is not asked unawares (`http.aws_place_refusal`).
+    """
+    if not aws_probe.PROFILE.fullmatch(profile) or profile.startswith("-"):
+        raise ValueError("profile must be a plain profile name")
+
+    def ask(asked: str, setting: str) -> tuple[int | None, str, str]:
+        code, out, error = run_tool(http.aws_setting(asked, setting))
+        first = next(iter(error.strip().splitlines()), "")
+        return code, out.decode("utf-8", "replace").strip(), bounded(first) or f"exit code {code}"
+
+    refused = http.aws_place_refusal([profile], ask, os.environ, services)
+    if refused:
+        raise ValueError(refused)
+
+
 def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict, str]:
     """The record of the probe asked for, and its summary as text."""
 
@@ -511,6 +530,7 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
     if args.what == aws_reads.KIND:
         pause = aws_reads.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         profile, chosen = _aws_profile(args)
+        _aws_place(profile, run_tool, ("CLOUDTRAIL", "EC2", "STS"))
         regions = aws_probe.enabled_regions(profile, run_tool) if args.all_regions else args.region
         if not regions:
             raise ValueError(
@@ -559,6 +579,7 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
     elif args.what == aws_probe.KIND:
         pause = aws_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         profile, chosen = _aws_profile(args)
+        _aws_place(profile, run_tool, ("EC2", "SECRETS_MANAGER", "SSM", "STS"))
         regions = aws_probe.enabled_regions(profile, run_tool) if args.all_regions else args.region
         document = aws_probe.probe_aws(profile, regions, run_tool, now, time.sleep, pause) | {
             "profile_from": chosen
@@ -1341,10 +1362,15 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
             else ([guard.NOT_CHECKED] if stores else [])
         )
         if args.credential:
+            # A copy left out though a plan could write it is said so: the approver sees what the plan does not do.
+            could = fanout.written_by_hand(graph, by_hand) if by_hand and graph is not None else []
             above += [
                 *(
                     [f"Copies of {args.credential} replaced by hand (not part of the plan):"]
-                    + [f"  {entry}" for entry in by_hand]
+                    + [
+                        f"  {entry}" + (", though a plan could write it" if entry in could else "")
+                        for entry in by_hand
+                    ]
                     if by_hand
                     else []
                 ),
