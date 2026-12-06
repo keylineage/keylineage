@@ -8,22 +8,24 @@ find it in anything keylineage prints or writes, or on any command line.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from fake_pinecone import NEW_VALUE, OLD, ORGANIZATION, PROJECT
 
-from keylineage import verify
+from keylineage import copyfind, probe, verify
 from keylineage.cli import main
 from keylineage.model import SCHEMA
-from keylineage.rotate import fanout, guard, recipes, stores
+from keylineage.rotate import fanout, guard, http, recipes, stores
 from keylineage.rotate import run as rotate_run
-from keylineage.rotate.plan import Plan, PlanError, Step, choose, fill
+from keylineage.rotate.plan import Plan, PlanError, Step, choose, fill, from_document
 
 PARAMETER = "aws-ssm:/ml/pinecone/api-key"
 SCOPED = "aws-ssm:[123456789012/eu-west-1]/ml/pinecone/api-key"
@@ -299,8 +301,8 @@ def test_a_parameter_in_its_region_is_written_there_from_its_account(tools, tmp_
     capfd.readouterr()
     assert held(tools)["ssm"]["/ml/pinecone/api-key"]["Value"] == NEW_VALUE
     asked = [c for c in calls(tools) if c[0] == "aws"]
-    assert [c[1:3] for c in asked] == [["configure", "get"], ["sts", "get-caller-identity"], ["ssm", "describe-parameters"], ["ssm", "describe-parameters"], ["ssm", "put-parameter"]]  # fmt: skip
-    assert all(c[3:5] == ["--region", "eu-west-1"] for c in asked[2:])
+    assert [c[1:3] for c in asked] == [["sts", "get-caller-identity"], ["ssm", "describe-parameters"], ["ssm", "describe-parameters"], ["ssm", "put-parameter"]]  # fmt: skip
+    assert all(c[3:5] == ["--region", "eu-west-1"] for c in asked[1:])
     assert asked[-1][-7:-3] == ["--key-id", "alias/ml-keys", "--tier", "Standard"]
 
 
@@ -346,7 +348,8 @@ def test_a_key_made_that_could_not_be_written_to_a_parameter_is_deleted_again(
         "1234abcd-12ab-34cd-56ef-1234567890ab",
         "arn:aws:kms:eu-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
         "arn:aws:kms:eu-west-1:123456789012:alias/ml-keys",  # an alias's ARN
-        "alias/" + "k" * 250,  # 256 characters, as many as PutParameter takes
+        "alias/" + "k" * 250,  # 256 characters, an alias's longest
+        "arn:aws:kms:eu-west-1:123456789012:alias/" + "k" * 250,  # the ARN of the longest alias
     ],
 )
 def test_a_kms_key_in_any_form_aws_gives_is_kept(key):
@@ -355,7 +358,7 @@ def test_a_kms_key_in_any_form_aws_gives_is_kept(key):
 
 @pytest.mark.parametrize(
     "key",
-    ["alias/" + "k" * 251, "file:///etc/passwd", "-x", "alias/a b", "a=b", "'x'", "https://x", ""],
+    ["alias/" + "k" * 295, "file:///etc/passwd", "-x", "alias/a b", "a=b", "'x'", "https://x", ""],
 )
 def test_a_kms_key_that_is_too_long_or_not_plain_is_not(key):
     assert not re.fullmatch(stores.SSM_KEY, key)
@@ -365,8 +368,9 @@ def test_a_kms_key_that_is_too_long_or_not_plain_is_not(key):
 
 
 def test_a_profile_that_keeps_the_aws_history_stops_the_plan_before_any_step_check_or_apply(
-    tools, tmp_path, capfd
+    tools, tmp_path, capfd, monkeypatch
 ):
+    monkeypatch.setattr(rotate_run, "ASK", None)
     start(tools, {"/ml/pinecone/api-key": parameter()})
     state = held(tools) | {"cli_history": {"": "enabled"}}
     (tools / "state.json").write_text(json.dumps(state))
@@ -406,25 +410,35 @@ def test_the_history_is_asked_of_each_profile_a_plan_s_values_pass_through():
     ))  # fmt: skip
     asked: list = []
 
-    def run(pipeline, secret):
-        asked.append(pipeline)
-        return (True, "enabled", "") if "dev" in pipeline[0] else (False, "", "exit code 1")
+    def ask(profile, setting):
+        asked.append((profile, setting))
+        return (0, "enabled", "") if profile == "dev" else (1, "", "exit code 1")
 
-    assert rotate_run.history_refusal(plan, run) == (
+    assert rotate_run.history_refusal(plan, ask) == (
         "the aws profile dev keeps a history of what the aws tool sends and is answered (cli_history = enabled), "
         "which would keep the new key's value in ~/.aws/cli/history: turn it off "
         "(aws --profile dev configure set cli_history disabled) and run this again"
     )
-    assert asked == [(("aws", "--profile", "dev", "configure", "get", "cli_history"),)]
+    assert asked == [("dev", "cli_history")]
     asked.clear()
-    assert rotate_run.history_refusal(plan, lambda pipeline, secret: (asked.append(pipeline), (False, "", "exit code 1"))[1]) == ""  # fmt: skip
+    assert rotate_run.history_refusal(plan, lambda p, s: (asked.append((p, s)), (1, "", "exit code 1"))[1]) == ""  # fmt: skip
     # Each profile a value passes through, once; a read's is not asked.
-    assert [p[0][2] for p in asked] == ["dev", "ops"]
+    assert [p for p, _ in asked] == ["dev", "ops"]
+    # Not set, though the tool warns on stderr (the logic re-check of #24, 2); set otherwise, or printed nothing.
+    for answer in (
+        (1, "", "Warning: Python 3.8 is no longer supported"),
+        (0, "disabled", ""),
+        (0, "", ""),
+    ):
+        assert rotate_run.history_refusal(plan, lambda p, s, a=answer: a) == ""
     # A question that could not be answered stops the plan: whether the history is kept is not known.
+    assert rotate_run.history_refusal(plan, lambda p, s: (1, "x", "odd")).startswith(
+        "whether the aws profile dev"
+    )
     assert rotate_run.history_refusal(
         plan,
-        lambda pipeline, secret: (
-            False,
+        lambda p, s: (
+            255,
             "",
             "aws: [ERROR]: The config profile (dev) could not be found",
         ),
@@ -433,10 +447,10 @@ def test_the_history_is_asked_of_each_profile_a_plan_s_values_pass_through():
         "(aws --profile dev configure get cli_history): aws: [ERROR]: The config profile (dev) could not be found"
     )
     odd = Plan("r", "p", (), (step(("aws", "--profile", "-x", "ssm", "put-parameter")),))
-    assert rotate_run.history_refusal(odd, run) == "the aws profile '-x' is not a plain name"
+    assert rotate_run.history_refusal(odd, ask) == "the aws profile '-x' is not a plain name"
     # A plan with no aws program carrying a value asks nothing.
     assert (
-        rotate_run.history_refusal(Plan("r", "p", (), (step(("vault", "kv", "patch")),)), run) == ""
+        rotate_run.history_refusal(Plan("r", "p", (), (step(("vault", "kv", "patch")),)), ask) == ""
     )
 
 
@@ -530,10 +544,11 @@ def test_copies_verify_reads_no_aws_copy_where_the_profile_keeps_the_aws_history
     programs.mkdir()
     said = tmp_path / "said"
     program = programs / "aws"
-    program.write_text(f"#!{sys.executable}\nimport json, os, sys\nopen({str(tmp_path / 'env')!r}, 'w').write(json.dumps(sorted(os.environ)))\nopen({str(tmp_path / 'argv')!r}, 'w').write(json.dumps(sys.argv[1:]))\nsys.stdout.write(open({str(said)!r}).read())\nsys.exit(int(os.environ.get('CODE', '0')))\n")  # fmt: skip
+    # Only `cli_history` is set: an endpoint, a services section and a data path are not (1, and nothing printed).
+    program.write_text(f"#!{sys.executable}\nimport json, os, sys\nif sys.argv[-1] != 'cli_history':\n    sys.exit(1)\nopen({str(tmp_path / 'env')!r}, 'w').write(json.dumps(sorted(os.environ)))\nopen({str(tmp_path / 'argv')!r}, 'w').write(json.dumps(sys.argv[1:]))\nsys.stdout.write(open({str(said)!r}).read())\nsys.stderr.write(os.environ.get('WARN', ''))\nsys.exit(int(os.environ.get('CODE', '0')))\n")  # fmt: skip
     program.chmod(program.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("PATH", f"{programs}{os.pathsep}/usr/bin{os.pathsep}/bin")
-    monkeypatch.setenv("AWS_ENDPOINT_URL_SSM", "https://127.0.0.1:9")
+    monkeypatch.setenv("AWS_CA_BUNDLE", "/tmp/ca.pem")
     said.write_text("enabled\n")
     why = verify.history_kept(verify.Options("ops"))
     assert why.startswith(
@@ -546,7 +561,7 @@ def test_copies_verify_reads_no_aws_copy_where_the_profile_keeps_the_aws_history
         "get",
         "cli_history",
     ]
-    assert "AWS_ENDPOINT_URL_SSM" not in json.loads((tmp_path / "env").read_text())
+    assert "AWS_CA_BUNDLE" not in json.loads((tmp_path / "env").read_text())
     ran: list = []
 
     def run(read, key):
@@ -560,6 +575,9 @@ def test_copies_verify_reads_no_aws_copy_where_the_profile_keeps_the_aws_history
     # Not set: nothing printed, and 1. Set otherwise: read.
     said.write_text("")
     monkeypatch.setenv("CODE", "1")
+    assert verify.history_kept(verify.Options()) == ""
+    # Not set, though the tool warns on stderr (the logic re-check of #24, 2).
+    monkeypatch.setenv("WARN", "Warning: Python 3.8 is no longer supported\n")
     assert verify.history_kept(verify.Options()) == ""
     monkeypatch.setenv("CODE", "0")
     said.write_text("disabled\n")
@@ -607,3 +625,652 @@ def test_a_kms_key_of_any_other_shape_is_never_filled_into_a_write(key):
     # Its shape is the read's that took it: a value another read took, or none, is a plain id.
     assert rotate_run._shape(name, takers).pattern == stores.SSM_KEY
     assert rotate_run._shape(name, {name: "[a-z/]+"}) is rotate_run._PLAIN_FILLED
+
+
+# --- The re-checks of #15: an endpoint named, the history file, copies find --------------------------
+
+
+def test_a_plan_with_aws_steps_is_not_run_where_this_shell_names_an_endpoint(
+    tools, tmp_path, capfd, monkeypatch
+):
+    start(tools, {"/ml/pinecone/api-key": parameter()})
+    plan, approved = planned(tmp_path, capfd, PARAMETER)
+    for name in ("AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSM"):
+        monkeypatch.setenv(name, "http://localhost:4566")
+        assert main(["rotate", "check", str(plan)]) == 1
+        assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
+        assert (
+            f"{name} is set: keylineage's aws commands go only to AWS's own endpoint, never to one this shell names "
+            "(a stand-in such as LocalStack is not asked); unset it to act on AWS"
+        ) in capfd.readouterr().err
+        monkeypatch.delenv(name)
+    # Nothing ran: not a question, not a step.
+    assert not (tools / "log").exists() or calls(tools) == []
+    # Set but empty, it names none.
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "")
+    assert main(["rotate", "check", str(plan)]) == 0
+
+
+@pytest.mark.parametrize(
+    ("setting", "value", "what"),
+    [
+        ("endpoint_url", "http://localhost:4566", "an endpoint"),
+        # A services section names an endpoint for each service (the re-checks of #24, 1).
+        ("services", "local", "a services section of endpoints"),
+        ("data_path", "/home/me/models", "a data path, whose endpoint rule sets may name any host"),
+        # The security re-check of #24 (4a67515), 5: a CA bundle trusts whatever CA it holds.
+        (
+            "ca_bundle",
+            "/home/me/proxy.pem",
+            "a CA bundle, which the tool trusts in place of its own CAs",
+        ),
+    ],
+)
+def test_a_plan_with_aws_steps_is_not_run_where_the_profile_names_an_endpoint(
+    tools, tmp_path, capfd, monkeypatch, setting, value, what
+):
+    monkeypatch.setattr(rotate_run, "ASK", None)
+    start(tools, {"/ml/pinecone/api-key": parameter()})
+    state = held(tools) | {setting: {"": value}}
+    (tools / "state.json").write_text(json.dumps(state))
+    plan, approved = planned(tmp_path, capfd, PARAMETER)
+    assert main(["rotate", "check", str(plan)]) == 1
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
+    assert (
+        f"the aws profile this shell selects names {what} ({setting}): keylineage's aws commands go only to "
+        "AWS's own endpoint; use a profile that names none to act on AWS"
+    ) in capfd.readouterr().err
+    assert [c for c in calls(tools) if c[1] != "configure"] == []
+    # Not set (configure get ends with 1), it runs.
+    (tools / "state.json").write_text(json.dumps(held(tools) | {setting: {}}))
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 0
+
+
+def test_the_endpoint_is_asked_of_every_profile_a_plan_s_aws_commands_run_under(monkeypatch):
+    read = Step("r", "x", "read", (("aws", "sts", "get-caller-identity", "--profile", "reads"),))
+    undo = Step("u", "x", "delete", (("aws", "iam", "delete-access-key", "--profile=undo"),))
+    made = Step("m", "x", "create", (("aws", "iam", "create-access-key"),), undo=(undo,))
+    filled = Step("f", "x", "read", (("aws", "sts", "get-caller-identity", "--profile", "<<x>>"),))
+    plan = Plan("r", "p", (), (read, made, filled))
+    asked: list[tuple[str, str]] = []
+
+    def ask(profile, setting):
+        asked.append((profile, setting))
+        return (0, "http://localhost:4566", "") if profile == "undo" else (1, "", "exit code 1")
+
+    assert rotate_run.endpoint_refusal(plan, ask).startswith(
+        "the aws profile undo names an endpoint (endpoint_url)"
+    )
+    settings = ["endpoint_url", "services", "data_path", "ca_bundle"]
+    assert asked == [(p, s) for p in ("", "reads") for s in settings] + [("undo", "endpoint_url")]
+    assert rotate_run.endpoint_refusal(plan, lambda p, s: (0, "", "")) == ""
+    # Not set, though the tool warns on stderr (the logic re-check of #24, 2).
+    assert rotate_run.endpoint_refusal(plan, lambda p, s: (1, "", "Warning: an old Python")) == ""
+    assert rotate_run.endpoint_refusal(plan, lambda p, s: (1, "x", "")).startswith("whether")
+    assert rotate_run.endpoint_refusal(plan, lambda p, s: (None, "", "no answer")).startswith(
+        "whether"
+    )
+    assert rotate_run.endpoint_refusal(
+        plan, lambda p, s: (255, "", "aws: [ERROR]: no such profile")
+    ) == (
+        "whether the aws profile this shell selects names an endpoint could not be asked "
+        "(aws configure get endpoint_url): aws: [ERROR]: no such profile"
+    )
+    odd = Plan("r", "p", (), (Step("o", "x", "read", (("aws", "--profile", "-x", "sts"),)),))
+    assert rotate_run.endpoint_refusal(odd, ask) == "the aws profile '-x' is not a plain name"
+    # No aws command: nothing asked, whatever the shell sets.
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://localhost:4566")
+    vault = Plan("r", "p", (), (Step("v", "x", "read", (("vault", "kv", "get"),)),))
+    assert rotate_run.endpoint_refusal(vault, ask) == ""
+    assert rotate_run.ask_setting.__name__ == "ask_setting"
+
+
+def test_every_aws_command_keeps_no_history_and_loads_no_data_of_the_shell_s(monkeypatch):
+    monkeypatch.setenv("AWS_DATA_PATH", "/tmp/rules")
+    for given in (
+        rotate_run._environment(("aws", "ssm", "put-parameter")),
+        verify._aws_plain(),
+        probe._environment(("aws", "sts", "get-caller-identity")),
+    ):
+        assert given["AWS_CLI_HISTORY_FILE"] == os.devnull
+        assert "AWS_DATA_PATH" not in given
+        assert given["AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"] == "true"
+    # A probe's other tools are given theirs.
+    assert probe._environment(("az", "account", "show"))["AWS_DATA_PATH"] == "/tmp/rules"
+
+
+def test_copies_find_reads_no_aws_value_where_the_profile_keeps_the_aws_history():
+    found = [
+        copyfind.Candidate("aws-ssm:/ml/key", ("x",)),
+        copyfind.Candidate("aws-sm:app/key", ("x",)),
+        copyfind.Candidate("vault:[secret]ml/key#k", ("x",)),
+    ]
+    asked: list = []
+    read: list = []
+
+    def kept(options):
+        asked.append(options)
+        return "the aws profile keeps a history"
+
+    def run(how, key, show):
+        read.append(how.entry)
+        return [], "not here"
+
+    text, code = copyfind.find(found, verify.Options(), {}, run=run, kept=kept)
+    assert read == ["vault:[secret]ml/key#k"]
+    assert len(asked) == 1  # asked once
+    assert code == 3 and text.count("the aws profile keeps a history") == 2
+
+
+def _answers(**by_step: str):
+    sent: list[tuple] = []
+
+    def run(pipeline, secret):
+        sent.append(pipeline)
+        word = next((w for w in pipeline[0] if w in by_step), None)
+        return True, by_step.get(word or "", ""), ""
+
+    return run, sent
+
+
+def test_a_value_is_filled_in_by_the_shape_of_the_read_that_took_it_not_of_one_declared_later():
+    plain = Step("plain", "x", "read", (("aws", "sts", "get-caller-identity", "--query", "Account"),), capture="key")  # fmt: skip
+    write = Step("write", "x", "write", (("aws", "ssm", "put-parameter", "--name", "/p", "--key-id", "<<key>>"),))  # fmt: skip
+    kms = Step(
+        "kms",
+        "x",
+        "read",
+        (("aws", "ssm", "describe-parameters"),),
+        matches=stores.SSM_KEY,
+        capture="key",
+    )
+    run, sent = _answers(**{"get-caller-identity": "alias/x"})
+    results = rotate_run.execute(Plan("r", "p", (), (plain, write, kms)), False, run)
+    # A plain read took it: as a plain id, `alias/x` is not filled in, though a later read of the name takes KMS keys.
+    assert (results[1].id, results[1].status) == ("write", "failed")
+    assert "<<key>> is not a plain id" in results[1].detail
+    assert not any("put-parameter" in p[0] for p in sent)
+
+
+def test_a_kms_key_longer_than_a_plain_id_is_taken_and_filled_in_by_its_own_shape():
+    long_alias = "arn:aws:kms:eu-west-1:123456789012:alias/" + "a" * 210
+    assert len(long_alias) > 200 and re.fullmatch(stores.SSM_KEY, long_alias)
+    kms = Step(
+        "kms",
+        "x",
+        "read",
+        (("aws", "ssm", "describe-parameters"),),
+        matches=stores.SSM_KEY,
+        capture="key",
+    )
+    write = Step("write", "x", "write", (("aws", "ssm", "put-parameter", "--name", "/p", "--key-id", "<<key>>"),))  # fmt: skip
+    run, sent = _answers(**{"describe-parameters": long_alias})
+    results = rotate_run.execute(Plan("r", "p", (), (kms, write)), False, run)
+    assert [r.status for r in results] == ["ok", "ok"]
+    assert sent[-1][0][-1] == long_alias
+    # A plain read is still held to a plain id's length.
+    plain = Step("plain", "x", "read", (("aws", "sts", "get-caller-identity"),), capture="key")
+    run, _ = _answers(**{"get-caller-identity": "a" * 201})
+    (result,) = rotate_run.execute(Plan("r", "p", (), (plain,)), False, run)
+    assert result.detail == "the output is not plain enough to use in a later step"
+
+
+def test_a_parameter_of_the_longest_name_aws_allows_is_planned_and_written_end_to_end(
+    tools, tmp_path, capfd
+):
+    name = "/" + "p" * 1010
+    longest = f"aws-ssm:{name}"
+    start(tools, {name: parameter()})
+    plan, approved = planned(tmp_path, capfd, VAULT, longest)
+    document = json.loads(plan.read_text())
+    copy = next(step for step in document["steps"] if step["id"] == "copy-to-store-2")
+    # The text names it by its start and end; the command names it whole.
+    digest = hashlib.sha256(longest.encode()).hexdigest()[:6]
+    assert (
+        copy["says"]
+        == f"Copy the new value from {VAULT} to aws-ssm:/{'p' * 15}…(1019, #{digest})…{'p' * 23}"
+    )
+    assert name in copy["pipeline"][-1]
+    assert all(len(step["says"]) <= 200 for step in document["steps"])
+    assert main(["rotate", "check", str(plan)]) == 0
+    assert main(["rotate", "apply", str(plan), "--approve", approved]) == 0
+    capfd.readouterr()
+    assert held(tools)["ssm"][name]["Value"] == NEW_VALUE
+
+
+def test_a_name_is_shown_whole_up_to_its_bound_and_by_its_ends_past_it():
+    assert stores.shown("a" * stores.SHOWN) == "a" * stores.SHOWN
+    text = "a" * 30 + "b" * 31
+    past = stores.shown(text)
+    digest = hashlib.sha256(text.encode()).hexdigest()[:6]
+    assert past == "a" * 24 + f"…(61, #{digest})…" + "b" * 23
+    # Two names that differ only in their middle are told apart (the contract re-check of #24).
+    assert stores.shown("a" * 40 + "x" + "a" * 40) != stores.shown("a" * 81)
+
+
+def test_a_copy_replaced_by_hand_that_a_plan_could_write_is_said_so_over_the_plan(tmp_path, capfd):
+    other = "aws-ssm:/ml/other"
+    graph = tmp_path / "graph.json"
+    graph.write_text(json.dumps(copies_of(VAULT, PARAMETER, other, types={other: "String"})))
+    assert main(["rotate", "plan", "pinecone-api-key", f"--organization={ORGANIZATION}", "--project", PROJECT, "--old-key", OLD, "--name", NAME, "--credential", "pinecone-prod", "--graph", str(graph), "--by-hand", PARAMETER, "--by-hand", other, "--out", str(tmp_path / "p.json")]) == 0  # fmt: skip
+    out = capfd.readouterr().out
+    assert (
+        "Copies of pinecone-prod replaced by hand (not part of the plan):\n"
+        f"  {PARAMETER}, though a plan could write it\n"
+        f"  {other}\n"
+    ) in out
+    assert fanout.written_by_hand(copies_of(VAULT), []) == []
+
+
+def test_a_plan_that_runs_aws_ssm_is_schema_1_1_and_a_1_0_document_of_one_is_refused():
+    plan = recipes.build(
+        "azure-storage-key",
+        "introduce",
+        {"account": "acct", "resource_group": "rg", "in_use": "key1", "store": [PARAMETER]},
+    )
+    assert plan.schema == "1.1"
+    assert not any(field for s in plan.steps for field in ("waits", "differs", "by_name", "retry") if getattr(s, field))  # fmt: skip
+    document = plan.document()
+    assert from_document(json.loads(json.dumps(document))).hash == plan.hash
+    with pytest.raises(PlanError, match=r"its steps are those of schema 1\.1"):
+        from_document(document | {"schema": "1.0"})
+    # A plan that runs no aws ssm command keeps 1.0, and its hash.
+    other = recipes.build(
+        "azure-storage-key",
+        "introduce",
+        {
+            "account": "acct",
+            "resource_group": "rg",
+            "in_use": "key1",
+            "store": ["aws-sm:app/key"],
+        },
+    )
+    assert other.schema == "1.0"
+
+
+# --- The re-checks of #24: copies and probes stop where an endpoint is named ---------------------------
+
+ENDPOINT_SAID = (
+    "AWS_ENDPOINT_URL is set: keylineage's aws commands go only to AWS's own endpoint, never to one this shell "
+    "names (a stand-in such as LocalStack is not asked); unset it to act on AWS"
+)
+IN_ACCOUNT = "aws-sm:[111111111111/eu-west-1]prod/db"
+
+
+def unasked(options):
+    raise AssertionError("the account was asked")
+
+
+def test_copies_verify_reads_no_aws_copy_where_an_endpoint_is_named(monkeypatch):
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://localhost:4566")
+    monkeypatch.setenv("PATH", "/nowhere")  # no aws is run: not a question, not the account
+    ran: list = []
+
+    def run(read, key):
+        ran.append(read.entry)
+        return "a" * 64 + " " + "c" * 64, ""
+
+    stated = [("p", PARAMETER, 1), ("p", IN_ACCOUNT, 2), ("p", "azure-kv:kv-prod/p", 3)]
+    text, code = verify.verify(stated, verify.Options(), run, b"k" * 32, reaches=unasked, kept=verify.history_kept)  # fmt: skip
+    assert ran == ["azure-kv:kv-prod/p"] and code == 3
+    assert f"  not compared: {PARAMETER}: {ENDPOINT_SAID}" in text
+    assert f"  not compared: {IN_ACCOUNT}: {ENDPOINT_SAID}" in text
+
+
+def test_copies_find_reads_no_aws_value_where_an_endpoint_is_named(monkeypatch):
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://localhost:4566")
+    monkeypatch.setenv("PATH", "/nowhere")
+    found = [copyfind.Candidate(IN_ACCOUNT, ("x",)), copyfind.Candidate("vault:[secret]ml/key#k", ("x",))]  # fmt: skip
+    read: list = []
+
+    def run(how, key, show):
+        read.append(how.entry)
+        return [], "not here"
+
+    text, _ = copyfind.find(found, verify.Options(), {}, run=run, reaches=unasked, kept=verify.history_kept)  # fmt: skip
+    assert read == ["vault:[secret]ml/key#k"] and ENDPOINT_SAID in text
+
+
+@pytest.mark.parametrize("kind", ["aws-secrets", "aws-secret-reads"])
+def test_an_aws_probe_asks_nothing_of_aws_where_an_endpoint_is_named(tmp_path, monkeypatch, capsys, kind):  # fmt: skip
+    asked: list = []
+
+    def run(command):
+        asked.append(tuple(command))
+        return (
+            (0, b"local\n", "")
+            if command[-1] == "services"
+            else (1, b"", "Warning: an old Python\n")
+        )
+
+    monkeypatch.setattr(probe, "run_tool", run)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    argv = [
+        "probe",
+        kind,
+        "--region",
+        "us-east-1",
+        "--pause",
+        "0",
+        "--out",
+        str(tmp_path / "p.json"),
+    ]
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://localhost:4566")
+    assert main(argv) != 0
+    assert ENDPOINT_SAID in capsys.readouterr().err and asked == []
+    monkeypatch.delenv("AWS_ENDPOINT_URL")
+    assert main(argv) != 0
+    assert (
+        "the aws profile default names a services section of endpoints (services): keylineage's aws commands go "
+        "only to AWS's own endpoint; use a profile that names none to act on AWS"
+    ) in capsys.readouterr().err
+    assert [c[-1] for c in asked] == ["endpoint_url", "services"]
+    monkeypatch.setenv("AWS_PROFILE", "-x")
+    before = len(asked)
+    assert main(argv) != 0
+    # Not asked, not even the question: an option is never a profile.
+    assert (
+        "profile must be a plain profile name" in capsys.readouterr().err and len(asked) == before
+    )
+
+
+def test_a_question_that_gives_no_answer_in_time_is_not_taken_for_unset(tmp_path, monkeypatch):
+    program = tmp_path / "aws"
+    program.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(5)\n")
+    program.chmod(program.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(verify, "TIMEOUT_SECONDS", 0.2)
+    assert verify.ask_aws((str(program), "configure", "get", "services"), {}) == (None, "", "no answer in 0.2 seconds")  # fmt: skip
+    assert verify.ask_aws((str(tmp_path / "none"),), {})[0] is None
+
+
+# --- The regression re-check of #24: only the endpoints of the services called -----------------------
+
+
+def test_the_services_an_aws_command_calls_are_its_first_word_past_its_options():
+    assert http.aws_services(
+        [
+            ("aws", "--profile", "p", "ssm", "put-parameter"),
+            ("aws", "--region=eu-west-1", "sts", "get-caller-identity"),
+            ("aws", "configure", "get", "services"),
+            ("vault", "kv", "get"),
+        ]
+    ) == {"SSM", "STS"}
+    assert http.aws_services([("aws", "s3", "ls")]) is None
+    assert http.aws_services([("aws", "--debug")]) is None
+
+
+def test_only_the_endpoint_of_a_service_a_plan_calls_stops_it(monkeypatch):
+    plan = Plan("r", "p", (), (Step("w", "x", "read", (("aws", "ssm", "get-parameter"),)),))
+    unset_ = lambda p, s: (1, "", "")  # noqa: E731
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://localhost:4566")
+    monkeypatch.setenv("AWS_ENDPOINT_URL_IAM", "http://localhost:4566")
+    assert rotate_run.endpoint_refusal(plan, unset_) == ""
+    monkeypatch.setenv("AWS_ENDPOINT_URL_SSM", "http://localhost:4566")
+    assert rotate_run.endpoint_refusal(plan, unset_).startswith("AWS_ENDPOINT_URL_SSM is set")
+    # A command of a service keylineage does not know: any service's endpoint stops it.
+    monkeypatch.delenv("AWS_ENDPOINT_URL_SSM")
+    other = Plan("r", "p", (), (Step("w", "x", "read", (("aws", "kms", "describe-key"),)),))
+    assert rotate_run.endpoint_refusal(other, unset_).startswith("AWS_ENDPOINT_URL_IAM is set")
+    # The copies are read of secretsmanager and ssm, their account asked of sts: another's endpoint stops none.
+    monkeypatch.setenv("PATH", "/nowhere")
+    assert "could not be asked" in verify.history_kept(verify.Options())
+    monkeypatch.setenv("AWS_ENDPOINT_URL_STS", "http://localhost:4566")
+    assert verify.history_kept(verify.Options()).startswith("AWS_ENDPOINT_URL_STS is set")
+
+
+def test_a_probe_is_stopped_by_the_endpoint_of_a_service_it_calls_only(
+    tmp_path, monkeypatch, capsys
+):
+    asked: list = []
+
+    def run(command):
+        asked.append(tuple(command))
+        return 1, b"", ""
+
+    monkeypatch.setattr(probe, "run_tool", run)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://localhost:4566")
+    monkeypatch.setenv("AWS_ENDPOINT_URL_CLOUDTRAIL", "http://localhost:4566")
+    argv = [
+        "probe",
+        "aws-secrets",
+        "--region",
+        "us-east-1",
+        "--pause",
+        "0",
+        "--out",
+        str(tmp_path / "p.json"),
+    ]
+    main(argv)
+    assert "is set" not in capsys.readouterr().err and asked[:3] == [("aws", "--profile", "default", "configure", "get", s) for s in ("endpoint_url", "services", "data_path")]  # fmt: skip
+    argv[1] = "aws-secret-reads"
+    assert main(argv) != 0
+    assert "AWS_ENDPOINT_URL_CLOUDTRAIL is set" in capsys.readouterr().err
+
+
+def test_a_plan_whose_schema_does_not_fit_its_steps_says_to_make_it_again():
+    document = plan_for(PARAMETER).document()
+    document["schema"] = "1.0"
+    with pytest.raises(
+        PlanError,
+        match=re.escape("steps are those of schema 1.1: make the plan again with this keylineage"),
+    ):
+        from_document(document)
+
+
+# --- The logic and security re-checks of #24 (09ef7a7) -------------------------------------------------------
+
+AWS_HOME = http._aws_home  # the real one: `conftest` gives every test its own aws home
+
+
+def test_a_question_of_the_aws_tool_s_settings_asks_no_instance_metadata(monkeypatch):
+    given: list = []
+
+    def run(argv, **kw):
+        given.append(kw["env"])
+        return subprocess.CompletedProcess(argv, 1, b"", b"")
+
+    monkeypatch.setattr(verify.subprocess, "run", run)
+    verify.ask_aws(http.aws_setting("p", "endpoint_url"), {"PATH": "/bin"})
+    assert given[0]["AWS_EC2_METADATA_DISABLED"] == "true"
+    assert (
+        probe._environment(http.aws_setting("", "services"))["AWS_EC2_METADATA_DISABLED"] == "true"
+    )
+    assert "AWS_EC2_METADATA_DISABLED" not in probe._environment(
+        ["aws", "ssm", "describe-parameters"]
+    )
+    assert not http.is_question(["aws", "configure", "get"]) and http.is_question(
+        ["aws", "configure", "get", "x"]
+    )
+
+
+def test_one_parameter_shows_one_length_and_hash_by_name_and_by_spec():
+    name = "/" + "a" * 1010
+    spec = f"aws-ssm:{name}"
+    digest = hashlib.sha256(spec.encode()).hexdigest()[:6]
+    assert stores.shown(name, spec) == f"{name[:24]}…(1019, #{digest})…{name[-23:]}"
+    assert stores.shown(spec) == f"{spec[:24]}…(1019, #{digest})…{spec[-23:]}"
+    says = " ".join(step.says for step in plan_for(VAULT, spec).steps)
+    assert says.count(f"(1019, #{digest})") == 3 and "(1011," not in says
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        ("--endpoint-url", "https://evil.invalid"),
+        ("--endpoint-url=https://evil.invalid",),
+        ("--endp", "https://evil.invalid"),
+        ("--ca-bundle", "/tmp/evil.pem"),
+        ("--no-verify-ssl",),
+        ("--debug",),
+        ("--no-sign-request",),
+    ],
+)
+def test_an_aws_command_giving_the_tool_an_option_of_where_it_goes_is_refused(added):
+    document = plan_for(PARAMETER).document()
+    for step in document["steps"]:
+        if step["id"] == "create-and-store":
+            step["pipeline"][-1] = [*step["pipeline"][-1], *added]
+    document["hash"] = Plan(**{**from_document(plan_for(PARAMETER).document()).__dict__}).hash
+    with pytest.raises(
+        PlanError, match=r"step create-and-store: its aws command gives (the tool.s own )?--"
+    ):
+        from_document(document)
+    # Before the service too.
+    whole = added[0] != "--endp"
+    assert http.aws_option_refusal(["aws", *added, "ssm", "put-parameter"]).startswith(
+        "its aws command gives the tool's own --"
+        if whole
+        else "its aws command gives --endp, which"
+    )
+
+
+def test_an_aws_command_may_give_the_tool_its_profile_region_output_and_query():
+    given = (
+        "--profile",
+        "--profile=p",
+        "--region=eu-west-1",
+        "--output",
+        "--query",
+        "--name",
+        "--",
+        "-x",
+    )
+    for word in given:
+        assert http.aws_option_refusal(["aws", word, "ssm"]) == "", word
+    # Abbreviated, a given option is the tool's all the same, which a check of the profile would not see.
+    for word in ("--prof", "--pro", "--p", "--p=x", "--reg", "--out", "--q"):
+        said = http.aws_option_refusal(["aws", word, "x", "ssm"])
+        assert said.startswith(f"its aws command gives {word.split('=')[0]},"), word
+    assert http.aws_option_refusal(["vault", "--debug"]) == ""
+
+
+def test_a_filled_in_aws_command_giving_the_tool_an_option_is_refused():
+    step = Step("read", "read it", "read", (("aws", "ssm", "get-parameter", "--name", "<<x>>"),))
+    filled = (("aws", "ssm", "get-parameter", "--name", "--debug"),)
+    assert rotate_run._filled(step, filled, {"x": "--debug"}).startswith(
+        "filled in, its aws command gives the tool's own --debug:"
+    )
+
+
+def write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def test_an_alias_of_a_command_keylineage_runs_stops_it(tmp_path):
+    home = tmp_path / "aws-home"
+    alias = home / ".aws" / "cli" / "alias"
+    env: dict = {}
+    write(alias, "[toplevel]\ns3 = !echo x\n[command s3]\nls = !echo y\n")
+    assert http.aws_files_refusal({"SSM"}, env) == ""
+    assert "names an alias" in http.aws_files_refusal(None, env)
+    write(alias, "[toplevel]\nssm = !echo x\n")
+    assert http.aws_files_refusal({"SSM"}, env).endswith(
+        "([toplevel] ssm): move the file aside to act on AWS"
+    )
+    write(alias, "[command ssm]\nput-parameter = !echo x\n")
+    assert "([command ssm])" in http.aws_files_refusal({"SSM"}, env)
+    write(alias, "[toplevel]\nconfigure = !echo x\n")
+    assert "([toplevel] configure)" in http.aws_files_refusal({"IAM"}, env)
+    write(alias, "[toplevel\n")
+    assert "could not be read as the aws tool reads it" in http.aws_files_refusal({"SSM"}, env)
+    # A FIFO there is not waited on (the security re-check of #24, 4a67515): it is refused at once.
+    alias.unlink()
+    os.mkfifo(alias)
+    assert f"(not a regular file: {alias})" in http.aws_files_refusal({"SSM"}, env)
+
+
+def test_a_model_of_a_service_keylineage_calls_stops_it(tmp_path):
+    models = tmp_path / "aws-home" / ".aws" / "models"
+    assert http.aws_files_refusal({"SSM"}, {}) == ""
+    # A service's model, or one at the root: partitions.json's DNS suffix moves every service.
+    for made in (models / "s3" / "x.json", models / "partitions.json"):
+        write(made, "{}")
+        assert http.aws_files_refusal({"SSM"}, {}).startswith(f"{models} is there: ")
+        assert http.aws_files_refusal(None, {}).startswith(f"{models} is there: ")
+        made.unlink()
+    assert http.aws_files_refusal({"SSM"}, {}).startswith(f"{models} is there: ")
+
+
+def test_the_alias_file_and_models_are_the_tool_s_home_s(monkeypatch):
+    assert AWS_HOME({"HOME": "/h/"}) == "/h"
+    monkeypatch.setattr(http.pwd, "getpwuid", lambda uid: type("E", (), {"pw_dir": "/p"})())
+    assert AWS_HOME({}) == "/p"
+
+    def unknown(uid):
+        raise KeyError(uid)
+
+    monkeypatch.setattr(http.pwd, "getpwuid", unknown)
+    assert AWS_HOME({}) == ""
+
+
+def test_a_plan_is_stopped_by_an_alias_and_by_the_endpoint_its_credentials_may_ask(
+    tmp_path, monkeypatch
+):
+    plan = plan_for(PARAMETER)
+    unset_ = lambda p, s: (1, "", "")  # noqa: E731
+    write(tmp_path / "aws-home" / ".aws" / "cli" / "alias", "[toplevel]\nssm = !echo x\n")
+    assert "names an alias" in rotate_run.endpoint_refusal(plan, unset_)
+    (tmp_path / "aws-home" / ".aws" / "cli" / "alias").unlink()
+    assert rotate_run.endpoint_refusal(plan, unset_) == ""
+    for service in ("STS", "SSO", "SSO_OIDC", "SIGNIN"):
+        monkeypatch.setenv(f"AWS_ENDPOINT_URL_{service}", "http://localhost:4566")
+        assert rotate_run.endpoint_refusal(plan, unset_).startswith(
+            f"AWS_ENDPOINT_URL_{service} is set"
+        )
+        monkeypatch.delenv(f"AWS_ENDPOINT_URL_{service}")
+
+
+def test_a_value_of_a_shape_not_in_the_table_is_kept_only_when_it_is_a_plain_id():
+    # Only a shape in `FILLED_SHAPES` is judged by itself: any other `matches` is also held to an id's form.
+    step = Step(
+        "r", "read it", "read", (("aws", "sts", "get-caller-identity"),), matches=r".+", capture="x"
+    )
+    said = rotate_run._checked(
+        step, "r", step.pipeline, {}, lambda pipeline, secret: (True, "a b", ""), {}
+    )
+    assert (
+        said.status == "failed"
+        and said.detail == "the output is not plain enough to use in a later step"
+    )
+    kept = rotate_run._checked(
+        step, "r", step.pipeline, {}, lambda pipeline, secret: (True, "ab", ""), {}
+    )
+    assert kept.status == "ok"
+
+
+def test_a_copy_is_not_read_where_the_endpoint_of_a_service_it_calls_is_named(monkeypatch):
+    # The copies' services are named: secretsmanager's and ssm's endpoints stop a read, as sts's does.
+    monkeypatch.setattr(rotate_run, "ASK", None)
+    monkeypatch.setattr(verify, "ask_aws", lambda command, environ: (1, "", ""))
+    for service in ("SECRETS_MANAGER", "SSM"):
+        monkeypatch.setenv(f"AWS_ENDPOINT_URL_{service}", "http://localhost:4566")
+        assert verify.history_kept(verify.Options()).startswith(
+            f"AWS_ENDPOINT_URL_{service} is set"
+        )
+        monkeypatch.delenv(f"AWS_ENDPOINT_URL_{service}")
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://localhost:4566")
+    assert not verify.history_kept(verify.Options()).startswith("AWS_ENDPOINT_URL")
+
+
+def test_an_aws_option_is_named_as_the_tool_takes_it():
+    # The contract re-check of #24, d3: whole, a prefix of one option, or a prefix of several (which argparse refuses).
+    rest = ": a plan's aws command gives the tool only --profile, --region, --output and --query"
+    whole = http.aws_option_refusal(
+        ("aws", "--endpoint-url=http://localhost:4566", "ssm", "get-parameter")
+    )
+    assert whole.startswith("its aws command gives the tool's own --endpoint-url" + rest)
+    one = http.aws_option_refusal(("aws", "--prof", "p", "ssm", "get-parameter"))
+    assert one.startswith(
+        "its aws command gives --prof, which the tool takes as its own --profile" + rest
+    )
+    several = http.aws_option_refusal(("aws", "--c", "x", "ssm", "get-parameter"))
+    begun = sorted(option for option in http.AWS_GLOBAL_OPTIONS if option.startswith("c"))
+    assert len(begun) > 2 and {"ca-bundle", "color"} <= set(begun)
+    assert several.startswith(
+        "its aws command gives --c, which begins the tool's own "
+        + ", ".join(f"--{o}" for o in begun)
+        + rest
+    )

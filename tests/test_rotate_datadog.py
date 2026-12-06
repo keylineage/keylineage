@@ -1231,7 +1231,11 @@ def test_curl_s_error_file_is_made_only_for_curl_and_if_it_cannot_be_nothing_run
     command = http.request("datadog-us1", "POST", "/api/v2/api_keys", json.loads(body()))
     said = rotate_run.run_pipeline((command, ("cat",)), True)
     # Said by the flag, which `_checked` turns into the words for a step with an undo.
-    assert said == (False, "", "no file could be made for curl's error line (No space left on device)")
+    assert said == (
+        False,
+        "",
+        "no file could be made for curl's error line (No space left on device)",
+    )
     assert isinstance(said[2], rotate_run.NothingRan)
     assert started == []
     # Any other program needs no file, so it runs as before.

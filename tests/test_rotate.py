@@ -1267,8 +1267,13 @@ def test_a_check_refuses_a_read_keylineage_does_not_write_before_running_anythin
     ) as refused:
         execute(plan, True, scripted({}, ran))
     assert said in str(refused.value) and ran == []
-    # Approved, a plan runs what it says: a person read it, and the hash they gave is its own.
-    assert [r.status for r in execute(plan, False, scripted({}, ran))] == ["ok", "ok"]
+    # Approved, a plan runs what it says: a person read it, and the hash they gave is its own. But an aws command
+    # gives the tool no option of where it goes, approved or not (the security re-check of #24, 1).
+    refused = bool(http.aws_option_refusal(command))
+    assert [r.status for r in execute(plan, False, scripted({}, ran))] == [
+        "ok",
+        "failed" if refused else "ok",
+    ]
 
 
 def test_a_planted_plan_with_its_own_hash_is_read_back_and_its_check_is_refused(
