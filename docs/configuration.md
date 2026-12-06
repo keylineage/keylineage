@@ -546,8 +546,13 @@ exported: an exported variable reaches every program the shell starts after it.
 - **A project of 100 keys or more is refused** before anything is made: the plan finds keys by name in
   one listing of 100, and the new key must be in it. Keys someone else makes between that check and the
   create can still push the new key past the listing; then `new-key-id` finds nothing, as below.
-- **If `new-key-id` finds nothing**, the key was made and stored in the first store only: the run stops
-  before the copies. Copy it to the other stores (or make and apply a plan with `--store` for each), and
+- **A listing just after the create may not show the new key yet.** OpenAI says a listing filtered by
+  status may take time to show a change, and nothing of the unfiltered listing the plan reads, so
+  `new-key-id` asks it again for a minute while it finds no key of the new name. `not-already-made` cannot
+  wait: after a run that failed, wait a minute before running the plan again, or a second key of the name
+  may be made (OpenAI does not keep names unique).
+- **If `new-key-id` still finds nothing**, the key was made and stored in the first store only: the run stops
+  before the copies, and the step says so, with the listing to look at again in a minute. Copy it to the other stores (or make and apply a plan with `--store` for each), and
   give its id, from the dashboard, to retire. Retire before that would leave the other stores' readers
   with a deleted key.
 - **`curl` is not given** `CURL_HOME`, `SSLKEYLOGFILE`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` or `SSL_CERT_DIR`,

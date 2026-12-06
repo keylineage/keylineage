@@ -563,6 +563,11 @@ def _openai(args: list[str], state: dict, save) -> int:
     if method == "GET" and rest.startswith("api_keys?limit="):
         # Oldest first, one page of `limit`, and `has_more` when there are more: a key past the page is not seen.
         limit = int(rest.removeprefix("api_keys?limit="))
+        if state["openai"].get("lag"):
+            # The listing a few reads behind a create: the keys this run made are not in it yet.
+            state["openai"]["lag"] -= 1
+            save()
+            keys = [key for key in keys if not key["id"].startswith("key_new")]
         listed = [{**key, "redacted_value": "sk-...xyz"} for key in keys]
         return answer({"object": "list", "data": listed[:limit], "has_more": len(listed) > limit})
     if method == "GET" and rest.startswith("api_keys/"):

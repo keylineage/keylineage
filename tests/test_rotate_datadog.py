@@ -21,6 +21,10 @@ from fake_pinecone import (
     DATADOG_LISTING,
     DATADOG_OLD,
     DATADOG_VALUE,
+    LANGSMITH_OLD,
+    LANGSMITH_ORG,
+    LANGSMITH_ORG_ROLE,
+    LANGSMITH_ROLE,
     OLD,
     OPENAI_ACCOUNT,
     OPENAI_OLD,
@@ -1119,21 +1123,41 @@ def test_only_the_find_by_its_name_of_the_key_a_step_made_waits_beside_a_refresh
 
 
 @pytest.mark.parametrize(
-    ("recipe", "options"),
+    ("recipe", "options", "waits"),
     [
-        ("openai-api-key", {"project": OPENAI_PROJECT, "service_account": OPENAI_ACCOUNT, "old_key": OPENAI_OLD, "name": "OPENAI__PROD__ADMIN__V1"}),
-        ("pinecone-api-key", {"organization": ORGANIZATION, "project": PROJECT, "old_key": OLD, "name": "PINECONE__PROD__PROJECT_EDITOR__V2"}),
+        ("openai-api-key", {"project": OPENAI_PROJECT, "service_account": OPENAI_ACCOUNT, "old_key": OPENAI_OLD, "name": "OPENAI__PROD__ADMIN__V1"}, True),
+        ("pinecone-api-key", {"organization": ORGANIZATION, "project": PROJECT, "old_key": OLD, "name": "PINECONE__PROD__PROJECT_EDITOR__V2"}, False),
+        ("langsmith-api-key", {"organization": LANGSMITH_ORG, "old_key": LANGSMITH_OLD, "langsmith_role_id": LANGSMITH_ROLE, "langsmith_org_role_id": LANGSMITH_ORG_ROLE, "name": "LANGSMITH__PROD__TRACING__V2"}, False),
     ],
 )  # fmt: skip
-def test_another_recipe_s_find_of_the_key_it_made_may_not_wait(recipe, options):
-    # The regression re-check of #22, N1: only a read from an API that lags its create (`http.wrapped`) waits.
+def test_only_a_find_from_an_api_whose_listing_lags_may_wait(recipe, options, waits):
+    # The regression re-check of #22, N1, and openai-listing-lag: a find of the key a step made may wait only when it
+    # reads an API whose listing may lag its create (`http.lags`: Datadog's and OpenAI's). Pinecone's `pc` and
+    # LangSmith's listing say nothing of a lag.
     built = recipes.build(
         recipe, "introduce", {"store": ["vault:[secret]ml/x#api_key"], **options}, HERE
     )
     found = next(s for s in built.steps if s.id == "new-key-id")
     edited = tuple(replace(s, waits=60) if s is found else s for s in built.steps)
-    with pytest.raises(PlanError, match=re.escape("only a refresh or a rollout is waited for")):
-        Plan(built.recipe, built.phase, built.inputs, edited)
+    if waits:
+        assert Plan(built.recipe, built.phase, built.inputs, edited).steps
+    else:
+        with pytest.raises(PlanError, match=re.escape("only a refresh or a rollout is waited for")):
+            Plan(built.recipe, built.phase, built.inputs, edited)
+
+
+def test_only_datadog_s_and_openai_s_listings_lag():
+    lagging = {name for name, vendor in http.VENDORS.items() if vendor.lags}
+    assert lagging == {"openai", *(name for name in http.VENDORS if name.startswith("datadog-"))}
+    assert http.lags(http.request("openai", "GET", "/v1/organization/projects/proj_1"))
+    assert not http.lags(
+        http.request(
+            "langsmith-us", "GET", "/api/v1/orgs/current/service-keys", scope=LANGSMITH_ORG
+        )
+    )
+    assert not http.lags(("pc", "api-key", "list", "--id", "x", "--json"))
+    # A command whose URL is no vendor's: no vendor, so no lag.
+    assert not http.lags(("curl", "https://example.com/v1/organization/projects/proj_1"))
 
 
 # --- A value in what is logged ---------------------------------------------------------------------------------

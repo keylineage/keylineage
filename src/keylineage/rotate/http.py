@@ -137,6 +137,9 @@ class Vendor:
             body is that shape (`_plain_body`), its query may name `page%5Bsize%5D`, and a plan may pick a field
             inside the objects it lists (`plan.Step`).
         values: Patterns of the paths whose `GET` answers with a key's value: never asked, however a plan is edited.
+        lags: Whether the vendor's listing may not show a key just made: a plan's find of that key by its name may then
+            be asked again (`plan.Plan`). Datadog says a change takes a few seconds to reach all of it; OpenAI, that a
+            listing filtered by status may take time to show one, and nothing of the unfiltered listing a plan reads.
     """
 
     host: str
@@ -149,6 +152,7 @@ class Vendor:
     also: tuple[tuple[str, str], ...] = ()
     wrapped: bool = False
     values: tuple[str, ...] = ()
+    lags: bool = False
 
     @property
     def keys(self) -> tuple[tuple[str, str], ...]:
@@ -194,6 +198,7 @@ def _datadog(site: str) -> Vendor:
         also=(("DATADOG_ADMIN_APP_KEY", "DD-APPLICATION-KEY: {{DATADOG_ADMIN_APP_KEY}}"),),
         wrapped=True,
         values=(r"/api/v2/api_keys/[^/?]+(?:\?.*)?",),
+        lags=True,
     )
 
 
@@ -213,6 +218,7 @@ VENDORS = {
             r"/v1/organization/projects/[A-Za-z0-9_-]+/service_accounts/[A-Za-z0-9_-]+/api_keys",
         ),
         deletes=(r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys/[A-Za-z0-9_-]+",),
+        lags=True,
     ),
     # LangSmith's regions, as its documentation lists their API hosts (`langsmith.py`).
     "langsmith-us": _langsmith("api.smith.langchain.com"),
@@ -289,6 +295,20 @@ def _plain_body(body: object, wrapped: bool) -> bool:
     )
 
 
+def _asks(command: tuple[str, ...]) -> Vendor | None:
+    """The vendor a `curl` command asks, by its URL's host; None for any other command."""
+    if command[:1] != (PROGRAM,):
+        return None
+    return next(
+        (
+            vendor
+            for vendor in VENDORS.values()
+            if command[-1].startswith(f"https://{vendor.host}/")
+        ),
+        None,
+    )
+
+
 def wrapped(command: tuple[str, ...]) -> bool:
     """Whether a command is a `curl` to a vendor whose API wraps what it takes and lists (`Vendor.wrapped`).
 
@@ -298,11 +318,21 @@ def wrapped(command: tuple[str, ...]) -> bool:
     Returns:
         True when the command's program is `curl` and its URL is that vendor's.
     """
-    return command[:1] == (PROGRAM,) and any(
-        command[-1].startswith(f"https://{vendor.host}/")
-        for vendor in VENDORS.values()
-        if vendor.wrapped
-    )
+    vendor = _asks(command)
+    return vendor is not None and vendor.wrapped
+
+
+def lags(command: tuple[str, ...]) -> bool:
+    """Whether a command is a `curl` to a vendor whose listing may not show a key just made (`Vendor.lags`).
+
+    Args:
+        command: A command from a plan.
+
+    Returns:
+        True when the command's program is `curl` and its URL is that vendor's.
+    """
+    vendor = _asks(command)
+    return vendor is not None and vendor.lags
 
 
 def request(
