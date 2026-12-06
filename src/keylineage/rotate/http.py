@@ -30,6 +30,7 @@ import os
 import pwd
 import re
 import shlex
+import stat
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
@@ -70,18 +71,7 @@ AWS_SERVICE_IDS = {
 }
 # The services the tool may call to find a profile's credentials (a role's, or a login's): called wherever a profile is
 # used, whatever the commands call (the security re-check of #24, 4).
-CREDENTIAL_SERVICES = frozenset({"STS", "SSO", "SSO_OIDC"})
-# The folder of a service's model in `~/.aws/models`, by its id: a model there may name any endpoint (botocore's loader).
-AWS_MODELS = {
-    "CLOUDTRAIL": "cloudtrail",
-    "EC2": "ec2",
-    "IAM": "iam",
-    "SECRETS_MANAGER": "secretsmanager",
-    "SSM": "ssm",
-    "STS": "sts",
-    "SSO": "sso",
-    "SSO_OIDC": "sso-oidc",
-}
+CREDENTIAL_SERVICES = frozenset({"STS", "SSO", "SSO_OIDC", "SIGNIN"})
 # The aws tool's own options (`awscli/data/cli.json`), taken anywhere on its command line, and abbreviated too (argparse):
 # a plan's aws command may give only those that do not say where it goes or whom it trusts (the security re-check of
 # #24, 1). `--endpoint-url`, `--ca-bundle` and `--no-verify-ssl` would send a value elsewhere, `--debug` print it.
@@ -104,6 +94,7 @@ AWS_PLACE_SETTINGS = (
     ("endpoint_url", "an endpoint"),
     ("services", "a services section of endpoints"),
     ("data_path", "a data path, whose endpoint rule sets may name any host"),
+    ("ca_bundle", "a CA bundle, which the tool trusts in place of its own CAs"),
 )
 # Asks a profile's setting: its exit code (None when it did not end), what it printed, and what went wrong.
 Asker = Callable[[str, str], tuple[int | None, str, str]]
@@ -403,9 +394,8 @@ def aws_option_refusal(command: Sequence[str]) -> str:
         name = word[2:].split("=", 1)[0] if word.startswith("--") else ""
         if not name or name in AWS_OPTIONS_GIVEN:
             continue
-        taken = sorted(
-            option for option in AWS_GLOBAL_OPTIONS - AWS_OPTIONS_GIVEN if option.startswith(name)
-        )
+        # Given whole only: `--prof` is the tool's `--profile`, which a check of the profile would not see.
+        taken = sorted(option for option in AWS_GLOBAL_OPTIONS if option.startswith(name))
         if taken:
             return (
                 f"its aws command gives --{bounded(name)}, which the tool takes as its own --{taken[0]}: a plan's aws "
@@ -450,11 +440,21 @@ def _aws_home(environ: Mapping[str, str]) -> str:
         return ""
 
 
+def _regular_text(path: str) -> str:
+    """A file's text, read only when it is a regular file: a FIFO would hold the read open (`O_NONBLOCK`)."""
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise OSError(f"not a regular file: {path}")
+    with os.fdopen(descriptor, "rb") as opened:
+        return opened.read(1 << 20).decode("utf-8")
+
+
 def aws_files_refusal(services: Collection[str] | None, environ: Mapping[str, str]) -> str:
     """Why no aws command is run: the user's alias file or models change what the commands called do, or say nothing.
 
     `~/.aws/cli/alias` may name an alias for a service keylineage calls (a top-level one, or a `[command SERVICE]`
-    section), which the tool runs in place of the command; `~/.aws/models/SERVICE` may hold a model whose endpoint rules
+    section), which the tool runs in place of the command; `~/.aws/models` may hold a model whose endpoint rules
     name any host (the security re-check of #24, 2 and 3). Both are `~`'s, whatever `AWS_CONFIG_FILE` says.
 
     Args:
@@ -472,8 +472,7 @@ def aws_files_refusal(services: Collection[str] | None, environ: Mapping[str, st
     if os.path.lexists(alias):
         parsed = configparser.RawConfigParser(strict=False)
         try:
-            with open(alias, encoding="utf-8") as opened:
-                parsed.read_file(opened)
+            parsed.read_string(_regular_text(alias))
         except (OSError, UnicodeDecodeError, configparser.Error) as err:
             return f"{alias} could not be read as the aws tool reads it ({bounded(str(err).splitlines()[0])}): it may name an alias for a command keylineage runs"
         named = [
@@ -491,13 +490,11 @@ def aws_files_refusal(services: Collection[str] | None, environ: Mapping[str, st
                 f"{alias} names an alias the aws tool would run in place of a command keylineage runs ({bounded(named[0])}): "
                 "move the file aside to act on AWS"
             )
+    # Any model there, a service's or one at its root (`partitions.json`, whose DNS suffix moves every service), may
+    # name any host: the folder is refused whole (the security re-check of #24, 4a67515).
     models = f"{home}/.aws/models"
-    folders = [AWS_MODELS[id_] for id_ in sorted(services)] if services is not None else None
-    if folders is None and os.path.lexists(models):
-        return f"{models} holds models of the aws tool's services, whose endpoint rules may name any host: move it aside to act on AWS"
-    for folder in folders or []:
-        if os.path.lexists(f"{models}/{folder}"):
-            return f"{models}/{folder} holds a model of a service keylineage calls, whose endpoint rules may name any host: move it aside to act on AWS"
+    if os.path.lexists(models):
+        return f"{models} holds models of the aws tool's, whose endpoint rules may name any host: move it aside to act on AWS"
     return ""
 
 

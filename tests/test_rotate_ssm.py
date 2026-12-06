@@ -658,6 +658,12 @@ def test_a_plan_with_aws_steps_is_not_run_where_this_shell_names_an_endpoint(
         # A services section names an endpoint for each service (the re-checks of #24, 1).
         ("services", "local", "a services section of endpoints"),
         ("data_path", "/home/me/models", "a data path, whose endpoint rule sets may name any host"),
+        # The security re-check of #24 (4a67515), 5: a CA bundle trusts whatever CA it holds.
+        (
+            "ca_bundle",
+            "/home/me/proxy.pem",
+            "a CA bundle, which the tool trusts in place of its own CAs",
+        ),
     ],
 )
 def test_a_plan_with_aws_steps_is_not_run_where_the_profile_names_an_endpoint(
@@ -695,7 +701,7 @@ def test_the_endpoint_is_asked_of_every_profile_a_plan_s_aws_commands_run_under(
     assert rotate_run.endpoint_refusal(plan, ask).startswith(
         "the aws profile undo names an endpoint (endpoint_url)"
     )
-    settings = ["endpoint_url", "services", "data_path"]
+    settings = ["endpoint_url", "services", "data_path", "ca_bundle"]
     assert asked == [(p, s) for p in ("", "reads") for s in settings] + [("undo", "endpoint_url")]
     assert rotate_run.endpoint_refusal(plan, lambda p, s: (0, "", "")) == ""
     # Not set, though the tool warns on stderr (the logic re-check of #24, 2).
@@ -1115,17 +1121,22 @@ def test_an_aws_command_giving_the_tool_an_option_of_where_it_goes_is_refused(ad
 
 
 def test_an_aws_command_may_give_the_tool_its_profile_region_output_and_query():
-    for word in (
+    given = (
         "--profile",
+        "--profile=p",
         "--region=eu-west-1",
         "--output",
         "--query",
         "--name",
         "--",
         "-x",
-        "--p",
-    ):
+    )
+    for word in given:
         assert http.aws_option_refusal(["aws", word, "ssm"]) == "", word
+    # Abbreviated, a given option is the tool's all the same, which a check of the profile would not see.
+    for word in ("--prof", "--pro", "--p", "--p=x", "--reg", "--out", "--q"):
+        said = http.aws_option_refusal(["aws", word, "x", "ssm"])
+        assert said.startswith(f"its aws command gives {word.split('=')[0]},"), word
     assert http.aws_option_refusal(["vault", "--debug"]) == ""
 
 
@@ -1160,15 +1171,22 @@ def test_an_alias_of_a_command_keylineage_runs_stops_it(tmp_path):
     assert "([toplevel] configure)" in http.aws_files_refusal({"IAM"}, env)
     write(alias, "[toplevel\n")
     assert "could not be read as the aws tool reads it" in http.aws_files_refusal({"SSM"}, env)
+    # A FIFO there is not waited on (the security re-check of #24, 4a67515): it is refused at once.
+    alias.unlink()
+    os.mkfifo(alias)
+    assert f"(not a regular file: {alias})" in http.aws_files_refusal({"SSM"}, env)
 
 
 def test_a_model_of_a_service_keylineage_calls_stops_it(tmp_path):
     models = tmp_path / "aws-home" / ".aws" / "models"
-    write(models / "s3" / "x.json", "{}")
     assert http.aws_files_refusal({"SSM"}, {}) == ""
-    assert "holds models" in http.aws_files_refusal(None, {})
-    write(models / "sso-oidc" / "x.json", "{}")
-    assert http.aws_files_refusal({"SSO_OIDC"}, {}).startswith(f"{models}/sso-oidc holds a model")
+    # A service's model, or one at the root: partitions.json's DNS suffix moves every service.
+    for made in (models / "s3" / "x.json", models / "partitions.json"):
+        write(made, "{}")
+        assert http.aws_files_refusal({"SSM"}, {}).startswith(f"{models} holds models")
+        assert http.aws_files_refusal(None, {}).startswith(f"{models} holds models")
+        made.unlink()
+    assert http.aws_files_refusal({"SSM"}, {}).startswith(f"{models} holds models")
 
 
 def test_the_alias_file_and_models_are_the_tool_s_home_s(monkeypatch):
@@ -1192,9 +1210,41 @@ def test_a_plan_is_stopped_by_an_alias_and_by_the_endpoint_its_credentials_may_a
     assert "names an alias" in rotate_run.endpoint_refusal(plan, unset_)
     (tmp_path / "aws-home" / ".aws" / "cli" / "alias").unlink()
     assert rotate_run.endpoint_refusal(plan, unset_) == ""
-    for service in ("STS", "SSO", "SSO_OIDC"):
+    for service in ("STS", "SSO", "SSO_OIDC", "SIGNIN"):
         monkeypatch.setenv(f"AWS_ENDPOINT_URL_{service}", "http://localhost:4566")
         assert rotate_run.endpoint_refusal(plan, unset_).startswith(
             f"AWS_ENDPOINT_URL_{service} is set"
         )
         monkeypatch.delenv(f"AWS_ENDPOINT_URL_{service}")
+
+
+def test_a_value_of_a_shape_not_in_the_table_is_kept_only_when_it_is_a_plain_id():
+    # Only a shape in `FILLED_SHAPES` is judged by itself: any other `matches` is also held to an id's form.
+    step = Step(
+        "r", "read it", "read", (("aws", "sts", "get-caller-identity"),), matches=r".+", capture="x"
+    )
+    said = rotate_run._checked(
+        step, "r", step.pipeline, {}, lambda pipeline, secret: (True, "a b", ""), {}
+    )
+    assert (
+        said.status == "failed"
+        and said.detail == "the output is not plain enough to use in a later step"
+    )
+    kept = rotate_run._checked(
+        step, "r", step.pipeline, {}, lambda pipeline, secret: (True, "ab", ""), {}
+    )
+    assert kept.status == "ok"
+
+
+def test_a_copy_is_not_read_where_the_endpoint_of_a_service_it_calls_is_named(monkeypatch):
+    # The copies' services are named: secretsmanager's and ssm's endpoints stop a read, as sts's does.
+    monkeypatch.setattr(rotate_run, "ASK", None)
+    monkeypatch.setattr(verify, "ask_aws", lambda command, environ: (1, "", ""))
+    for service in ("SECRETS_MANAGER", "SSM"):
+        monkeypatch.setenv(f"AWS_ENDPOINT_URL_{service}", "http://localhost:4566")
+        assert verify.history_kept(verify.Options()).startswith(
+            f"AWS_ENDPOINT_URL_{service} is set"
+        )
+        monkeypatch.delenv(f"AWS_ENDPOINT_URL_{service}")
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://localhost:4566")
+    assert not verify.history_kept(verify.Options()).startswith("AWS_ENDPOINT_URL")

@@ -3721,10 +3721,13 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('aws24: a configure alias is let by', 'src/keylineage/rotate/http.py', '    words = {"configure"} | {', '    words = set() | {'),
     ('aws24: an unreadable alias file is let by', 'src/keylineage/rotate/http.py', '            return f"{alias} could not be read as the aws tool reads it', '            return "" and f"{alias} could not be read as the aws tool reads it'),
     ("aws24: another service's alias stops it", 'src/keylineage/rotate/http.py', '            and (services is None or section.split()[1:2] in ([word] for word in words))', '            and True'),
-    ('aws24: a model is let by', 'src/keylineage/rotate/http.py', '        if os.path.lexists(f"{models}/{folder}"):', '        if False:'),
-    ('aws24: models for any service are let by', 'src/keylineage/rotate/http.py', '    if folders is None and os.path.lexists(models):', '    if False:'),
+    ('aws24: a model is let by', 'src/keylineage/rotate/http.py', '    if os.path.lexists(models):\n', '    if False:\n'),
     ("aws24: credentials' endpoints are let by", 'src/keylineage/rotate/http.py', '        services = {*services, *CREDENTIAL_SERVICES}', '        services = {*services}'),
     ("aws24: the home is the process's", 'src/keylineage/rotate/http.py', '    if "HOME" in environ:\n        return environ["HOME"].rstrip("/")', '    if False:\n        return environ["HOME"].rstrip("/")'),
+    ('aws24: an abbreviated given option is let by', 'src/keylineage/rotate/http.py', 'taken = sorted(option for option in AWS_GLOBAL_OPTIONS if option.startswith(name))', 'taken = sorted(option for option in AWS_GLOBAL_OPTIONS - AWS_OPTIONS_GIVEN if option.startswith(name))'),
+    ('aws24: an alias that is not a regular file is read', 'src/keylineage/rotate/http.py', '    if not stat.S_ISREG(os.fstat(descriptor).st_mode):\n', '    if False:\n'),
+    ("aws24: signin's endpoint is let by", 'src/keylineage/rotate/http.py', 'frozenset({"STS", "SSO", "SSO_OIDC", "SIGNIN"})', 'frozenset({"STS", "SSO", "SSO_OIDC"})'),
+    ('aws24: a ca_bundle is not asked', 'src/keylineage/rotate/http.py', '    ("ca_bundle", "a CA bundle, which the tool trusts in place of its own CAs"),\n', ''),
 ]
 
 

@@ -412,6 +412,7 @@ def _ssm(args: list[str], state: dict, save) -> int:
         ["endpoint_url"],
         ["services"],
         ["data_path"],
+        ["ca_bundle"],
     ):
         # As `configure get` answers: the setting of the profile asked, or nothing and 1 when it is not set.
         settings = state.get(words[2], {})
