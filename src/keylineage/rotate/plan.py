@@ -428,9 +428,6 @@ class Plan:
 
 
 def _allowed_programs(step: Step) -> bool:
-    # vault, databricks, az, gcloud and pc only with the commands and options keylineage gives them (`argv.py`).
-    if argv.refusal(step.pipeline, step.carries_secret):
-        return False
     return all(
         command[0] in TOOLS
         or tuple(command) in FILTERS
@@ -476,6 +473,14 @@ def from_document(document: object) -> Plan:
         raise PlanError(
             f"the plan has schema {document['schema']}, but its steps are those of schema {plan.schema}"
         )
+    # vault, databricks, az, gcloud and pc only with the commands and options keylineage gives them (`argv.py`), and
+    # databricks with the profile the plan was made with, or none.
+    profile = dict(plan.inputs).get("databricks_profile", "")
+    for step in plan.steps:
+        for inner in (step, *step.undo):
+            why = argv.refusal(inner.pipeline, inner.carries_secret, profile)
+            if why:
+                raise PlanError(f"step {inner.id}: {why}")
     if not all(_allowed_programs(step) for step in plan.steps):
         raise PlanError(
             "a step runs a program keylineage does not run, or joins a command keylineage does not write "

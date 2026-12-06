@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 
 import pytest
 
@@ -131,9 +132,10 @@ def test_every_command_a_recipe_writes_is_given_its_tool_and_every_plan_loads_wi
         made.add(plan.recipe)
         document = json.loads(json.dumps(plan.document()))
         assert from_document(document).hash == document["hash"]
+        profile = dict(plan.inputs).get("databricks_profile", "")
         for step in plan.steps:
             for inner in (step, *step.undo):
-                assert refusal(inner.pipeline, inner.carries_secret) == ""
+                assert refusal(inner.pipeline, inner.carries_secret, profile) == ""
                 for command in inner.pipeline[:-1] if inner.carries_secret else inner.pipeline:
                     assert tool_refusal(command) == ""
                     if command[0] in RULES:
@@ -156,7 +158,8 @@ def test_every_command_a_recipe_writes_is_given_its_tool_and_every_plan_loads_wi
         ("gcloud", *KEYS, "delete", "<<orphan_key>>", f"--iam-account={SA}", "--project=ml-prod-1", "--quiet"),
         ("gcloud", "config", "get-value", "auth/impersonate_service_account"),
         ("databricks", "auth", "profiles", "--skip-validate", "--output", "json"),
-        ("vault", "kv", "get", "-address=", "-agent-address=", "-namespace=", "-mount=secret", "-field=v", "--", "k"),
+        # A value after `=` cannot be an option, whatever it starts with.
+        ("vault", "kv", "get", *PINNED[:2], "-namespace=-ns", "-mount=secret", "-field=v", "--", "k"),
         GET, SHOW, CREATE, PC, TOKEN,
         # Tools ruled elsewhere.
         ("aws", "--debug", "sts", "get-caller-identity"),
@@ -178,31 +181,50 @@ def test_what_keylineage_writes_is_given(command):
         ((*CREATE, "--verbosity=debug"), "--verbosity=debug is not an option"),
         ((*CREATE, "--impersonate-service-account=x@y"), "is not an option"),
         ((*SHOW[:6], "--vault-name", "other", *SHOW[6:]), "--vault-name is given more than once"),
-        ((*SHOW, "--subscription", "a", "--subscription", "b"), "--subscription is given more than once"),
+        (("az", "keyvault", "secret", "list", "--subscription", "a", "--subscription", "b", "--vault-name", "kv"), "--subscription is given more than once"),
         ((*PC, "--store"), "--store is not an option keylineage gives pc api-key create"),
         ((*PC, "--timeout", "9"), "--timeout is not an option"),
         # Short forms, `=` where keylineage writes two words, and two words where it writes `=`.
         ((*TOKEN, "-p", "other"), "-p is not an option"),
         ((*TOKEN[:-2], "--output=json"), "--output=json is not an option"),
         ((*SHOW[:-2], "--output=tsv"), "--output=tsv is not an option"),
-        ((*CREATE[:-1], "--project", "ml-prod-1"), "--project is not an option"),
-        ((*CREATE, "--quiet=yes"), "--quiet=yes is not an option"),
-        ((*CREATE, "--quiet", "--quiet"), "--quiet is given more than once"),
+        ((*CREATE[:-1], "--project", "ml-prod-1"), "--project takes its value after = (--project=VALUE)"),
+        ((*GET[:6], "-mount", "secret", *GET[7:]), "-mount takes its value after ="),
+        (("gcloud", *KEYS, "delete", "k1", f"--iam-account={SA}", "--quiet=yes"), "--quiet=yes is not an option"),
+        (("gcloud", *KEYS, "delete", "k1", f"--iam-account={SA}", "--project=p-1", "--quiet", "--quiet"), "--quiet is given more than once"),
         ((*TOKEN, "--debug"), "--debug is not an option"),
         # A value that is an option; an option with no value.
         ((*TOKEN[:-1], "--debug"), "the value of --output starts with -"),
-        ((*CREATE[:-1], "--project=-x"), "the value of --project starts with -"),
-        ((*TOKEN, "--profile"), "--profile is not an option"),
+        ((*TOKEN, "--profile"), "--profile is given no value"),
+        ((*PC, "--id"), "--id is given no value"),
+        # Each command's own options: az takes the start of one (`--key` for `--key-id`, `--key-name`, `--keyvault`),
+        # and keylineage gives no command an option it gives another.
+        (("az", "ad", "app", "credential", "delete", "--id", "a", "--key-id", "k1", "--key", "k2"), "--key is not an option keylineage gives az ad app credential delete"),
+        (("az", "cognitiveservices", "account", "keys", "regenerate", "--resource-group", "g", "--name", "n", "--key-name", "Key1", "--key", "Key2"), "--key is not an option"),
+        (("az", "ad", "app", "credential", "reset", "--id", "a", "--append", "--key", "kv"), "--key is not an option"),
+        ((*SHOW, "--subscription", "other"), "--subscription is not an option keylineage gives az keyvault secret show"),
+        (("databricks", "auth", "profiles", "--skip-validate", "--profile", "x"), "--profile is not an option keylineage gives databricks auth profiles"),
+        # az reads a word that starts with @, or a value after NAME=@, from a file or from its input (@-).
+        ((*SHOW[:6], "--name", "@-", *SHOW[8:]), "az reads @- from a file or its input"),
+        (("az", "keyvault", "secret", "show", "--vault-name", "@/tmp/vn", *SHOW[6:]), "az reads @/tmp/vn from a file"),
+        (("az", "ad", "app", "credential", "reset", "--id", "a", "--display-name", "@~/.ssh/id_rsa"), "az reads @~/.ssh/id_rsa"),
+        ((*SHOW[:-4], "--query", "@q.txt", *SHOW[-2:]), "az reads @q.txt"),
+        ((*SHOW, "tags=@file"), "az reads tags=@file"),
         # The words a command names: none starts with -, and all are there.
         (("gcloud", "iam", "service-accounts", "describe", "--log-http"), "gcloud iam service-accounts describe is given 1 name, none starting with -"),
         (("databricks", "tokens", "delete"), "databricks tokens delete is given 1 name, none"),
-        (("gcloud", *KEYS, "create", "/tmp/key.json", f"--iam-account={SA}"), "is not a command keylineage gives gcloud"),
-        (("databricks", "fs", "cp", "x"), "databricks fs cp x is not a command keylineage gives databricks"),
+        (("gcloud", *KEYS, "create", "/tmp/key.json", f"--iam-account={SA}"), "gcloud iam service-accounts keys create /tmp/key.json is not a command keylineage gives gcloud"),
+        (("databricks", "fs", "cp", "x"), "databricks fs is not a command keylineage gives databricks"),
+        (("az", "cognitiveservices", "account", "keys", "rotate"), "az cognitiveservices account keys rotate is not a command"),
+        (("vault", "kv", "put", *PINNED), "vault kv put is not a command keylineage gives vault"),
         (("pc",), "pc is not a command"),
         # vault: its server named twice, the same, and its namespace; then `--`, its path, and for a patch FIELD=-.
-        (GET[:3] + GET[4:], "names its server (-address and -agent-address) and its namespace"),
-        ((*GET[:3], f"-address={ADDRESS}", "-agent-address=https://evil.invalid", *GET[5:]), "-address and -agent-address name other servers"),
+        (GET[:3] + GET[4:], "a vault command names its server and its namespace: -address not given"),
+        (GET[:3] + GET[6:], "-address and -agent-address and -namespace not given"),
+        ((*GET[:3], f"-address={ADDRESS}", "-agent-address=https://evil.invalid", *GET[5:]), "-address and -agent-address name no server, or different servers"),
+        (("vault", "kv", "get", "-address=", "-agent-address=", *GET[5:]), "name no server"),
         (GET[:-2], "vault's options are not ended with --"),
+        ((*GET[:-2], "app/key"), "-- is missing before app/key: vault's options end with --"),
         ((*GET, "other/key"), "after --, vault kv get is given its path, and nothing else"),
         (("vault", "read", *PINNED, "-field=x", "--"), "after --, vault read is given its path, and nothing else"),
         ((*GET[:3], "-tls-skip-verify", *GET[3:]), "-tls-skip-verify is not an option"),
@@ -215,19 +237,58 @@ def test_what_keylineage_does_not_write_is_refused(command, said):
     assert said in tool_refusal(command)
 
 
+def test_every_databricks_command_names_the_profile_its_plan_was_made_with_or_none_does():
+    named, unnamed = (*TOKEN, "--profile", "work"), TOKEN
+    assert tool_refusal(named, "work") == tool_refusal(unnamed, "") == ""
+    assert tool_refusal(unnamed, "work") == "databricks tokens create names the profile its plan was made with, the profile work"  # fmt: skip
+    assert (
+        tool_refusal(named, "")
+        == "databricks tokens create names the profile its plan was made with, no profile"
+    )
+    assert "the profile work" in tool_refusal((*TOKEN, "--profile", "other"), "work")
+    # The one that lists the profiles names none; at apply nothing filled in is a profile, and it is not looked at.
+    assert (
+        tool_refusal(
+            ("databricks", "auth", "profiles", "--skip-validate", "--output", "json"), "work"
+        )
+        == ""
+    )
+    assert tool_refusal(named) == tool_refusal(unnamed) == ""
+    assert "the profile work" in refusal((("databricks", "tokens", "list"),), False, "work")
+
+
 def _plan(command, effect="create"):
     return Plan("r", "p", (), (Step("s", "say", effect, (command,)),))
 
 
 def test_a_plan_read_back_with_a_command_keylineage_does_not_write_is_refused_in_a_step_and_in_an_undo():
+    # Refused with the step, the word and the rule, before anything else is said of it.
     assert from_document(_plan(CREATE).document()).steps[0].pipeline == (CREATE,)
-    with pytest.raises(PlanError, match="joins a command keylineage does not write"):
+    with pytest.raises(
+        PlanError,
+        match=f"^{re.escape('step s: --log-http is not an option keylineage gives gcloud iam service-accounts keys create -')}$",
+    ):
         from_document(_plan((*CREATE, "--log-http")).document())
     undone = Plan(
         "r", "p", (), (Step("s", "say", "create", (TOKEN,), undo=(Step("u", "say", "delete", (("databricks", "tokens", "delete", "t1", "--debug"),)),)),)
     )  # fmt: skip
-    with pytest.raises(PlanError, match="joins a command keylineage does not write"):
+    with pytest.raises(
+        PlanError,
+        match=f"^{re.escape('step u: --debug is not an option keylineage gives databricks tokens delete')}$",
+    ):
         from_document(undone.document())
+    # A databricks command that names another profile than the plan was made with.
+    profiled = Plan(
+        "r",
+        "p",
+        (("databricks_profile", "work"),),
+        (Step("s", "say", "read", ((*TOKEN[:3], "--profile", "other"),)),),
+    )
+    with pytest.raises(
+        PlanError,
+        match=f"^{re.escape('step s: databricks tokens create names the profile its plan was made with, the profile work')}$",
+    ):
+        from_document(profiled.document())
 
 
 @pytest.mark.parametrize(
@@ -244,8 +305,9 @@ def test_a_value_an_earlier_step_took_is_not_filled_in_as_an_option(command, val
     step = Step("s", "say", "delete", (command,))
     captured = {name: value for name in ("orphan_key", "orphan_token")}
     filled = tuple(fill(c, captured) for c in step.pipeline)
+    name = "orphan_token" if command[0] == "databricks" else "orphan_key"
     assert rotate_run._filled(step, filled, captured).startswith(
-        "filled in, it is not a command keylineage writes: "
+        f"filled in (<<{name}>> as {value!r}), it is not a command keylineage writes: "
     )
     assert (
         rotate_run._filled(

@@ -645,7 +645,13 @@ def _filled(
     # A value filled in is one word, but it could be an option (`--log-file`), or a tool's value start with `-`.
     why = argv.refusal(filled, step.carries_secret)
     if why:
-        return f"filled in, it is not a command keylineage writes: {why}"
+        given = ", ".join(
+            f"<<{name}>> as {bounded(captured[name])!r}"
+            for name in dict.fromkeys(
+                name for command in step.pipeline for name in placeholders(command)
+            )
+        )
+        return f"filled in ({given}), it is not a command keylineage writes: {why}"
     return ""
 
 
