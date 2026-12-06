@@ -87,6 +87,7 @@ OLD = {
     "openai-api-key": "key_old0001",
     "gcp-service-account-key": "1" * 40,
     "langsmith-api-key": "0a0a0a0a-0000-4000-8000-000000000002",
+    "datadog-api-key": "0a0a0a0a-0000-4000-8000-0000000000dd",
 }
 PER = {
     "openai-api-key": {"name": "OPENAI__PROD__ADMIN__V2", "project": "proj_abcdefgh", "service_account": "svc_acct_0001"},
@@ -96,6 +97,7 @@ PER = {
         "langsmith_role_id": "0b0b0b0b-0000-4000-8000-000000000001",
         "langsmith_org_role_id": "0c0c0c0c-0000-4000-8000-000000000001",
     },
+    "datadog-api-key": {"name": "DATADOG__PROD__AGENT__V2", "dd_remote_config": "true"},
 }  # fmt: skip
 STORES = (
     ["vault:[secret]app/key#api_key"],
