@@ -1525,3 +1525,19 @@ def test_gh_s_error_file_is_made_before_anything_runs_and_if_it_cannot_be_nothin
     made.append(None)
     said = rotate_run.run_pipeline((("printf", "x"), writes), True)
     assert said[2].startswith("no file could be made for gh's error line") and started == []
+
+
+def test_a_probe_s_aws_gets_neither_an_endpoint_nor_a_github_token(monkeypatch):
+    # The merge of #24 and #25 in `probe._environment`: #24's aws scrub and #25's token scrub both hold.
+    for name in (*TOKENS, "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSM", "AWS_CA_BUNDLE", "GH_HOST"):
+        monkeypatch.setenv(name, "planted")
+    given = probe._environment(("aws", "--profile", "p", "configure", "get", "region"))
+    assert not given.keys() & {*TOKENS, "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSM", "AWS_CA_BUNDLE"}
+    assert given["AWS_EC2_METADATA_DISABLED"] == "true"
+    listing = probe._environment(("aws", "secretsmanager", "list-secrets"))
+    assert (
+        not listing.keys() & {*TOKENS, "AWS_ENDPOINT_URL"}
+        and "AWS_EC2_METADATA_DISABLED" not in listing
+    )
+    assert probe._environment(("gh", "api", "x"))["GH_TOKEN"] == "planted"
+    assert "GH_TOKEN" not in probe._environment(("az", "account", "show"))

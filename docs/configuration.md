@@ -433,11 +433,41 @@ Before any step runs, in `rotate check` too, the plan asks the aws tool whether 
 passes through keeps the tool's history (`aws configure get cli_history`). With `cli_history =
 enabled` the tool keeps every request and answer, the new key's value in them, in
 `~/.aws/cli/history/history.db`, so the plan stops: turn it off with `aws configure set cli_history
-disabled`. `copies verify` reads no AWS copy under such a profile. Every `aws` command goes to AWS's
-own endpoint: `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_<SERVICE>` are not given to it, nor is
-`AWS_CA_BUNDLE`, and an `endpoint_url` in the profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`).
-A `ca_bundle` in the profile, and a proxy in `HTTPS_PROXY`, are still used: a proxy that intercepts
-TLS, with its CA given to the tool, can read what the tool sends.
+disabled`. `copies verify` and `copies find --read-values` read no AWS copy under such a profile.
+Every `aws` command keylineage runs is also given `AWS_CLI_HISTORY_FILE=/dev/null`, so it keeps no
+history whatever the profile says.
+
+**Nothing is run against a stand-in for AWS.** Every `aws` command keylineage runs goes to AWS's
+own endpoint: `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` and `AWS_DATA_PATH` (whose endpoint rule sets
+may name any host) are not given to the tool, and an `endpoint_url` or `services` section in the
+profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`). So where `AWS_ENDPOINT_URL` is set,
+or `AWS_ENDPOINT_URL_<SERVICE>` of a service the commands call (`IAM`, `SECRETS_MANAGER`, `SSM`
+and `STS`; a probe's `EC2` and `CLOUDTRAIL` too; and always `STS`, `SSO`, `SSO_OIDC` and `SIGNIN`,
+which the tool may ask for a profile's credentials; another service's, such as `_S3`, stops nothing),
+or a profile the `aws` commands run under names an `endpoint_url`, a `services` section (whatever
+services it names), a `data_path` or a `ca_bundle` (`aws configure get endpoint_url`, `services`,
+`data_path`, `ca_bundle`),
+as for LocalStack or moto, nothing is run: `rotate check` and `rotate
+apply` stop before the first step, `copies verify` and `copies find --read-values` read no AWS
+copy (each is "not compared", with the reason), and `probe aws-secrets` and `probe
+aws-secret-reads` stop before their first `aws` command. Run them where none is set, against the
+account you mean. A question that ends with 0 or 1 and prints nothing is a setting not set, whatever
+the tool writes to stderr; it is asked with `AWS_EC2_METADATA_DISABLED=true`, so the tool asks no
+instance metadata service for a region. The same holds where `~/.aws/cli/alias` names an alias for
+a command keylineage runs (a top-level one, such as `ssm`, or a `[command ssm]` section, or one of
+`configure`), which the tool would run in its place, or is not a regular file or cannot be read;
+and where `~/.aws/models` is there at all: a service's model there, or `partitions.json` at its root,
+may name any host. Both are under
+`$HOME`, whatever `AWS_CONFIG_FILE` says. A plugin the config's `[plugins]` section loads is not
+looked at: it runs inside the tool. A proxy in `HTTPS_PROXY` is still used; with no CA given to the
+tool, one that intercepts TLS is not trusted.
+
+A plan's `aws` command gives the tool none of its own options but `--profile`, `--region`,
+`--output` and `--query`, each spelled whole: one that gives `--endpoint-url`, `--ca-bundle`,
+`--no-verify-ssl`, `--debug` or any other, in either form, abbreviated (`--prof` included), or
+before the service, is refused when the
+plan is read, and again once filled in, before the step runs. Each `aws` command is not yet
+compared whole with the one keylineage writes, as a `gh` or `curl` command is.
 
 #### A Parameter Store parameter
 
@@ -446,11 +476,13 @@ written in the account that owns it. Before it is written, the plan reads its ty
 tier, and none of its value (`aws ssm describe-parameters`, filtered to its exact name): a parameter
 that is not there, or is not a SecureString, stops the plan before any key is made, and the write
 names the key and tier it read, so that neither changes. What `put-parameter --overwrite` keeps,
-and what can make it fail once the key is made (the undo then deletes the key, as for any store
-written first):
+and what can make it fail once the key is made (the undo then deletes the key when the parameter
+is the first store; as a later store, the stores before it keep the new key):
 
 - **Its policies.** "All existing policies are preserved until you send new policies" (PutParameter),
   and the plan sends none: an `Expiration` policy deletes the parameter, the new key in it, on its date.
+- **A policy that denies `ssm:Overwrite`.** The read before cannot see it: the write is refused
+  after the key is made.
 - **Its history.** The old value stays as an earlier version until 100 newer versions push it out.
   If 100 versions are there and the oldest has a label, the write fails instead
   (`ParameterMaxVersionLimitExceeded`): move the label to a newer version first.

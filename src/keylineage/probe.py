@@ -30,7 +30,13 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 
 from .model import MARKER_KEY, PROBE_NAME, bounded, read_json
-from .rotate.http import ENTERPRISE_TOKENS, GITHUB_TOKENS, unshared
+from .rotate.http import (
+    ENTERPRISE_TOKENS,
+    GITHUB_TOKENS,
+    asked_environment,
+    aws_environment,
+    unshared,
+)
 
 PROBE_SCHEMA = "1.0"  # the probes of other stores, which share it
 SCHEMA = "1.1"  # 1.1: the host, workspace id and profile of the workspace asked
@@ -62,12 +68,19 @@ GH_UNSET = frozenset({"SSL_CERT_FILE", "SSL_CERT_DIR", "GH_HOST", "GH_REPO"})
 def _environment(argv: Sequence[str]) -> dict[str, str]:
     """A probe's tool's environment: no admin key, and no GitHub token but to `gh`, which asks GitHub with it.
 
-    `gh` is given an enterprise token only for a command naming a host other than github.com with `--hostname`: the
-    probe asks only a host the settings list (`cli`), so that is one of them.
+    Of `aws`, AWS's own endpoint and CA, as a plan's (`aws_environment`), and no instance metadata service for a
+    question of its settings (`asked_environment`). `gh` is given an enterprise token only for a command naming a
+    host other than github.com with `--hostname`: the probe asks only a host the settings list (`cli`), so that is
+    one of them. Both scrubs hold: #24's for aws, #25's for every tool but gh (their merge).
     """
     plain = {**unshared(os.environ), "NO_COLOR": "1"}
     if tuple(argv[:1]) != ("gh",):
-        return {name: value for name, value in plain.items() if name not in GITHUB_TOKENS}
+        others = {name: value for name, value in plain.items() if name not in GITHUB_TOKENS}
+        return (
+            asked_environment(argv, aws_environment(others))
+            if tuple(argv[:1]) == ("aws",)
+            else others
+        )
     words = list(argv)
     at = words.index("--hostname") + 1 if "--hostname" in words else len(words)
     enterprise = at < len(words) and words[at] != "github.com"
