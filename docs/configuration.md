@@ -814,7 +814,7 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   overlay, or a file both name. The same glob counts so only when:
   - It takes in at most one unit: a folder the graph's objects were read in (a plain folder, or an
     overlay with the bases it takes in), each as it is; or one the scan recorded as holding a
-    kustomization file (its name in any case where the tree's filesystem ignores case, a link to one included, and a linked folder that leads
+    kustomization file (its name in another case where kustomize finds it in that folder, a link to one included, and a linked folder that leads
     out of the root or to nothing) that no object was read in and that holds no unit. A base the
     glob deploys with the one kustomization taking it in is that one's: `deploy/**` over
     `deploy/base` and the one overlay `deploy/overlays/prod` that takes it in is one unit. Whether a
@@ -832,7 +832,8 @@ and prod may still hold it. Every plan before the last says so, naming the last.
     one, a link to nothing). `overlays/**`
     in both takes in each one's own overlay, and `**/common.yaml` each one's own `common.yaml`. If
     both do deploy each of several folders (`shared/app1`, `shared/app2`), name each by a glob of its
-    own in each.
+    own in each. Chained overlays (prod's `resources: [../stage]`) are kept apart by no glob, as prod
+    deploys stage's objects with its own: move what both deploy into a base each takes in.
   - Or the two name the same `paths`, one set of manifests deployed to two clusters, and the glob
     takes in at most one kustomization: `*.yaml` in a flat repo, or `k8s/**` over plain folders.
   - And neither environment takes the object in by another glob of its own too: with `shared/**` in

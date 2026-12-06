@@ -63,6 +63,7 @@ manifests it read are listed in the plan as not handled, with why (`from_graph`)
 
 from __future__ import annotations
 
+import posixpath
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
@@ -671,8 +672,9 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
         return ("", "", True)
     folders = tree.folders
     plain = len([unit for unit in taken if unit in folders]) < 2
+    shown = _names([_folder(unit) for unit in taken])
     # The folder a remedy names by a glob of its own: the tree's top has none but `**`, which takes in all.
-    example = _own_glob(taken[1] if taken[0] == "." else taken[0], taken)
+    example = _own_glob(taken[1] if taken[0] == "." else taken[0], taken, read)
     # A kustomization the glob deploys that takes in several of what it counts, from outside its own
     # folder: if only it is deployed, a glob of its folder alone takes in none of them.
     several = sorted(
@@ -684,12 +686,30 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
         and not any(child.startswith(f"{by}/") for child in tree.takes_in[by])
     )
     if several:
-        child = _own_glob(min(tree.takes_in[several[0]] & set(taken)), taken)
+        child = _own_glob(min(tree.takes_in[several[0]] & set(taken)), taken, read)
         return (
-            f"by the glob {bounded(glob)!r}, which takes in the folders {_names([bounded(unit) for unit in taken])}: "
+            f"by the glob {bounded(glob)!r}, which takes in the folders {shown}: "
             f"{bounded(several[0])} takes in several kustomizations, and each may be deployed on its own",
             f"if only {bounded(several[0])} is deployed, name {bounded(several[0])}/** in both; if each is, "
             f"name each by a glob of its own in each (as {child})",
+            plain,
+        )
+    # A deployed kustomization that takes in another the glob counts, beside it or above it: one
+    # overlay deploying another's objects with its own, which no glob of either's own keeps apart.
+    chained = sorted(
+        (by, folder)
+        for by in units
+        if by != "."
+        for folder in tree.takes_in.get(by, ())
+        if folder in taken and len(tree.takes_in[by]) == 1 and not folder.startswith(f"{by}/")
+    )
+    if chained:
+        by, folder = chained[0]
+        return (
+            f"by the glob {bounded(glob)!r}, which takes in the folders {shown}: {bounded(by)} takes in "
+            f"{bounded(folder)}, so deploys its objects with its own",
+            "move what both deploy into a base each takes in, so that neither takes in the other; then "
+            "name each by a glob of its own in each",
             plain,
         )
     # A unit taken in only by files read from outside its folder: a base, as that unit deploys it.
@@ -702,14 +722,19 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tupl
         and not any(file.startswith(f"{unit}/") for file in files(unit))
     ]
     if deploying:
+        overlays = _names([bounded(unit) for unit in deploying])
         return (
-            f"by the glob {bounded(glob)!r}, which takes in a base as the overlays "
-            f"{_names([bounded(unit) for unit in deploying])} each deploy it",
+            f"by the glob {bounded(glob)!r}, which takes in a base as "
+            + (
+                f"the overlays {overlays} each deploy it"
+                if len(deploying) > 1
+                else f"the overlay {overlays} deploys it"
+            ),
             "narrow it in each to that environment's own overlay",
             plain,
         )
     return (
-        f"by the glob {bounded(glob)!r}, which takes in the folders {_names([bounded(unit) for unit in taken])}",
+        f"by the glob {bounded(glob)!r}, which takes in the folders {shown}",
         f"if both deploy each, name each by a glob of its own in each (as {example}); if not, narrow it "
         "in each to that environment's own folder",
         plain,
@@ -721,21 +746,37 @@ def _parent(folder: str) -> str:
     return folder.rpartition("/")[0]
 
 
-def _own_glob(unit: str, taken: Sequence[str]) -> str:
+def _folder(unit: str) -> str:
+    """A unit's folder as a refusal names it: the tree's top by those words, not by `.`."""
+    return "the top of the tree" if unit == "." else bounded(unit)
+
+
+def _own_glob(unit: str, taken: Sequence[str], read: dict[str, list[str]]) -> str:
     """A glob of one unit's own: its folder's, or its own files' beside the first unit inside it.
 
     Args:
         unit: A unit a glob takes in.
         taken: Every unit the glob takes in.
+        read: Each unit objects were read in, with the files they were read from.
 
     Returns:
         `unit/**`; or, when another unit is inside it, `unit/*.yaml and inner/**`, as `unit/**` would
-        take that one in too.
+        take that one in too: where its own files are not all `.yaml` files in its folder, those
+        files by name.
     """
     inner = [other for other in taken if other.startswith(f"{unit}/")]
-    if inner:
+    if not inner:
+        return f"{bounded(unit)}/**"
+    own = sorted(
+        file
+        for file in read.get(unit, ())
+        if MARK not in file
+        and file.startswith(f"{unit}/")
+        and not any(file.startswith(f"{other}/") for other in inner)
+    )
+    if not own or all(posixpath.dirname(file) == unit and file.endswith(".yaml") for file in own):
         return f"{bounded(unit)}/*.yaml and {bounded(inner[0])}/**"
-    return f"{bounded(unit)}/**"
+    return f"{_names([bounded(file) for file in own])} and {bounded(inner[0])}/**"
 
 
 def _unread_kustomizations(every: set[str], recorded: set[str]) -> set[str]:

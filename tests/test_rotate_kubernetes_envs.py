@@ -1329,12 +1329,22 @@ def test_an_overlay_or_a_kustomization_of_several_is_never_folded_into_what_take
     stage = {"overlays/stage/es.yaml": _es_of("stage-only", "stage-creds"), "overlays/prod/es.yaml": _es_of("prod-only", "prod-creds")}  # fmt: skip
     # Chained: prod builds on stage, which is deployed on its own too.
     chained = base | stage | {"overlays/stage/kustomization.yaml": _k("../../base", "es.yaml"), "overlays/prod/kustomization.yaml": _k("../stage", "es.yaml")}  # fmt: skip
-    assert "which takes in the folders overlays/prod, overlays/stage:" in _refused(capfd, tmp_path, "x1", chained, '["overlays/**"]')  # fmt: skip
+    err = _refused(capfd, tmp_path, "x1", chained, '["overlays/**"]')
+    # Its remedy is not a glob of each one's own, which takes stage's objects in twice.
+    assert "which takes in the folders overlays/prod, overlays/stage: overlays/prod takes in overlays/stage, so deploys its objects with its own: each object" in err, err  # fmt: skip
+    assert "; move what both deploy into a base each takes in, so that neither takes in the other; then name each by a glob of its own in each\n" in err, err  # fmt: skip
+    assert "by different globs" in _refused(capfd, tmp_path, "x1b", chained, '["overlays/stage/**"]', '["overlays/prod/**"]')  # fmt: skip
+    # The base both name, as one overlay deploys it: that one alone, as the base is stage's own.
+    err = _refused(capfd, tmp_path, "x1c", chained, '["overlays/stage/**", "base/**"]', '["overlays/prod/**", "base/**"]')  # fmt: skip
+    assert "which takes in a base as the overlay overlays/prod deploys it:" in err, err
+    # An overlay neither declares, taking in prod's: it takes in an overlay, not a base.
+    err = _refused(capfd, tmp_path, "x6", SIBLINGS | {"overlays/preview/kustomization.yaml": _k("../prod")}, '["overlays/prod/**"]')  # fmt: skip
+    assert "which takes in the folders overlays/preview, overlays/prod: overlays/preview takes in overlays/prod, so" in err, err  # fmt: skip
     # An aggregator at the top, or nested in the glob's folder, that lists each overlay: its children count.
     overlays = base | stage | {f"overlays/{env}/kustomization.yaml": _k("../../base", "es.yaml") for env in ("stage", "prod")}  # fmt: skip
     top = overlays | {"kustomization.yaml": _k("overlays/stage", "overlays/prod")}
     err = _refused(capfd, tmp_path, "x2", top, '["overlays/**"]')
-    assert "which takes in the folders ., overlays/prod, overlays/stage: each" in err and "(as overlays/prod/**)" in err, err  # fmt: skip
+    assert "which takes in the folders the top of the tree, overlays/prod, overlays/stage: each" in err and "(as overlays/prod/**)" in err, err  # fmt: skip
     deploy = {f"deploy/{name}": text for name, text in overlays.items()}
     nested = deploy | {"deploy/kustomization.yaml": _k("overlays/stage", "overlays/prod")}
     err = _refused(capfd, tmp_path, "x2n", nested, '["deploy/**"]')
@@ -1376,7 +1386,7 @@ SIBLINGS = {"base/kustomization.yaml": _k("store.yaml"), "base/store.yaml": STOR
 def test_no_kustomization_beside_two_overlays_makes_them_one(tmp_path, capfd, monkeypatch, added):
     # An aggregator outside the glob, by resources or as components; one overlay taking in the other;
     # one nested in an overlay taking in its sibling; an empty one above them, in another spelling too.
-    monkeypatch.setattr(walk, "ignores_case", lambda path: True)
+    monkeypatch.setattr(walk, "answers", lambda asked, file: True)
     err = _refused(capfd, tmp_path, "t", SIBLINGS | added, '["overlays/**"]')
     assert "overlays/prod, overlays/stage" in err, err
 
@@ -1409,7 +1419,7 @@ def test_a_kustomization_file_kustomize_ignores_on_the_tree_s_filesystem_is_none
     # An aggregator spelled as kustomize finds it only where case is ignored: each overlay its own.
     files = SIBLINGS | {"all/KUSTOMIZATION.YAML": _k("../overlays/stage", "../overlays/prod")}
     for ignores in (False, True):
-        monkeypatch.setattr(walk, "ignores_case", lambda path, ignores=ignores: ignores)
+        monkeypatch.setattr(walk, "answers", lambda asked, file, ignores=ignores: ignores)
         err = _refused(capfd, tmp_path, str(ignores), files, '["overlays/stage/**"]', '["overlays/prod/**"]')  # fmt: skip
         assert bool(err) is ignores, err
 
@@ -1423,6 +1433,11 @@ def test_a_remedy_names_a_folder_s_own_files_beside_a_folder_inside_it(tmp_path,
     named = '"shared/*.yaml", "shared/apps/**", "shared/secrets/**"]'
     each = f'["overlays/stage/**", {named}', f'["overlays/prod/**", {named}'
     assert not _refused(capfd, tmp_path, "each", files, *each)
+
+    # A unit whose own files are not `.yaml` files in its folder: they are named, as `shared/*.yaml` takes in none.
+    kustomized = OWN | {"shared/kustomization.yml": _k("res/es.yml"), "shared/res/es.yml": _es_of("shared-top", "shared-creds"), "shared/apps/kustomization.yaml": _k("es.yaml"), "shared/apps/es.yaml": _es_of("shared-apps", "shared-creds")}  # fmt: skip
+    err = _refused(capfd, tmp_path, "kust", kustomized, *own)
+    assert "which takes in the folders shared, shared/apps:" in err and "(as shared/res/es.yml and shared/apps/**)" in err, err  # fmt: skip
 
 
 def test_a_graph_of_schema_1_9_without_the_record_is_refused(tmp_path, capfd):
@@ -1643,62 +1658,81 @@ def test_a_kustomization_above_two_overlays_never_makes_them_one(tmp_path, capfd
     assert code == 1 and "which takes in the folders overlays/prod, overlays/stage:" in err, err
 
 
-def test_a_kustomization_file_s_name_is_taken_in_any_case_where_the_tree_ignores_case(tmp_path, capfd, monkeypatch):  # fmt: skip
+def test_a_kustomization_file_s_name_in_another_case_counts_where_its_folder_finds_it(tmp_path, capfd, monkeypatch):  # fmt: skip
     files = OWN | {"overlays/stage/KUSTOMIZATION.YAML": "resources:\n  - es.yaml\n", "overlays/prod/Kustomization.yaml": "resources:\n  - es.yaml\n", "envs/qa/Kustomization.YML": "resources: []\n"}  # fmt: skip
-    for ignores, recorded, code_wanted in ((True, ["envs/qa", "linked/qa", "overlays/prod", "overlays/stage"], 1), (False, [], 0)):  # fmt: skip
-        monkeypatch.setattr(walk, "ignores_case", lambda path, ignores=ignores: ignores)
-        at = tmp_path / str(ignores)
+    for found, recorded, code_wanted in ((True, ["envs/qa", "linked/qa", "lk", "overlays/prod", "overlays/stage"], 1), (False, [], 0)):  # fmt: skip
+        asked: list[tuple[str, str]] = []
+        monkeypatch.setattr(walk, "answers", lambda place, file, found=found, asked=asked: asked.append((place, file)) or found)  # fmt: skip
+        at = tmp_path / str(found)
         (at / "tree" / "linked").mkdir(parents=True)
         (at / "tree" / "linked" / "qa").symlink_to("../envs/qa")
+        (at / "tree" / "lk").mkdir()
+        (at / "tree" / "lk" / "KUSTOMIZATION.YAML").symlink_to("../envs/qa/Kustomization.YML")
         graph, space = _tree(at, files, EVERY)
         assert json.loads(graph.read_text())["kustomizations"] == recorded
+        # Each asked of its own folder, on disk, by kustomize's own names.
+        tree = os.path.realpath(at / "tree")
+        mine = {(os.path.relpath(os.path.dirname(file), tree), os.path.basename(place)) for place, file in asked if os.path.realpath(os.path.dirname(file)).startswith(tree)}  # fmt: skip
+        assert {"overlays/prod", "overlays/stage", "envs/qa"} <= {folder for folder, _ in mine}, (
+            mine
+        )
+        assert {own for _, own in mine} <= walk.KUSTOMIZATION_FILES, mine
         code, _, err = _plan(capfd, graph, space, "--env", "stage,prod", "--out", str(at / "sync.json"))  # fmt: skip
         # Where it does not, kustomize finds no kustomization: plain folders, deployed as they are.
         assert code == code_wanted, err
         if code:
             assert "which takes in the folders overlays/prod, overlays/stage:" in err, err
-    # Outside a scan, and in one of a tree whose filesystem minds case, only kustomize's own names.
-    assert walk.is_kustomization("a/kustomization.yml") and not walk.is_kustomization("a/kustomization.YML")  # fmt: skip
-    assert walk.unit_roots(["a/KUSTOMIZATION.yaml", "b/Chart.yaml", "c/chart.yaml", "d/Kustomization"]) == {"b", "d"}  # fmt: skip
-    monkeypatch.setattr(walk, "ignores_case", lambda path: True)
-    with walk.cased([walk.Root(str(tmp_path / "True"))]):
-        assert walk.is_kustomization("a/kustomization.YML") and not walk.is_kustomization("a/kustomizations.yaml")  # fmt: skip
-        assert walk.unit_roots(["a/KUSTOMIZATION.yaml", "b/Chart.yaml", "c/chart.yaml"]) == {
-            "a",
-            "b",
-        }
+    # Kustomize's own names count without asking; no other name is asked; nor any, outside a tree.
+    monkeypatch.setattr(walk, "answers", lambda place, file: pytest.fail(f"asked {place}"))
+    assert walk.kustomize_finds("/nowhere", "Kustomization") and walk.kustomize_finds("/nowhere", "kustomization.yml")  # fmt: skip
+    assert not walk.kustomize_finds("/nowhere", "kustomizations.yaml")
     assert not walk.is_kustomization("a/kustomization.YML")
+    assert not walk.is_kustomization("a/kustomization.YML", {"b/kustomization.YML": ("/r", "b/kustomization.YML")})  # fmt: skip
+    assert walk.unit_roots(["a/KUSTOMIZATION.yaml", "b/Chart.yaml", "c/chart.yaml", "d/Kustomization"]) == {"b", "d"}  # fmt: skip
+    # A file of a root read under its `as` is asked where it is on disk.
+    monkeypatch.setattr(walk, "answers", lambda place, file: file == os.path.join("/r", "in", "KUSTOMIZATION.YAML"))  # fmt: skip
+    where = {"as/in/KUSTOMIZATION.YAML": ("/r", "in/KUSTOMIZATION.YAML"), "as/out/KUSTOMIZATION.YAML": ("/r", "out/KUSTOMIZATION.YAML")}  # fmt: skip
+    assert walk.unit_roots([*where, "b/Chart.yaml"], where) == {"as/in", "b"}
 
 
-def test_whether_a_filesystem_ignores_case_is_asked_of_the_root_itself(tmp_path, monkeypatch):
-    # Asked of an entry of the root: the probe file is found in the other case where case is ignored.
-    root = tmp_path / "123"
-    root.mkdir()
-    (root / "probe").write_text("")
-    folds = (root / "PROBE").exists()
-    (root / "1").write_text("")
-    assert walk.ignores_case(str(root)) is folds
-    # Found in neither case, or found as another entry: it minds case.
+def test_a_folder_finds_a_kustomization_file_by_its_own_name_only_as_that_very_file(tmp_path, monkeypatch):  # fmt: skip
+    folder = tmp_path / "f"
+    folder.mkdir()
+    (folder / "Kustomization.yaml").write_text("")
+    # This filesystem's own answer: found in the other case where it ignores case.
+    folds = (folder / "kustomization.yaml").exists()
+    assert walk.kustomize_finds(str(folder), "Kustomization.yaml") is folds
+    assert not walk.answers(str(folder / "nothing"), str(folder / "Kustomization.yaml"))
+    assert not walk.answers(str(folder / "Kustomization.yaml"), str(folder / "nothing"))
+    # Where case is minded, another file of kustomize's own name beside it is not this one.
+    other = tmp_path / "other"
+    other.write_text("")
     real = os.lstat
-    monkeypatch.setattr(walk.os, "lstat", lambda place: (_ for _ in ()).throw(FileNotFoundError(place)) if place.endswith("PROBE") else real(place))  # fmt: skip
-    assert not walk.ignores_case(str(root))
-    monkeypatch.setattr(walk.os, "lstat", lambda place: real(str(root / "1")) if place.endswith("PROBE") else real(place))  # fmt: skip
-    assert not walk.ignores_case(str(root))
+    monkeypatch.setattr(walk.os, "lstat", lambda place: real(other) if place.endswith("/kustomization.yaml") else real(place))  # fmt: skip
+    assert not walk.kustomize_finds(str(folder), "Kustomization.yaml")
+    monkeypatch.setattr(walk.os, "lstat", lambda place: real(folder / "Kustomization.yaml") if place.endswith("/kustomization.yml") else real(place))  # fmt: skip
+    assert walk.kustomize_finds(str(folder), "Kustomization.yaml")
     monkeypatch.undo()
-    # No entry with a letter, no entry at all, or no folder: names in any case count.
-    (root / "probe").unlink()
-    assert walk.ignores_case(str(root))
-    (root / "1").unlink()
-    assert walk.ignores_case(str(root))
-    assert walk.ignores_case(str(tmp_path / "nothing"))
     # The scan asks it of its roots, given as one or several, by position or by name.
     (tmp_path / "t").mkdir()
     (tmp_path / "t" / "KUSTOMIZATION.YAML").write_text("resources: []\n")
-    for ignores in (True, False):
-        monkeypatch.setattr(walk, "ignores_case", lambda path, ignores=ignores: ignores)
-        wanted = ["."] if ignores else []
+    for found in (True, False):
+        monkeypatch.setattr(walk, "answers", lambda place, file, found=found: found)
+        wanted = ["."] if found else []
         assert scan(str(tmp_path / "t"))["kustomizations"] == wanted
         assert scan(root=[walk.Root(str(tmp_path / "t"))])["kustomizations"] == wanted
+        assert scan(root=[walk.Root(str(tmp_path / "t"), "as")])["kustomizations"] == (["as"] if found else [])  # fmt: skip
+    # Where it is found, it is read as a kustomization (one with no extension too), and its folder is
+    # one unit, of its files, the base's, and those below it it does not name.
+    k = tmp_path / "k"
+    for place, text in {"k/kustomization": _k("sub/es.yaml", "../base"), "k/sub/es.yaml": _es("app"), "k/other/es.yaml": _es("other"), "base/kustomization.yaml": _k("es.yaml"), "base/es.yaml": _es("app")}.items():  # fmt: skip
+        (k / place).parent.mkdir(parents=True, exist_ok=True)
+        (k / place).write_text(text)
+    for found, recorded, takes, units in ((True, ["base", "k"], {"k": ["base"]}, ["k"]), (False, ["base"], {}, ["base", "k/other", "k/sub"])):  # fmt: skip
+        monkeypatch.setattr(walk, "answers", lambda place, file, found=found: found)
+        graph = scan(str(k))
+        assert (graph["kustomizations"], graph["kustomization_resources"]) == (recorded, takes)
+        assert sorted({node["attrs"]["unit"] for node in graph["nodes"] if node.get("attrs", {}).get("unit")}) == units  # fmt: skip
 
 
 def test_the_units_one_glob_takes_in_are_counted_in_bounded_time():

@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import functools
 import json
 import re
-from collections.abc import Callable, Sequence
-from typing import ParamSpec, TypeVar, cast
+from collections.abc import Sequence
 
 from . import deadcode, rendered, serving
 from .lines import LineIndex
@@ -35,7 +33,6 @@ from .readers import (
 )
 from .walk import (
     Root,
-    cased,
     is_buildkite_hook,
     is_c_family,
     is_compose,
@@ -73,24 +70,6 @@ WRITTEN = frozenset(
 )
 
 
-_P = ParamSpec("_P")
-_T = TypeVar("_T")
-
-
-def _cased(scanning: Callable[_P, _T]) -> Callable[_P, _T]:
-    """Scan with kustomization files' names taken as the roots' filesystems take them (`walk.cased`)."""
-
-    @functools.wraps(scanning)
-    def scan(*args: _P.args, **kwargs: _P.kwargs) -> _T:
-        root = args[0] if args else kwargs["root"]
-        roots = [Root(root)] if isinstance(root, str) else list(cast("Sequence[Root]", root))
-        with cased(roots):
-            return scanning(*args, **kwargs)
-
-    return scan
-
-
-@_cased
 def scan(
     root: str | Sequence[Root],
     exclude: Sequence[str] = (),
@@ -250,14 +229,14 @@ def scan(
             raise ValueError(
                 f"{bounded(code)!r} is not a repository in this tree; they are: {', '.join(sorted(repositories)) or '.'}"
             )
-    units = unit_roots(files)
+    units = unit_roots(files, where)
     facts = Facts()
     facts.notes.update(walk_notes)
     files_read = 0
     hcl: list[tuple[str, str]] = []  # Terraform's files, read by module once all are in
     yaml_files: dict[str, tuple[str, str, LineIndex]] = {}
     kustomize_files: list[tuple[str, str, str, LineIndex]] = []
-    for rel in progress.track("reading files", [rel for rel in files if routed(rel)]):
+    for rel in progress.track("reading files", [rel for rel in files if routed(rel, where)]):
         base, inner = where[rel]
         text = read_text(base, rel, inner)
         if isinstance(text, Note):
@@ -273,7 +252,7 @@ def scan(
         repository = repository_of(rel, repositories)
         if is_yaml(rel):
             yaml_files[rel] = (text, repository, index)
-        if is_kustomization(rel):
+        if is_kustomization(rel, where):
             kustomize_files.append((rel, text, repository, index))
         if actions.is_workflow(rel, repository):
             actions.read(rel, text, repository, facts, index)
@@ -407,7 +386,7 @@ def scan(
             {"directory": item.directory, "sha256": item.sha256} for item in var_files
         ]
     # Which folders are kustomizations, so a plan that takes in folders knows its overlays without the tree.
-    graph["kustomizations"] = kustomizations(files, walk_notes, roots)
+    graph["kustomizations"] = kustomizations(files, walk_notes, roots, where)
     graph["kustomization_resources"] = {
         folder: sorted(taken) for folder, taken in sorted(facts.kustomize_takes.items())
     }
