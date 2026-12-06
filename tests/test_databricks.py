@@ -791,7 +791,10 @@ def test_the_same_plan_makes_no_second_token_and_an_unknown_old_token_stops_it(
 ):
     assert applied(tmp_path, capfd, "--store", "databricks:ml-scope/t")[0] == 0
     code, out = applied(tmp_path, capfd, "--store", "databricks:ml-scope/t")
-    assert code == 1 and f"failed   not-already-made [read]: {NEW_TOKEN_ID} (expected )\n" in out
+    assert (
+        code == 1
+        and f"failed   not-already-made [read]: {NEW_TOKEN_ID} (expected nothing)\n" in out
+    )
     assert len(tokens(dbx)) == 2
 
     (dbx / "tokens.json").write_text("[]")
@@ -1041,7 +1044,10 @@ def test_what_is_shown_is_the_chosen_value_and_never_the_whole_reply():
 @pytest.mark.parametrize(
     "select",
     [("a", "b", "c"), ("a", "b", "c", "d", "e"), ("a", "b", "c", ""), ("a b", "b", "c", "d"), ("a", "b-c", "c", "d"),
-     ("a", "b", "c", "d.e"), ("a", "b", "two\nlines", "d"), ("a", "b", 7, "d"), ("a", "b", "x" * 201, "d")],
+     ("a", "b", "c", "d..e"), ("a", "b", "c", "d."), ("a", "b", "c", ".d"), ("a", "b.", "c", "d"),
+     # A field inside objects is named by at most four fields; the list itself is the answer's own field.
+     ("a", "b", "c", "a.b.c.d.e"), ("a.b", "b", "c", "d"),
+     ("a", "b", "two\nlines", "d"), ("a", "b", 7, "d"), ("a", "b", "x" * 201, "d")],
 )  # fmt: skip
 def test_a_select_that_is_not_four_plain_parts_cannot_be_made(select):
     with pytest.raises(
