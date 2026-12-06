@@ -375,7 +375,7 @@ def ssm_query(name: str) -> str:
     return f"Parameters[?Name=='{name}' && Type=='SecureString'].{{KeyId: KeyId, Tier: Tier}} | [0]"
 
 
-def shown(text: str) -> str:
+def shown(text: str, of: str = "") -> str:
     """A name as a step's text gives it: whole, or its start and end about its length and a short hash.
 
     A step's text is one short line (`plan.Step`); a parameter's name may be 1011 characters. Its command names it whole;
@@ -383,14 +383,17 @@ def shown(text: str) -> str:
 
     Args:
         text: A store's spec, or a name.
+        of: The spec of the store the name is of: what is measured and hashed, so that a store shows one length and
+            hash in every step, by name or by spec (the logic re-check of #24, 2). The text itself when empty.
 
     Returns:
-        The text whole, when at most `SHOWN` characters; else `START…(LENGTH, #HASH)…END`.
+        The text whole, when at most `SHOWN` characters; else `START…(LENGTH, #HASH)…END`, of the spec.
     """
     if len(text) <= SHOWN:
         return text
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:4]
-    return f"{text[:24]}…({len(text)}, #{digest})…{text[-23:]}"
+    spec = of or text
+    digest = hashlib.sha256(spec.encode("utf-8")).hexdigest()[:6]
+    return f"{text[:24]}…({len(spec)}, #{digest})…{text[-23:]}"
 
 
 def parse(spec: str, default_kind: str = "") -> Store:

@@ -52,8 +52,11 @@ no `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or `AWS_DATA_PATH`; no plan, `copies` re
 is run at all where one of the endpoint variables is set or the profile names an `endpoint_url`, a
 `services` section or a `data_path`, so what is meant for a stand-in such as LocalStack never acts
 on, or reads, AWS. A proxy that intercepts TLS, with its CA given to the tool through the profile's
-`ca_bundle`, can still read it; and a model in `~/.aws/models`, which the tool reads as it reads its
-credentials, can still name another endpoint.
+`ca_bundle`, can still read it. Nor is any run where `~/.aws/cli/alias` names an alias for a
+command keylineage runs, or `~/.aws/models` holds a model of a service it calls, whose endpoint rules
+may name any host. A plan's `aws` command may give the tool only `--profile`, `--region`, `--output`
+and `--query` of its own options, so an edited plan cannot add `--endpoint-url`, `--ca-bundle`,
+`--no-verify-ssl` or `--debug`.
 
 `gh` asks only github.com, or a GitHub Enterprise Server host you list in keylineage's own settings
 (`~/.config/keylineage/config.toml`, `[github] hosts`): a plan or graph that names another host is

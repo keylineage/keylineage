@@ -367,17 +367,29 @@ own endpoint: `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` and `AWS_DATA_PATH` (whose en
 may name any host) are not given to the tool, and an `endpoint_url` or `services` section in the
 profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`). So where `AWS_ENDPOINT_URL` is set,
 or `AWS_ENDPOINT_URL_<SERVICE>` of a service the commands call (`IAM`, `SECRETS_MANAGER`, `SSM`
-and `STS`; a probe's `EC2` and `CLOUDTRAIL` too; another service's, such as `_S3`, stops nothing),
+and `STS`; a probe's `EC2` and `CLOUDTRAIL` too; and always `STS`, `SSO` and `SSO_OIDC`, which the
+tool may ask for a profile's credentials; another service's, such as `_S3`, stops nothing),
 or a profile the `aws` commands run under names an `endpoint_url`, a `services` section (whatever
 services it names) or a `data_path` (`aws configure get endpoint_url`, `services`, `data_path`),
 as for LocalStack or moto, nothing is run: `rotate check` and `rotate
 apply` stop before the first step, `copies verify` and `copies find --read-values` read no AWS
 copy (each is "not compared", with the reason), and `probe aws-secrets` and `probe
 aws-secret-reads` stop before their first `aws` command. Run them where none is set, against the
-account you mean. A question that ends with 1 and prints nothing is a setting not set, whatever the
-tool writes to stderr. A `ca_bundle` in the profile, models in `~/.aws/models`, and a proxy in
-`HTTPS_PROXY` are still used: a proxy that intercepts TLS, with its CA given to the tool, can read
-what the tool sends, and a model there can name another endpoint.
+account you mean. A question that ends with 0 or 1 and prints nothing is a setting not set, whatever
+the tool writes to stderr; it is asked with `AWS_EC2_METADATA_DISABLED=true`, so the tool asks no
+instance metadata service for a region. The same holds where `~/.aws/cli/alias` names an alias for
+a command keylineage runs (a top-level one, such as `ssm`, or a `[command ssm]` section, or one of
+`configure`), which the tool would run in its place, or cannot be read; and where `~/.aws/models`
+holds a model of a service the commands call, whose endpoint rules may name any host. Both are under
+`$HOME`, whatever `AWS_CONFIG_FILE` says. A plugin the config's `[plugins]` section loads is not
+looked at: it runs inside the tool. A `ca_bundle` in the profile and a proxy in `HTTPS_PROXY` are
+still used: a proxy that intercepts TLS, with its CA given to the tool, can read what the tool sends.
+
+A plan's `aws` command gives the tool none of its own options but `--profile`, `--region`,
+`--output` and `--query`: one that gives `--endpoint-url`, `--ca-bundle`, `--no-verify-ssl`,
+`--debug` or any other, in either form, abbreviated, or before the service, is refused when the
+plan is read, and again once filled in, before the step runs. Each `aws` command is not yet
+compared whole with the one keylineage writes, as a `gh` or `curl` command is.
 
 #### A Parameter Store parameter
 

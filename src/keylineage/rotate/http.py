@@ -24,8 +24,10 @@ only if it is exactly that shape for a host listed here (`refusal`): a plan is a
 
 from __future__ import annotations
 
+import configparser
 import json
 import os
+import pwd
 import re
 import shlex
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -66,6 +68,34 @@ AWS_SERVICE_IDS = {
     "ssm": "SSM",
     "sts": "STS",
 }
+# The services the tool may call to find a profile's credentials (a role's, or a login's): called wherever a profile is
+# used, whatever the commands call (the security re-check of #24, 4).
+CREDENTIAL_SERVICES = frozenset({"STS", "SSO", "SSO_OIDC"})
+# The folder of a service's model in `~/.aws/models`, by its id: a model there may name any endpoint (botocore's loader).
+AWS_MODELS = {
+    "CLOUDTRAIL": "cloudtrail",
+    "EC2": "ec2",
+    "IAM": "iam",
+    "SECRETS_MANAGER": "secretsmanager",
+    "SSM": "ssm",
+    "STS": "sts",
+    "SSO": "sso",
+    "SSO_OIDC": "sso-oidc",
+}
+# The aws tool's own options (`awscli/data/cli.json`), taken anywhere on its command line, and abbreviated too (argparse):
+# a plan's aws command may give only those that do not say where it goes or whom it trusts (the security re-check of
+# #24, 1). `--endpoint-url`, `--ca-bundle` and `--no-verify-ssl` would send a value elsewhere, `--debug` print it.
+AWS_GLOBAL_OPTIONS = frozenset(
+    {
+        "ca-bundle", "cli-auto-prompt", "cli-binary-format", "cli-connect-timeout", "cli-error-format",
+        "cli-read-timeout", "color", "debug", "endpoint-url", "help", "no-cli-auto-prompt", "no-cli-pager",
+        "no-paginate", "no-sign-request", "no-verify-ssl", "output", "profile", "query", "region", "version",
+    }
+)  # fmt: skip
+AWS_OPTIONS_GIVEN = frozenset({"profile", "region", "output", "query"})
+# What a question of the aws tool's settings is given: it asks no instance metadata service (IMDS) for a region, which
+# behind a proxy fails and elsewhere waits out its time (the logic re-check of #24, 1).
+QUESTION_ENVIRONMENT = {"AWS_EC2_METADATA_DISABLED": "true"}
 # What a profile may say that sends the aws tool elsewhere than AWS's own endpoint, each asked with `configure get`:
 # an endpoint, a `services` section of an endpoint for each service, or a data path, whose endpoint rule sets may
 # name any host. The tool is told to ignore the first two (`aws_environment`), so a profile that names one is one
@@ -358,6 +388,119 @@ def aws_services(commands: Iterable[Sequence[str]]) -> frozenset[str] | None:
     return frozenset(called)
 
 
+def aws_option_refusal(command: Sequence[str]) -> str:
+    """Why an aws command may not run: it gives one of the tool's own options but those that say no place.
+
+    Args:
+        command: A command; one that is not `aws` is never refused.
+
+    Returns:
+        Why, or an empty string.
+    """
+    if tuple(command[:1]) != ("aws",):
+        return ""
+    for word in command[1:]:
+        name = word[2:].split("=", 1)[0] if word.startswith("--") else ""
+        if not name or name in AWS_OPTIONS_GIVEN:
+            continue
+        taken = sorted(
+            option for option in AWS_GLOBAL_OPTIONS - AWS_OPTIONS_GIVEN if option.startswith(name)
+        )
+        if taken:
+            return (
+                f"its aws command gives --{bounded(name)}, which the tool takes as its own --{taken[0]}: a plan's aws "
+                "command gives the tool only --profile, --region, --output and --query, so that it goes to AWS's own "
+                "endpoint and trusts its own CAs"
+            )
+    return ""
+
+
+def is_question(command: Sequence[str]) -> bool:
+    """Whether a command is a question of the aws tool's settings (`aws_setting`), which asks no service.
+
+    Args:
+        command: A command.
+
+    Returns:
+        Whether it is `aws [--profile P] configure get SETTING`.
+    """
+    return tuple(command[:1]) == ("aws",) and tuple(command[-3:-1]) == ("configure", "get")
+
+
+def asked_environment(command: Sequence[str], environ: Mapping[str, str]) -> dict[str, str]:
+    """The environment a command is run in: a question of the tool's settings asks no instance metadata service.
+
+    Args:
+        command: The command.
+        environ: The environment it would otherwise be given.
+
+    Returns:
+        That environment, with `QUESTION_ENVIRONMENT` for a question (`is_question`).
+    """
+    return {**environ, **QUESTION_ENVIRONMENT} if is_question(command) else dict(environ)
+
+
+def _aws_home(environ: Mapping[str, str]) -> str:
+    """The folder the aws tool takes as `~`: `$HOME` as it is, else the password database's (`os.path.expanduser`)."""
+    if "HOME" in environ:
+        return environ["HOME"].rstrip("/")
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir.rstrip("/")
+    except KeyError:  # no entry for this user: no folder, and nothing there
+        return ""
+
+
+def aws_files_refusal(services: Collection[str] | None, environ: Mapping[str, str]) -> str:
+    """Why no aws command is run: the user's alias file or models change what the commands called do, or say nothing.
+
+    `~/.aws/cli/alias` may name an alias for a service keylineage calls (a top-level one, or a `[command SERVICE]`
+    section), which the tool runs in place of the command; `~/.aws/models/SERVICE` may hold a model whose endpoint rules
+    name any host (the security re-check of #24, 2 and 3). Both are `~`'s, whatever `AWS_CONFIG_FILE` says.
+
+    Args:
+        services: The ids of the services called (`aws_services`); None for any.
+        environ: The environment the tool runs in.
+
+    Returns:
+        Why, or an empty string.
+    """
+    home = _aws_home(environ)
+    words = {"configure"} | {
+        word for word, id_ in AWS_SERVICE_IDS.items() if services is None or id_ in services
+    }
+    alias = f"{home}/.aws/cli/alias"
+    if os.path.lexists(alias):
+        parsed = configparser.RawConfigParser(strict=False)
+        try:
+            with open(alias, encoding="utf-8") as opened:
+                parsed.read_file(opened)
+        except (OSError, UnicodeDecodeError, configparser.Error) as err:
+            return f"{alias} could not be read as the aws tool reads it ({bounded(str(err).splitlines()[0])}): it may name an alias for a command keylineage runs"
+        named = [
+            f"[toplevel] {word}"
+            for word in (parsed.options("toplevel") if parsed.has_section("toplevel") else [])
+            if services is None or word in words
+        ] + [
+            f"[{section}]"
+            for section in parsed.sections()
+            if section.split()[:1] == ["command"]
+            and (services is None or section.split()[1:2] in ([word] for word in words))
+        ]
+        if named:
+            return (
+                f"{alias} names an alias the aws tool would run in place of a command keylineage runs ({bounded(named[0])}): "
+                "move the file aside to act on AWS"
+            )
+    models = f"{home}/.aws/models"
+    folders = [AWS_MODELS[id_] for id_ in sorted(services)] if services is not None else None
+    if folders is None and os.path.lexists(models):
+        return f"{models} holds models of the aws tool's services, whose endpoint rules may name any host: move it aside to act on AWS"
+    for folder in folders or []:
+        if os.path.lexists(f"{models}/{folder}"):
+            return f"{models}/{folder} holds a model of a service keylineage calls, whose endpoint rules may name any host: move it aside to act on AWS"
+    return ""
+
+
 def aws_place_refusal(
     profiles: Sequence[str],
     ask: Asker,
@@ -382,6 +525,8 @@ def aws_place_refusal(
     Returns:
         Why no aws command is run, or an empty string.
     """
+    if services is not None:
+        services = {*services, *CREDENTIAL_SERVICES}
     own = None if services is None else {f"AWS_ENDPOINT_URL_{service}" for service in services}
     named = sorted(
         name
@@ -395,6 +540,9 @@ def aws_place_refusal(
             f"{named[0]} is set: keylineage's aws commands go only to AWS's own endpoint, never to one this shell "
             "names (a stand-in such as LocalStack is not asked); unset it to act on AWS"
         )
+    files = aws_files_refusal(services, environ)
+    if files:
+        return files
     for profile in profiles:
         which = f"the aws profile {profile}" if profile else "the aws profile this shell selects"
         for setting, what in AWS_PLACE_SETTINGS:

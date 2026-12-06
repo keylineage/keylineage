@@ -479,6 +479,12 @@ def from_document(document: object) -> Plan:
             f"the plan has schema {document['schema']}, but its steps are those of schema {plan.schema}: "
             "make the plan again with this keylineage"
         )
+    # An aws command gives the tool none of its own options that say where it goes or whom it trusts.
+    for step in plan.steps:
+        for inner in (step, *step.undo):
+            why = next(filter(None, (http.aws_option_refusal(c) for c in inner.pipeline)), "")
+            if why:
+                raise PlanError(f"step {inner.id}: {why}")
     if not all(_allowed_programs(step) for step in plan.steps):
         raise PlanError(
             "a step runs a program keylineage does not run, or joins a command keylineage does not write "

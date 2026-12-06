@@ -688,6 +688,9 @@ def _filled(
         why = http.refusal(after) if curl else ""
         if why:
             return f"filled in, it is not a request keylineage writes: {why}"
+        why = http.aws_option_refusal(after)
+        if why:
+            return f"filled in, {why}"
     return ""
 
 

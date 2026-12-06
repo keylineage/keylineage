@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from .model import bounded, scrubbed
 from .readers.written import _SSM_NAME, GCP_PROJECT, GCP_SECRET
 from .rotate import stores
-from .rotate.http import aws_environment, aws_place_refusal, unset, unshared
+from .rotate.http import asked_environment, aws_environment, aws_place_refusal, unset, unshared
 from .rotate.http import aws_setting as history_command
 from .rotate.plan import PlanError
 from .vault_probe import MOUNT
@@ -389,7 +389,7 @@ def ask_aws(command: Sequence[str], environ: Mapping[str, str]) -> tuple[int | N
     try:
         done = subprocess.run(
             list(command), stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT_SECONDS,
-            check=False, env=dict(environ),
+            check=False, env=asked_environment(command, environ),
         )  # fmt: skip
     except subprocess.TimeoutExpired:
         return None, "", f"no answer in {TIMEOUT_SECONDS} seconds"

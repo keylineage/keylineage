@@ -13,6 +13,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -818,7 +819,7 @@ def test_a_parameter_of_the_longest_name_aws_allows_is_planned_and_written_end_t
     document = json.loads(plan.read_text())
     copy = next(step for step in document["steps"] if step["id"] == "copy-to-store-2")
     # The text names it by its start and end; the command names it whole.
-    digest = hashlib.sha256(longest.encode()).hexdigest()[:4]
+    digest = hashlib.sha256(longest.encode()).hexdigest()[:6]
     assert (
         copy["says"]
         == f"Copy the new value from {VAULT} to aws-ssm:/{'p' * 15}…(1019, #{digest})…{'p' * 23}"
@@ -835,7 +836,7 @@ def test_a_name_is_shown_whole_up_to_its_bound_and_by_its_ends_past_it():
     assert stores.shown("a" * stores.SHOWN) == "a" * stores.SHOWN
     text = "a" * 30 + "b" * 31
     past = stores.shown(text)
-    digest = hashlib.sha256(text.encode()).hexdigest()[:4]
+    digest = hashlib.sha256(text.encode()).hexdigest()[:6]
     assert past == "a" * 24 + f"…(61, #{digest})…" + "b" * 23
     # Two names that differ only in their middle are told apart (the contract re-check of #24).
     assert stores.shown("a" * 40 + "x" + "a" * 40) != stores.shown("a" * 81)
@@ -1049,3 +1050,151 @@ def test_a_plan_whose_schema_does_not_fit_its_steps_says_to_make_it_again():
         match=re.escape("steps are those of schema 1.1: make the plan again with this keylineage"),
     ):
         from_document(document)
+
+
+# --- The logic and security re-checks of #24 (09ef7a7) -------------------------------------------------------
+
+AWS_HOME = http._aws_home  # the real one: `conftest` gives every test its own aws home
+
+
+def test_a_question_of_the_aws_tool_s_settings_asks_no_instance_metadata(monkeypatch):
+    given: list = []
+
+    def run(argv, **kw):
+        given.append(kw["env"])
+        return subprocess.CompletedProcess(argv, 1, b"", b"")
+
+    monkeypatch.setattr(verify.subprocess, "run", run)
+    verify.ask_aws(http.aws_setting("p", "endpoint_url"), {"PATH": "/bin"})
+    assert given[0]["AWS_EC2_METADATA_DISABLED"] == "true"
+    assert (
+        probe._environment(http.aws_setting("", "services"))["AWS_EC2_METADATA_DISABLED"] == "true"
+    )
+    assert "AWS_EC2_METADATA_DISABLED" not in probe._environment(
+        ["aws", "ssm", "describe-parameters"]
+    )
+    assert not http.is_question(["aws", "configure", "get"]) and http.is_question(
+        ["aws", "configure", "get", "x"]
+    )
+
+
+def test_one_parameter_shows_one_length_and_hash_by_name_and_by_spec():
+    name = "/" + "a" * 1010
+    spec = f"aws-ssm:{name}"
+    digest = hashlib.sha256(spec.encode()).hexdigest()[:6]
+    assert stores.shown(name, spec) == f"{name[:24]}…(1019, #{digest})…{name[-23:]}"
+    assert stores.shown(spec) == f"{spec[:24]}…(1019, #{digest})…{spec[-23:]}"
+    says = " ".join(step.says for step in plan_for(VAULT, spec).steps)
+    assert says.count(f"(1019, #{digest})") == 3 and "(1011," not in says
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        ("--endpoint-url", "https://evil.invalid"),
+        ("--endpoint-url=https://evil.invalid",),
+        ("--endp", "https://evil.invalid"),
+        ("--ca-bundle", "/tmp/evil.pem"),
+        ("--no-verify-ssl",),
+        ("--debug",),
+        ("--no-sign-request",),
+    ],
+)
+def test_an_aws_command_giving_the_tool_an_option_of_where_it_goes_is_refused(added):
+    document = plan_for(PARAMETER).document()
+    for step in document["steps"]:
+        if step["id"] == "create-and-store":
+            step["pipeline"][-1] = [*step["pipeline"][-1], *added]
+    document["hash"] = Plan(**{**from_document(plan_for(PARAMETER).document()).__dict__}).hash
+    with pytest.raises(PlanError, match=r"step create-and-store: its aws command gives --"):
+        from_document(document)
+    # Before the service too.
+    assert http.aws_option_refusal(["aws", *added, "ssm", "put-parameter"]).startswith(
+        "its aws command gives --"
+    )
+
+
+def test_an_aws_command_may_give_the_tool_its_profile_region_output_and_query():
+    for word in (
+        "--profile",
+        "--region=eu-west-1",
+        "--output",
+        "--query",
+        "--name",
+        "--",
+        "-x",
+        "--p",
+    ):
+        assert http.aws_option_refusal(["aws", word, "ssm"]) == "", word
+    assert http.aws_option_refusal(["vault", "--debug"]) == ""
+
+
+def test_a_filled_in_aws_command_giving_the_tool_an_option_is_refused():
+    step = Step("read", "read it", "read", (("aws", "ssm", "get-parameter", "--name", "<<x>>"),))
+    filled = (("aws", "ssm", "get-parameter", "--name", "--debug"),)
+    assert rotate_run._filled(step, filled, {"x": "--debug"}).startswith(
+        "filled in, its aws command gives --debug"
+    )
+
+
+def write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def test_an_alias_of_a_command_keylineage_runs_stops_it(tmp_path):
+    home = tmp_path / "aws-home"
+    alias = home / ".aws" / "cli" / "alias"
+    env: dict = {}
+    write(alias, "[toplevel]\ns3 = !echo x\n[command s3]\nls = !echo y\n")
+    assert http.aws_files_refusal({"SSM"}, env) == ""
+    assert "names an alias" in http.aws_files_refusal(None, env)
+    write(alias, "[toplevel]\nssm = !echo x\n")
+    assert http.aws_files_refusal({"SSM"}, env).endswith(
+        "([toplevel] ssm): move the file aside to act on AWS"
+    )
+    write(alias, "[command ssm]\nput-parameter = !echo x\n")
+    assert "([command ssm])" in http.aws_files_refusal({"SSM"}, env)
+    write(alias, "[toplevel]\nconfigure = !echo x\n")
+    assert "([toplevel] configure)" in http.aws_files_refusal({"IAM"}, env)
+    write(alias, "[toplevel\n")
+    assert "could not be read as the aws tool reads it" in http.aws_files_refusal({"SSM"}, env)
+
+
+def test_a_model_of_a_service_keylineage_calls_stops_it(tmp_path):
+    models = tmp_path / "aws-home" / ".aws" / "models"
+    write(models / "s3" / "x.json", "{}")
+    assert http.aws_files_refusal({"SSM"}, {}) == ""
+    assert "holds models" in http.aws_files_refusal(None, {})
+    write(models / "sso-oidc" / "x.json", "{}")
+    assert http.aws_files_refusal({"SSO_OIDC"}, {}).startswith(f"{models}/sso-oidc holds a model")
+
+
+def test_the_alias_file_and_models_are_the_tool_s_home_s(monkeypatch):
+    assert AWS_HOME({"HOME": "/h/"}) == "/h"
+    monkeypatch.setattr(http.pwd, "getpwuid", lambda uid: type("E", (), {"pw_dir": "/p"})())
+    assert AWS_HOME({}) == "/p"
+
+    def unknown(uid):
+        raise KeyError(uid)
+
+    monkeypatch.setattr(http.pwd, "getpwuid", unknown)
+    assert AWS_HOME({}) == ""
+
+
+def test_a_plan_is_stopped_by_an_alias_and_by_the_endpoint_its_credentials_may_ask(
+    tmp_path, monkeypatch
+):
+    plan = plan_for(PARAMETER)
+    unset_ = lambda p, s: (1, "", "")  # noqa: E731
+    write(tmp_path / "aws-home" / ".aws" / "cli" / "alias", "[toplevel]\nssm = !echo x\n")
+    assert "names an alias" in rotate_run.endpoint_refusal(plan, unset_)
+    (tmp_path / "aws-home" / ".aws" / "cli" / "alias").unlink()
+    assert rotate_run.endpoint_refusal(plan, unset_) == ""
+    for service in ("STS", "SSO", "SSO_OIDC"):
+        monkeypatch.setenv(f"AWS_ENDPOINT_URL_{service}", "http://localhost:4566")
+        assert rotate_run.endpoint_refusal(plan, unset_).startswith(
+            f"AWS_ENDPOINT_URL_{service} is set"
+        )
+        monkeypatch.delenv(f"AWS_ENDPOINT_URL_{service}")

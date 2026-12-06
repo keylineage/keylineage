@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from keylineage.rotate import http as rotate_http
 from keylineage.rotate import run as rotate_run
 
 
@@ -22,6 +23,12 @@ def _no_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rotate_run, "ASK", lambda profile, setting: (1, "", "exit code 1"))
     for name in [n for n in os.environ if n.startswith("AWS_ENDPOINT_URL")]:
         monkeypatch.delenv(name)
+
+
+@pytest.fixture(autouse=True)
+def _aws_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The aws tool's alias file and models are the user's (`~/.aws`): no test reads them; one that wants some makes its own."""
+    monkeypatch.setattr(rotate_http, "_aws_home", lambda environ: str(tmp_path / "aws-home"))
 
 
 @pytest.fixture(autouse=True)
