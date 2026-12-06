@@ -309,6 +309,42 @@ def test_an_answer_with_a_second_key_field_gives_nothing_rather_than_one_of_them
 # --- curl, as keylineage writes it for Datadog ------------------------------------------------------------
 
 
+def _wrapped(attributes: dict) -> dict:
+    return {"data": {"type": "api_keys", "attributes": attributes}}
+
+
+@pytest.mark.parametrize(
+    ("vendor", "method", "path", "body", "said"),
+    [
+        # A body's names are plain words, in a flat body and in a wrapped one's attributes.
+        ("openai", "POST", "/v1/organization/projects/proj_1/api_keys", {"a\nb": "x"}, "has a body of plain strings"),
+        ("openai", "POST", "/v1/organization/projects/proj_1/api_keys", {"$(id)": "x"}, "has a body of plain strings"),
+        ("datadog-us1", "POST", "/api/v2/api_keys", _wrapped({"name": "x", "$(id)": "y"}), "has a body of plain strings"),
+        # A wrapped body's attributes hold a string or a boolean: no number, no null.
+        ("datadog-us1", "POST", "/api/v2/api_keys", _wrapped({"name": "x", "count": 1}), "has a body of plain strings"),
+        ("datadog-us1", "POST", "/api/v2/api_keys", _wrapped({"name": "x", "category": None}), "has a body of plain strings"),
+        # Nor a wrapping inside the wrapping.
+        ("datadog-us1", "POST", "/api/v2/api_keys", _wrapped({"type": "api_keys", "attributes": {"name": "x"}}), "has a body of plain strings"),
+        # A query name's only escapes are `%5B` and `%5D`, around a part of it.
+        ("datadog-us1", "DELETE", "/api/v2/api_keys/abc?a%2Fb=1", None, "not a request keylineage writes"),
+        ("datadog-us1", "POST", "/api/v2/api_keys?%2e%2e=1", _wrapped({"name": "x"}), "not a request keylineage writes"),
+    ],
+)  # fmt: skip
+def test_request_alone_refuses_a_body_or_query_it_does_not_write_and_so_does_a_plan_s_check(
+    vendor, method, path, body, said
+):
+    # The run of #22's deliberate bugs: `request` is the only check of these, at writing and (rebuilding) at a check.
+    with pytest.raises(ValueError, match=re.escape(said)):
+        http.request(vendor, method, path, body)
+    plain = {"name": "x"}
+    written = list(http.request(vendor, method, path.partition("?")[0], plain if vendor == "openai" else _wrapped(plain)) if body is not None else http.request(vendor, method, path.partition("?")[0]))  # fmt: skip
+    assert http.refusal(tuple(written)) == ""
+    if body is not None:
+        written[written.index("--json") + 1] = json.dumps(body, separators=(",", ":"))
+    written[-1] = f"https://{http.VENDORS[vendor].host}{path}"
+    assert http.refusal(tuple(written)) != ""
+
+
 def test_both_keys_are_sent_each_from_its_own_variable_and_only_to_datadog():
     get = http.request("datadog-eu1", "GET", "/api/v2/api_keys?page%5Bsize%5D=100&sort=name")
     assert get == (*SHAPE, "--request", "GET", "https://api.datadoghq.eu/api/v2/api_keys?page%5Bsize%5D=100&sort=name")  # fmt: skip
