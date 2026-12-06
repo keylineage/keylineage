@@ -50,7 +50,7 @@ before then. Whether a key may enroll a Private Action Runner is not carried ove
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 
 from ..naming.policy import Policy
@@ -58,7 +58,7 @@ from . import http
 from . import stores as store_module
 from .aws_iam import copies
 from .names import generation
-from .plan import FLAGS, JSON_KEY, MAX_FAILS, ONE_LINE, Plan, PlanError, Step
+from .plan import FLAGS, JSON_KEY, ONE_LINE, Plan, PlanError, Step, fitting
 
 RECIPE = "datadog-api-key"
 PHASES = ("introduce", "retire")
@@ -102,12 +102,6 @@ CROWDED = (
 _ID = re.compile(ID)
 # A key's category, as the listing gives it: the values Datadog uses are not documented, so any plain word.
 _CATEGORY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
-
-
-def _fit(texts: Iterable[str]) -> str:
-    """The first of these that fits what a step tells on failure (`MAX_FAILS`); the last, shortest, else."""
-    found = list(texts)
-    return next((text for text in found if len(text) <= MAX_FAILS), found[-1])
 
 
 def earlier(number: int) -> str:
@@ -336,7 +330,7 @@ def plan(
                     "id",
                     expect="",
                 ),
-                fails=_fit(
+                fails=fitting(
                     "if this plan ran before and made its key, plan retire with --new-key and the id shown; if that "
                     f"key was deleted, {h}"
                     for h in held
@@ -351,7 +345,7 @@ def plan(
                     http.request(vendor, "POST", KEYS, body), targets[0], JSON_KEY, ONE_LINE
                 ),
                 carries_secret=True,
-                fails=_fit(
+                fails=fitting(
                     f"if the create was refused for its name, or the undo deleted the key, {h}"
                     for h in held
                 ),
@@ -392,7 +386,7 @@ def plan(
                     capture="new_key",
                 ),
                 waits=LISTED_WITHIN,
-                fails=_fit(unlisted),
+                fails=fitting(unlisted),
             ),
             *copies(targets),
         ]
