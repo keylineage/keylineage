@@ -418,7 +418,7 @@ def test_introduce_stores_the_key_file_retire_disables_the_old_key_and_remove_de
     # Run again, the plan stops before anything is made: the key its first run made is newer than the old one.
     assert main(["rotate", "apply", str(plan), "--approve", approved]) == 1
     rerun = capfd.readouterr().out
-    assert f"failed   not-already-made [read]: {NEW} (expected )\n" in rerun
+    assert f"failed   not-already-made [read]: {NEW} (expected nothing)\n" in rerun
     assert "not-run  create-and-store [create]" in rerun and len(made(tools)) == 1
     assert [key["id"] for key in held(tools)["gcp"]["keys"]] == [GCP_OLD, OTHER, NEW]
     assert held(tools)["vault"] == stored["vault"]
@@ -513,9 +513,9 @@ def uploaded(made_at: str) -> dict:
         # The old key itself dated in the future: no key made now would be found as made after it.
         ({"keys": [{**gcp_state()["keys"][0], "made": "2999-01-01T00:00:00Z", "origin": "USER_PROVIDED"}], "now": "2021-01-04T12:00:00Z"}, "failed   old-key-made [read] (the output is not of the expected form)"),
         # A key uploaded after the old one, dated after it: introduce refuses while any key is newer than the old one.
-        (gcp_state() | {"keys": [*gcp_state()["keys"], uploaded("2020-07-01T00:00:00Z")]}, f"failed   not-already-made [read]: {'e' * 40} (expected )"),
+        (gcp_state() | {"keys": [*gcp_state()["keys"], uploaded("2020-07-01T00:00:00Z")]}, f"failed   not-already-made [read]: {'e' * 40} (expected nothing)"),
         # Dated in the future, it is newer too.
-        (gcp_state() | {"keys": [*gcp_state()["keys"], uploaded("2999-01-01T00:00:00Z")]}, f"failed   not-already-made [read]: {'e' * 40} (expected )"),
+        (gcp_state() | {"keys": [*gcp_state()["keys"], uploaded("2999-01-01T00:00:00Z")]}, f"failed   not-already-made [read]: {'e' * 40} (expected nothing)"),
     ],
 )  # fmt: skip
 def test_an_uploaded_or_future_dated_key_stops_introduce_before_anything_is_made(tools, tmp_path, capfd, gcp, said):  # fmt: skip
