@@ -6,6 +6,7 @@ secret is a planted string: no test may ever find it in anything keylineage prin
 
 from __future__ import annotations
 
+import ast
 import fcntl
 import json
 import os
@@ -27,6 +28,7 @@ from keylineage.rotate import aws_iam, guard, http, recipes, stores
 from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import (
     MAX_STEPS,
+    TOOLS,
     Plan,
     PlanError,
     Step,
@@ -859,7 +861,10 @@ def test_results_print_one_line_each_with_output_and_reason():
         StepResult("quiet", "write", "ok"),
     ]
 
-    assert rotate_run.render(results) == (
+    assert rotate_run.render(
+        Plan("r", "p", (), (Step("who", "Who", "read", (("aws", "sts", "get-caller-identity"),)),)),
+        results,
+    ) == (
         "ok       who [read]: arn:x\n"
         "failed   check [read]: two (expected one)\n"
         "not-run  make [create] (an earlier step failed)\n"
@@ -995,15 +1000,19 @@ def test_the_next_program_starts_only_if_the_one_before_succeeded(tmp_path):
         "",
         f"false failed (exit code 1): {rotate_run.NOTHING_MADE}",
     )
-    # A later program that cannot start: the first may have made the value, so nothing says it made none.
+    # A later program that cannot start: the first may have made the value, so nothing says it made none, or that
+    # nothing ran: the step's undo runs in full.
+    unrun = "keylineage-no-such-program could not be run: No such file or directory"
     ok, _, detail = run_pipeline((("true",), ("keylineage-no-such-program",)), True)
-    assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
-    assert rotate_run.NOTHING_MADE not in detail and rotate_run.MAYBE_MADE not in detail
-    # The program that makes the value cannot start: it made nothing, and the undo only finds (the reviews of PR #11).
+    assert not ok and detail == unrun and not isinstance(detail, rotate_run.NothingRan)
+    # The program that makes the value cannot start: nothing ran, so it made nothing, and nothing is undone. It is
+    # flagged so (`NothingRan`), which no text a program prints can be; `execute` adds what that means.
     ok, _, detail = run_pipeline((("keylineage-no-such-program",), consumer), True)
-    assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
-    assert detail.endswith(f": {rotate_run.NOTHING_MADE}")
+    assert not ok and detail == unrun and isinstance(detail, rotate_run.NothingRan)
     assert not marker.exists()
+    # So is a step of one program, which carries no secret.
+    ok, _, detail = run_pipeline((("keylineage-no-such-program",),), False)
+    assert not ok and detail == unrun and isinstance(detail, rotate_run.NothingRan)
 
 
 def test_programs_run_without_a_pager_or_a_prompt(tmp_path):
@@ -1256,19 +1265,25 @@ def test_a_check_refuses_a_read_keylineage_does_not_write_before_running_anythin
     monkeypatch.setenv("VAULT_ADDR", HERE)
     ran: list = []
     plan = Plan("r", "p", (), (listed("first"), Step("planted", "a read", "read", (command,))))
-    with pytest.raises(
-        PlanError,
-        match=r"^step planted: a check runs reads unapproved, and this one is not as keylineage writes a read: ",
-    ) as refused:
+    with pytest.raises(PlanError, match=r"^step planted: ") as refused:
         execute(plan, True, scripted({}, ran))
-    assert said in str(refused.value) and ran == []
-    # Approved, a plan runs what it says: a person read it, and the hash they gave is its own. But an aws command
-    # gives the tool no option of where it goes, approved or not (the security re-check of #24, 1).
-    refused = bool(http.aws_option_refusal(command))
-    assert [r.status for r in execute(plan, False, scripted({}, ran))] == [
-        "ok",
-        "failed" if refused else "ok",
-    ]
+    assert ran == []
+    if "a plan reads and writes Vault only where" in str(refused.value):
+        # A Vault command elsewhere than this shell's server is refused first, at apply too (`vault_refusal`).
+        with pytest.raises(PlanError, match=r"^step planted: "):
+            execute(plan, False, scripted({}, ran))
+        return
+    assert said in str(refused.value)
+    # Approved, a read is still run only as keylineage writes it, since what a failed read says is shown and logged
+    # (the second security review of PR #29). A program a plan read back cannot run at all is not asked here.
+    results = execute(plan, False, scripted({}, ran))
+    # An aws command gives the tool no option of where it goes, approved or not (the security re-check of #24, 1).
+    if http.aws_option_refusal(command):
+        assert [r.status for r in results] == ["ok", "failed"]
+    elif command[0] in TOOLS:
+        assert [r.status for r in results] == ["ok", "failed"] and said in results[1].detail
+    else:
+        assert [r.status for r in results] == ["ok", "ok"]
 
 
 def test_a_planted_plan_with_its_own_hash_is_read_back_and_its_check_is_refused(
@@ -1292,20 +1307,31 @@ def test_a_planted_plan_with_its_own_hash_is_read_back_and_its_check_is_refused(
     )
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(planted.document()))
-    assert from_document(json.loads(path.read_text())) == planted
+    # A read that prints a value is not read back at all (the security review of PR #29); a check would not run it.
+    refused = "step e1-there carries no secret, and runs aws secretsmanager get-secret-value, which is not"
+    with pytest.raises(PlanError, match=refused):
+        from_document(json.loads(path.read_text()))
     assert main(["clean", "check", str(path)]) == 1
-    assert "a check runs reads unapproved" in capsys.readouterr().err
+    assert refused in capsys.readouterr().err
+    with pytest.raises(PlanError, match="a check runs reads unapproved"):
+        rotate_run.checkable(planted)
 
 
 def test_a_vault_read_is_checked_only_where_this_shell_asks(monkeypatch):
     plan = Plan("r", "p", (), (Step("a", "a read", "read", (VAULT_READ,)),))
     monkeypatch.setenv("VAULT_ADDR", "not an address")
-    with pytest.raises(PlanError, match="this shell's Vault address or namespace is not plain"):
-        execute(plan, True, scripted({}))
+    for reads_only in (True, False):
+        with pytest.raises(PlanError, match="this shell's Vault address or namespace is not plain"):
+            execute(plan, reads_only, scripted({}))
+    # Another namespace, at apply too: a plan reads and writes Vault only where this shell does (`vault_refusal`).
     monkeypatch.setenv("VAULT_ADDR", HERE)
     monkeypatch.setenv("VAULT_NAMESPACE", "team")
-    with pytest.raises(PlanError, match="not a read of a version number"):
-        execute(plan, True, scripted({}))
+    for reads_only in (True, False):
+        with pytest.raises(
+            PlanError, match=r"^step a: .* and this shell asks .* in the namespace team"
+        ):
+            execute(plan, reads_only, scripted({}))
+    assert rotate_run.vault_refusal(plan, (HERE, "")) == ""
 
 
 def test_a_databricks_command_that_names_its_profile_takes_no_other_databricks_setting(monkeypatch):
@@ -2115,7 +2141,7 @@ def test_an_empty_object_after_a_create_that_may_have_made_its_key_is_nothing_on
 
 @pytest.mark.parametrize("path", ["fill", "read"])
 @pytest.mark.parametrize("recipe", ["openai-api-key", "aws-iam-key"])
-def test_a_step_refused_before_its_first_program_made_nothing_and_its_undo_deletes_nothing(recipe, path, monkeypatch):  # fmt: skip
+def test_a_step_refused_before_its_first_program_made_nothing_and_no_undo_step_runs(recipe, path, monkeypatch):  # fmt: skip
     # The review of PR #15: a create refused before it ran (a value not filled in, or a filled read not as keylineage
     # writes it) was taken to have made its key, and its undo deleted a key of the plan's name: another run's.
     monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
@@ -2131,6 +2157,10 @@ def test_a_step_refused_before_its_first_program_made_nothing_and_its_undo_delet
         gives = ("--name", named(create.undo[0])) if create.undo[0].by_name else ()
         refused = Step("read-it", "Read", "read", (("aws", "secretsmanager", "describe-secret", "--secret-id", "<<x>>", *gives),), undo=create.undo)  # fmt: skip
         taken = "file://.env"
+        # A plan holding such a step is not read back (the security review of PR #27): only a step that carries a value
+        # has an undo. Run as built here, nothing of its undo runs all the same.
+        with pytest.raises(PlanError, match="step read-it has an undo, but carries no secret"):
+            from_document(Plan(built.recipe, built.phase, built.inputs, (take, refused)).document())
     find = refused.undo[0]
     asked: list = []
 
@@ -2141,10 +2171,94 @@ def test_a_step_refused_before_its_first_program_made_nothing_and_its_undo_delet
         return True, listing(find, *([(named(find), KEYS[recipe][1])] if find.by_name else [])), ""
 
     results = execute(Plan(built.recipe, built.phase, built.inputs, (take, refused)), False, answer)
-    assert results[1].status == "failed" and rotate_run.NOTHING_RUN in results[1].detail
-    # Nothing is deleted: a find by name only reports what it finds; any other find is not run, and says where to look.
+    assert results[1].status == "failed" and results[1].detail.endswith(
+        f"; {rotate_run.NOTHING_RUN}"
+    )
+    assert results[1].nothing_ran
+    # Nothing ran, so nothing was made: no undo step runs, not even a find by name, which could only find another
+    # run's key (the reviews of PRs #13 and #17).
+    assert len(results) == 2 and find.pipeline[0] not in asked and asked[-1] == take.pipeline[0]
+
+
+@pytest.mark.parametrize(
+    ("said", "found"),
+    [
+        # The program that makes the key could not be started: nothing ran, so no undo step runs, not even the find.
+        (rotate_run.NothingRan("curl could not be run: No such file or directory"), False),
+        # It ran and failed, or had no full answer: it may have made the key, so a find by name still looks.
+        (f"curl failed (exit code 22): {rotate_run.NOTHING_MADE}", True),
+        (f"curl failed (exit code 28): {rotate_run.MAYBE_MADE}", True),
+        # It ran, though its detail holds the words that say nothing did (a vendor's `fails`, a tool's complaint): it is
+        # the flag that says nothing ran, never the text, so the find still looks (the contract review of PR #27).
+        (f"curl failed (exit code 22): {rotate_run.NOTHING_MADE}; {rotate_run.NOTHING_RUN}", True),
+    ],
+)
+@pytest.mark.parametrize("recipe", ["openai-api-key", "aws-iam-key"])
+def test_a_find_runs_only_when_the_program_that_makes_the_key_may_have_made_it(recipe, said, found, monkeypatch):  # fmt: skip
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
+    built = introduced(recipe)
+    create = next(step for step in built.steps if step.undo)
+    find = create.undo[0]
+    asked: list = []
+
+    def answer(pipeline, secret):
+        asked.append(pipeline[0])
+        if secret:
+            return False, "", said
+        return True, listing(find, (named(find), KEYS[recipe][1])) if find.by_name else "", ""
+
+    results = execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, answer)
+    undone = [result for result in results if "/undo/" in result.id]
+    # A find by name looks only when the key may have been made; a find of any other kind never runs when unsure.
+    assert len(undone) == (1 if found and find.by_name else 0) and asked.count(
+        find.pipeline[0]
+    ) == len(undone)
     assert not any("delete" in " ".join(command) or "DELETE" in command for command in asked)
-    if find.by_name:
-        assert results[2].id.endswith("/undo/find-the-new-key") and "exists" in results[2].detail
-    else:
-        assert len(results) == 2 and "; nothing is undone: look with " in results[1].detail
+    assert results[0].nothing_ran == (not found)
+    if not found:
+        assert results[0].detail == f"{said}: {rotate_run.NOTHING_RUN}"
+
+
+def test_a_step_none_of_which_ran_is_judged_before_anything_else_its_detail_says(monkeypatch):
+    # The security review of PR #27: what `execute` does after a step none of which ran comes first, ahead of what
+    # follows from the rest of its detail (`MAYBE_STORED`, and what a merge may add): it made nothing, so nothing of it
+    # is undone, and nothing says to write the store again.
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
+    built = introduced("openai-api-key")
+    create = next(step for step in built.steps if step.undo)
+    asked: list = []
+
+    def answer(pipeline, secret):
+        asked.append(pipeline[0])
+        if not secret:  # the aws tool's history, asked before any step: not kept
+            return True, "", ""
+        return False, "", rotate_run.NothingRan(f"curl could not be run: {rotate_run.MAYBE_STORED}")
+
+    results = execute(Plan(built.recipe, built.phase, built.inputs, (create,)), False, answer)
+    assert [(result.id, result.status) for result in results] == [(create.id, "failed")]
+    assert results[0].detail == (
+        f"curl could not be run: {rotate_run.MAYBE_STORED}: {rotate_run.NOTHING_RUN}"
+    )
+    assert asked[-1] == create.pipeline[0] and create.undo[0].pipeline[0] not in asked
+
+
+def test_that_nothing_ran_is_said_only_where_the_flag_is_set():
+    # `execute` keys on `StepResult.nothing_ran`, never on the words. The words are written only where the flag is set:
+    # a runner's text that held them would read "nothing is undone" while the undo ran in full (the logic review of
+    # PR #27, against #22's tempfile site). So `NOTHING_RUN` is named in run.py only where it is defined, in `_refused`
+    # and in `_checked`; and in `_curl_said`, which keeps curl's line from holding the words.
+    tree = ast.parse(Path(rotate_run.__file__).read_text(encoding="utf-8"))
+    where = {
+        function.name
+        for function in ast.walk(tree)
+        if isinstance(function, ast.FunctionDef)
+        for node in ast.walk(function)
+        if isinstance(node, ast.Name) and node.id == "NOTHING_RUN"
+    }
+    defined = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(getattr(t, "id", "") == "NOTHING_RUN" for t in node.targets)
+    ]
+    assert where == {"_refused", "_checked", "_curl_said"} and len(defined) == 1

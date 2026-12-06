@@ -1888,6 +1888,8 @@
       "repository": "."
     }
   ],
+  "kustomization_resources": {},
+  "kustomizations": [],
   "nodes": [
     {
       "attrs": {
@@ -2586,7 +2588,7 @@
   "notes": [],
   "probes": [],
   "repositories": [],
-  "schema": "1.8",
+  "schema": "1.9",
   "stated": {
     "avp_backend": "",
     "deploys": []

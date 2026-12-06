@@ -39,6 +39,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ..model import bounded
+from ..workdir import unsteered
 
 PROGRAM = "curl"
 MAX_SECONDS = "60"
@@ -128,6 +129,8 @@ class Vendor:
         variable: The environment variable `curl` reads the admin key from.
         header: The header that carries it, with `{{variable}}` where the key goes.
         reads: Patterns of the paths a plan may `GET`, each matched in full; a check runs only these.
+        creates: Patterns of the paths keylineage sends a POST to, which makes a key and is answered with it.
+        deletes: Patterns of the paths keylineage sends a DELETE to, which deletes a key and gives back none.
         scope: The header that names, on every request, the organization it is about; none when empty.
         also: For a vendor that asks for a second key on every request: its variable and its header, as above.
         wrapped: Whether the vendor's API wraps a request, `{"data": {"type": ..., "attributes": {...}}}`, and so its
@@ -140,6 +143,8 @@ class Vendor:
     variable: str
     header: str
     reads: tuple[str, ...]
+    creates: tuple[str, ...] = ()
+    deletes: tuple[str, ...] = ()
     scope: str = ""
     also: tuple[tuple[str, str], ...] = ()
     wrapped: bool = False
@@ -162,6 +167,8 @@ def _langsmith(host: str) -> Vendor:
         variable="LANGSMITH_ADMIN_KEY",
         header="X-API-Key: {{LANGSMITH_ADMIN_KEY}}",
         reads=(r"/api/v1/platform/orgs/current/info", r"/api/v1/orgs/current/service-keys"),
+        creates=(r"/api/v1/orgs/current/service-keys",),
+        deletes=(r"/api/v1/orgs/current/service-keys/[A-Za-z0-9_-]+",),
         scope="X-Organization-Id",
     )
 
@@ -182,6 +189,8 @@ def _datadog(site: str) -> Vendor:
             r"/api/v2/api_keys\?page%5Bsize%5D=100&sort=name",
             r"/api/v2/api_keys\?page%5Bnumber%5D=1&page%5Bsize%5D=(?:99|100)&sort=name",
         ),
+        creates=(r"/api/v2/api_keys",),
+        deletes=(r"/api/v2/api_keys/[A-Za-z0-9_-]+",),
         also=(("DATADOG_ADMIN_APP_KEY", "DD-APPLICATION-KEY: {{DATADOG_ADMIN_APP_KEY}}"),),
         wrapped=True,
         values=(r"/api/v2/api_keys/[^/?]+(?:\?.*)?",),
@@ -200,6 +209,10 @@ VENDORS = {
             r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys/[A-Za-z0-9_-]+\?include_disabled=true",
             r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys\?limit=(?:99|100)",
         ),
+        creates=(
+            r"/v1/organization/projects/[A-Za-z0-9_-]+/service_accounts/[A-Za-z0-9_-]+/api_keys",
+        ),
+        deletes=(r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys/[A-Za-z0-9_-]+",),
     ),
     # LangSmith's regions, as its documentation lists their API hosts (`langsmith.py`).
     "langsmith-us": _langsmith("api.smith.langchain.com"),
@@ -232,11 +245,16 @@ def unshared(environ: Mapping[str, str]) -> dict[str, str]:
         environ: The environment the program would be given.
 
     Returns:
-        The environment without the variables in `ADMIN_KEYS` and `KEY_LOG`.
+        The environment without the variables in `ADMIN_KEYS` and `KEY_LOG`, nor those that make a program run other
+        code, or read a Databricks bundle, first (`workdir.unsteered`).
     """
-    return {
-        name: value for name, value in environ.items() if name not in ADMIN_KEYS and name != KEY_LOG
-    }
+    return unsteered(
+        {
+            name: value
+            for name, value in environ.items()
+            if name not in ADMIN_KEYS and name != KEY_LOG
+        }
+    )
 
 
 def _flat(body: object, flags: bool) -> bool:
@@ -410,6 +428,18 @@ def refusal(command: tuple[str, ...]) -> str:
     return _checked(command)[0]
 
 
+def posts(command: tuple[str, ...]) -> bool:
+    """Whether a command is a `curl` that sends a POST. Every POST keylineage writes makes a key, and is answered with it.
+
+    Args:
+        command: A command from a plan.
+
+    Returns:
+        Whether the command is `curl` with `POST` among its words.
+    """
+    return command[:1] == (PROGRAM,) and "POST" in command[1:]
+
+
 def read_refusal(command: tuple[str, ...]) -> str:
     """Why a `curl` command is not a read a check may run unapproved; empty when it is.
 
@@ -426,6 +456,53 @@ def read_refusal(command: tuple[str, ...]) -> str:
     if method != "GET":
         return f"a {method} changes what the vendor holds: a check sends only a GET"
     return ""
+
+
+def _sent(command: tuple[str, ...], methods: tuple[str, ...]) -> str:
+    """Why a `curl` command is not one keylineage writes, sending one of `methods` to a path it sends that to."""
+    why, found = _checked(command)
+    if found is None:
+        return why
+    vendor, method, path, _, _ = found
+    if method not in methods:
+        return (
+            "a POST makes a key, and is answered with it"
+            if method == "POST"
+            else f"a {method} is not sent here"
+        )
+    # A GET's path is held to the vendor's reads already (`_checked`).
+    paths = {"POST": VENDORS[vendor].creates, "DELETE": VENDORS[vendor].deletes}.get(
+        method, (".*",)
+    )
+    if not any(re.fullmatch(pattern, _PLACEHOLDER.sub("x", path)) for pattern in paths):
+        return f"{bounded(path)} is not a path keylineage sends a {method} to on {VENDORS[vendor].host}"
+    return ""
+
+
+def quiet_refusal(command: tuple[str, ...]) -> str:
+    """Why a `curl` command is not one that prints no value: a GET of a path keylineage reads, or a DELETE of a key.
+
+    A POST makes a key and is answered with it; a GET of another path may be answered with what is not shown.
+
+    Args:
+        command: A command from a plan.
+
+    Returns:
+        Why it is refused, or an empty string.
+    """
+    return _sent(command, ("GET", "DELETE"))
+
+
+def make_refusal(command: tuple[str, ...]) -> str:
+    """Why a `curl` command is not one keylineage sends to make a key: a POST to a path that makes one.
+
+    Args:
+        command: A command from a plan.
+
+    Returns:
+        Why it is refused, or an empty string.
+    """
+    return _sent(command, ("POST",))
 
 
 def aws_environment(environ: Mapping[str, str]) -> dict[str, str]:
