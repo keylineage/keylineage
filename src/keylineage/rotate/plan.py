@@ -74,6 +74,16 @@ FLAGS = ("true", "false")
 FILTERS = frozenset(
     {STRIP_NEWLINES, NOT_EMPTY, TOKEN_VALUE, KEY_VALUE, JSON_VALUE, JSON_KEY, ONE_LINE}
 )
+# How a store is written (`stores.Store.put`): its first words, and its last, which tell it to read the value from
+# standard input. A `vault`, `databricks` or `gh` writer is matched in `writes_a_store`.
+_WRITERS = (
+    (("aws", "secretsmanager", "put-secret-value"), ("--secret-string", "file:///dev/stdin")),
+    (("aws", "ssm", "put-parameter"), ("--value", "file:///dev/stdin")),
+    (
+        ("az", "keyvault", "secret", "set"),
+        ("--file", "/dev/stdin", "--encoding", "utf-8", "--output", "none"),
+    ),
+)
 MAX_STEPS = 64
 MAX_ARGUMENT = 4096
 # The longest a read step may be run again until it passes: an hour.
@@ -427,6 +437,52 @@ class Plan:
         return self._body() | {"hash": self.hash}
 
 
+def writes_a_store(command: tuple[str, ...]) -> bool:
+    """Whether a command writes what it reads from standard input to a store, as `stores.Store.put` writes one.
+
+    `aws` and `az` are told so by their last words. `vault` is by its last, `FIELD=-`, after `--`. `databricks` and
+    `gh` are given no value, so read it there, with no word but those `put` writes and a `databricks` profile.
+
+    Args:
+        command: A command from a plan.
+
+    Returns:
+        Whether it is the write to a store of a value read from standard input.
+    """
+    if command[:3] == ("vault", "kv", "patch"):
+        return (
+            len(command) >= 7
+            and command[-3] == "--"
+            and bool(re.fullmatch(r"[^=]+=-", command[-1]))
+        )
+    if command[:3] == ("databricks", "secrets", "put-secret"):
+        return len(command) == 5 or (len(command) == 7 and command[5] == "--profile")
+    if command[:3] == ("gh", "secret", "set"):
+        return len(command) == 8 and command[4] == "--repo" and command[6:] == ("--app", "actions")
+    return any(
+        command[: len(first)] == first
+        and command[-len(last) :] == last
+        and len(command) > len(first) + len(last)
+        for first, last in _WRITERS
+    )
+
+
+def _shows_a_value(step: Step) -> str:
+    """Why a step could hand a key it makes to keylineage, which prints and logs what a step prints; empty when none.
+
+    A POST makes a key and is answered with it (`http.posts`): it is sent only as the first program of a step that
+    carries a secret, and such a step ends in the write to a store, so the value goes there and nowhere else. A plan
+    edited to leave the writer out, or to send the POST alone, is refused (finding 1 of the second security review of
+    PR #22).
+    """
+    for at, command in enumerate(step.pipeline):
+        if http.posts(command) and (at or not step.carries_secret):
+            return f"step {step.id} sends a POST, which makes a key, other than first in a step that carries it to a store"
+    if step.carries_secret and not writes_a_store(step.pipeline[-1]):
+        return f"step {step.id} carries a secret, and does not end in the write to a store, as keylineage writes one"
+    return next(filter(None, map(_shows_a_value, step.undo)), "")
+
+
 def _allowed_programs(step: Step) -> bool:
     return all(
         command[0] in TOOLS
@@ -478,6 +534,9 @@ def from_document(document: object) -> Plan:
             "a step runs a program keylineage does not run, or joins a command keylineage does not write "
             "(or a command an older or a newer keylineage writes: make the plan again with this one)"
         )
+    shown = next(filter(None, map(_shows_a_value, plan.steps)), "")
+    if shown:
+        raise PlanError(f"{shown}: keylineage never runs a step that could show the key it makes")
     if document.get("hash") != plan.hash:
         raise PlanError("the plan's hash does not fit its steps: it was changed after it was made")
     return plan

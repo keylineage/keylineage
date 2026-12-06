@@ -859,7 +859,7 @@ def test_results_print_one_line_each_with_output_and_reason():
         StepResult("quiet", "write", "ok"),
     ]
 
-    assert rotate_run.render(results) == (
+    assert rotate_run.render(Plan("r", "p", (), (read("who"),)), results) == (
         "ok       who [read]: arn:x\n"
         "failed   check [read]: two (expected one)\n"
         "not-run  make [create] (an earlier step failed)\n"

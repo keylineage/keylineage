@@ -235,6 +235,18 @@ def refusal(command: tuple[str, ...]) -> str:
     return _checked(command)[0]
 
 
+def posts(command: tuple[str, ...]) -> bool:
+    """Whether a command is a `curl` that sends a POST. Every POST keylineage writes makes a key, and is answered with it.
+
+    Args:
+        command: A command from a plan.
+
+    Returns:
+        Whether the command is `curl` with `POST` among its words.
+    """
+    return command[:1] == (PROGRAM,) and "POST" in command[1:]
+
+
 def read_refusal(command: tuple[str, ...]) -> str:
     """Why a `curl` command is not a read a check may run unapproved; empty when it is.
 

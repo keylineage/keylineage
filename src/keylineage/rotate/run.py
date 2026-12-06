@@ -1050,6 +1050,20 @@ def _steps_of(path: str, plan_hash: str) -> tuple[set[object] | None, str]:
     return {step.get("id") if isinstance(step, dict) else None for step in steps}, ""
 
 
+def _posting(plan: Plan) -> frozenset[str]:
+    """The ids of the steps, and undo steps, that send a POST: what one prints is never shown or logged.
+
+    A POST makes a key and is answered with it (`http.posts`). A plan that loads sends it only into a store
+    (`plan._shows_a_value`); this holds even were one to send it alone.
+    """
+    return frozenset(
+        f"{step.id}/undo/{inner.id}" if inner is not step else step.id
+        for step in plan.steps
+        for inner in (step, *step.undo)
+        if any(http.posts(command) for command in inner.pipeline)
+    )
+
+
 def log_lines(
     plan: Plan, results: list[StepResult], reads_only: bool, at: str, run_id: str = ""
 ) -> str:
@@ -1069,6 +1083,7 @@ def log_lines(
         The log lines, one JSON object per step; empty when there are no steps.
     """
     lines = []
+    unshown = _posting(plan)
     for result in results:
         entry = {
             "at": at,
@@ -1078,7 +1093,7 @@ def log_lines(
             "step": result.id,
             "effect": result.effect,
             "status": result.status,
-            "output": scrubbed(bounded(result.output)),
+            "output": "" if result.id in unshown else scrubbed(bounded(result.output)),
             "detail": scrubbed(bounded(result.detail)),
         }
         if run_id:
@@ -1089,19 +1104,21 @@ def log_lines(
     return "\n".join(lines) + "\n" if lines else ""
 
 
-def render(results: list[StepResult]) -> str:
+def render(plan: Plan, results: list[StepResult]) -> str:
     """Format a human-readable line-by-line report of `StepResult` entries.
 
     Args:
+        plan: The plan that was run.
         results: The results of the steps.
 
     Returns:
         The report, one line per step.
     """
     lines = []
+    unshown = _posting(plan)
     for result in results:
         line = f"{result.status:8} {result.id} [{result.effect}]"
-        line += f": {result.output}" if result.output else ""
+        line += f": {result.output}" if result.output and result.id not in unshown else ""
         line += f" ({result.detail})" if result.detail else ""
         lines.append(line)
     return "\n".join(lines) + "\n"
