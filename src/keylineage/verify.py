@@ -378,7 +378,11 @@ def account_reached(options: Options) -> str:
 def _aws_plain() -> dict[str, str]:
     """The environment of an `aws` command `copies verify` runs: no trace of its traffic, and AWS's own endpoint."""
     return aws_environment(
-        {name: value for name, value in unshared(os.environ).items() if not _TRACES.search(name)}
+        {
+            name: value
+            for name, value in unshared(os.environ).items()
+            if not _TRACES.search(name) and name not in stores.GITHUB_TOKENS
+        }
     )
 
 
@@ -442,7 +446,10 @@ def piped(read: Read, key: bytes, *asked: str) -> tuple[str, int, str]:
     plain = {
         name: value
         for name, value in unshared(os.environ).items()
-        if name != "KEYLINEAGE_HMAC_KEY" and not _TRACES.search(name)
+        # No GitHub token either: no tool that reads a copy is `gh`, since GitHub gives no value back.
+        if name != "KEYLINEAGE_HMAC_KEY"
+        and name not in stores.GITHUB_TOKENS
+        and not _TRACES.search(name)
     }
     if read.command[0] == "databricks" and "--profile" in read.command:
         # The tool takes DATABRICKS_HOST and DATABRICKS_TOKEN over a profile's own: the profile named is the one asked.

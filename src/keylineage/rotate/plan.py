@@ -9,7 +9,7 @@ import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from ..model import MARKER_KEY, bounded
+from ..model import _NOT_SHOWN, MARKER_KEY, bounded
 from . import http, kubectl
 
 PLAN_SCHEMA = "1.0"
@@ -370,7 +370,8 @@ class Plan:
                         f"step {step.id}: {inner.id} is asked again only as the find of a user's other key, not the plan's"
                         " old one, and keeps the one id it finds"
                     )
-        if not all(_no_controls(k) and _no_controls(v) for k, v in self.inputs):
+        # An input is shown at plan, check and apply: nothing in it may reorder or hide what a terminal shows.
+        if any(_NOT_SHOWN.search(k) or _NOT_SHOWN.search(v) for k, v in self.inputs):
             raise PlanError("a plan's inputs must be plain text")
         if not 1 <= len(self.steps) <= MAX_STEPS:
             raise PlanError(f"a plan has between 1 and {MAX_STEPS} steps")
