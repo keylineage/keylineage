@@ -8,6 +8,7 @@ would not do: `TMPDIR` can be a link into a bundle, or `/tmp`, which any user wr
 from __future__ import annotations
 
 import ast
+import collections
 import os
 import stat
 from pathlib import Path
@@ -188,7 +189,9 @@ NAMED = (
     "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
     "VAULT_CACERT", "VAULT_CAPATH", "VAULT_CLIENT_CERT", "VAULT_CLIENT_KEY", "VAULT_CONFIG_PATH",
     "SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
-    "CLOUDSDK_CONFIG", "AZURE_CONFIG_DIR", "GOOGLE_APPLICATION_CREDENTIALS",
+    "CLOUDSDK_CONFIG", "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+    "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE", "GOOGLE_APPLICATION_CREDENTIALS",
+    "AZURE_CONFIG_DIR", "AZURE_FEDERATED_TOKEN_FILE", "AZURE_CLIENT_CERTIFICATE_PATH",
 )  # fmt: skip
 
 
@@ -309,9 +312,64 @@ def _sources(value: ast.expr):
         yield value
 
 
+# The calls that change a dict in place.
+CHANGES = {
+    "update",
+    "setdefault",
+    "pop",
+    "popitem",
+    "clear",
+    "__setitem__",
+    "__delitem__",
+    "__ior__",
+}
+# Where each program keylineage starts is started: a site that vanishes from the scan is named by its file.
+SITES = {
+    "probe.py": 1,
+    "rotate/run.py": 2,
+    "verify.py": 4,
+    "remote/api.py": 1,
+    "remote/fetch.py": 1,
+}
+
+
+def _changed_after(nodes, name: str) -> list[int]:
+    """The lines that change a name's dict in place after the line that last set it (`x[k] = v`, `x |= y`,
+    `x.update(y)`, `del x[k]`)."""
+    sets = [
+        node.lineno
+        for node in nodes
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
+    ]
+    after = max(sets, default=0)
+
+    def on_name(target: ast.expr) -> bool:
+        while isinstance(target, ast.Subscript):
+            target = target.value
+        return isinstance(target, ast.Name) and target.id == name
+
+    return sorted(
+        node.lineno
+        for node in nodes
+        if getattr(node, "lineno", 0) > after
+        and (
+            (isinstance(node, ast.AugAssign) and on_name(node.target))
+            or (isinstance(node, (ast.Assign, ast.Delete)) and any(
+                isinstance(t, ast.Subscript) and on_name(t) for t in getattr(node, "targets", ())
+            ))
+            or (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Subscript) and on_name(node.target))
+            or (
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in CHANGES and on_name(node.func.value)
+            )
+        )
+    )  # fmt: skip
+
+
 def _env_anchored(tree: ast.AST, nodes, env: ast.expr) -> bool:
     """Whether an environment is made by `anchored`: directly, by a function of the module that returns only such, or
-    as a dict whose every spread comes from names the function last set to one."""
+    as a dict whose every spread comes from names the function last set to one, and changed in place no more after."""
     if isinstance(env, ast.Call) and ast.unparse(env.func) in ANCHORED:
         return True
     if isinstance(env, ast.Call) and isinstance(env.func, ast.Name):
@@ -328,6 +386,7 @@ def _env_anchored(tree: ast.AST, nodes, env: ast.expr) -> bool:
         isinstance(source, ast.Name)
         and _assigned(nodes, source.id)[-1:] != []
         and _assigned(nodes, source.id)[-1].startswith("anchored(")
+        and not _changed_after(nodes, source.id)
         for source in sources
     )
 
@@ -361,6 +420,17 @@ def test_every_program_keylineage_starts_is_given_its_folder_and_an_anchored_env
         checked = set()
         for node in ast.walk(tree):
             # Each such module is used by its name: no `from subprocess import run`, no `import subprocess as sp`.
+            # Nor is a call that starts a program fetched by its name.
+            # (`getattr(os, "O_NONBLOCK", 0)` is no such call: its name is written out, and starts nothing).
+            if (
+                isinstance(node, ast.Call)
+                and ast.unparse(node.func) == "getattr"
+                and len(node.args) >= 2
+            ):
+                module, attribute = ast.unparse(node.args[0]), node.args[1]
+                assert module not in STARTS or (
+                    isinstance(attribute, ast.Constant) and attribute.value not in STARTS[module]
+                ), f"{place}:{node.lineno}"
             if isinstance(node, ast.ImportFrom):
                 assert node.module not in STARTS, f"{place}:{node.lineno}"
             if isinstance(node, ast.Import):
@@ -394,7 +464,7 @@ def test_every_program_keylineage_starts_is_given_its_folder_and_an_anchored_env
                 assert _env_anchored(tree, nodes, given["env"]), at
         # Only as a function's own call, checked above.
         assert set(named) <= checked, sorted(named[n] for n in set(named) - checked)
-    assert len([at for at in found if not at.startswith("remote/")]) >= 7, found
+    assert collections.Counter(at.rsplit(":", 1)[0] for at in found) == SITES, found
 
 
 def test_the_scan_finds_what_it_looks_for():
@@ -419,6 +489,24 @@ def test_the_scan_finds_what_it_looks_for():
         f"def f():\n    p = anchored(e)\n    {run}{{**(aws_environment(p) if x else p)}})"
     )
     assert not scanned(f"def f():\n    p = anchored(e)\n    p = dict(e)\n    {run}{{**p}})")
+    # Changed in place after it was anchored: not; before, it was anchored after.
+    for change in (
+        "p['AWS_CONFIG_FILE'] = 'rel'",
+        "p |= other",
+        "p['A'] += 'x'",
+        "p.update(other)",
+        "del p['PWD']",
+        "p.setdefault('A', 'rel')",
+    ):
+        assert not scanned(f"def f():\n    p = anchored(e)\n    {change}\n    {run}{{**p}})"), (
+            change
+        )
+    assert scanned(
+        f"def f():\n    p = dict(e)\n    p['A'] = 'rel'\n    p = anchored(p)\n    {run}{{**p}})"
+    )
+    assert scanned(
+        f"def f():\n    p = anchored(e)\n    q = dict(e)\n    q['A'] = 'rel'\n    {run}{{**p}})"
+    )
     assert not scanned(f"def f():\n    p = anchored(e)\n    {run}{{**(p if x else q)}})")
     assert not scanned(f"def f():\n    p = anchored(e)\n    {run}{{**dict(p)}})")
     assert not scanned(f"def f():\n    {run}{{**aws_environment(os.environ)}})")

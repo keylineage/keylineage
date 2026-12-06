@@ -3718,6 +3718,8 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('workdir: XDG_STATE_HOME is left relative', 'src/keylineage/workdir.py', '"XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",', '"XDG_DATA_HOME", "XDG_CACHE_HOME",'),
     ('workdir: the Databricks CLI\'s OIDC token file is left relative', 'src/keylineage/workdir.py', '"DATABRICKS_OIDC_TOKEN_FILEPATH", ', ''),
     ('workdir: the Databricks CLI\'s log file is left relative', 'src/keylineage/workdir.py', '"DATABRICKS_CACHE_DIR", "DATABRICKS_LOG_FILE",', '"DATABRICKS_CACHE_DIR",'),
+    ('workdir: gcloud\'s credential file override is left relative', 'src/keylineage/workdir.py', '"CLOUDSDK_CONFIG", "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", ', '"CLOUDSDK_CONFIG", '),
+    ('workdir: Azure\'s federated token file is left relative', 'src/keylineage/workdir.py', '"AZURE_CONFIG_DIR", "AZURE_FEDERATED_TOKEN_FILE", ', '"AZURE_CONFIG_DIR", '),
     ('workdir: SSL_CERT_DIR is taken as one path', 'src/keylineage/workdir.py', 'PATH_LISTS = frozenset({"KUBECONFIG", "SSL_CERT_DIR"})', 'PATH_LISTS = frozenset({"KUBECONFIG"})\nPATHS = PATHS | {"SSL_CERT_DIR"}'),
     ('workdir: PWD names where keylineage was started', 'src/keylineage/workdir.py', '    return made | {"PWD": ROOT}', '    return made'),
     ('workdir: Python is steered from the environment', 'src/keylineage/workdir.py', '        if name not in PYTHON and not name.startswith(_BUNDLE_VARIABLES)', '        if not name.startswith(_BUNDLE_VARIABLES)'),
