@@ -1200,7 +1200,7 @@ def test_a_refused_create_says_the_status_its_api_answered(tools, tmp_path, capf
         (b"curl: (35) Recv failure 42\n", ""),
         (b"curl: (56) Recv failure: <script>\n", ""),
         (b"curl: (22) it may have made its value\n", ""),
-        (b"curl: (22) nothing was run, so it made nothing\n", ""),
+        (f"curl: (22) {rotate_run.NOTHING_RUN}\n".encode(), ""),
         (b"", ""),
         (b"x" * 600, ""),
     ],
@@ -1230,11 +1230,14 @@ def test_curl_s_error_file_is_made_only_for_curl_and_if_it_cannot_be_nothing_run
         rotate_run.subprocess, "Popen", lambda command, **k: started.append(command) or 1 / 0
     )
     command = http.request("datadog-us1", "POST", "/api/v2/api_keys", json.loads(body()))
-    assert rotate_run.run_pipeline((command, ("cat",)), True) == (
+    said = rotate_run.run_pipeline((command, ("cat",)), True)
+    # Said by the flag, which `_checked` turns into the words for a step with an undo.
+    assert said == (
         False,
         "",
-        f"no file could be made for curl's error line (No space left on device); {rotate_run.NOTHING_RUN}",
+        "no file could be made for curl's error line (No space left on device)",
     )
+    assert isinstance(said[2], rotate_run.NothingRan)
     assert started == []
     # Any other program needs no file, so it runs as before.
     monkeypatch.undo()
@@ -1246,10 +1249,18 @@ def test_a_create_whose_error_file_cannot_be_made_runs_nothing_and_undoes_nothin
     tools, tmp_path, capfd, monkeypatch
 ):
     approved = planned(capfd, "--store", VAULT, "--out", str(tmp_path / "p.json"))
-    monkeypatch.setattr(rotate_run.tempfile, "TemporaryFile", _no_file)
+    theirs = datadog_key("0c0c0c0c-0000-4000-8000-000000000001", NAME)
+
+    def made_elsewhere(*args, **kwargs):
+        # Another run's key of the plan's name, made after this one checked: were this step's undo run, it would find
+        # that key by its name and delete it.
+        change(tools, keys=[*held(tools)["datadog"]["keys"], theirs])
+        _no_file()
+
+    monkeypatch.setattr(rotate_run.tempfile, "TemporaryFile", made_elsewhere)
     assert main(["rotate", "apply", str(tmp_path / "p.json"), "--approve", approved]) == 1
     out = capfd.readouterr().out
-    assert "failed   create-and-store [create] (no file could be made for curl's error line (No space left on device); nothing was run, so it made nothing" in out  # fmt: skip
+    assert "failed   create-and-store [create] (no file could be made for curl's error line (No space left on device): nothing was run, so nothing is undone)\n" in out  # fmt: skip
     assert "POST" not in methods(tools) and "DELETE" not in methods(tools)
     assert DATADOG_VALUE not in out
 

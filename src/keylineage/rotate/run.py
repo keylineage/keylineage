@@ -210,7 +210,7 @@ _ARN = re.compile(r"arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:(?P<account>[0-9]{1
 # a 100-byte write, Ubuntu 26.04), so within a page of its size counts as full there.
 TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when its value could not be carried
 # What a step's detail says when the first program of a secret step, the one that makes the value, failed: it is taken
-# to have made nothing. Or, when that program was stopped for giving no answer in time, or was curl that sent its
+# to have made nothing, though it ran. Or, when that program was stopped for giving no answer in time, or was curl that sent its
 # request and had no full answer (its time limit, 28; a connection lost, 52, 56; a partial answer, 18; an HTTP/2
 # error, 16, 92; a failed send, which may come after the request went out, 55): it may have made its value. Either
 # way it is not known that it did, and the vendor may have acted with its answer lost. What follows hangs on how the
@@ -220,11 +220,11 @@ TOO_LARGE = "printed more than a pipe holds"  # what a step's detail says when i
 # - otherwise (by a time, or as "the other key"): the undo is not run, and the detail gives the command that looks.
 # After a later program failed, or the first printed too much, the value was made: the undo runs (the reviews of
 # PR #11).
-NOTHING_MADE = "the first program failed or could not be run, so it is taken to have made nothing"
-# What a step's detail says when it was refused before its first program started (a value not filled in, a filled read
-# not as keylineage writes it): nothing ran, so nothing was made. `execute` takes it as NOTHING_MADE (the review of
-# PR #15): the undo of a step that surely made nothing must not delete what another run of the plan made.
-NOTHING_RUN = "nothing was run, so it made nothing"
+NOTHING_MADE = "the first program failed, so it is taken to have made nothing"
+# What a step's detail says when nothing of it ran: it was refused before its first program started (a value not filled
+# in, a filled read not as keylineage writes it), or that program could not be started. It surely made nothing, so no
+# undo step runs, not even a find by name: what that finds can only be another run's (the reviews of PRs #13 and #17).
+NOTHING_RUN = "nothing was run, so nothing is undone"
 MAYBE_MADE = "it may have made its value"
 # What is shown and logged in place of what a step that may print a value printed (`_unshown`).
 NOT_SHOWN = "(output not shown)"
@@ -647,7 +647,7 @@ def _read_step(command: tuple[str, ...]) -> tuple[bool, str, str]:
     except subprocess.TimeoutExpired:
         return False, "", f"no answer in {STEP_TIMEOUT_SECONDS} seconds"
     except OSError as err:
-        return False, "", f"{command[0]} could not be run: {err.strerror or err}"
+        return False, "", NothingRan(f"{command[0]} could not be run: {err.strerror or err}")
     if done.returncode != 0:
         said = done.stderr.decode("utf-8", "replace").strip().splitlines()
         if not said:
@@ -747,7 +747,7 @@ def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]
         unmade = (
             f"no file could be made for {which} error line ({err.strerror or type(err).__name__})"
         )
-        return False, "", f"{unmade}; {NOTHING_RUN}"
+        return False, "", NothingRan(unmade)
     try:
         return _joined(pipeline, made[0] if curl else None, made[-1] if gh else None)
     finally:
@@ -786,9 +786,9 @@ def _joined(
                     env=_environment(command),
                 )
             except OSError as err:
-                # The program that makes the value never started: it made nothing.
+                # The program that makes the value never started: nothing ran, and it made nothing.
                 unrun = f"{command[0]} could not be run: {err.strerror or err}"
-                return False, "", f"{unrun}: {NOTHING_MADE}" if position == 0 else unrun
+                return False, "", NothingRan(unrun) if position == 0 else unrun
             if upstream is not None:
                 upstream.close()  # this process's copy of the pipe: the data is never read here
             upstream = process.stdout
@@ -858,6 +858,14 @@ def run_pipeline(
     return _secret_step(pipeline) if carries_secret else _read_step(pipeline[0])
 
 
+class NothingRan(str):
+    """What a runner says when no program of a step started: the first could not be. It is the text, and a flag.
+
+    `execute` keys on the flag (`StepResult.nothing_ran`), never on the words: no text a program prints, a vendor's
+    `fails` or a tool's complaint, can make a step that ran pass for one that did not (the contract review of PR #27).
+    """
+
+
 class Answered(str):
     """A failed gh write's detail where GitHub answered it with a 4xx: made only here, never read from words."""
 
@@ -872,6 +880,9 @@ class StepResult:
         status: One of `ok`, `failed`, or `not-run`.
         output: Bounded non-secret stdout captured from a `read` step.
         detail: Optional failure or skip explanation.
+        nothing_ran: The step failed before any of its programs started, so it made nothing (`NOTHING_RUN`). It
+            decides anything only for a step with an undo: what `execute` then does (no undo step runs). A step with no
+            undo ends the run the same way either way.
         answered: Whether GitHub answered a gh write that failed with a 4xx (`Answered`), so that it was not written:
             from gh's first line of complaint, as `_gh_answered` takes it, never from a detail's words.
         unchanged: Whether a read failed because what it printed is what an earlier read kept (`differs`). Set only
@@ -885,6 +896,7 @@ class StepResult:
     status: str  # "ok", "failed" or "not-run"
     output: str = ""
     detail: str = ""
+    nothing_ran: bool = False
     answered: bool = False
     unchanged: bool = False
     # Kept apart from `detail`, which what is undone is decided by: the words a plan gives never steer it.
@@ -1009,12 +1021,16 @@ def _one(
 
 
 def _refused(step: Step, name: str, why: str) -> StepResult:
-    """A step refused before its first program started: nothing ran, so it made nothing.
+    """A step refused before its first program started: nothing ran, so it made nothing, and nothing is undone.
 
     A step with an undo says so (`NOTHING_RUN`), since what `execute` does after it hangs on it.
     """
     return StepResult(
-        name, step.effect, "failed", detail=f"{why}; {NOTHING_RUN}" if step.undo else why
+        name,
+        step.effect,
+        "failed",
+        detail=f"{why}; {NOTHING_RUN}" if step.undo else why,
+        nothing_ran=True,
     )
 
 
@@ -1029,8 +1045,13 @@ def _checked(
     """Run a step's commands once, and check what they printed as the step says; keep what it takes, and its shape."""
     ok, output, detail = run(pipeline, step.carries_secret)
     if not ok:
+        # No program started: a step with an undo says that none of it runs (`execute`).
+        unrun = isinstance(detail, NothingRan)
+        said = f"{detail}: {NOTHING_RUN}" if unrun and step.undo else detail
         answered = step.carries_secret and isinstance(detail, Answered)
-        return StepResult(name, step.effect, "failed", detail=detail, answered=answered)
+        return StepResult(
+            name, step.effect, "failed", detail=said, nothing_ran=unrun, answered=answered
+        )
     if step.select:
         try:
             output = choose(output, step.select, flag=step.expect in FLAGS)
@@ -1348,7 +1369,12 @@ def _after_failure(
     as a first store nothing is deleted, the key is named, and how to look is said; as a later store, the command
     that copies it again is (the logic re-checks of #20, N1, and #25).
     """
-    unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN))
+    # First, for a step with an undo: a step none of whose programs started made nothing, so nothing of it is undone,
+    # whatever its detail says (#27). Not for one without: a proof read whose gh could not start still goes to its
+    # writer's branch, which names the key (the logic review of #25's merge, finding 1).
+    if result.nothing_ran and step.undo:
+        return False, [result]
+    unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE))
     # Only joined programs, a step that carries a secret, say the store may hold the value: a read's detail is its
     # tool's own words, which must not send it down the path of a store's write (the security re-check of #25, d).
     # `unsure` only ever holds back an undo, and only a step with one has it read.
@@ -1478,7 +1504,8 @@ def _told(results: list[StepResult], at: int, step: Step) -> None:
     It is given once the step's undo is decided, and kept apart from the detail that decision reads, so that the words
     a plan gives never change what is undone.
     """
-    if results[at].status == "failed" and step.fails:
+    # Not after a step none of whose programs started: what its plan says of its failure is of a step that ran.
+    if results[at].status == "failed" and step.fails and not results[at].nothing_ran:
         results[at] = replace(results[at], told=_NOT_SHOWN.sub(" ", step.fails))
 
 

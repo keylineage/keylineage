@@ -345,7 +345,7 @@ class Step:
     # Told after the step's own failure, at check and apply, once its undo is decided: what the failure may mean (a key
     # already gone, a name still held) and what to do, worded as "if", since it cannot know which failure it follows.
     # It never changes what is run or undone, and nothing is told when the step passes. Written only when given, and
-    # held to the plain text an input is (no control, bidi or zero-width character), since it is printed.
+    # held to the plain text an input is (no character a quoted line may not hold), since it is printed.
     fails: str = ""
 
     def __post_init__(self) -> None:
@@ -1179,6 +1179,14 @@ def from_document(document: object) -> Plan:
         raise PlanError(
             f"{disallowed}: a step runs a program keylineage does not run, or joins a command keylineage does not "
             "write (or a command an older or a newer keylineage writes: make the plan again with this one)"
+        )
+    # An undo is written only for a step that makes a value and carries it to a store: such a step tells a program that
+    # never started from one that ran (`run.NothingRan`), so none of its undo runs when nothing of it did (the security
+    # review of PR #27).
+    loose = next((step.id for step in plan.steps if step.undo and not step.carries_secret), "")
+    if loose:
+        raise PlanError(
+            f"step {loose} has an undo, but carries no secret: keylineage writes an undo only for a step that makes a value"
         )
     if document.get("hash") != plan.hash:
         raise PlanError("the plan's hash does not fit its steps: it was changed after it was made")

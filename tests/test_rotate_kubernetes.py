@@ -13,6 +13,7 @@ import os
 import re
 import stat
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1589,3 +1590,17 @@ def test_a_daemonset_that_replaces_no_pod_on_a_restart_stops_the_check(strategy,
 
     results = {r.id: r for r in rotate_run.execute(plan, True, answer)}
     assert (results["restartable-1"].status == "ok") is passes
+
+
+def test_a_plan_s_lines_are_printed_with_what_would_reorder_a_terminal_s_text_blanked(tools, tmp_path, capfd, monkeypatch):  # fmt: skip
+    # A plan's inputs never hold such text (`Plan` refuses it); were one to, it is still not printed raw.
+    plan = tmp_path / "sync.json"
+    planned(capfd, "--out", str(plan))
+    built = from_document(json.loads(plan.read_text()))
+    monkeypatch.setattr("keylineage.rotate.plan._NOT_SHOWN", re.compile("(?!)"))
+    odd = replace(built, inputs=(*built.inputs, ("not_handled_01", "ok\u202eevil\x9b"), ("shared_01", "a\u2060b")))  # fmt: skip
+    plan.write_text(json.dumps(odd.document()))
+    assert main(["rotate", "check", str(plan)]) == 0
+    err = capfd.readouterr().err
+    assert "keylineage: not handled: ok evil \n" in err and "keylineage: shared: a b\n" in err
+    assert not re.search("[\u202e\x9b\u2060]", err)

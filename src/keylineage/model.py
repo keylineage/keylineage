@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import IO
 
-SCHEMA = "1.8"  # 1.8: a Kustomize object a `namePrefix` or `nameSuffix` renames is listed (`kustomize.renamed`), and a plain `namespace:` is applied to what a kustomization takes in (1.7: a Pinecone index a client opens is a node of its own, `pinecone-index:HOST` (1.6: `--serves` joins an endpoint to the route that serves it (`served-by`), and the keys on the two sides are compared (1.5: a Kustomize base's files are read in the unit of each overlay that takes them in, so their nodes are named by that unit (1.4: an organisation's GitHub Actions secret is one entry, `gh-org-secret:HOST/OWNER:NAME`, not one for each repository (1.3: shell scripts, a workflow's env, Compose files, Dockerfiles and .env files are read; 1.2: a Databricks key a probe listed is named by its workspace)))))
+SCHEMA = "1.9"  # 1.9: the folders that hold a kustomization file are listed (`kustomizations`) (1.8: a Kustomize object a `namePrefix` or `nameSuffix` renames is listed (`kustomize.renamed`), and a plain `namespace:` is applied to what a kustomization takes in (1.7: a Pinecone index a client opens is a node of its own, `pinecone-index:HOST` (1.6: `--serves` joins an endpoint to the route that serves it (`served-by`), and the keys on the two sides are compared (1.5: a Kustomize base's files are read in the unit of each overlay that takes them in, so their nodes are named by that unit (1.4: an organisation's GitHub Actions secret is one entry, `gh-org-secret:HOST/OWNER:NAME`, not one for each repository (1.3: shell scripts, a workflow's env, Compose files, Dockerfiles and .env files are read; 1.2: a Databricks key a probe listed is named by its workspace))))))
 # A Pinecone index's host, as Pinecone gives one: `NAME-SUFFIX.svc[.private].REGION.pinecone.io`
 # ("Target an index", docs.pinecone.io, read 2026-12-01). What the suffix encodes is not said, so a
 # host is matched whole and never taken apart.
@@ -41,12 +41,19 @@ PROBE_NAME = re.compile(NOT_DOTS + r"[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127}")
 Attrs = tuple[tuple[str, str], ...]
 
 
-# What text quoted from a file never carries: C0 and C1 controls, DEL, the line and paragraph separators, and the marks
-# that reorder text (bidi embeddings, overrides and isolates), which can make a line read as another (the second audit, S7).
-# Controls, C1, bidi marks and overrides, zero-width characters and line separators: each may reorder, hide
-# or act on what a terminal shows.
+# What text quoted from a file never carries, as each may reorder, hide or act on what a terminal shows: every
+# code point of the Unicode categories Cc (C0 and C1 controls, DEL), Cf (the marks that reorder text, as bidi
+# embeddings, overrides and isolates, which can make a line read as another (the second audit, S7); zero-width
+# characters; the tag characters, which can carry ASCII no terminal shows), Zl and Zp (the line and paragraph
+# separators). Written out, not worked out at each start, which takes a fifth of a second: a test holds it to
+# `unicodedata`'s categories. Beside them, what is of no such category and shows as nothing: the variation
+# selectors, the combining grapheme joiner, the Hangul fillers, the Khmer inherent vowels and the braille blank.
 _NOT_SHOWN = re.compile(
-    "[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+    "["
+    "\x00-\x1f\x7f-\x9f"
+    "\xad\u0600-\u0605\u061c\u06dd\u070f\u0890-\u0891\u08e2\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb\U000110bd\U000110cd\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0001\U000e0020-\U000e007f"
+    "\u034f\u115f-\u1160\u17b4-\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef"
+    "]"
 )
 
 
@@ -140,6 +147,23 @@ _NON_SECRET_SUFFIXES = frozenset(
     }
 )
 NOT_WRITTEN = "_"  # a namespace the manifest does not state; never a valid namespace name
+
+
+def unshown(text: str) -> str:
+    """Why a value written in a file keylineage reads is refused, if it holds a character `_NOT_SHOWN` names.
+
+    Args:
+        text: The value.
+
+    Returns:
+        "holds a control, invisible or format character (U+FE0F): remove it", naming the first; or "".
+    """
+    found = _NOT_SHOWN.search(text)
+    return (
+        f"holds a control, invisible or format character (U+{ord(found.group()):04X}): remove it"
+        if found
+        else ""
+    )
 
 
 def bounded(text: str) -> str:
@@ -637,6 +661,8 @@ class Facts:
     kustomize_namespaces: dict[tuple[str, str], str] = field(default_factory=dict)
     # The renames (namePrefix, nameSuffix) a top-level kustomization sets on a file's objects, unapplied.
     kustomize_renamed: dict[tuple[str, str], str] = field(default_factory=dict)
+    # Kustomize: the folders of the kustomizations each one takes in by `resources` or `bases`, by its folder.
+    kustomize_takes: dict[str, set[str]] = field(default_factory=dict)
     # Python, JavaScript and TypeScript: the clients each file makes for others to import, the calls each makes on a
     # name it imports, and (by file, then name) what each file hands on from another module: the module as written,
     # and the name there (`*` for all of them). Joined in `crossfile.py` once every file is read.
