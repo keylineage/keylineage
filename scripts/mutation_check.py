@@ -3715,10 +3715,16 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('k8s-26 globs: the same paths share overlays too', 'src/keylineage/rotate/kubernetes.py', '                alike = set(first.paths) == set(second.paths)\n', '                alike = True\n'),
     ('k8s-26 globs: overlays are plain', 'src/keylineage/rotate/kubernetes.py', '    plain = len([unit for unit in taken if unit in folders]) < 2\n', '    plain = True\n'),
     ('k8s-26 globs: a unit is taken by its files only', 'src/keylineage/rotate/kubernetes.py', '(takes(unit) or files(unit))', 'files(unit)'),
-    ('k8s-26 globs: a recorded kustomization is not counted', 'src/keylineage/rotate/kubernetes.py', '_outermost(units | {folder for folder in folders if takes(folder)})', '_outermost(units)'),
-    ('k8s-26 globs: a unit inside another counts', 'src/keylineage/rotate/kubernetes.py', '        folder for folder in folders if not any(folder.startswith(f"{other}/") for other in folders)\n', '        folder for folder in folders if True\n'),
     ('k8s-26 globs: a unit whose folder is taken is a base', 'src/keylineage/rotate/kubernetes.py', '        and not takes(unit)\n', ''),
     ("k8s-26 record: the graph's record is not read", 'src/keylineage/rotate/kubernetes.py', 'if isinstance(recorded, list) else frozenset()', 'if False else frozenset()'),
+    ('k8s-26 globs: a recorded kustomization is not counted', 'src/keylineage/rotate/kubernetes.py', '        units | _unread_kustomizations(units, {folder for folder in folders if takes(folder)})\n', '        units\n'),
+    ('k8s-26 globs: an outer kustomization absorbs the units in it', 'src/keylineage/rotate/kubernetes.py', '        units | _unread_kustomizations(units, {folder for folder in folders if takes(folder)})\n', '        _unread_kustomizations(set(), units | {folder for folder in folders if takes(folder)})\n'),
+    ('k8s-26 globs: a kustomization holding a unit counts', 'src/keylineage/rotate/kubernetes.py', '        if folder in holding or any(', '        if any('),
+    ('k8s-26 globs: a kustomization inside a unit counts', 'src/keylineage/rotate/kubernetes.py', '        if folder in holding or any("/".join(parts[:end]) in units for end in range(1, len(parts))):\n', '        if folder in holding:\n'),
+    ('k8s-26 globs: a kustomization inside another counts', 'src/keylineage/rotate/kubernetes.py', '        if last is not None and parts[: len(last)] == last:\n', '        if False:\n'),
+    ("k8s-26 case: a kustomization file's name is taken in one case", 'src/keylineage/walk.py', '    return name.casefold() in _KUSTOMIZATION_NAMES\n', '    return name in KUSTOMIZATION_FILES\n'),
+    ("k8s-26 case: a unit's kustomization is taken in one case", 'src/keylineage/walk.py', '        if posixpath.basename(f) == "Chart.yaml" or is_kustomization(f)\n', '        if posixpath.basename(f) in {"Chart.yaml", *KUSTOMIZATION_FILES}\n'),
+    ("k8s-26 case: a linked folder's kustomization is taken in one case", 'src/keylineage/walk.py', '        return any(is_kustomization_name(name) for name in os.listdir(target))\n', '        return any(name in KUSTOMIZATION_FILES for name in os.listdir(target))\n'),
 ]
 
 

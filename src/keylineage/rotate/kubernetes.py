@@ -514,10 +514,10 @@ def overlapping(document: dict, scopes: Sequence[Scope]) -> str:
     Two environments that deploy one folder to two clusters (an overlay, or plain `shared/` manifests)
     each name it by the same glob, and both plans have its objects. A glob both name is that folder's
     only when it takes in at most one unit, or the two name the same `paths` (one set of manifests
-    deployed to two clusters) and it takes in at most one kustomization: one glob both name, as `overlays/**` or
-    `**/common.yaml`, may take each one's own overlay into the other's plan. Units are what the
-    graph's objects were read in, and the folders the scan recorded as kustomizations
-    (`kustomizations`), never the tree as it is now. A glob that takes in an object another
+    deployed to two clusters) and it takes in at most one kustomization: one glob both name, as
+    `overlays/**` or `**/common.yaml`, may take each one's own overlay into the other's plan. Units
+    are what the graph's objects were read in, each as it is, and the folders the scan recorded as
+    kustomizations (`kustomizations`) that no object was read in, never the tree as it is now. A glob that takes in an object another
     environment takes only by another glob (`deploy/**` over another's overlay, or one naming another's
     file) is refused, and so is one of the two taking it in by another glob too. A document of a
     render is taken by its digest alone: the same render in two environments is the same bytes
@@ -604,8 +604,8 @@ def _too_broad(
 
     It is when it takes in at most one unit: a named file, `shared/**`, or one overlay deployed to two
     clusters. A unit is taken in when the glob takes in its folder, or a file read in it (a base it
-    takes in); a recorded kustomization when the glob takes in its folder. One inside another taken in
-    is that one's.
+    takes in); a recorded kustomization no object was read in when the glob takes in its folder
+    (`_unread_kustomizations`).
 
     Args:
         glob: A glob both environments name.
@@ -625,7 +625,9 @@ def _too_broad(
         return [file for file in read[unit] if MARK not in file and matcher.fullmatch(file)]
 
     units = {unit for unit in read if MARK not in unit and (takes(unit) or files(unit))}
-    taken = sorted(_outermost(units | {folder for folder in folders if takes(folder)}))
+    taken = sorted(
+        units | _unread_kustomizations(units, {folder for folder in folders if takes(folder)})
+    )
     if len(taken) < 2:
         return ("", "", True)
     plain = len([unit for unit in taken if unit in folders]) < 2
@@ -652,11 +654,33 @@ def _too_broad(
     )
 
 
-def _outermost(folders: set[str]) -> set[str]:
-    """The folders that are in no other of them: a kustomization inside one taken in is that one's."""
-    return {
-        folder for folder in folders if not any(folder.startswith(f"{other}/") for other in folders)
-    }
+def _unread_kustomizations(units: set[str], recorded: set[str]) -> set[str]:
+    """The recorded kustomizations that count as units of their own: those no object was read in.
+
+    A unit objects were read in counts as it is, whatever kustomization file is above it: one that
+    takes it in reads it in its own unit, and one that does not (an empty file, a link to nothing)
+    deploys nothing of it. A kustomization no object was read in counts when it is in no unit (a
+    component an overlay takes in is that overlay's), holds none, and is in no other that counts.
+
+    Args:
+        units: The units objects were read in that a glob takes in.
+        recorded: The folders the scan recorded as kustomizations that it takes in.
+
+    Returns:
+        Those of `recorded` that count as units.
+    """
+    holding = {"/".join(parts[:end]) for unit in units for parts in [unit.split("/")] for end in range(1, len(parts))}  # fmt: skip
+    kept: set[str] = set()
+    last: list[str] | None = None
+    for folder in sorted(recorded - units, key=lambda folder: tuple(folder.split("/"))):
+        parts = folder.split("/")
+        if folder in holding or any("/".join(parts[:end]) in units for end in range(1, len(parts))):
+            continue
+        if last is not None and parts[: len(last)] == last:
+            continue
+        kept.add(folder)
+        last = parts
+    return kept
 
 
 def _objects(document: dict, nodes: dict[str, dict]) -> list[tuple[dict, dict, str, list[str]]]:

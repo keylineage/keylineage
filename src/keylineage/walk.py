@@ -90,7 +90,21 @@ DOCKERFILE = re.compile(
 DOTENV = re.compile(r"\.env(?:\.[A-Za-z0-9_.-]+)?|[A-Za-z0-9_.-]+\.env")
 
 KUSTOMIZATION_FILES = frozenset({"kustomization.yaml", "kustomization.yml", "Kustomization"})
-UNIT_MARKERS = frozenset({"Chart.yaml"}) | KUSTOMIZATION_FILES
+# A kustomization file's name in any case: on a filesystem that ignores case (macOS's, Windows'), kustomize
+# finds `KUSTOMIZATION.YAML` or `Kustomization.yaml` as it asks for its own names.
+_KUSTOMIZATION_NAMES = frozenset(name.casefold() for name in KUSTOMIZATION_FILES)
+
+
+def is_kustomization_name(name: str) -> bool:
+    """Whether a file's name is a kustomization file's, in any case.
+
+    Args:
+        name: A file's name, with no folder.
+
+    Returns:
+        True when kustomize would take it as a folder's kustomization on a filesystem that ignores case.
+    """
+    return name.casefold() in _KUSTOMIZATION_NAMES
 
 
 # A glob's parts: a character as written, `?` (one character of a name), `*` (any of a name), `**/`
@@ -364,15 +378,16 @@ def _twice(repository: str, first: Root, second: Root) -> ValueError:
 
 
 def is_kustomization(rel: str) -> bool:
-    """Return whether `rel` is a Kustomize manifest (`kustomization.yaml`, `.yml`, or `Kustomization`).
+    """Return whether `rel` is a Kustomize manifest (`kustomization.yaml`, `.yml`, or `Kustomization`, in any case).
 
     Args:
         rel: The file's repository-relative path.
 
     Returns:
-        True when the file is a Kustomize manifest: `kustomization.yaml`, `.yml`, or `Kustomization`.
+        True when the file is a Kustomize manifest: `kustomization.yaml`, `.yml`, or `Kustomization`,
+        in any case.
     """
-    return posixpath.basename(rel) in KUSTOMIZATION_FILES
+    return is_kustomization_name(posixpath.basename(rel))
 
 
 def routed(rel: str) -> bool:
@@ -605,7 +620,9 @@ def unit_roots(files: Sequence[str]) -> frozenset[str]:
         The directories that hold a chart or a kustomization: each is one unit.
     """
     return frozenset(
-        posixpath.dirname(f) or "." for f in files if posixpath.basename(f) in UNIT_MARKERS
+        posixpath.dirname(f) or "."
+        for f in files
+        if posixpath.basename(f) == "Chart.yaml" or is_kustomization(f)
     )
 
 
@@ -624,15 +641,11 @@ def kustomizations(files: Sequence[str], notes: Sequence[Note], roots: Sequence[
     Returns:
         The folders, sorted; "." for the tree's top.
     """
-    found = {
-        posixpath.dirname(rel) or "."
-        for rel in files
-        if posixpath.basename(rel) in KUSTOMIZATION_FILES
-    }
+    found = {posixpath.dirname(rel) or "." for rel in files if is_kustomization(rel)}
     for note in notes:
         if note.kind != "symlink-not-followed":
             continue
-        if posixpath.basename(note.file) in KUSTOMIZATION_FILES:
+        if is_kustomization(note.file):
             found.add(posixpath.dirname(note.file) or ".")
         elif _linked_kustomization(note.file, roots):
             found.add(note.file)
@@ -655,7 +668,10 @@ def _linked_kustomization(rel: str, roots: Sequence[Root]) -> bool:
         return False
     if target != top and not target.startswith(top + os.sep):
         return True
-    return any(os.path.lexists(os.path.join(target, name)) for name in KUSTOMIZATION_FILES)
+    try:
+        return any(is_kustomization_name(name) for name in os.listdir(target))
+    except OSError:
+        return False
 
 
 def repository_of(rel: str, repositories: frozenset[str]) -> str:

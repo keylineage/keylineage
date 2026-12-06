@@ -1437,10 +1437,66 @@ def test_the_overlap_check_judges_each_glob_once_and_is_read_in_bounded_time(mon
     assert asked == ["shared/**"]
 
 
-def test_a_kustomization_inside_another_taken_in_is_that_one_s():
-    assert kubernetes._outermost({"a", "a/b", "c", "ab"}) == {"a", "c", "ab"}
-    # The top holds nothing else: its own plain files are a unit beside the others.
-    assert kubernetes._outermost({".", "a", "a/b"}) == {".", "a"}
+def test_a_kustomization_no_object_was_read_in_counts_only_when_it_is_in_no_unit_and_holds_none():
+    units = {"overlays/stage"}
+    recorded = {"overlays", "overlays/stage/part", "linked/prod", "linked/prod/x", "linked/prod-b", "other"}  # fmt: skip
+    assert kubernetes._unread_kustomizations(units, recorded) == {
+        "linked/prod",
+        "linked/prod-b",
+        "other",
+    }
+
+
+@pytest.mark.parametrize("outer", ["empty", "link", "Kustomization"])
+def test_a_kustomization_above_two_overlays_never_makes_them_one(tmp_path, capfd, outer):
+    # A kustomization file above them that takes neither in (an empty file, a link to nothing): each
+    # overlay is read on its own, its own unit, and each plan would take the other's. One that takes
+    # both in reads them in its own unit: one folder, deployed whole.
+    files = dict(KUSTOMIZED)
+    if outer == "empty":
+        files["overlays/kustomization.yaml"] = ""
+    elif outer == "Kustomization":
+        files["overlays/Kustomization"] = ""
+    else:
+        (tmp_path / "tree" / "overlays").mkdir(parents=True)
+        (tmp_path / "tree" / "overlays" / "kustomization.yaml").symlink_to("../nowhere.yaml")
+    graph, space = _tree(tmp_path, files, EVERY)
+    assert "overlays" in json.loads(graph.read_text())["kustomizations"]
+    code, _, err = _plan(
+        capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json")
+    )
+    assert code == 1 and "which takes in the folders overlays/prod, overlays/stage:" in err, err
+
+
+def test_a_kustomization_file_s_name_is_taken_in_any_case(tmp_path, capfd):
+    files = OWN | {"overlays/stage/KUSTOMIZATION.YAML": "resources:\n  - es.yaml\n", "overlays/prod/Kustomization.yaml": "resources:\n  - es.yaml\n", "envs/qa/Kustomization.YML": "resources: []\n"}  # fmt: skip
+    (tmp_path / "tree" / "linked").mkdir(parents=True)
+    (tmp_path / "tree" / "linked" / "qa").symlink_to("../envs/qa")
+    graph, space = _tree(tmp_path, files, EVERY)
+    assert json.loads(graph.read_text())["kustomizations"] == ["envs/qa", "linked/qa", "overlays/prod", "overlays/stage"]  # fmt: skip
+    code, _, err = _plan(
+        capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json")
+    )
+    assert code == 1 and "which takes in the folders overlays/prod, overlays/stage:" in err, err
+    assert walk.is_kustomization("a/kustomization.YML") and not walk.is_kustomization(
+        "a/kustomizations.yaml"
+    )
+    assert walk.unit_roots(["a/KUSTOMIZATION.yaml", "b/Chart.yaml", "c/chart.yaml"]) == {"a", "b"}
+
+
+def test_the_units_one_glob_takes_in_are_counted_in_bounded_time():
+    count = 8_000
+    nodes = [{"id": f"es:{n}", "attrs": {"unit": f"apps/a{n}/x"}} for n in range(count)]
+    edges = [{"src": f"es:{n}", "dst": "store", "kind": "synced-from", "evidence": [{"file": f"apps/a{n}/x/es.yaml"}]} for n in range(count)]  # fmt: skip
+    recorded = [f"apps/a{n}" for n in range(count)] + [f"apps/a{n}/x/y" for n in range(count)] + [f"apps/k{n}" for n in range(count)]  # fmt: skip
+    document = {"nodes": nodes, "edges": edges, "kustomizations": recorded}
+    scopes = [
+        kubernetes.Scope("stage", ("apps/**",)),
+        kubernetes.Scope("prod", ("apps/**", "x/**")),
+    ]
+    started = time.perf_counter()
+    assert "and 15995 more" in kubernetes.overlapping(document, scopes)
+    assert time.perf_counter() - started < 5
 
 
 def test_a_unit_is_taken_in_by_its_folder_and_one_sound_glob_is_enough(tmp_path):

@@ -813,8 +813,10 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   has its objects: one overlay both declare, or plain `shared/**` manifests beside each one's own
   overlay, or a file both name. The same glob counts so only when:
   - It takes in at most one unit: a folder the graph's objects were read in (a plain folder, or an
-    overlay with the bases it takes in), or one the scan recorded as holding a kustomization file
-    (a link to one included). A unit inside another the glob takes in is that one's. `overlays/**`
+    overlay with the bases it takes in), each as it is; or one the scan recorded as holding a
+    kustomization file (its name in any case, a link to one included) that no object was read in and
+    that is in no unit. A kustomization file above two overlays that takes neither in (an empty one,
+    a link to nothing) does not make them one. `overlays/**`
     in both takes in each one's own overlay, and `**/common.yaml` each one's own `common.yaml`. If
     both do deploy each of several folders (`shared/app1`, `shared/app2`), name each by a glob of its
     own in each.
