@@ -166,13 +166,25 @@ def test_root_is_slash():
     assert workdir.ROOT == "/" and workdir.root() == "/"
 
 
+# Written out, not `workdir.PATHS`: each variable a tool reads a file or a folder from (the reviews of #30, F1 and N1).
+NAMED = (
+    "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CA_BUNDLE", "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "DATABRICKS_CONFIG_FILE", "DATABRICKS_OIDC_TOKEN_FILEPATH", "DATABRICKS_CACHE_DIR", "DATABRICKS_LOG_FILE",
+    "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+    "VAULT_CACERT", "VAULT_CAPATH", "VAULT_CLIENT_CERT", "VAULT_CLIENT_KEY", "VAULT_CONFIG_PATH",
+    "SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
+    "CLOUDSDK_CONFIG", "AZURE_CONFIG_DIR", "GOOGLE_APPLICATION_CREDENTIALS",
+)  # fmt: skip
+
+
 def test_each_path_the_shell_gave_relative_to_where_keylineage_was_started_is_made_absolute(
     tmp_path, monkeypatch
 ):
     monkeypatch.chdir(tmp_path)
     here = os.getcwd()
-    given = {name: "rel/x" for name in workdir.PATHS} | {
+    given = dict.fromkeys(NAMED, "rel/x") | {
         "KUBECONFIG": os.pathsep.join(("a/config", "/abs/config", "~/.kube/config", "")),
+        "SSL_CERT_DIR": os.pathsep.join(("/etc/ssl/certs", "certs")),
         "AWS_CONFIG_FILE": "~/.aws/config",
         "SSL_CERT_FILE": "/etc/ssl/cert.pem",
         "VAULT_CACERT": "",
@@ -183,11 +195,12 @@ def test_each_path_the_shell_gave_relative_to_where_keylineage_was_started_is_ma
     assert made["KUBECONFIG"] == os.pathsep.join(
         (f"{here}/a/config", "/abs/config", "~/.kube/config", "")
     )
+    assert made["SSL_CERT_DIR"] == os.pathsep.join(("/etc/ssl/certs", f"{here}/certs"))
     # A path the tool expands itself, an absolute one, an empty one, and a variable that names no path, as they are.
     assert (made["AWS_CONFIG_FILE"], made["SSL_CERT_FILE"], made["VAULT_CACERT"], made["OTHER"]) == (
         "~/.aws/config", "/etc/ssl/cert.pem", "", "rel/x",
     )  # fmt: skip
-    for name in workdir.PATHS - {"AWS_CONFIG_FILE", "SSL_CERT_FILE", "VAULT_CACERT"}:
+    for name in set(NAMED) - {"AWS_CONFIG_FILE", "SSL_CERT_FILE", "VAULT_CACERT"}:
         assert made[name] == f"{here}/rel/x"
     # Go takes `PWD` for its folder when it names the same one: it names `/`.
     assert made["PWD"] == "/" and workdir.anchored({})["PWD"] == "/"
@@ -205,36 +218,196 @@ def test_no_program_is_given_what_steers_python_or_the_databricks_cli():
     assert unshared(environ) == kept
 
 
-def _starts(tree: ast.AST):
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in ("run", "Popen", "call", "check_call", "check_output")
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "subprocess"
-        ):
-            yield node
+# The calls that start a program, by the module they are named from.
+STARTS = {
+    "subprocess": {
+        "run",
+        "Popen",
+        "call",
+        "check_call",
+        "check_output",
+        "getoutput",
+        "getstatusoutput",
+    },
+    "os": {"system", "popen", "fork", "forkpty"}
+    | {f"exec{s}" for s in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")}
+    | {f"spawn{s}" for s in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")}
+    | {"posix_spawn", "posix_spawnp"},
+    "asyncio": {"create_subprocess_exec", "create_subprocess_shell"},
+    "pty": {"spawn", "fork"},
+}
+# What may only start a program with `cwd=` and an environment made for it: the rest are not used at all.
+WITH_FOLDER = {"run", "Popen", "call", "check_call", "check_output"}
+ANCHORED = {"anchored", "workdir.anchored"}
 
 
-def test_every_program_keylineage_starts_is_given_its_folder():
-    # So a merge that drops a `cwd=` fails here. `git` and `gh` (`remote/`) act on the repository they are given.
+def _functions(tree: ast.AST):
+    """Each function, with the calls in its own body (not in a function inside it)."""
+    for function in ast.walk(tree):
+        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            inner = {
+                id(node)
+                for other in ast.walk(function)
+                if other is not function
+                and isinstance(other, (ast.FunctionDef, ast.AsyncFunctionDef))
+                for node in ast.walk(other)
+            }
+            yield function, [node for node in ast.walk(function) if id(node) not in inner]
+
+
+def _assigned(nodes, name: str) -> list[str]:
+    """What a name is set to in a function's body, in the order written."""
+    assigns = sorted(
+        (node for node in nodes if isinstance(node, ast.Assign)), key=lambda node: node.lineno
+    )
+    return [
+        ast.unparse(node.value)
+        for node in assigns
+        if any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
+    ]
+
+
+def _returns_anchored(tree: ast.AST, name: str) -> bool:
+    """Whether the module's function of that name returns only an environment made by `anchored`."""
+    for function, nodes in _functions(tree):
+        if function.name == name:
+            returns = [node.value for node in nodes if isinstance(node, ast.Return)]
+            return bool(returns) and all(
+                isinstance(r, ast.Call) and ast.unparse(r.func) in ANCHORED for r in returns
+            )
+    return False
+
+
+def _sources(value: ast.expr):
+    """The expressions an environment's spread takes its variables from: each branch of a choice, and what
+    `aws_environment` (which only drops and adds variables) is given."""
+    if isinstance(value, ast.IfExp):
+        yield from _sources(value.body)
+        yield from _sources(value.orelse)
+    elif (
+        isinstance(value, ast.Call)
+        and ast.unparse(value.func) == "aws_environment"
+        and len(value.args) == 1
+    ):
+        yield from _sources(value.args[0])
+    else:
+        yield value
+
+
+def _env_anchored(tree: ast.AST, nodes, env: ast.expr) -> bool:
+    """Whether an environment is made by `anchored`: directly, by a function of the module that returns only such, or
+    as a dict whose every spread comes from names the function last set to one."""
+    if isinstance(env, ast.Call) and ast.unparse(env.func) in ANCHORED:
+        return True
+    if isinstance(env, ast.Call) and isinstance(env.func, ast.Name):
+        return _returns_anchored(tree, env.func.id)
+    if not isinstance(env, ast.Dict):
+        return False
+    sources = [
+        source
+        for key, value in zip(env.keys, env.values, strict=True)
+        if key is None
+        for source in _sources(value)
+    ]
+    return bool(sources) and all(
+        isinstance(source, ast.Name)
+        and _assigned(nodes, source.id)[-1:] != []
+        and _assigned(nodes, source.id)[-1].startswith("anchored(")
+        for source in sources
+    )
+
+
+def test_every_program_keylineage_starts_is_given_its_folder_and_an_anchored_environment():
+    # So a merge that drops a `cwd=` or an `anchored`, or starts a program another way, fails here (the reviews of #30,
+    # N3). `git` and `gh` (`remote/`) act on the repository they are given, in its folder.
     found = {}
     for path in sorted(SRC.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        assert not any(
-            isinstance(node, ast.Attribute) and node.attr in ("system", "popen", "execv", "execvp", "spawnv")
-            and isinstance(node.value, ast.Name) and node.value.id == "os"
+        place = str(path.relative_to(SRC))
+        # Each mention of a call that starts a program, called or not, in a function or not; a type named is none.
+        annotations = [
+            annotation
             for node in ast.walk(tree)
-        ), path  # fmt: skip
-        for call in _starts(tree):
-            cwd = next((ast.unparse(k.value) for k in call.keywords if k.arg == "cwd"), None)
-            found[f"{path.relative_to(SRC)}:{call.lineno}"] = cwd
-    assert found and all(cwd is not None for cwd in found.values()), found
-    elsewhere = {place: cwd for place, cwd in found.items() if not place.startswith("remote/")}
-    assert len(elsewhere) >= 7 and set(elsewhere.values()) <= {
-        "root()",
-        "workdir.root()",
-        "folder",
-    }, elsewhere
-    assert {cwd for place, cwd in found.items() if place.startswith("remote/")} == {"cwd"}
+            for annotation in (
+                getattr(node, "annotation", None),
+                node.returns if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else None,
+            )
+            if annotation is not None
+        ]
+        typed = {id(node) for annotation in annotations for node in ast.walk(annotation)}
+        named = {
+            id(node): f"{place}:{node.lineno}"
+            for node in ast.walk(tree)
+            if id(node) not in typed
+            and isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.attr in STARTS.get(node.value.id, ())
+        }
+        checked = set()
+        for node in ast.walk(tree):
+            # Each such module is used by its name: no `from subprocess import run`, no `import subprocess as sp`.
+            if isinstance(node, ast.ImportFrom):
+                assert node.module not in STARTS, f"{place}:{node.lineno}"
+            if isinstance(node, ast.Import):
+                assert all(a.asname is None for a in node.names if a.name in STARTS), (
+                    f"{place}:{node.lineno}"
+                )
+        for _, nodes in _functions(tree):
+            for call in nodes:
+                if not (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute)
+                    and isinstance(call.func.value, ast.Name)
+                    and call.func.attr in STARTS.get(call.func.value.id, ())
+                ):
+                    continue
+                at = f"{place}:{call.lineno}"
+                checked.add(id(call.func))
+                assert call.func.attr in WITH_FOLDER and call.func.value.id == "subprocess", at
+                given = {k.arg: k.value for k in call.keywords}
+                assert "cwd" in given and "env" in given, at
+                cwd = ast.unparse(given["cwd"])
+                found[at] = cwd
+                if place.startswith("remote/"):
+                    assert cwd == "cwd", at
+                    continue
+                # `/`, or a name the same function set to it.
+                assert cwd in ("root()", "workdir.root()") or (
+                    _assigned(nodes, cwd)
+                    and set(_assigned(nodes, cwd)) <= {"root()", "workdir.root()"}
+                ), at
+                assert _env_anchored(tree, nodes, given["env"]), at
+        # Only as a function's own call, checked above.
+        assert set(named) <= checked, sorted(named[n] for n in set(named) - checked)
+    assert len([at for at in found if not at.startswith("remote/")]) >= 7, found
+
+
+def test_the_scan_finds_what_it_looks_for():
+    # Each environment the scan above takes, and each it does not.
+    def scanned(source: str) -> bool:
+        tree = ast.parse(source)
+        for _, nodes in _functions(tree):
+            for call in nodes:
+                if isinstance(call, ast.Call) and ast.unparse(call.func) == "subprocess.run":
+                    return _env_anchored(
+                        tree, nodes, next(k.value for k in call.keywords if k.arg == "env")
+                    )
+        raise AssertionError(source)
+
+    run = "subprocess.run(a, env="
+    made = "def made():\n    return anchored(e)\n"
+    assert scanned(f"def f():\n    {run}anchored(e))")
+    assert scanned(f"def f():\n    {run}workdir.anchored(e))")
+    assert scanned(f"{made}def f():\n    {run}made())")
+    assert scanned(f"def f():\n    p = dict(e)\n    p = anchored(p)\n    {run}{{**p, 'K': 'v'}})")
+    assert scanned(
+        f"def f():\n    p = anchored(e)\n    {run}{{**(aws_environment(p) if x else p)}})"
+    )
+    assert not scanned(f"def f():\n    p = anchored(e)\n    p = dict(e)\n    {run}{{**p}})")
+    assert not scanned(f"def f():\n    p = anchored(e)\n    {run}{{**(p if x else q)}})")
+    assert not scanned(f"def f():\n    p = anchored(e)\n    {run}{{**dict(p)}})")
+    assert not scanned(f"def f():\n    {run}{{**aws_environment(os.environ)}})")
+    assert not scanned(f"def f():\n    {run}{{'K': 'v'}})")
+    assert not scanned(f"def f():\n    {run}os.environ)")
+    assert not scanned(f"def made():\n    return dict(e)\ndef f():\n    {run}made())")
+    assert not scanned(f"def f():\n    {run}missing())")

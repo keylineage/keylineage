@@ -33,15 +33,17 @@ PYTHON = frozenset({"PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONUSERBASE
 # picks its target and variables.
 _BUNDLE_VARIABLES = ("DATABRICKS_BUNDLE_", "BUNDLE_")
 # The variables a tool reads a file or a folder from: its configuration, its credentials, the certificates it trusts.
+# The XDG folders name where gh, pc and others keep their configuration and login.
 PATHS = frozenset({
     "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CA_BUNDLE", "AWS_WEB_IDENTITY_TOKEN_FILE",
-    "DATABRICKS_CONFIG_FILE", "GH_CONFIG_DIR",
+    "DATABRICKS_CONFIG_FILE", "DATABRICKS_OIDC_TOKEN_FILEPATH", "DATABRICKS_CACHE_DIR", "DATABRICKS_LOG_FILE",
+    "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
     "VAULT_CACERT", "VAULT_CAPATH", "VAULT_CLIENT_CERT", "VAULT_CLIENT_KEY", "VAULT_CONFIG_PATH",
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
+    "SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
     "CLOUDSDK_CONFIG", "AZURE_CONFIG_DIR", "GOOGLE_APPLICATION_CREDENTIALS",
 })  # fmt: skip
-# The ones that name several, joined as `PATH` is.
-PATH_LISTS = frozenset({"KUBECONFIG"})
+# The ones that name several, joined as `PATH` is (OpenSSL's `SSL_CERT_DIR` too).
+PATH_LISTS = frozenset({"KUBECONFIG", "SSL_CERT_DIR"})
 
 
 class BundleAbove(OSError):
