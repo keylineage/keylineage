@@ -137,7 +137,14 @@ def test_a_statement_gives_each_copy_with_the_line_it_is_written_on(tmp_path):
         ('[copies]\nx = ["aws-sm:a", 5]\n', "is not a store entry"),
         ('[copies]\nx = ["aws-sm:a", "s3:b"]\n', "is not a store entry"),
         ('[copies]\nx = ["aws-sm:a", "nocolon"]\n', "is not a store entry"),
-        ('[copies]\nx = ["aws-sm:a", "aws-sm:b\\nc"]\n', "is not a store entry"),
+        (
+            '[copies]\nx = ["aws-sm:a", "aws-sm:b\\nc"]\n',
+            r"x: an entry holds a control, invisible or format character \(U\+000A\): remove it",
+        ),
+        (
+            '[copies]\nx = ["aws-sm:a", "vault:[secret]ml/pine\\u00adcone#k"]\n',
+            r"x: an entry holds a control, invisible or format character \(U\+00AD\): remove it",
+        ),
         (f'[copies]\nx = ["aws-sm:a", "aws-sm:{"b" * 600}"]\n', "is not a store entry"),
         (
             '[copies]\nx = ["aws-sm:a", "aws-sm:b"]\ny = ["aws-sm:b", "aws-sm:c"]\n',

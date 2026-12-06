@@ -1026,9 +1026,10 @@ def test_a_long_file_of_reads_costs_no_more_than_its_length(tmp_path):
     lines += [f'k{i} = os.environ["KEY_{i}"]\nc{i} = OpenAI(api_key=k{i})' for i in range(4000)]
     (tmp_path / "app.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    started = time.monotonic()
+    # The time spent, not the clock's: the clock's waiting under load does not count.
+    started = time.process_time()
     document = scan(str(tmp_path))
-    elapsed = time.monotonic() - started
+    elapsed = time.process_time() - started
 
     assert len(node_ids(document, "env")) == 4000 and len(sent(document)) == 4000
     assert elapsed < 20, f"took {elapsed:.1f}s"

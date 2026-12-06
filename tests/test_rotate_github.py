@@ -1472,8 +1472,10 @@ def test_a_proof_read_whose_gh_cannot_start_is_asked_again_and_names_the_key():
     # (#27's merge must not return early here: its `nothing_ran` guard is for a step with an undo.)
     plan = plan_for(SECRET)
     proof = next(s for s in plan.steps if s.id == "github-secret-written-1")
-    unrun = "gh could not be run: Resource temporarily unavailable"
-    failed = rotate_run.StepResult(proof.id, "read", "failed", detail=unrun)
+    unrun = rotate_run.NothingRan("gh could not be run: Resource temporarily unavailable")
+    # As `_checked` gives it: flagged as a step none of which ran, which for a step with no undo decides nothing.
+    failed = rotate_run.StepResult(proof.id, "read", "failed", detail=unrun, nothing_ran=True)
+    assert not proof.undo
     run, asked = answers((False, "", unrun), (False, "", unrun), FOUND)
     go_on, results = rotate_run._after_failure(
         plan, proof, failed, {"github_written_1": BEFORE, "new_key": "k"}, run, {}

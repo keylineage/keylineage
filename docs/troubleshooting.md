@@ -147,6 +147,19 @@ says whether `OPENAI_ADMIN_KEY` is set and not empty, never its value: give it t
 `OPENAI_ADMIN_KEY="$OPENAI_ADMIN_KEY" keylineage tools --for "rotate openai-api-key"`. Run the tool's own login command yourself. keylineage never runs
 a login.
 
+**`a Databricks bundle (/databricks.yml) is in /, where keylineage runs its tools: remove it first`**
+
+keylineage runs every tool in `/`, and runs none while a Databricks bundle is there: the Databricks
+CLI would act on the bundle's workspace, not the one you named. Only root can put a file in `/`.
+Remove it (as root), then run the command again. A step or a copy says "could not be run:" before
+it; `keylineage tools` and each probe say "not run:" for each tool, rather than "not installed".
+
+**`the folder keylineage was started in is gone, and AWS_CONFIG_FILE is relative to it: start keylineage in an existing folder, or make the path absolute`**
+
+A path variable (here `AWS_CONFIG_FILE`) is relative, so keylineage makes it absolute against the
+folder it was started in before running a tool, and that folder has been deleted. `cd` to an
+existing folder, or set the variable to an absolute path. Nothing was run.
+
 ## A probe is incomplete (exit 3)
 
 A probe stops at a limit or a failure, and records what it did not ask. Each probe's limits are in

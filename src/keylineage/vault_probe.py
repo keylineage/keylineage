@@ -43,7 +43,7 @@ from datetime import datetime
 
 from .copies import TAG, label
 from .model import MARKER_KEY, NOT_DOTS, VAULT_MAX_DEPTH, bounded, read_json
-from .probe import MAX_OUTPUT_BYTES, NAME, PROBE_SCHEMA, Runner, _stamp
+from .probe import MAX_OUTPUT_BYTES, NAME, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
 
 KIND = "vault-kv"
 DEFAULT_PAUSE_SECONDS = 1.0
@@ -280,8 +280,8 @@ def probe_vault(
         return document
 
     code, output, error = run(WHO)
-    if code == 127:
-        document["problems"].append("vault is not installed or cannot be run")
+    if code in (127, REFUSED):
+        document["problems"].append(not_run("vault", code, error))
         return finish()
     login = output.decode("utf-8", "replace").strip() if code == 0 and len(output) <= 512 else ""
     if not login or login != bounded(login):
