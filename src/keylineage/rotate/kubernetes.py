@@ -758,11 +758,26 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> _Jud
     )
     if several:
         # Not a glob of each one's own: what it takes in is read in its unit alone, and is refused again.
+        # Where each is a unit of its own (overlays of several bases), each environment's own comes first.
+        own = (
+            f"narrow it in each to that environment's own folder (as {_own_glob(min(units), taken, read)}); "
+            if len(units) > 1 and all(by in units for by in several)
+            else ""
+        )
         return _Judged(
             f"by the glob {bounded(glob)!r}, which takes in the folders {shown}: "
             f"{bounded(several[0])} takes in several kustomizations, and each may be deployed on its own",
-            f"if only {bounded(several[0])} is deployed, name {bounded(several[0])}/** in both; otherwise "
+            f"{own}if only {bounded(several[0])} is deployed, name {bounded(several[0])}/** in both; otherwise "
             "plan each environment on its own",
+            plain,
+            bases,
+        )
+    # The same at the tree's top, which no glob names alone: each environment's own folder, or a plan of each.
+    if "." in units and len(tree.takes_in.get(".", frozenset()) & set(taken)) > 1:
+        return _Judged(
+            f"by the glob {bounded(glob)!r}, which takes in the folders {shown}: the top of the tree takes in "
+            "several kustomizations, and each may be deployed on its own",
+            "narrow it in each to that environment's own folder; otherwise plan each environment on its own",
             plain,
             bases,
         )
@@ -777,11 +792,19 @@ def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> _Jud
     )
     if chained:
         by, folder = chained[0]
+        # What the overlay taken in deploys, as the record says: its folder, and each kustomization below it.
+        deployed, queue = [folder], [folder]
+        while queue:
+            for child in sorted(tree.takes_in.get(queue.pop(0), ())):
+                if child not in deployed:
+                    deployed.append(child)
+                    queue.append(child)
         return _Judged(
             f"by the glob {bounded(glob)!r}, which takes in the folders {shown}: {bounded(by)} takes in "
             f"{bounded(folder)}, so {bounded(folder)}'s objects are read only in {bounded(by)}'s unit",
-            f"plan the environment that deploys {bounded(folder)} on its own (a workspace that declares "
-            "only it, or --context)",
+            f"plan the environment whose own overlay is {bounded(folder)} on its own (a workspace that "
+            f"declares only it), with paths {' and '.join(f'{bounded(place)}/**' for place in deployed)}, and the "
+            "other on its own too; retire the old key only once both plans have run",
             plain,
             bases,
         )

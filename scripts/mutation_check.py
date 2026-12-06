@@ -3867,7 +3867,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('k8s-26 globs: one overlay is named as several', 'src/keylineage/rotate/kubernetes.py', '                if len(deploying) > 1\n', '                if True\n'),
     ("k8s-26 globs: the tree's top is named .", 'src/keylineage/rotate/kubernetes.py', '    return "the top of the tree" if unit == "." else bounded(unit)\n', '    return bounded(unit)\n'),
     ("k8s-26 globs: a unit's own files are taken as .yaml files in its folder", 'src/keylineage/rotate/kubernetes.py', '    if not own or all(posixpath.dirname(file) == unit and file.endswith(".yaml") for file in own):\n', '    if True:\n'),
-    ('k8s-26 globs: the chained remedy plans the overlay that takes it in', 'src/keylineage/rotate/kubernetes.py', '            f"plan the environment that deploys {bounded(folder)} on its own', '            f"plan the environment that deploys {bounded(by)} on its own'),
+    ('k8s-26 globs: the chained remedy plans the overlay that takes it in', 'src/keylineage/rotate/kubernetes.py', '            f"plan the environment whose own overlay is {bounded(folder)} on its own', '            f"plan the environment whose own overlay is {bounded(by)} on its own'),
     ('k8s-26 case: a folder that gives no kustomization has its files asked', 'src/keylineage/walk.py', '        if owns:\n            found |=', '        if True:\n            found |='),
     ('k8s-26 case: a resource naming a found kustomization file is a manifest', 'src/keylineage/readers/kustomize.py', '        if target in kustomized:\n', '        if False:\n'),
     ('k8s-26 fold: _too_broad names no fold', 'src/keylineage/rotate/kubernetes.py', '        (folder, tuple(sorted(tree.taken_by[folder]))) for folder in sorted(held) if folded(folder)\n', '        (folder, tuple(sorted(tree.taken_by[folder]))) for folder in sorted(held) if False\n'),
@@ -3878,6 +3878,9 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('k8s-26 fold: not said at check or apply', 'src/keylineage/cli.py', '        if name.startswith(("not_handled_", "shared_", "folded_")):', '        if name.startswith(("not_handled_", "shared_")):'),
     ('k8s-26 fold: a glob only one environment names is said', 'src/keylineage/rotate/kubernetes.py', '        named = sorted(other.name for other in others if glob in other.paths)\n', '        named = sorted(other.name for other in others)\n'),
     ('k8s-26 fold: the lines are not capped', 'src/keylineage/rotate/kubernetes.py', '    if len(lines) > MAX_UNREAD:\n        lines = [\n            *lines[:MAX_UNREAD],\n            _count(len(lines) - MAX_UNREAD, "more base"', '    if False:\n        lines = [\n            *lines[:MAX_UNREAD],\n            _count(len(lines) - MAX_UNREAD, "more base"'),
+    ("k8s-26 globs: the chained remedy names only the overlay's own folder", 'src/keylineage/rotate/kubernetes.py', '                if child not in deployed:\n', '                if False:\n'),
+    ("k8s-26 globs: each environment's own overlay is not offered first", 'src/keylineage/rotate/kubernetes.py', '            if len(units) > 1 and all(by in units for by in several)\n', '            if False\n'),
+    ('k8s-26 globs: an aggregator at the top gets a remedy that loops', 'src/keylineage/rotate/kubernetes.py', '    if "." in units and len(tree.takes_in.get(".", frozenset()) & set(taken)) > 1:\n', '    if False:\n'),
 ]
 
 

@@ -943,15 +943,18 @@ and prod may still hold it. Every plan before the last says so, naming the last.
     one with them: if only it is deployed, name its folder alone in both (`deploy/all/**`);
     otherwise plan each environment on its own, as what it takes in is read in its unit alone. So
     with an aggregator, each environment naming only its own overlay is taken, but neither plan
-    holds the base's ExternalSecret, and no line says so. A
+    holds the base's ExternalSecret, and each says so in a not-handled line. Where each overlay is
+    one environment's own (two overlays over the same two bases), narrow the glob in each to that
+    environment's own overlay. A
     kustomization file above two overlays never makes them one, whether it takes them in, is taken
     in by them (`k8s/` a base, `k8s/stage` and `k8s/prod` each taking `..`), or neither (an empty
     one, a link to nothing). `overlays/**`
     in both takes in each one's own overlay, and `**/common.yaml` each one's own `common.yaml`. If
     both do deploy each of several folders (`shared/app1`, `shared/app2`), name each by a glob of its
     own in each. Chained overlays (prod's `resources: [../stage]`) are kept apart by no glob, as
-    stage's objects are read only in prod's unit: plan stage on its own (a workspace that declares
-    only stage, or `--context`).
+    stage's objects are read only in prod's unit: plan stage on its own, a workspace that declares
+    only stage, with the paths it deploys (`overlays/stage/**` and `base/**`), and prod on its own
+    too; retire the old key only once both plans have run.
   - Or the two name the same `paths`, one set of manifests deployed to two clusters, and the glob
     takes in at most one kustomization: `*.yaml` in a flat repo, or `k8s/**` over plain folders.
   - And neither environment takes the object in by another glob of its own too: with `shared/**` in

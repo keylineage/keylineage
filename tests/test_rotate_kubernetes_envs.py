@@ -1324,6 +1324,24 @@ def _refused(capfd, tmp_path, name: str, files: dict[str, str], glob: str, prod:
     return err if code == 1 else ""
 
 
+def _alone(capfd, at: Path, files: dict[str, str], env: str, paths: str) -> str:
+    """The ExternalSecrets of the plan of a workspace that declares only `env`, by `paths`."""
+    context = "stage-eu" if env == "stage" else "prod"
+    graph, space = _tree(at, files, f'[environments.{env}]\ncontext = "{context}"\nnamespaces = ["ml"]\npaths = {paths}\n')  # fmt: skip
+    code, _, err = _plan(capfd, graph, space, "--env", env, "--out", str(at / "s.json"))
+    assert code == 0, err
+    return json.loads((at / f"s.{env}.json").read_text())["inputs"]["external_secrets"]
+
+
+def _both(capfd, at: Path, files: dict[str, str], stage: str, prod: str) -> tuple[str, str]:
+    """The ExternalSecrets of stage's plan and prod's, of a workspace that declares both."""
+    graph, space = _tree(at, files, _two(stage, prod))
+    code, _, err = _plan(capfd, graph, space, "--env", "stage,prod", "--out", str(at / "s.json"))
+    assert code == 0, err
+    plans = [json.loads((at / f"s.{env}.json").read_text())["inputs"] for env in ("stage", "prod")]
+    return plans[0]["external_secrets"], plans[1]["external_secrets"]
+
+
 def test_an_overlay_or_a_kustomization_of_several_is_never_folded_into_what_takes_it_in(tmp_path, capfd):  # fmt: skip
     base = {"base/kustomization.yaml": "resources:\n  - es.yaml\n", "base/es.yaml": STORE + "---\n" + _es("app")}  # fmt: skip
     stage = {"overlays/stage/es.yaml": _es_of("stage-only", "stage-creds"), "overlays/prod/es.yaml": _es_of("prod-only", "prod-creds")}  # fmt: skip
@@ -1332,11 +1350,11 @@ def test_an_overlay_or_a_kustomization_of_several_is_never_folded_into_what_take
     err = _refused(capfd, tmp_path, "x1", chained, '["overlays/**"]')
     # Its remedy is not a glob of each one's own, which is refused too: stage planned on its own.
     assert "which takes in the folders overlays/prod, overlays/stage: overlays/prod takes in overlays/stage, so overlays/stage's objects are read only in overlays/prod's unit: each object" in err, err  # fmt: skip
-    assert "; plan the environment that deploys overlays/stage on its own (a workspace that declares only it, or --context)\n" in err, err  # fmt: skip
+    assert "; plan the environment whose own overlay is overlays/stage on its own (a workspace that declares only it), with paths overlays/stage/** and base/**, and the other on its own too; retire the old key only once both plans have run\n" in err, err  # fmt: skip
     assert "by different globs" in _refused(capfd, tmp_path, "x1b", chained, '["overlays/stage/**"]', '["overlays/prod/**"]')  # fmt: skip
-    graph, space = _tree(tmp_path / "x1alone", chained, '[environments.stage]\ncontext = "stage-eu"\nnamespaces = ["ml"]\npaths = ["overlays/stage/**"]\n')  # fmt: skip
-    code, out, err = _plan(capfd, graph, space, "--env", "stage", "--out", str(tmp_path / "x1alone" / "s.json"))  # fmt: skip
-    assert code == 0 and "external_secrets = stage-only\n" in out, err
+    # Followed, each plan holds what its environment deploys, and only that.
+    assert _alone(capfd, tmp_path / "x1s", chained, "stage", '["overlays/stage/**", "base/**"]') == "app, stage-only"  # fmt: skip
+    assert _alone(capfd, tmp_path / "x1p", chained, "prod", '["overlays/**"]') == "app, prod-only, stage-only"  # fmt: skip
     # The base both name, as one overlay deploys it: that one alone, as the base is stage's own.
     err = _refused(capfd, tmp_path, "x1c", chained, '["overlays/stage/**", "base/**"]', '["overlays/prod/**", "base/**"]')  # fmt: skip
     assert "which takes in a base as the overlay overlays/prod deploys it:" in err, err
@@ -1347,7 +1365,10 @@ def test_an_overlay_or_a_kustomization_of_several_is_never_folded_into_what_take
     overlays = base | stage | {f"overlays/{env}/kustomization.yaml": _k("../../base", "es.yaml") for env in ("stage", "prod")}  # fmt: skip
     top = overlays | {"kustomization.yaml": _k("overlays/stage", "overlays/prod")}
     err = _refused(capfd, tmp_path, "x2", top, '["overlays/**"]')
-    assert "which takes in the folders the top of the tree, overlays/prod, overlays/stage: each" in err and "(as overlays/prod/**)" in err, err  # fmt: skip
+    assert "which takes in the folders the top of the tree, overlays/prod, overlays/stage: the top of the tree takes in several kustomizations, and each may be deployed on its own: each object" in err, err  # fmt: skip
+    assert "; narrow it in each to that environment's own folder; otherwise plan each environment on its own\n" in err, err  # fmt: skip
+    # Followed, each plan holds its own overlay's objects only (the base, read at the top, is said as not handled).
+    assert _both(capfd, tmp_path / "x2own", top, '["overlays/stage/**"]', '["overlays/prod/**"]') == ("stage-only", "prod-only")  # fmt: skip
     deploy = {f"deploy/{name}": text for name, text in overlays.items()}
     nested = deploy | {"deploy/kustomization.yaml": _k("overlays/stage", "overlays/prod")}
     err = _refused(capfd, tmp_path, "x2n", nested, '["deploy/**"]')
@@ -1368,6 +1389,11 @@ def test_an_overlay_or_a_kustomization_of_several_is_never_folded_into_what_take
     assert "; if only deploy/overlays/prod is deployed, name deploy/overlays/prod/** in both; otherwise plan each environment on its own\n" in err  # fmt: skip
     assert "takes in several" in _refused(capfd, tmp_path, "twoeach", two, '["deploy/base/**", "deploy/common/**"]')  # fmt: skip
     assert not _refused(capfd, tmp_path, "twoprod", two, '["deploy/overlays/prod/**"]')
+    # Two overlays of the two bases, each one environment's: its own folder is offered first, and planned.
+    b2 = {name: text for name, text in two.items() if "overlays" not in name} | {f"deploy/overlays/{env}/{name}": text for env in ("stage", "prod") for name, text in (("kustomization.yaml", _k("../../base", "../../common", "es.yaml")), ("es.yaml", _es_of(f"{env}-only", f"{env}-creds")))}  # fmt: skip
+    err = _refused(capfd, tmp_path, "b2", b2, '["deploy/**"]')
+    assert "; narrow it in each to that environment's own folder (as deploy/overlays/prod/**); if only deploy/overlays/prod is deployed" in err, err  # fmt: skip
+    assert _both(capfd, tmp_path / "b2own", b2, '["deploy/overlays/stage/**"]', '["deploy/overlays/prod/**"]') == ("common, app, stage-only", "common, app, prod-only")  # fmt: skip
     # A base the glob takes in, whose overlay it does not deploy: it counts (paths not alike, as
     # alike ones share plain folders beside one kustomization).
     apart = {"k/base/kustomization.yaml": "resources:\n  - x.yaml\n", "k/base/x.yaml": "a: 1\n", "o/prod/kustomization.yaml": _k("../../k/base"), "k/app/es.yaml": STORE + "---\n" + _es("app")}  # fmt: skip
