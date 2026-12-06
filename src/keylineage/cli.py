@@ -1443,10 +1443,13 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
         if name.startswith(("not_handled_", "shared_")):
             shown = _NOT_SHOWN.sub(" ", value)
             sys.stderr.write(f"keylineage: {name.rsplit('_', 1)[0].replace('_', ' ')}: {shown}\n")
+    # Where the plan sends each value it makes or copies: what a person approving a plan handed to them reads.
+    for where in rotate_plan.destinations(plan):
+        sys.stderr.write(f"keylineage: writes the value to: {_NOT_SHOWN.sub(' ', where)}\n")
     with logged as handle:
         with Progress(sys.stderr) as progress:
             results = rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress)
-        sys.stdout.write(rotate_run.render(results))
+        sys.stdout.write(rotate_run.render(plan, results))
         handle.write(
             rotate_run.log_lines(
                 plan,

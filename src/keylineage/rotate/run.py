@@ -28,11 +28,36 @@ from .. import settings
 from ..model import _NOT_SHOWN, bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
-from ..verify import _TRACES, HISTORY_ENABLED, PROFILE, ask_aws, aws_environment, history_command
+from ..verify import (
+    _TRACES,
+    ACCOUNT,
+    HISTORY_ENABLED,
+    PROFILE,
+    Options,
+    account_command,
+    ask_aws,
+    aws_environment,
+    history_command,
+)
 from . import gcp_iam, http, kubectl
 from . import stores as store_module
 from .http import Asker, aws_place_refusal, aws_services, unset
-from .plan import FLAGS, Plan, PlanError, Step, capturable, choose, fill, named, placeholders
+from .plan import (
+    FLAGS,
+    KEY_QUERIES,
+    TOOLS,
+    VAULT_METADATA,
+    Plan,
+    PlanError,
+    Step,
+    capturable,
+    choose,
+    fill,
+    follows_a_file,
+    named,
+    placeholders,
+    prints_no_value,
+)
 from .stores import SSM_FILTER, SSM_KEY, ssm_query
 
 STEP_TIMEOUT_SECONDS = 120
@@ -155,8 +180,6 @@ READ_OPTIONS = {
     "pc": {"--id"},
 }
 LEADING = {"aws": {"--profile", "--region"}}  # options written before the tool's words
-# A list of keys prints the keys, unless its query keeps only their names or their number.
-KEY_QUERIES = {"join(',', sort([].keyName))", "length(@)"}
 _ID = r"'[A-Za-z0-9-]{1,128}'"
 # Every query a recipe or a cleanup gives a read, as a shape (the audit of 2026-11-29, S7): a query that would print
 # a description, a tag or a policy is none of these.
@@ -174,14 +197,10 @@ QUERIES = re.compile(
 # Any other value a read is given: a name, an id, an ARN, a region. Never a URL or a file, which the aws tool would follow
 # and send (the audit of 2026-11-29, S1): `file://`, `fileb://`, `http://`, `https://`.
 PLAIN_VALUE = re.compile(r"(?!.*://)(?!fileb?:)[A-Za-z0-9_][A-Za-z0-9_.@:/+=,-]{0,511}")
-# A KV version 2 metadata path: a mount, one `metadata` segment, a key. No part is `.` or `..`, and no part before
-# `metadata` is `data` or `metadata`: `kv/data/metadata/x` would read a secret's data (the audit of 2026-11-29, S2).
-_PART = r"(?!\.\.?(?:/|$))(?!(?:data|metadata)(?:/|$))[^/]+"
-_VAULT_METADATA = re.compile(
-    rf"{_PART}(?:/{_PART})*/metadata/(?!\.\.?(?:/|$))[^/]+(?:/(?!\.\.?(?:/|$))[^/]+)*"
-)
 
 
+# An AWS secret named by its ARN: the account is the ARN's, whatever account this shell's aws reaches.
+_ARN = re.compile(r"arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:(?P<account>[0-9]{12}):secret:.+")
 # A program whose output fills the pipe waits for a reader, and its reader starts only once it has ended.
 # The bytes waiting in the pipe are counted, never read: when at least a pipe's worth waits unchanged while the
 # program runs, it is stuck, and the step fails at once (the review of 2026-11-29). A pipe's worth is asked of the pipe
@@ -207,6 +226,8 @@ NOTHING_MADE = "the first program failed or could not be run, so it is taken to 
 # PR #15): the undo of a step that surely made nothing must not delete what another run of the plan made.
 NOTHING_RUN = "nothing was run, so it made nothing"
 MAYBE_MADE = "it may have made its value"
+# What is shown and logged in place of what a step that may print a value printed (`_unshown`).
+NOT_SHOWN = "(output not shown)"
 # What a step's detail says when the write to a store that keeps no old value (`stores.NO_HISTORY`) gave no answer in
 # time: the write may have landed, so the store may hold the new value and nothing else. The value is then not undone,
 # since deleting it could leave the store holding a key that no longer works (the logic review of PR #16).
@@ -239,9 +260,8 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
     tool, words = command[0], list(command[1:])
     if tool == "vault":
         # The one Vault read keylineage writes: a metadata field, on the server and namespace this shell already sends its token to.
+        # `vault_refusal` has already stopped a plan where this shell's address or namespace is not plain.
         address, namespace = here
-        if not address or namespace is None:
-            return "this shell's Vault address or namespace is not plain"
         if words[:-1] != [
             "read",
             f"-address={address}",
@@ -249,7 +269,7 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
             f"-namespace={namespace}",
             "-field=current_version",
             "--",
-        ] or not _VAULT_METADATA.fullmatch(words[-1]):
+        ] or not VAULT_METADATA.fullmatch(words[-1]):
             return "it is not a read of a version number, on the Vault server and namespace this shell asks"
         return ""
     if tool == http.PROGRAM:
@@ -429,6 +449,91 @@ def history_refusal(plan: Plan, ask: Asker) -> str:
         # Set otherwise, or not set: `configure get` prints nothing and ends with 1, whatever it writes to stderr.
         if code != 0 and not unset(code, said):
             return f"whether {which} keeps the aws tool's history could not be asked ({shlex.join(command)}): {detail}"
+    return ""
+
+
+def _commands(plan: Plan) -> list[tuple[str, tuple[str, ...]]]:
+    """Each command of a plan, its undo steps' too, with the id of the step it is in."""
+    return [
+        (step.id, command)
+        for step in plan.steps
+        for inner in (step, *step.undo)
+        for command in inner.pipeline
+    ]
+
+
+def vault_refusal(plan: Plan, here: tuple[str, str | None]) -> str:
+    """Why a plan is not run: a `vault` command in it asks a server or namespace this shell does not.
+
+    A plan is a file anyone may hand over, and says where its `vault` commands go: `vault` sends them this shell's token,
+    and a writer the new value. So each goes only to the server and namespace this shell asks (`vault_probe.asked`),
+    as `recipes.build` pins them, in a check too (the second security review of PR #29).
+
+    Args:
+        plan: The plan to run.
+        here: The Vault address and namespace this shell asks.
+
+    Returns:
+        Why the plan is not run, or an empty string.
+    """
+    address, namespace = here
+    pins = (f"-address={address}", f"-agent-address={address}", f"-namespace={namespace}")
+    for step_id, command in _commands(plan):
+        if command[0] != "vault":
+            continue
+        if not address or namespace is None:
+            return f"step {step_id}: its vault command asks a server, and this shell's Vault address or namespace is not plain"
+        named = tuple(
+            word
+            for word in command
+            if word.startswith(("-address=", "-agent-address=", "-namespace="))
+        )
+        if named != pins:
+            return (
+                f"step {step_id}: its vault command asks {bounded(' '.join(named)) or 'no server of its own'}, and "
+                f"this shell asks {address} in the namespace {namespace or '(root)'}: a plan reads and writes Vault "
+                "only where the shell that runs it does (VAULT_ADDR, VAULT_NAMESPACE)"
+            )
+    return ""
+
+
+def account_refusal(plan: Plan, run: Runner) -> str:
+    """Why a plan is not run: an AWS secret it names by ARN is in an account this shell's aws does not reach.
+
+    A plan is a file anyone may hand over: a secret named by its ARN may be another account's, which the profile could
+    write to, if that account allows it. So the account of each is the one this shell's aws reaches, asked of AWS
+    (`verify.account_command`) under the profile the command names, before any step runs, in a check too.
+
+    Args:
+        plan: The plan to run.
+        run: Runs one pipeline, as `execute` is given it.
+
+    Returns:
+        Why the plan is not run, or an empty string.
+    """
+    reached: dict[str, str] = {}
+    for step_id, command in _commands(plan):
+        if command[0] != "aws":
+            continue
+        for word in command:
+            named = _ARN.fullmatch(word)
+            if named is None:
+                continue
+            profile = command[2] if command[1:2] == ("--profile",) and len(command) > 2 else ""
+            if profile not in reached:
+                asked = account_command(Options(aws_profile=profile))
+                ok, said, _ = run((asked,), False)
+                reached[profile] = said.strip() if ok and ACCOUNT.fullmatch(said.strip()) else ""
+            if reached[profile] != named["account"]:
+                return (
+                    f"step {step_id}: it names the secret {bounded(word)}, of the AWS account {named['account']}, and "
+                    + (
+                        f"this shell's aws reaches {reached[profile]}"
+                        if reached[profile]
+                        else f"which account this shell's aws reaches could not be asked ({shlex.join(asked)})"
+                    )
+                    + ": a plan writes AWS only in the account the shell that runs it reaches"
+                )
     return ""
 
 
@@ -849,13 +954,12 @@ def _one(
 ) -> StepResult:
     """Execute one rotation step after substituting captured placeholders.
 
-    When `here` is supplied (check mode), re-validates the substituted read command
-    against the allow-list before executing it. A read that waits is run again, every
+    Every read, filled in, is checked against the allow-list before it runs (`_unwritten`), at apply too: what a
+    failed read says is shown and logged (the second security review of PR #29). A read that waits is run again, every
     `WAIT_SECONDS`, until it passes or its `waits` seconds are over, or fails in a way asking again
     cannot change (`kubectl.lasting`). A check runs every read once: what a read waits for is a
     change the check does not make.
-    At apply, a read given a value an earlier step took is re-validated the same way: its value
-    is checked by the read's own shape there, not as an id.
+    A read given a value an earlier step took has its value checked by the read's own shape there, not as an id.
     """
     name = prefix + step.id
     try:
@@ -865,14 +969,25 @@ def _one(
     why = _filled(step, pipeline, captured, takers)
     if why:
         return _refused(step, name, why)
-    filled = bool(placeholders(step.pipeline[0]))
+    # Every read of a program a plan may run (`plan.TOOLS`, `curl`, `kubectl`): a plan read back runs no other.
+    ours = pipeline[0][0] in (*TOOLS, http.PROGRAM, kubectl.PROGRAM)
     why = (
         _unwritten(pipeline[0], here if here is not None else vault_asked(None))
-        if step.effect == "read" and (here is not None or filled)
+        if step.effect == "read"
+        and (here is not None or ours or bool(placeholders(step.pipeline[0])))
         else ""
     )
     if why:
-        return _refused(step, name, f"filled in, it is not a read keylineage writes: {why}")
+        filled = "filled in, " if placeholders(step.pipeline[0]) else ""
+        return _refused(step, name, f"{filled}it is not a read keylineage writes: {why}")
+    # Every command of a step that carries no secret, filled in, at apply too: it gives no tool a file or a URL to read,
+    # which a failed command could say back in what is shown and logged (the third security review of PR #29). A step
+    # that carries one runs only commands compared whole with keylineage's when the plan was read back.
+    given = next((command for command in pipeline if follows_a_file(command)), None)
+    if not step.carries_secret and given is not None:
+        return _refused(
+            step, name, f"its {given[0]} is given a file or a URL to read, which it could say back"
+        )
     if step.differs and step.differs not in captured:
         return _refused(
             step, name, f"needs <<{step.differs}>>, which no earlier step that ran has given"
@@ -1297,6 +1412,9 @@ def execute(
     elsewhere = github_refusal(plan)
     if elsewhere:
         raise PlanError(elsewhere)
+    elsewhere = vault_refusal(plan, vault_asked(None))
+    if elsewhere:
+        raise PlanError(elsewhere)
     here = vault_asked(None) if reads_only else None
     if reads_only:
         checkable(plan)
@@ -1307,7 +1425,7 @@ def execute(
             f'read -rs {unset[0]}, then run {unset[0]}="${unset[0]}" keylineage ...'
         )
     ask = ASK or ask_setting
-    kept = endpoint_refusal(plan, ask) or history_refusal(plan, ask)
+    kept = endpoint_refusal(plan, ask) or history_refusal(plan, ask) or account_refusal(plan, run)
     if kept:
         raise PlanError(kept)
     # By the name of each value taken, the `matches` of the read that took it, kept as it is taken: what the value
@@ -1489,6 +1607,35 @@ def _steps_of(path: str, plan_hash: str) -> tuple[set[object] | None, str]:
     return {step.get("id") if isinstance(step, dict) else None for step in steps}, ""
 
 
+def _unshown(plan: Plan) -> dict[str, bool]:
+    """The steps, and undo steps, that run a command that may print a value, by id: what they print is not shown.
+
+    Neither shown nor logged, not even a bare value `scrubbed` would keep: in its place, `NOT_SHOWN`. Each id says
+    whether the step carries a secret: if not, what it says when it fails is a line its program printed (`_read_step`),
+    and that is not shown either. A step that carries one says only keylineage's own words, and prints nothing.
+
+    When it can fire: a command that is not one keylineage writes to print no value (`plan.prints_no_value`) is a create,
+    or a read of a store. A plan that loads runs it only first in a step that carries what it prints to a store
+    (`plan.value_refusal`), whose output is always empty. So for a plan read back it never hides anything; it holds for a
+    plan made some other way, were one to run such a command alone.
+    """
+    return {
+        (f"{step.id}/undo/{inner.id}" if inner is not step else step.id): inner.carries_secret
+        for step in plan.steps
+        for inner in (step, *step.undo)
+        if not all(prints_no_value(command) for command in inner.pipeline)
+    }
+
+
+def _shown(result: StepResult, unshown: dict[str, bool]) -> tuple[str, str]:
+    """What of a step's result is shown and logged: `NOT_SHOWN` in place of what may hold a value."""
+    if result.id not in unshown:
+        return result.output, result.detail
+    own = unshown[result.id]
+    hidden = bool(result.output) or (bool(result.detail) and not own)
+    return (NOT_SHOWN if hidden else "", result.detail if own else "")
+
+
 def log_lines(
     plan: Plan, results: list[StepResult], reads_only: bool, at: str, run_id: str = ""
 ) -> str:
@@ -1508,6 +1655,7 @@ def log_lines(
         The log lines, one JSON object per step; empty when there are no steps.
     """
     lines = []
+    unshown = _unshown(plan)
     for result in results:
         entry = {
             "at": at,
@@ -1517,9 +1665,9 @@ def log_lines(
             "step": result.id,
             "effect": result.effect,
             "status": result.status,
-            "output": scrubbed(bounded(result.output)),
+            "output": scrubbed(bounded(_shown(result, unshown)[0])),
             # The step's own detail is bounded; what its plan says of the failure is logged whole, as the plan holds it.
-            "detail": scrubbed(bounded(result.detail))
+            "detail": scrubbed(bounded(_shown(result, unshown)[1]))
             + (f"; {_NOT_SHOWN.sub(' ', result.told)}" if result.told else ""),
         }
         if run_id:
@@ -1530,20 +1678,23 @@ def log_lines(
     return "\n".join(lines) + "\n" if lines else ""
 
 
-def render(results: list[StepResult]) -> str:
+def render(plan: Plan, results: list[StepResult]) -> str:
     """Format a human-readable line-by-line report of `StepResult` entries.
 
     Args:
+        plan: The plan that was run.
         results: The results of the steps.
 
     Returns:
         The report, one line per step.
     """
     lines = []
+    unshown = _unshown(plan)
     for result in results:
         line = f"{result.status:8} {result.id} [{result.effect}]"
-        line += f": {result.output}" if result.output else ""
-        said = "; ".join(part for part in (result.detail, result.told) if part)
+        output, detail = _shown(result, unshown)
+        line += f": {output}" if output else ""
+        said = "; ".join(part for part in (detail, result.told) if part)
         line += f" ({said})" if said else ""
         lines.append(line)
     return "\n".join(lines) + "\n"
