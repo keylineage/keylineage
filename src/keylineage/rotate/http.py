@@ -28,7 +28,7 @@ import json
 import os
 import re
 import shlex
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ..model import bounded
@@ -55,6 +55,17 @@ _SCOPE = re.compile(SCOPE)
 AWS_PLACES = re.compile(r"AWS_ENDPOINT_URL(?:_[A-Z0-9_]+)?|AWS_CA_BUNDLE|AWS_DATA_PATH")
 # The variables that name an endpoint for the aws tool: set, keylineage's aws commands are refused (`aws_place_refusal`).
 ENDPOINT_SET = re.compile(r"AWS_ENDPOINT_URL(?:_[A-Z0-9_]+)?")
+# The aws tool's command for a service, and the service's id in `AWS_ENDPOINT_URL_<ID>` (the SDKs' service-specific
+# endpoints): only the variables of the services keylineage's aws commands call refuse them (the regression re-check of
+# #24, R1), so an `AWS_ENDPOINT_URL_S3` left in the shell refuses no plan. A command not here is refused by any.
+AWS_SERVICE_IDS = {
+    "cloudtrail": "CLOUDTRAIL",
+    "ec2": "EC2",
+    "iam": "IAM",
+    "secretsmanager": "SECRETS_MANAGER",
+    "ssm": "SSM",
+    "sts": "STS",
+}
 # What a profile may say that sends the aws tool elsewhere than AWS's own endpoint, each asked with `configure get`:
 # an endpoint, a `services` section of an endpoint for each service, or a data path, whose endpoint rule sets may
 # name any host. The tool is told to ignore the first two (`aws_environment`), so a profile that names one is one
@@ -321,7 +332,38 @@ def unset(code: int | None, said: str) -> bool:
     return code in (0, 1) and not said
 
 
-def aws_place_refusal(profiles: Sequence[str], ask: Asker, environ: Mapping[str, str]) -> str:
+def aws_services(commands: Iterable[Sequence[str]]) -> frozenset[str] | None:
+    """The ids of the services some aws commands call (`AWS_SERVICE_IDS`); None when one calls a service not there.
+
+    Args:
+        commands: Commands; those that are not `aws` are passed over, and so is `aws configure`, which calls none.
+
+    Returns:
+        The services' ids, or None.
+    """
+    called: set[str] = set()
+    for command in commands:
+        if tuple(command[:1]) != ("aws",):
+            continue
+        words = list(command[1:])
+        while words and words[0].startswith("-"):
+            # An option before the service, with its value unless it is given as `--option=value`.
+            del words[: 1 if "=" in words[0] else 2]
+        service = words[0] if words else ""
+        if service == "configure":
+            continue
+        if service not in AWS_SERVICE_IDS:
+            return None
+        called.add(AWS_SERVICE_IDS[service])
+    return frozenset(called)
+
+
+def aws_place_refusal(
+    profiles: Sequence[str],
+    ask: Asker,
+    environ: Mapping[str, str],
+    services: Collection[str] | None = None,
+) -> str:
     """Why keylineage runs no aws command here: this shell, or a profile, sends the tool elsewhere than AWS; empty when not.
 
     Every `aws` command keylineage runs goes to AWS's own endpoint (`aws_environment`). Where an endpoint is named, as for
@@ -333,12 +375,20 @@ def aws_place_refusal(profiles: Sequence[str], ask: Asker, environ: Mapping[str,
         profiles: The profiles the aws commands run under; empty for the one the environment selects.
         ask: Asks a profile's setting (`verify.ask_aws`).
         environ: The shell's environment.
+        services: The ids of the services the aws commands call (`aws_services`): only `AWS_ENDPOINT_URL` and their
+            own variables refuse them. None: any `AWS_ENDPOINT_URL_<ID>` does. A `services` section of the profile
+            is refused whatever services it names: which it names is not asked.
 
     Returns:
         Why no aws command is run, or an empty string.
     """
+    own = None if services is None else {f"AWS_ENDPOINT_URL_{service}" for service in services}
     named = sorted(
-        name for name, value in environ.items() if value and ENDPOINT_SET.fullmatch(name)
+        name
+        for name, value in environ.items()
+        if value
+        and ENDPOINT_SET.fullmatch(name)
+        and (own is None or name == "AWS_ENDPOINT_URL" or name in own)
     )
     if named:
         return (

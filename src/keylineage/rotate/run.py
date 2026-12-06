@@ -29,7 +29,7 @@ from ..vault_probe import asked as vault_asked
 from ..verify import _TRACES, HISTORY_ENABLED, PROFILE, ask_aws, aws_environment, history_command
 from . import gcp_iam, http, kubectl
 from . import stores as store_module
-from .http import Asker, aws_place_refusal, unset
+from .http import Asker, aws_place_refusal, aws_services, unset
 from .plan import FLAGS, Plan, PlanError, Step, capturable, choose, fill, named, placeholders
 from .stores import SSM_FILTER, SSM_KEY, ssm_query
 
@@ -359,7 +359,8 @@ def endpoint_refusal(plan: Plan, ask: Asker) -> str:
     odd = next((p for p in asked if p and not PROFILE.fullmatch(p)), None)
     if odd is not None:
         return f"the aws profile {bounded(odd)!r} is not a plain name"
-    return aws_place_refusal(asked, ask, os.environ)
+    commands = (c for top in plan.steps for step in (top, *top.undo) for c in step.pipeline)
+    return aws_place_refusal(asked, ask, os.environ, aws_services(commands))
 
 
 def history_refusal(plan: Plan, ask: Asker) -> str:

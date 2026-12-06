@@ -476,7 +476,8 @@ def from_document(document: object) -> Plan:
     )
     if document["schema"] != plan.schema:
         raise PlanError(
-            f"the plan has schema {document['schema']}, but its steps are those of schema {plan.schema}"
+            f"the plan has schema {document['schema']}, but its steps are those of schema {plan.schema}: "
+            "make the plan again with this keylineage"
         )
     if not all(_allowed_programs(step) for step in plan.steps):
         raise PlanError(

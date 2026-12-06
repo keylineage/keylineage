@@ -365,10 +365,12 @@ history whatever the profile says.
 **Nothing is run against a stand-in for AWS.** Every `aws` command keylineage runs goes to AWS's
 own endpoint: `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` and `AWS_DATA_PATH` (whose endpoint rule sets
 may name any host) are not given to the tool, and an `endpoint_url` or `services` section in the
-profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`). So where `AWS_ENDPOINT_URL` or
-`AWS_ENDPOINT_URL_<SERVICE>` is set, or a profile the `aws` commands run under names an
-`endpoint_url`, a `services` section or a `data_path` (`aws configure get endpoint_url`,
-`services`, `data_path`), as for LocalStack or moto, nothing is run: `rotate check` and `rotate
+profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`). So where `AWS_ENDPOINT_URL` is set,
+or `AWS_ENDPOINT_URL_<SERVICE>` of a service the commands call (`IAM`, `SECRETS_MANAGER`, `SSM`
+and `STS`; a probe's `EC2` and `CLOUDTRAIL` too; another service's, such as `_S3`, stops nothing),
+or a profile the `aws` commands run under names an `endpoint_url`, a `services` section (whatever
+services it names) or a `data_path` (`aws configure get endpoint_url`, `services`, `data_path`),
+as for LocalStack or moto, nothing is run: `rotate check` and `rotate
 apply` stop before the first step, `copies verify` and `copies find --read-values` read no AWS
 copy (each is "not compared", with the reason), and `probe aws-secrets` and `probe
 aws-secret-reads` stop before their first `aws` command. Run them where none is set, against the

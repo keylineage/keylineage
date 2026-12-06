@@ -22,7 +22,7 @@ from fake_pinecone import NEW_VALUE, OLD, ORGANIZATION, PROJECT
 from keylineage import copyfind, probe, verify
 from keylineage.cli import main
 from keylineage.model import SCHEMA
-from keylineage.rotate import fanout, guard, recipes, stores
+from keylineage.rotate import fanout, guard, http, recipes, stores
 from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import Plan, PlanError, Step, choose, fill, from_document
 
@@ -974,3 +974,78 @@ def test_a_question_that_gives_no_answer_in_time_is_not_taken_for_unset(tmp_path
     monkeypatch.setattr(verify, "TIMEOUT_SECONDS", 0.2)
     assert verify.ask_aws((str(program), "configure", "get", "services"), {}) == (None, "", "no answer in 0.2 seconds")  # fmt: skip
     assert verify.ask_aws((str(tmp_path / "none"),), {})[0] is None
+
+
+# --- The regression re-check of #24: only the endpoints of the services called -----------------------
+
+
+def test_the_services_an_aws_command_calls_are_its_first_word_past_its_options():
+    assert http.aws_services(
+        [
+            ("aws", "--profile", "p", "ssm", "put-parameter"),
+            ("aws", "--region=eu-west-1", "sts", "get-caller-identity"),
+            ("aws", "configure", "get", "services"),
+            ("vault", "kv", "get"),
+        ]
+    ) == {"SSM", "STS"}
+    assert http.aws_services([("aws", "s3", "ls")]) is None
+    assert http.aws_services([("aws", "--debug")]) is None
+
+
+def test_only_the_endpoint_of_a_service_a_plan_calls_stops_it(monkeypatch):
+    plan = Plan("r", "p", (), (Step("w", "x", "read", (("aws", "ssm", "get-parameter"),)),))
+    unset_ = lambda p, s: (1, "", "")  # noqa: E731
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://localhost:4566")
+    monkeypatch.setenv("AWS_ENDPOINT_URL_IAM", "http://localhost:4566")
+    assert rotate_run.endpoint_refusal(plan, unset_) == ""
+    monkeypatch.setenv("AWS_ENDPOINT_URL_SSM", "http://localhost:4566")
+    assert rotate_run.endpoint_refusal(plan, unset_).startswith("AWS_ENDPOINT_URL_SSM is set")
+    # A command of a service keylineage does not know: any service's endpoint stops it.
+    monkeypatch.delenv("AWS_ENDPOINT_URL_SSM")
+    other = Plan("r", "p", (), (Step("w", "x", "read", (("aws", "kms", "describe-key"),)),))
+    assert rotate_run.endpoint_refusal(other, unset_).startswith("AWS_ENDPOINT_URL_IAM is set")
+    # The copies are read of secretsmanager and ssm, their account asked of sts: another's endpoint stops none.
+    monkeypatch.setenv("PATH", "/nowhere")
+    assert "could not be asked" in verify.history_kept(verify.Options())
+    monkeypatch.setenv("AWS_ENDPOINT_URL_STS", "http://localhost:4566")
+    assert verify.history_kept(verify.Options()).startswith("AWS_ENDPOINT_URL_STS is set")
+
+
+def test_a_probe_is_stopped_by_the_endpoint_of_a_service_it_calls_only(
+    tmp_path, monkeypatch, capsys
+):
+    asked: list = []
+
+    def run(command):
+        asked.append(tuple(command))
+        return 1, b"", ""
+
+    monkeypatch.setattr(probe, "run_tool", run)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://localhost:4566")
+    monkeypatch.setenv("AWS_ENDPOINT_URL_CLOUDTRAIL", "http://localhost:4566")
+    argv = [
+        "probe",
+        "aws-secrets",
+        "--region",
+        "us-east-1",
+        "--pause",
+        "0",
+        "--out",
+        str(tmp_path / "p.json"),
+    ]
+    main(argv)
+    assert "is set" not in capsys.readouterr().err and asked[:3] == [("aws", "--profile", "default", "configure", "get", s) for s in ("endpoint_url", "services", "data_path")]  # fmt: skip
+    argv[1] = "aws-secret-reads"
+    assert main(argv) != 0
+    assert "AWS_ENDPOINT_URL_CLOUDTRAIL is set" in capsys.readouterr().err
+
+
+def test_a_plan_whose_schema_does_not_fit_its_steps_says_to_make_it_again():
+    document = plan_for(PARAMETER).document()
+    document["schema"] = "1.0"
+    with pytest.raises(
+        PlanError,
+        match=re.escape("steps are those of schema 1.1: make the plan again with this keylineage"),
+    ):
+        from_document(document)

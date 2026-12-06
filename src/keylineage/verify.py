@@ -67,6 +67,8 @@ _TRACES = re.compile(r"(?i)DEBUG|TRACE|LOG_HTTP|HTTP_LOGGER")
 # (`awscli/customizations/history`, AWS CLI 2.42; no variable turns it off). `configure get` reads the same setting
 # of the same profile, and prints nothing and ends with 1 when it is not set.
 HISTORY_ENABLED = "enabled"
+# The services a copy is read from, and its account asked of: their endpoint variables refuse a read (`history_kept`).
+COPY_SERVICES = ("SECRETS_MANAGER", "SSM", "STS")
 DIGEST = re.compile(r"[0-9a-f]{64} [0-9a-f]{64}")
 PROFILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@+-]{0,127}")  # never an option
 HOST = re.compile(r"[a-z0-9][a-z0-9.-]{0,252}")
@@ -415,7 +417,8 @@ def history_kept(options: Options) -> str:
     def ask(profile: str, setting: str) -> tuple[int | None, str, str]:
         return ask_aws(history_command(profile, setting), _aws_plain())
 
-    elsewhere = aws_place_refusal([options.aws_profile], ask, os.environ)
+    # A copy is read with secretsmanager or ssm, and its account asked of sts.
+    elsewhere = aws_place_refusal([options.aws_profile], ask, os.environ, COPY_SERVICES)
     if elsewhere:
         return elsewhere
     command = history_command(options.aws_profile)
