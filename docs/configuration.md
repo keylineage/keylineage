@@ -832,8 +832,9 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   Which folders hold a kustomization, and which of them another takes in, is what the scan recorded
   in the graph (`kustomizations` and `kustomization_bases`, graph schema 1.9), never the tree as it
   is when the plan is made, so a workspace of several roots, a linked overlay folder and a graph
-  scanned elsewhere are judged alike. A graph without that record, or of schema 1.9 with it missing
-  or not a list of folders, is refused by `--credential`: scan again. A render both declare is the same bytes deployed to both.
+  scanned elsewhere are judged alike. Where two or more environments are compared, a graph without
+  that record, or of schema 1.9 with it missing or not a list of folders, is refused by
+  `--credential`: scan again. A render both declare is the same bytes deployed to both.
   Each such plan lists what it shares in its inputs as `shared`, naming the other environment, sealed
   with its hash.
 - **Which objects are an environment's.** An ExternalSecret or a workload is an environment's when
@@ -850,8 +851,9 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   refresh or restart an object read in a unit they rename: it lists it, "read in overlays/stage, whose
   namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with
   --external-secret". Name it by its name in the cluster, in a plan of that environment alone. A graph
-  scanned by a keylineage before graph schema 1.8 does not list them, one before 1.9 does not record
-  the kustomizations, and `--credential` refuses both: scan again. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
+  scanned by a keylineage before graph schema 1.8 does not list them, and `--credential` refuses it:
+  scan again. One before 1.9 does not record the kustomizations, and is refused where two or more
+  environments are compared. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
   overlay of the same base) is that overlay's, never the environment's own; nor is one a renamed
   ExternalSecret writes the same as one of that name an unrenamed ExternalSecret of the environment
   writes, so the renamed one is still listed. A remote base (`git::`, `github.com/...`) is not followed, and is

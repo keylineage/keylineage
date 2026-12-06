@@ -978,19 +978,21 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
             loaded[path] = _load_graph(path)
             schema = str(loaded[path].get("schema", ""))
             minor = schema.partition(".")[2]
-            if not minor.isdigit() or (1, int(minor)) < kubernetes.GRAPH_SCHEMA:
-                # An older scan names renamed objects as their files do, and planned them so; and does not
-                # record which folders are kustomizations, so a glob two environments name cannot be judged.
-                renames = (
-                    ", nor list what a kustomization's namePrefix or nameSuffix renames, nor apply its namespace"
-                    if not minor.isdigit() or int(minor) < 8
-                    else ""
-                )
+            # An older scan names renamed objects as their files do, and planned them so; and one before 1.9 does
+            # not record which folders are kustomizations, so a glob two environments name cannot be judged:
+            # that is asked only when two or more environments are compared.
+            compared = len(scopes) > 1
+            unnamed = not minor.isdigit() or int(minor) < 8
+            if unnamed or (compared and (1, int(minor)) < kubernetes.GRAPH_SCHEMA):
+                lacks = [
+                    *(["record which folders hold a kustomization"] if compared else []),
+                    *(["list what a kustomization's namePrefix or nameSuffix renames, nor apply its namespace"] if unnamed else []),
+                ]  # fmt: skip
                 raise ValueError(
                     f"{bounded(path)} was scanned by an earlier keylineage (schema {bounded(schema)}): it does not "
-                    f"record which folders hold a kustomization{renames}: scan again"
+                    f"{', nor '.join(lacks)}: scan again"
                 )
-            if not all(
+            if compared and not all(
                 isinstance(loaded[path].get(key), list)
                 and all(isinstance(folder, str) for folder in loaded[path][key])
                 for key in ("kustomizations", "kustomization_bases")

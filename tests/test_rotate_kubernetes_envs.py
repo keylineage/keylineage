@@ -1027,15 +1027,31 @@ def test_a_render_under_a_folder_linked_out_of_the_workspace_s_is_refused(tmp_pa
 def test_a_graph_of_an_earlier_scan_is_refused_it_does_not_list_renamed_objects(tmp_path, capfd):
     graph, space = _tree(tmp_path)
     document = json.loads(graph.read_text())
+    renames = (
+        "list what a kustomization's namePrefix or nameSuffix renames, nor apply its namespace"
+    )
+    record = "record which folders hold a kustomization"
     for schema in ("1.8", "1.7", "1.0", "1.x", "1"):
         graph.write_text(json.dumps(document | {"schema": schema}))
-        renames = "" if schema == "1.8" else ", nor list what a kustomization's namePrefix or nameSuffix renames, nor apply its namespace"  # fmt: skip
         for plain in (False, True):
             capfd.readouterr()
             more = ["--context", "prod", "--namespace", "ml"] if plain else ["--workspace", str(space), "--env", "dev"]  # fmt: skip
             code = main(["rotate", "plan", "kubernetes-sync", "--credential", "cred", "--graph", str(graph), *more])  # fmt: skip
             err = capfd.readouterr().err
-            assert code == 1 and err == f"keylineage: {graph} was scanned by an earlier keylineage (schema {schema}): it does not record which folders hold a kustomization{renames}: scan again\n"  # fmt: skip
+            # With no two environments compared, the kustomizations are not asked: a graph of 1.8 does.
+            lacks = [*([] if plain else [record]), *([] if schema == "1.8" else [renames])]
+            if not lacks:
+                assert code == 0, err
+                continue
+            assert code == 1 and err == f"keylineage: {graph} was scanned by an earlier keylineage (schema {schema}): it does not {', nor '.join(lacks)}: scan again\n"  # fmt: skip
+    # One environment alone compares nothing either.
+    one = space.read_text()
+    one = one[: one.index("[environments.", one.index("[environments.") + 1)]
+    single = tmp_path / "one.toml"
+    single.write_text(one)
+    graph.write_text(json.dumps({k: v for k, v in document.items() if k != "kustomizations"} | {"schema": "1.8"}))  # fmt: skip
+    code, _, err = _plan(capfd, graph, single, "--env", "dev")
+    assert code == 0, err
     graph.write_text(json.dumps(document | {"schema": "1.9"}))
     assert _plan(capfd, graph, space, "--env", "dev")[0] == 0
     # Another recipe still reads it: the graph's major version is what is checked.

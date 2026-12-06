@@ -3677,8 +3677,8 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("k8s-19n taking: the namespace's globs are not the ones asked", 'src/keylineage/rotate/kubernetes.py', '        globs = (self.paths, self.own, self.siblings)[which]\n', '        globs = self.paths\n'),
     ("k8s-19n apart: a listed Secret stands for the environment's", 'src/keylineage/rotate/kubernetes.py', '            str(attrs.get("unit", "")) if node.split("#", 1)[0] in apart else "",\n', '            "",\n'),
     ("k8s-19n apart: the environment's own Secrets are kept apart too", 'src/keylineage/rotate/kubernetes.py', '            str(attrs.get("unit", "")) if node.split("#", 1)[0] in apart else "",\n', '            str(attrs.get("unit", "")),\n'),
-    ('k8s-19n schema: an earlier graph is planned', 'src/keylineage/cli.py', '            if not minor.isdigit() or (1, int(minor)) < kubernetes.GRAPH_SCHEMA:\n', '            if False:\n'),
-    ('k8s-19n schema: a graph of no minor version is read as a number', 'src/keylineage/cli.py', '            if not minor.isdigit() or (1, int(minor)) < kubernetes.GRAPH_SCHEMA:\n', '            if (1, int(minor)) < kubernetes.GRAPH_SCHEMA:\n'),
+    ('k8s-19n schema: an earlier graph is planned', 'src/keylineage/cli.py', '            if unnamed or (compared and (1, int(minor)) < kubernetes.GRAPH_SCHEMA):\n', '            if False:\n'),
+    ('k8s-19n schema: a graph of no minor version is read as a number', 'src/keylineage/cli.py', '            unnamed = not minor.isdigit() or int(minor) < 8\n', '            unnamed = int(minor) < 8\n'),
     ("k8s-21 lines: a refused chain says each namespace's lines again", 'src/keylineage/cli.py', '        lines = kubernetes.at_most(\n', '        lines = list(\n'),
     ('k8s-21 names: every namespace is named', 'src/keylineage/cli.py', '    shown = ", ".join(names[: kubernetes.MAX_NAMES])\n', '    shown = ", ".join(names)\n'),
     ('k8s-21 inputs: a bidi or zero-width input is taken', 'src/keylineage/rotate/plan.py', '        if any(_NOT_SHOWN.search(k) or _NOT_SHOWN.search(v) for k, v in self.inputs):', '        if not all(_no_controls(k) and _no_controls(v) for k, v in self.inputs):'),
@@ -3709,7 +3709,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('k8s-26 record: a folder out of the root is not counted', 'src/keylineage/walk.py', '    if target != top and not target.startswith(top + os.sep):\n        return True\n', '    if target != top and not target.startswith(top + os.sep):\n        return False\n'),
     ('k8s-26 record: a link to a file is a folder', 'src/keylineage/walk.py', '    if not os.path.isdir(target):\n        return False\n', ''),
     ('k8s-26 record: the plan takes a graph of 1.8', 'src/keylineage/rotate/kubernetes.py', 'GRAPH_SCHEMA = (1, 9)', 'GRAPH_SCHEMA = (1, 8)'),
-    ('k8s-26 record: a graph of 1.8 is said not to list renames', 'src/keylineage/cli.py', '                    if not minor.isdigit() or int(minor) < 8\n', '                    if not minor.isdigit() or int(minor) < 9\n'),
+    ('k8s-26 record: a graph of 1.8 is said not to list renames', 'src/keylineage/cli.py', '            unnamed = not minor.isdigit() or int(minor) < 8\n', '            unnamed = not minor.isdigit() or int(minor) < 9\n'),
     ('k8s-26 globs: one shared glob too broad refuses', 'src/keylineage/rotate/kubernetes.py', 'elif all(why for why, _, _ in broad)', 'elif any(why for why, _, _ in broad)'),
     ('k8s-26 globs: the same paths share nothing', 'src/keylineage/rotate/kubernetes.py', '                alike = set(first.paths) == set(second.paths)\n', '                alike = False\n'),
     ('k8s-26 globs: the same paths share overlays too', 'src/keylineage/rotate/kubernetes.py', '                alike = set(first.paths) == set(second.paths)\n', '                alike = True\n'),
@@ -3729,6 +3729,11 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('k8s-26 record: a graph without the record is judged', 'src/keylineage/cli.py', '                for key in ("kustomizations", "kustomization_bases")\n', '                for key in ()\n'),
     ('k8s-26 record: a graph without bases is judged', 'src/keylineage/cli.py', '                for key in ("kustomizations", "kustomization_bases")\n', '                for key in ("kustomizations",)\n'),
     ('k8s-26 record: a record of other than folders is judged', 'src/keylineage/cli.py', '                and all(isinstance(folder, str) for folder in loaded[path][key])\n', ''),
+    ('k8s-26 record: a graph of 1.8 is refused when nothing is compared', 'src/keylineage/cli.py', '            compared = len(scopes) > 1\n', '            compared = True\n'),
+    ('k8s-26 record: one environment is compared', 'src/keylineage/cli.py', '            compared = len(scopes) > 1\n', '            compared = len(scopes) > 0\n'),
+    ('k8s-26 record: a graph of 1.8 is planned when environments are compared', 'src/keylineage/cli.py', '            if unnamed or (compared and (1, int(minor)) < kubernetes.GRAPH_SCHEMA):\n', '            if unnamed:\n'),
+    ('k8s-26 record: the record is asked when nothing is compared', 'src/keylineage/cli.py', '            if compared and not all(\n', '            if not all(\n'),
+    ('k8s-26 record: the record is said to be lacking when nothing is compared', 'src/keylineage/cli.py', '["record which folders hold a kustomization"] if compared else []', '["record which folders hold a kustomization"] if True else []'),
 ]
 
 
