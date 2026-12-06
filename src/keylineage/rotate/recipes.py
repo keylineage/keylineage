@@ -284,7 +284,9 @@ def _github_checks(held: list[store_module.Store], steps: tuple[Step, ...]) -> t
         ]
         after[store.put()] = Step(
             id=f"github-secret-written-{number}",
-            says=bounded(f"Check that GitHub says {where}'s secret {name} was written just now"),
+            says=bounded(
+                f"Check that GitHub says {where}'s secret {name} was written since the plan read it"
+            ),
             effect="read",
             pipeline=(store.described(".updated_at"),),
             matches=store_module.GITHUB_WRITTEN,

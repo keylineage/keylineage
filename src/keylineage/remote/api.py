@@ -17,7 +17,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ..model import bounded
-from ..rotate.http import unshared
+from ..rotate.http import GITHUB_TOKENS, unshared
 from .config import Source
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
@@ -78,8 +78,12 @@ def run_cli(argv: Sequence[str], cwd: str | None = None) -> tuple[int, bytes, st
     Returns:
         The exit code, standard output and standard error.
     """
+    # Only gh is given a GitHub token: glab has no use for one (the security re-check of #25).
+    plain = unshared(os.environ)
+    if tuple(argv[:1]) != ("gh",):
+        plain = {name: value for name, value in plain.items() if name not in GITHUB_TOKENS}
     env = {
-        **unshared(os.environ),
+        **plain,
         "GH_PROMPT_DISABLED": "1",
         "GH_NO_UPDATE_NOTIFIER": "1",
         "NO_PROMPT": "1",

@@ -35,12 +35,14 @@ def _aws_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def _no_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """keylineage's own settings are the user's: no test reads them. A test that wants some writes its own there."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "settings"))
+    monkeypatch.setattr(rotate_run, "LISTED", set())
 
 
 @pytest.fixture(autouse=True)
 def _undo_asks_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """An undo's read that fails is asked again for 90 seconds in a real run; a test that wants that sets its own wait."""
     monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(rotate_run, "SETTLE_SECONDS", 0.0)
 
 
 def write_tree(root: Path, files: dict[str, str]) -> str:
