@@ -154,7 +154,8 @@ def test_no_program_runs_when_a_bundle_is_in_root(tools, monkeypatch):
     ok, _, why = rotate_run.run_pipeline(
         (("databricks", "secrets", "put-secret", "ml", "k"),), True
     )
-    assert not ok and why.startswith(f"databricks could not be run: {said}") and why.endswith(f": {rotate_run.NOTHING_MADE}")  # fmt: skip
+    # The program never started, so it is flagged (`NothingRan`), not judged by its words (#27).
+    assert not ok and why.startswith(f"databricks could not be run: {said}") and isinstance(why, rotate_run.NothingRan)  # fmt: skip
     ok, _, why = rotate_run.run_pipeline((("databricks", "current-user", "me"),), False)
     assert not ok and rotate_run.NOTHING_MADE not in why and said in why
     assert verify.account_reached(verify.Options()) == ""

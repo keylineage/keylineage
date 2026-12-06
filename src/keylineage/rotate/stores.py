@@ -78,9 +78,9 @@ from dataclasses import dataclass
 
 from .. import settings
 from ..vault_probe import MOUNT
+from .base import NOT_EMPTY, STRIP_NEWLINES, PlanError
 from .http import ENTERPRISE_TOKENS as ENTERPRISE_TOKENS
 from .http import GITHUB_TOKENS as GITHUB_TOKENS
-from .plan import NOT_EMPTY, STRIP_NEWLINES, PlanError
 
 _AWS_ID = re.compile(r"[A-Za-z0-9/_+=.@:][A-Za-z0-9/_+=.@:-]{0,2047}")
 # A secret one of several AWS probes listed, named by its account and region (`aws-sm:[ACCOUNT/REGION]NAME`).
@@ -302,6 +302,17 @@ class Store:
             "az", "keyvault", "secret", "set", "--vault-name", vault, "--name", name,
             "--file", "/dev/stdin", "--encoding", "utf-8", "--output", "none",
         )  # fmt: skip
+
+    def writers(self) -> tuple[tuple[str, ...], ...]:
+        """Every command keylineage writes a value to this store with: what a step that carries one may end in.
+
+        A plan read back is held to these (`plan.value_refusal`), compared whole: a writer built anywhere but here is
+        refused when its plan is loaded, so one added to a recipe is added here, where that check finds it.
+
+        Returns:
+            The commands, each as `put` gives it, before a plan pins it to its Vault server or Databricks profile.
+        """
+        return (self.put(),)
 
     def get(self) -> tuple[str, ...]:
         """The command that prints the stored value. Only ever run with its output joined to a writer.
