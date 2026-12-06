@@ -85,8 +85,8 @@ _REFERENCE = re.compile(
     r"([\"']?)(?:\$\([A-Za-z_][\w.-]*\)|\$\{[A-Za-z_]\w*\}|\$\{\{\s*[A-Za-z_][\w.-]*\s*\}\})\1(?=\s*(?:$|[,;#}\]]))"
 )
 # A JSON field named only `key`, as an API answers with a key's value (Datadog's `"key": "..."`): too plain a word to
-# take anywhere else, where `key` is as often a name (`key: path`).
-_JSON_KEY = re.compile(r'(?i)(?P<name>\\?"key\\?"\s*:\s*)(?P<value>\\"(?:(?!\\").)*\\"|"[^"]*")')
+# take anywhere else, where `key` is as often a name (`key: path`). Lower-case only: AWS's tags (`"Key": "team"`) are names.
+_JSON_KEY = re.compile(r'(?P<name>\\?"key\\?"\s*:\s*)(?P<value>\\"(?:(?!\\").)*\\"|"[^"]*")')
 # A name that holds where a secret is, not the secret: `SecretName`, `secret_id`, `SecretUri`, `secret_arn`.
 _NAMES_A_PLACE = re.compile(
     r"(?i)(?:name|uri|url|id|arn|path|ref|version|scope|mount|kind|type|file)$"

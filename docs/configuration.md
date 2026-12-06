@@ -701,7 +701,7 @@ What to know before you run it:
   applies, and a refused create shows the status Datadog answered (`api.datadoghq.com answered 409`), so a
   name refused can be told from a permission missing (403).
 - **A new or deleted key takes a few seconds** to reach all of Datadog: until then a new key may be refused
-  with a 401 or 403, and a deleted one may still be taken. `new-key-id` asks the listing again for a minute.
+  with a 401 or 403, and a deleted one may still be taken. `new-key-id` asks the listing again for a minute (no other recipe's find waits).
   If it still does not show the key, the report says the key was made and stored in the first store, and not
   copied: find its id by its name in the listing. Run retire only once every consumer uses the new key.
 - **Not carried over:** whether a key may enroll a Private Action Runner (Datadog does not take it when it

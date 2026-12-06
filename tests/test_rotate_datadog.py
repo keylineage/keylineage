@@ -17,7 +17,18 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from fake_pinecone import DATADOG_LISTING, DATADOG_OLD, DATADOG_VALUE, datadog_key
+from fake_pinecone import (
+    DATADOG_LISTING,
+    DATADOG_OLD,
+    DATADOG_VALUE,
+    OLD,
+    OPENAI_ACCOUNT,
+    OPENAI_OLD,
+    OPENAI_PROJECT,
+    ORGANIZATION,
+    PROJECT,
+    datadog_key,
+)
 
 from keylineage.cli import build_parser, main
 from keylineage.model import scrubbed
@@ -1070,6 +1081,24 @@ def test_only_the_find_by_its_name_of_the_key_a_step_made_waits_beside_a_refresh
         )
 
 
+@pytest.mark.parametrize(
+    ("recipe", "options"),
+    [
+        ("openai-api-key", {"project": OPENAI_PROJECT, "service_account": OPENAI_ACCOUNT, "old_key": OPENAI_OLD, "name": "OPENAI__PROD__ADMIN__V1"}),
+        ("pinecone-api-key", {"organization": ORGANIZATION, "project": PROJECT, "old_key": OLD, "name": "PINECONE__PROD__PROJECT_EDITOR__V2"}),
+    ],
+)  # fmt: skip
+def test_another_recipe_s_find_of_the_key_it_made_may_not_wait(recipe, options):
+    # The regression re-check of #22, N1: only a read from an API that lags its create (`http.wrapped`) waits.
+    built = recipes.build(
+        recipe, "introduce", {"store": ["vault:[secret]ml/x#api_key"], **options}, HERE
+    )
+    found = next(s for s in built.steps if s.id == "new-key-id")
+    edited = tuple(replace(s, waits=60) if s is found else s for s in built.steps)
+    with pytest.raises(PlanError, match=re.escape("only a refresh or a rollout is waited for")):
+        Plan(built.recipe, built.phase, built.inputs, edited)
+
+
 # --- A value in what is logged ---------------------------------------------------------------------------------
 
 
@@ -1082,9 +1111,13 @@ def test_only_the_find_by_its_name_of_the_key_a_step_made_waits_beside_a_refresh
         ),
         ('{"key": "abc"}', '{"key": "…"}'),
         ('{\\"key\\":\\"abc\\"}', '{\\"key\\":\\"…\\"}'),
-        ('"KEY" : "abc"', '"KEY" : "…"'),
+        ('"key" : "abc"', '"key" : "…"'),
         # A field that only holds the word, and a key a YAML file names, are no value.
         ('{"keys":"x","monkey":"y","key_id":"z"}', '{"keys":"x","monkey":"y","key_id":"z"}'),
+        # Nor is a name in another case: an AWS tag's `Key` (the regression re-check of #22, N3).
+        ('{"Key":"team"}', '{"Key":"team"}'),
+        ('[{"Key": "team", "Owner": "ml"}]', '[{"Key": "team", "Owner": "ml"}]'),
+        ('"KEY" : "abc"', '"KEY" : "abc"'),
         ("key: secret/path", "key: secret/path"),
     ],
 )
@@ -1112,9 +1145,22 @@ def test_a_refused_create_says_the_status_its_api_answered(tools, tmp_path, capf
     [
         (b"curl: (22) The requested URL returned error: 409\n", "api.datadoghq.com answered 409"),
         (b"curl: (6) Could not resolve host: api.datadoghq.com\n", "curl: (6) Could not resolve host: api.datadoghq.com"),
+        # A failed connect or a timeout: its code and fixed words, never curl's host and port.
+        (b"curl: (7) Failed to connect to api.datadoghq.com port 443 after 12 ms: Couldn't connect to server\n", "curl: (7) could not connect"),
+        (b"curl: (7) Failed to connect to 10.0.0.1 port 443: Connection refused\n", "curl: (7) could not connect"),
+        (b"curl: (7) Failed to connect to ::1 port 8443 after 0 ms: Couldn't connect to server\n", "curl: (7) could not connect"),
+        (b"curl: (28) Operation timed out after 60001 milliseconds with 0 bytes received\n", "curl: (28) timed out"),
+        (b"curl: (28) Operation timed out after 60001 milliseconds with 0 out of -1 bytes received\n", "curl: (28) timed out"),
+        (b"curl: (28) Connection timed out after 10002 milliseconds\n", "curl: (28) timed out"),
+        (b"curl: (28) Resolving timed out after 5000 milliseconds\n", "curl: (28) timed out"),
+        (b"curl: (28) SSL connection timeout\n", "curl: (28) SSL connection timeout"),
+        (b"curl: (28) Failed to connect to api.datadoghq.com port 443 after 75001 ms: Timeout was reached\n", "curl: (28) timed out"),
         # Anything else is not shown: two lines, a line with digits or other marks, or one that reads as the undo's.
         (b"curl: (22) The requested URL returned error: 409\ncurl: (22) again\n", ""),
-        (b"curl: (28) Operation timed out after 60001 milliseconds\n", ""),
+        (b"curl: (7) Failed to connect to api.datadoghq.com port 443: <script>\n", ""),
+        (b"curl: (7) Failed to connect to a/b port 443: refused\n", ""),
+        (b"curl: (28) Operation timed out after 60001 milliseconds; sk-live\n", ""),
+        (b"curl: (35) Recv failure 42\n", ""),
         (b"curl: (56) Recv failure: <script>\n", ""),
         (b"curl: (22) it may have made its value\n", ""),
         (b"curl: (22) nothing was run, so it made nothing\n", ""),

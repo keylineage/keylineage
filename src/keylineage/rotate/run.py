@@ -44,8 +44,26 @@ MAX_LOG_BYTES = 16 * 1024 * 1024
 # A plan beside a log is read to learn its hash and steps: one larger is not a plan keylineage wrote.
 MAX_PLAN_BYTES = 1024 * 1024
 # What `curl`, making a value, may say of its own failure: its error line, holding no URL and never the value (its
-# output goes down the pipe). An HTTP status is shown as the host's answer; any other line only when it is plain words.
+# output goes down the pipe). An HTTP status is shown as the host's answer; a failed connect (7) or a timeout (28) as
+# its code and fixed words, since curl's own line names the host and port; any other line only when it is plain words.
 _CURL_STATUS = re.compile(r"curl: \(\d{1,3}\) The requested URL returned error: (\d{3})")
+_CURL_FIXED = (
+    (
+        re.compile(
+            r"curl: \(7\) Failed to connect to [A-Za-z0-9.:\[\]-]{1,255} port \d{1,5}"
+            r"(?: after \d{1,10} ms)?: [A-Za-z ,'.]{1,100}"
+        ),
+        "curl: (7) could not connect",
+    ),
+    (
+        re.compile(
+            r"curl: \(28\) (?:(?:Operation|Connection|Resolving|SSL connection) timed out after \d{1,10} milliseconds"
+            r"(?: with -?\d{1,20}(?: out of -?\d{1,20})? bytes received)?"
+            r"|Failed to connect to [A-Za-z0-9.:\[\]-]{1,255} port \d{1,5}(?: after \d{1,10} ms)?: [A-Za-z ,'.]{1,100})"
+        ),
+        "curl: (28) timed out",
+    ),
+)
 _CURL_PLAIN = re.compile(r"curl: \(\d{1,3}\) [A-Za-z ,.:'-]{1,100}")
 # What `curl` is not given (`http.py`): a config file's place, a file to write TLS session keys to, and a CA that a
 # machine-in-the-middle could hold. Each changes what the request does, or who can read it, in a way the plan's
@@ -508,13 +526,16 @@ def _wait(process: subprocess.Popen, output: object | None) -> int | None:
 
 
 def _curl_said(command: tuple[str, ...], said: bytes) -> str:
-    """What a `curl` that made nothing said of why, as `_CURL_STATUS` or `_CURL_PLAIN` take it; empty for anything else."""
+    """What a `curl` that made nothing said of why, as `_CURL_STATUS`, `_CURL_FIXED` or `_CURL_PLAIN` take it; empty for anything else."""
     lines = said.decode("utf-8", "replace").strip().splitlines()
     if len(lines) != 1:
         return ""
     status = _CURL_STATUS.fullmatch(lines[0])
     if status:
         return f"{command[-1].split('/')[2]} answered {status[1]}"
+    for shape, words in _CURL_FIXED:
+        if shape.fullmatch(lines[0]):
+            return words
     # Never a line that reads as what decides the undo (`execute`): curl's own words, which these are not.
     if _CURL_PLAIN.fullmatch(lines[0]) and not any(
         said in lines[0] for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN, MAYBE_STORED)

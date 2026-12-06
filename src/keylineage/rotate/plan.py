@@ -428,7 +428,8 @@ class Plan:
                 )
         # A read run again and again is one that waits on a change keylineage made: never any other read. That is a refresh
         # or a rollout, or, after a step that makes a key, the find of that key by the name the plan gives it, which only
-        # the key made can answer (Datadog's listing, a few seconds behind its create).
+        # the key made can answer, from an API that lags its create (`http.wrapped`: Datadog's listing, a few seconds
+        # behind): no other recipe's find waits.
         for position, step in enumerate(
             (*self.steps, *(inner for s in self.steps for inner in s.undo))
         ):
@@ -436,6 +437,7 @@ class Plan:
                 (len(step.pipeline) == 1 and kubectl.waitable(step.pipeline[0]))
                 or (
                     position < len(self.steps)
+                    and http.wrapped(step.pipeline[0])
                     and any(made.effect == "create" for made in self.steps[:position])
                     and named(step) in names
                     and _keeps_one(step)
