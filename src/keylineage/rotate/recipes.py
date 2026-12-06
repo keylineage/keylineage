@@ -165,6 +165,7 @@ def _kubernetes_sync(phase: str, o: Mapping[str, object]) -> Plan:
         rollout if isinstance(rollout, int) else kubernetes.DEFAULT_ROLLOUT_SECONDS,
         _text(o, "env"),
         _text(o, "after"),
+        _texts(o, "shared"),
     )
 
 
@@ -246,6 +247,52 @@ def _namespace(namespace: str) -> str:
     return f"namespace {namespace}" if namespace else "the root namespace"
 
 
+def _github_checks(held: list[store_module.Store], steps: tuple[Step, ...]) -> tuple[Step, ...]:
+    """The plan's steps with each GitHub secret read before anything is made, and read again after its write.
+
+    Before: that the repository holds it (by its name), and when it was last written. After the write: that GitHub
+    says it was written since, so a write that did nothing (an answer that was not GitHub's, a redirect followed as a
+    GET) is not taken as done. Neither read gives the value.
+    """
+    before: list[Step] = []
+    after: dict[tuple[str, ...], Step] = {}
+    for number, store in enumerate(held, 1):
+        host, owner, repository, name = store.github
+        where = f"{host}/{owner}/{repository}"
+        before += [
+            Step(
+                id=f"github-secret-there-{number}",
+                says=bounded(
+                    f"Check that {where} holds a secret {name}, and that this login may read its name"
+                ),
+                effect="read",
+                pipeline=(store.described(),),
+                expect=name,
+            ),
+            Step(
+                id=f"github-secret-written-before-{number}",
+                says=bounded(f"Keep when {where}'s secret {name} was last written"),
+                effect="read",
+                pipeline=(store.described(".updated_at"),),
+                matches=store_module.GITHUB_WRITTEN,
+                capture=f"github_written_{number}",
+            ),
+        ]
+        after[store.put()] = Step(
+            id=f"github-secret-written-{number}",
+            says=bounded(f"Check that GitHub says {where}'s secret {name} was written just now"),
+            effect="read",
+            pipeline=(store.described(".updated_at"),),
+            matches=store_module.GITHUB_WRITTEN,
+            differs=f"github_written_{number}",
+        )
+    placed: list[Step] = []
+    for step in steps:
+        placed.append(step)
+        placed += [after.pop(put) for put in list(after) if put in step.pipeline]
+    return (*before, *placed)
+
+
 def build(
     recipe: str,
     phase: str,
@@ -324,27 +371,7 @@ def build(
         if spec.startswith("gh-secret:") and phase not in ("remove", "retire")
     ]
     if secrets_held:
-        made = Plan(
-            made.recipe,
-            made.phase,
-            made.inputs,
-            (
-                *(
-                    Step(
-                        id=f"github-secret-there-{number}",
-                        says=bounded(
-                            f"Check that {host}/{owner}/{repository} holds a secret {name}, and that this login may read its name"
-                        ),
-                        effect="read",
-                        pipeline=(held.described(),),
-                        expect=name,
-                    )
-                    for number, held in enumerate(secrets_held, 1)
-                    for host, owner, repository, name in (held.github,)
-                ),
-                *made.steps,
-            ),
-        )
+        made = Plan(made.recipe, made.phase, made.inputs, _github_checks(secrets_held, made.steps))
     # Of the stores the recipe took, its parameters, each read for the KMS key and tier its write keeps.
     parameters = [
         store_module.parse(spec)

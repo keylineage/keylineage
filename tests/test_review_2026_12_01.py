@@ -165,12 +165,6 @@ def _rotate_plan(tmp_path: Path) -> Path:
     return plan
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="rotate's run log is opened with open(path, 'a'), which follows a link: a symlink at "
-    "<plan>.log appends the run's lines to the file it names (the code's own rule, open_to_write, "
-    "refuses a link)",
-)
 def test_a_run_log_planted_as_a_link_is_refused_not_written_through(tmp_path, stub_path):
     plan = _rotate_plan(tmp_path)
     victim = tmp_path / "victim.txt"
@@ -182,11 +176,6 @@ def test_a_run_log_planted_as_a_link_is_refused_not_written_through(tmp_path, st
     assert victim.read_text(encoding="utf-8") == "precious\n"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a FIFO at <plan>.log makes `rotate check` block in open() for as long as no one reads "
-    "it: keylineage never finishes (open_to_write refuses a FIFO at once, with O_NONBLOCK)",
-)
 def test_a_run_log_that_is_a_fifo_is_refused_rather_than_waited_for(tmp_path, stub_path):
     plan = _rotate_plan(tmp_path)
     os.mkfifo(f"{plan}.log")

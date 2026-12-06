@@ -93,35 +93,104 @@ KUSTOMIZATION_FILES = frozenset({"kustomization.yaml", "kustomization.yml", "Kus
 UNIT_MARKERS = frozenset({"Chart.yaml"}) | KUSTOMIZATION_FILES
 
 
-def compile_glob(pattern: str) -> re.Pattern[str]:
+# A glob's parts: a character as written, `?` (one character of a name), `*` (any of a name), `**/`
+# (any whole directories) and a last `**` (anything).
+_CHAR, _ONE, _STAR, _DIRS, _ANY = range(5)
+
+
+class Glob:
+    """A glob over the whole relative path, matched by stepping through it once: never by backtracking.
+
+    A regular expression of several `*` and `**` tries every split of a long name between them, which
+    takes minutes for a glob of twenty characters. Here every place the glob may be at is kept at once,
+    so a match takes time in proportion to the path's length times the glob's.
+    """
+
+    def __init__(self, pattern: str) -> None:
+        self.pattern = pattern
+        parts: list[tuple[int, str]] = []
+        i = 0
+        while i < len(pattern):
+            if pattern.startswith("**/", i):
+                parts.append((_DIRS, ""))
+                i += 3
+            elif pattern.startswith("**", i):
+                parts.append((_ANY, ""))
+                i += 2
+            elif pattern[i] == "*":
+                parts.append((_STAR, ""))
+                i += 1
+            elif pattern[i] == "?":
+                parts.append((_ONE, ""))
+                i += 1
+            else:
+                parts.append((_CHAR, pattern[i]))
+                i += 1
+        self.parts = tuple(parts)
+
+    def _closed(self, places: set[tuple[int, bool]]) -> set[tuple[int, bool]]:
+        """The places, with each place a part that may match nothing lets the glob be at past it."""
+        todo = list(places)
+        while todo:
+            at, inside = todo.pop()
+            if (
+                not inside
+                and at < len(self.parts)
+                and self.parts[at][0] in (_STAR, _DIRS, _ANY)
+                and (at + 1, False) not in places
+            ):
+                places.add((at + 1, False))
+                todo.append((at + 1, False))
+        return places
+
+    def fullmatch(self, text: str) -> bool:
+        """Whether the glob matches the whole of `text`.
+
+        Args:
+            text: A relative path.
+
+        Returns:
+            True when the glob matches all of it.
+        """
+        # A place is the part the glob is at, and whether it is inside a name a `**/` began.
+        places = self._closed({(0, False)})
+        for char in text:
+            moved: set[tuple[int, bool]] = set()
+            for at, inside in places:
+                if at == len(self.parts):
+                    continue
+                kind, wanted = self.parts[at]
+                if kind == _DIRS:
+                    if char != "/":
+                        moved.add((at, True))
+                    elif inside:
+                        moved.add((at, False))
+                elif kind == _ANY:
+                    moved.add((at, False))
+                elif kind == _STAR:
+                    if char != "/":
+                        moved.add((at, False))
+                elif kind == _ONE:
+                    if char != "/":
+                        moved.add((at + 1, False))
+                elif char == wanted:
+                    moved.add((at + 1, False))
+            if not moved:
+                return False
+            places = self._closed(moved)
+        return (len(self.parts), False) in places
+
+
+def compile_glob(pattern: str) -> Glob:
     """A glob over the whole relative path: `*` stays inside one name, `**` crosses directories.
 
     Args:
         pattern: A glob, relative to the tree's root.
 
     Returns:
-        The regular expression that matches whole relative paths.
+        The glob, whose `fullmatch` says whether it matches a whole relative path.
     """
-    out: list[str] = []
-    i = 0
-    while i < len(pattern):
-        c = pattern[i]
-        if pattern.startswith("**/", i):
-            out.append("(?:[^/]+/)*")
-            i += 3
-        elif pattern.startswith("**", i):
-            out.append(".*")
-            i += 2
-        elif c == "*":
-            out.append("[^/]*")
-            i += 1
-        elif c == "?":
-            out.append("[^/]")
-            i += 1
-        else:
-            out.append(re.escape(c))
-            i += 1
-    return re.compile("".join(out))
+    return Glob(pattern)
 
 
 def _plain_name(name: str) -> bool:

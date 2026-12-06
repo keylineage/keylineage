@@ -22,6 +22,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
+from .. import settings
 from ..model import bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
@@ -38,12 +39,18 @@ WAIT_SECONDS = 5.0
 # The apply logs read for a plan that runs after another: at most this many, each at most this large.
 MAX_LOGS = 256
 MAX_LOG_BYTES = 16 * 1024 * 1024
+# A plan beside a log is read to learn its hash and steps: one larger is not a plan keylineage wrote.
+MAX_PLAN_BYTES = 1024 * 1024
 # What `curl` is not given (`http.py`): a config file's place, a file to write TLS session keys to, and a CA that a
 # machine-in-the-middle could hold. Each changes what the request does, or who can read it, in a way the plan's
 # command does not show. curl then checks the vendor's certificate against its default CA store only: a proxy that
 # intercepts TLS with a CA given through one of these is refused, one whose CA is in that store is not, and a proxy
 # named in HTTPS_PROXY is still used (docs/configuration.md).
 CURL_UNSET = ("CURL_HOME", "SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")
+# What `gh` is not given, for the same reason: a CA that a machine-in-the-middle could hold, which Go takes from these
+# on Linux. gh seals a secret with the public key the host gives it, so who answers for the host can read the secret.
+# A proxy named in HTTPS_PROXY is still used (docs/configuration.md).
+GH_UNSET = ("SSL_CERT_FILE", "SSL_CERT_DIR")
 # What a value filled into a step that changes something, or into `curl`, may be: a plain id, never `.`, `/`, `@` or `:`,
 # which can change where a command acts (`_filled`).
 _PLAIN_FILLED = re.compile(r"[A-Za-z0-9_-]{1,200}")
@@ -163,6 +170,10 @@ NOTHING_MADE = "the first program failed or could not be run, so it is taken to 
 # PR #15): the undo of a step that surely made nothing must not delete what another run of the plan made.
 NOTHING_RUN = "nothing was run, so it made nothing"
 MAYBE_MADE = "it may have made its value"
+# What a step's detail says when the write to a store that keeps no old value (`stores.NO_HISTORY`) gave no answer in
+# time: the write may have landed, so the store may hold the new value and nothing else. The value is then not undone,
+# since deleting it could leave the store holding a key that no longer works (the logic review of PR #16).
+MAYBE_STORED = "the store may now hold the new value, and keeps no old one"
 NO_ANSWER = {"curl": (16, 18, 28, 52, 55, 56, 92)}
 NOT_OF_FORM = "the output is not of the expected form"
 # What a find by name says when, after a step not known to have made its value, it answered and listed no value of that
@@ -337,6 +348,52 @@ def history_refusal(plan: Plan, run: Runner) -> str:
     return ""
 
 
+def _github_unset(command: tuple[str, ...]) -> set[str]:
+    """What a command is not given of GitHub's: no token but to `gh`; to `gh`, no CA of the shell's.
+
+    Nor the enterprise tokens, unless the host it asks is one the settings list: `gh` sends them to any host but
+    github.com.
+    """
+    if command[:1] != ("gh",):
+        return set(store_module.GITHUB_TOKENS)
+    host = store_module.github_host(command)
+    # Settings that cannot be read list no host: a run has already said why (`github_refusal`).
+    try:
+        enterprise = host != settings.GITHUB and host in store_module.github_hosts()
+    except PlanError:
+        enterprise = False
+    return set(GH_UNSET) | (set() if enterprise else set(store_module.ENTERPRISE_TOKENS))
+
+
+def github_refusal(plan: Plan) -> str:
+    """Why a plan is not run: a `gh` command in it asks a host that is not github.com nor one the settings list.
+
+    A plan is a file anyone may hand over: the host its `gh` commands ask is the plan's to say, and which hosts may be
+    asked is the person running it's (`settings.py`). Asked before any step runs, in a check too.
+
+    Args:
+        plan: The plan to run.
+
+    Returns:
+        Why the plan is not run, or an empty string.
+
+    Raises:
+        PlanError: keylineage's settings could not be read.
+    """
+    allowed = store_module.github_hosts()
+    for step in plan.steps:
+        for command in (c for inner in (step, *step.undo) for c in inner.pipeline):
+            if command[0] != "gh":
+                continue
+            host = store_module.github_host(command)
+            if host not in allowed:
+                return (
+                    f"step {step.id}: its gh command asks {bounded(host) or 'no one host'}, which is not github.com, nor a "
+                    f"host listed in keylineage's settings ([github] hosts in {settings.path()})"
+                )
+    return ""
+
+
 def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     """Build the subprocess environment for a rotation step command.
 
@@ -351,6 +408,7 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     given = {name for name in http.ADMIN_KEYS if curl and f"%{name}" in command}
     # No program a run starts writes TLS session keys (`http.KEY_LOG`).
     unset = (http.ADMIN_KEYS - given) | {http.KEY_LOG} | (set(CURL_UNSET) if curl else set())
+    unset |= _github_unset(command)
     # No trace of a tool's HTTP traffic, which would hold the value it carries, as `copies verify` runs its tools.
     environ = {
         name: value
@@ -475,7 +533,11 @@ def _secret_step(pipeline: tuple[tuple[str, ...], ...]) -> tuple[bool, str, str]
                 process.kill()
                 process.wait()
                 stopped = f"{command[0]} gave no answer in {STEP_TIMEOUT_SECONDS} seconds"
-                return False, "", f"{stopped}: {MAYBE_MADE}" if position == 0 else stopped
+                if position == 0:
+                    return False, "", f"{stopped}: {MAYBE_MADE}"
+                if last and command[:3] in store_module.NO_HISTORY.values():
+                    return False, "", f"{stopped}: {MAYBE_STORED}"
+                return False, "", stopped
             if code is None:
                 process.kill()
                 process.wait()
@@ -786,6 +848,10 @@ def execute(
     Returns:
         The result of each step that ran, or was skipped.
     """
+    # Before anything else, a check's read too: a host the person running this has not listed is never asked.
+    elsewhere = github_refusal(plan)
+    if elsewhere:
+        raise PlanError(elsewhere)
     here = vault_asked(None) if reads_only else None
     if reads_only:
         checkable(plan)
@@ -832,7 +898,12 @@ def execute(
             unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN))
             # The find the undo starts with: what it captures is what the later undo steps act on.
             find = next((inner for inner in step.undo if inner.effect == "read"), None)
-            if unsure and find is not None and find.by_name:
+            if MAYBE_STORED in result.detail and step.undo:
+                results[-1] = replace(
+                    result,
+                    detail=f"{result.detail}; nothing is undone, as the store may hold the new key: write the store again, or run introduce again",
+                )
+            elif unsure and find is not None and find.by_name:
                 results.append(_reported(step, find, undo_captured, run, takers))
             elif unsure and step.undo:
                 results[-1] = replace(
@@ -867,33 +938,54 @@ def succeeded(results: list[StepResult], reads_only: bool) -> bool:
     return all(r.status == "ok" or (reads_only and r.status == "not-run") for r in results)
 
 
-def applied(plan_hash: str, directory: str) -> bool:
-    """Whether an apply log in `directory` shows the plan of `plan_hash` applied, every step ok.
+def applied(plan_hash: str, directory: str) -> tuple[bool, list[str]]:
+    """Whether a plan's own apply log in `directory` shows it applied: every one of its steps, ok.
 
-    `rotate apply` writes a line for each step of a run beside the plan it ran (`PLAN.log`), the
-    steps not run and the undo steps included, so a run whose every line is `ok` ran every step, and
-    each wait passed. Any one such run will do: a rerun of a plan that changes nothing may fail and
-    leaves the first one as it was. Runs are told apart by their log and their time.
+    `rotate apply` writes `PLAN.json.log` beside `PLAN.json`, a line for each step of a run, each line
+    with the run's id. A log is read only when the plan beside it is the plan of `plan_hash`, and a run
+    counts only when it has an `ok` line for every step of that plan and no other: so a run cut short,
+    or one whose wait failed, does not. Any one such run will do: a rerun that changes nothing may fail.
+    A log of an older keylineage has no run id, and its runs are told apart by their time.
 
-    What it shows is what the log says, and no more: a log is a file, which anyone who can write the
-    directory can write, and the cluster may have been changed by hand since.
+    What it shows is what the log says, and no more. It is a guard against applying plans out of
+    order by mistake, not a control: anyone who can write the directory can write a log, and the
+    cluster may have been changed by hand since. No link is followed. When logs are there and no plan
+    beside one is that plan, that is said: a plan moved, renamed or remade after it ran.
 
     Args:
         plan_hash: The hash of the plan that must have run.
         directory: Where the plans and their logs are.
 
     Returns:
-        True when some apply run of that plan logged every step ok.
+        Whether some apply run of that plan logged every step ok; and what was not read, and why.
     """
-    runs: dict[tuple[str, str], list[object]] = {}
-    for name in sorted(n for n in os.listdir(directory) if n.endswith(".log"))[:MAX_LOGS]:
+    found = os.listdir(directory)
+    names = sorted(name for name in found if name.endswith(".json.log"))
+    skipped: list[str] = []
+    read = 0
+    for name in names:
+        steps, unread = _steps_of(os.path.join(directory, name.removesuffix(".log")), plan_hash)
+        if unread:
+            skipped.append(unread)
+        if steps is None:
+            continue
+        # Only the logs of that plan are read, and at most so many: a log may be large.
+        read += 1
+        if read > MAX_LOGS:
+            skipped.append(f"its logs past the first {MAX_LOGS}")
+            break
         try:
-            with open_regular(os.path.join(directory, name)) as handle:
+            with open_regular(os.path.join(directory, name), follow=False) as handle:
                 data = handle.read(MAX_LOG_BYTES + 1)
         except (OSError, ValueError):
+            skipped.append(f"{bounded(name)}, which cannot be read")
             continue
         if len(data) > MAX_LOG_BYTES:
+            skipped.append(
+                f"{bounded(name)}, which is larger than {MAX_LOG_BYTES // (1024 * 1024)} MiB"
+            )
             continue
+        runs: dict[str, list[tuple[object, object]]] = {}
         for line in data.decode("utf-8", "replace").splitlines():
             try:
                 entry = json.loads(line)
@@ -904,11 +996,63 @@ def applied(plan_hash: str, directory: str) -> bool:
                 and entry.get("plan") == plan_hash
                 and entry.get("run") == "apply"
             ):
-                runs.setdefault((name, str(entry.get("at"))), []).append(entry.get("status"))
-    return any(all(status == "ok" for status in statuses) for statuses in runs.values())
+                run = str(entry.get("run_id") or entry.get("at"))
+                runs.setdefault(run, []).append((entry.get("step"), entry.get("status")))
+        for lines in runs.values():
+            if all(status == "ok" for _, status in lines) and steps <= {step for step, _ in lines}:
+                return True, skipped
+    if not read and not skipped and any(name.endswith(".log") for name in found):
+        # A log whose plan was moved away cannot show that plan ran: say so, not just no.
+        skipped.append(moved(plan_hash))
+    return False, skipped
 
 
-def log_lines(plan: Plan, results: list[StepResult], reads_only: bool, at: str) -> str:
+def moved(plan_hash: str) -> str:
+    """What `applied` says when logs are there and no plan beside one is the plan of `plan_hash`.
+
+    Args:
+        plan_hash: The hash of the plan that must have run.
+
+    Returns:
+        The line, naming the hash and what to do.
+    """
+    return (
+        f"no plan file with hash {bounded(plan_hash)} sits beside a log here (moved, renamed or remade?): "
+        "keep each plan beside its log"
+    )
+
+
+def _steps_of(path: str, plan_hash: str) -> tuple[set[object] | None, str]:
+    """The ids of the steps of the plan at `path`, when it is the plan of `plan_hash`; and why it was not read.
+
+    A plan that is not there, or is another plan, is passed over without a word. One that cannot be
+    read, is too large, or holds that hash and no steps is named: it may be the plan that ran.
+    """
+    name = bounded(os.path.basename(path))
+    try:
+        with open_regular(path, follow=False) as handle:
+            data = handle.read(MAX_PLAN_BYTES + 1)
+    except FileNotFoundError:
+        return None, ""
+    except (OSError, ValueError):
+        return None, f"{name}, which cannot be read"
+    if len(data) > MAX_PLAN_BYTES:
+        return None, f"{name}, which is larger than {MAX_PLAN_BYTES // (1024 * 1024)} MiB"
+    try:
+        document = json.loads(data)
+    except ValueError:
+        return None, f"{name}, which is not a plan"
+    if not isinstance(document, dict) or document.get("hash") != plan_hash:
+        return None, ""
+    steps = document.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return None, f"{name}, which holds that plan's hash and no steps"
+    return {step.get("id") if isinstance(step, dict) else None for step in steps}, ""
+
+
+def log_lines(
+    plan: Plan, results: list[StepResult], reads_only: bool, at: str, run_id: str = ""
+) -> str:
     """One JSON line for each step of a run: when, which plan, which step, and how it ended. Never a value.
 
     What a step printed is in its line only as the run showed it: a value taken from a step is checked
@@ -919,6 +1063,7 @@ def log_lines(plan: Plan, results: list[StepResult], reads_only: bool, at: str) 
         results: The results of the steps.
         reads_only: Whether this was a check.
         at: The time of the run, as UTC text.
+        run_id: What tells this run apart from another of the same plan; none when empty.
 
     Returns:
         The log lines, one JSON object per step; empty when there are no steps.
@@ -936,6 +1081,8 @@ def log_lines(plan: Plan, results: list[StepResult], reads_only: bool, at: str) 
             "output": scrubbed(bounded(result.output)),
             "detail": scrubbed(bounded(result.detail)),
         }
+        if run_id:
+            entry["run_id"] = run_id
         if TOO_LARGE in result.detail:
             entry["reason"] = "too-large-for-a-pipe"
         lines.append(json.dumps(entry, sort_keys=True))

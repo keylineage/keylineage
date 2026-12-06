@@ -2081,6 +2081,16 @@ def _own_listings_made(entry: dict) -> bool:
     )
 
 
+def _environments_listed(entry: dict) -> str:
+    """How a repository's environments were listed: `listed` when they and each one's secrets were, with no name set aside; else how one was not."""
+    for record in (entry["environments"], *entry["environment_secrets"]):
+        if record["outcome"] != "listed":
+            return str(record["outcome"])
+        if record.get("names_not_plain", 0):
+            return "names-not-plain"
+    return "listed"
+
+
 def _organisation_secrets(
     facts: Facts,
     probes: Sequence[dict],
@@ -2212,6 +2222,9 @@ def _apply_github(
                 attrs(
                     repository=repository,
                     outcome=entry["outcome"],
+                    # Whether every environment's secrets were listed: where one was not, an environment may hold a
+                    # name the repository holds, and a job there is given that one (`guard.environments_unlisted`).
+                    environments=_environments_listed(entry),
                     host=_told(probe.get("host")),
                     asked_at=_told(entry.get("asked_at")),
                 ),
