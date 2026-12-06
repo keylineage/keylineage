@@ -995,10 +995,13 @@ def test_the_next_program_starts_only_if_the_one_before_succeeded(tmp_path):
         "",
         f"false failed (exit code 1): {rotate_run.NOTHING_MADE}",
     )
-    # A later program that cannot start: the first may have made the value, so nothing says it made none.
+    # A later program that cannot start: the first may have made the value, so nothing says it made none, or that
+    # nothing ran: the step's undo runs in full.
     ok, _, detail = run_pipeline((("true",), ("keylineage-no-such-program",)), True)
-    assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
-    assert rotate_run.NOTHING_MADE not in detail and rotate_run.MAYBE_MADE not in detail
+    assert (
+        not ok
+        and detail == "keylineage-no-such-program could not be run: No such file or directory"
+    )
     # The program that makes the value cannot start: nothing ran, so it made nothing, and nothing is undone.
     ok, _, detail = run_pipeline((("keylineage-no-such-program",), consumer), True)
     assert not ok and detail.startswith("keylineage-no-such-program could not be run: ")
