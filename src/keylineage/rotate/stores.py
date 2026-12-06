@@ -91,9 +91,10 @@ _SSM = re.compile(_SSM_NAME)
 _SSM_SCOPED = re.compile(_AWS_PLACE + _SSM_NAME)
 # One parameter, by its exact name: unfiltered, `describe-parameters` lists them all.
 SSM_FILTER = re.compile("Key=Name,Option=Equals,Values=" + _SSM_NAME)
-# A KMS key as a parameter names it (`^([a-zA-Z0-9:/_-]+)$`, 1 to 256 characters, PutParameter): a key id, a key ARN,
-# an alias or an alias ARN. Never an option, a file or a URL.
-SSM_KEY = r"(?!.*://)[A-Za-z0-9:/_][A-Za-z0-9:/_-]{0,255}"
+# A KMS key as a parameter names it (`^([a-zA-Z0-9:/_-]+)$`, PutParameter): a key id, a key ARN, an alias or an alias
+# ARN. An alias is at most 256 characters, `alias/` included; its ARN adds about 40, so at most 300 are taken (the
+# logic re-check of #24, 3). Never an option, a file or a URL.
+SSM_KEY = r"(?!.*://)[A-Za-z0-9:/_][A-Za-z0-9:/_-]{0,299}"
 SSM_TIERS = r"Standard|Advanced"
 _KV = re.compile(
     r"(?P<vault>[A-Za-z0-9][A-Za-z0-9-]{2,23})/(?P<name>[0-9A-Za-z][0-9A-Za-z-]{0,126})"
@@ -114,6 +115,8 @@ _GH_SECRET = re.compile(
     r"(?P<repo>(?P<host>[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)/(?P<owner>[A-Za-z0-9][A-Za-z0-9-]{0,38})"
     r"/(?P<name>(?!\.\.?:)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99})):(?P<secret>(?!GITHUB_)[A-Z_][A-Z0-9_]{0,254})"
 )
+# The most of a store's spec or name a step's text gives: two in one line, and the rest of the line, fit `MAX_TEXT`.
+SHOWN = 60
 KINDS = ("aws-sm", "aws-ssm", "azure-kv", "databricks", "gh-secret", "vault")
 # The variables `gh` takes a token from: github.com's (and its tenancies'), then every other host's. No other program a
 # plan runs is given any, and `gh` is given the enterprise ones only for a host the settings list (`run._environment`).
@@ -247,6 +250,15 @@ class Store:
         """
         return f"{self.kind}:{self.address}"
 
+    @property
+    def shown(self) -> str:
+        """The store's spec as a step's text names it: its start and its end, where it is too long for one line.
+
+        Returns:
+            The spec, or its first and last `SHOWN // 2` characters about an ellipsis: the command names it in full.
+        """
+        return shown(self.spec)
+
     def put(self) -> tuple[str, ...]:
         """The command that stores what it reads from standard input, and prints nothing of it.
 
@@ -361,6 +373,27 @@ def ssm_query(name: str) -> str:
         The query, for `--query`.
     """
     return f"Parameters[?Name=='{name}' && Type=='SecureString'].{{KeyId: KeyId, Tier: Tier}} | [0]"
+
+
+def shown(text: str, of: str = "") -> str:
+    """A name as a step's text gives it: whole, or its start and end about its length and a short hash.
+
+    A step's text is one short line (`plan.Step`); a parameter's name may be 1011 characters. Its command names it whole;
+    the length and the hash tell two long names apart that differ only in their middle (the contract re-check of #24).
+
+    Args:
+        text: A store's spec, or a name.
+        of: The spec of the store the name is of: what is measured and hashed, so that a store shows one length and
+            hash in every step, by name or by spec (the logic re-check of #24, 2). The text itself when empty.
+
+    Returns:
+        The text whole, when at most `SHOWN` characters; else `START…(LENGTH, #HASH)…END`, of the spec.
+    """
+    if len(text) <= SHOWN:
+        return text
+    spec = of or text
+    digest = hashlib.sha256(spec.encode("utf-8")).hexdigest()[:6]
+    return f"{text[:24]}…({len(spec)}, #{digest})…{text[-23:]}"
 
 
 def parse(spec: str, default_kind: str = "") -> Store:

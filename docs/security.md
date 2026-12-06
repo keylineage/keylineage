@@ -45,9 +45,18 @@ Vault KV version 2 and a repository's GitHub Actions secrets. Every writer takes
 input, never as an argument; `gh` seals it with the repository's public key before it sends it. The
 aws tool writes it nowhere else: before any step runs, the plan asks whether the profile keeps the
 tool's history (`cli_history`, which would keep every request and answer in
-`~/.aws/cli/history/history.db`) and stops if it does, and the tool is sent to AWS's own endpoint,
-whatever `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or the profile's `endpoint_url` say. A proxy that
-intercepts TLS, with its CA given to the tool through the profile's `ca_bundle`, can still read it.
+`~/.aws/cli/history/history.db`) and stops if it does; every aws command is given
+`AWS_CLI_HISTORY_FILE=/dev/null` besides, and `copies find --read-values` asks the same question
+as `copies verify` before it reads an AWS value. The tool is sent to AWS's own endpoint, and given
+no `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or `AWS_DATA_PATH`; no plan, `copies` read or aws probe
+is run at all where one of the endpoint variables is set or the profile names an `endpoint_url`, a
+`services` section or a `data_path`, so what is meant for a stand-in such as LocalStack never acts
+on, or reads, AWS. A proxy that intercepts TLS, with its CA given to the tool through the profile's
+`ca_bundle`, could read it, so a profile that names one is refused too. Nor is any run where
+`~/.aws/cli/alias` names an alias for a command keylineage runs, or where `~/.aws/models` is there
+at all, as a model there may name any host. A plan's `aws` command may give the tool only `--profile`, `--region`, `--output`
+and `--query` of its own options, so an edited plan cannot add `--endpoint-url`, `--ca-bundle`,
+`--no-verify-ssl` or `--debug`.
 
 `gh` asks only github.com, or a GitHub Enterprise Server host you list in keylineage's own settings
 (`~/.config/keylineage/config.toml`, `[github] hosts`): a plan or graph that names another host is

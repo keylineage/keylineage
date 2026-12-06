@@ -224,7 +224,7 @@ def _parameter_checks(parameters: list[store_module.Store]) -> tuple[Step, ...]:
             Step(
                 id=f"aws-parameter-key-{number}",
                 says=bounded(
-                    f"Check that the parameter {name}{where} is a SecureString, and keep its KMS key"
+                    f"Check that the parameter {store_module.shown(name, parameter.spec)}{where} is a SecureString, and keep its KMS key"
                 ),
                 effect="read",
                 pipeline=(parameter.described(),),
@@ -234,7 +234,9 @@ def _parameter_checks(parameters: list[store_module.Store]) -> tuple[Step, ...]:
             ),
             Step(
                 id=f"aws-parameter-tier-{number}",
-                says=bounded(f"Keep the tier of the parameter {name}{where}"),
+                says=bounded(
+                    f"Keep the tier of the parameter {store_module.shown(name, parameter.spec)}{where}"
+                ),
                 effect="read",
                 pipeline=(parameter.described(),),
                 select=("", "", "", "Tier"),

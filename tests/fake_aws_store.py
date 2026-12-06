@@ -41,6 +41,12 @@ def main(argv: list[str]) -> int:
             return 255
         print(json.dumps((state / "who").read_text().strip()))
         return 0
+    # The settings that send the tool elsewhere (`http.AWS_PLACE_SETTINGS`): from a file of that name, else not set.
+    if words[:2] == ["configure", "get"] and words[2:3] != ["region"]:
+        if not (state / words[2]).exists():
+            return 1
+        print((state / words[2]).read_text().strip())
+        return 0
     if words[:3] == ["configure", "get", "region"]:
         if not (state / "region").exists():
             return 1
