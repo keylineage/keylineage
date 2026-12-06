@@ -188,9 +188,7 @@ def _repos(args: argparse.Namespace) -> int:
         )
     document = inventory.to_document(discoveries, fetched, unlisted)
     if args.repos_command == "fetch":
-        with open(
-            os.path.join(args.into, inventory.INVENTORY_FILE), "w", encoding="utf-8"
-        ) as handle:
+        with open_to_write(os.path.join(args.into, inventory.INVENTORY_FILE)) as handle:
             handle.write(to_json(document))
     if args.json == "-":
         sys.stdout.write(to_json(document))
