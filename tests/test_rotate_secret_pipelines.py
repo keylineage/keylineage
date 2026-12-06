@@ -245,7 +245,7 @@ def test_what_prints_a_value_is_run_only_first_in_a_step_that_carries_it_to_a_st
         (("gh", "api", "--hostname", "github.com", "--method", "GET", "https://evil.invalid/gh-path", "--jq", ".name"), ""),
         # curl: a GET of a path keylineage reads, or a DELETE of a key; never a POST.
         (http.request("openai", "POST", "/v1/organization/projects/p/service_accounts", {"name": "n"}), "(a POST makes a key, and is answered with it)"),
-        (http.request("openai", "GET", "/v1/organization/admin_api_keys"), "is not a path keylineage sends a GET to"),
+        (http.request("openai", "GET", "/v1/organization/admin_api_keys"), "is not a path keylineage reads from"),
         (http.request("openai", "DELETE", "/v1/organization/projects/proj_abc"), "is not a path keylineage sends a DELETE to"),
         ((*http.request("openai", "GET", "/v1/organization/projects/p"), "--output", "/tmp/x"), "it is not a request"),
         (("kubectl", "get", "secret", "x", "-o", "yaml"), "("),
