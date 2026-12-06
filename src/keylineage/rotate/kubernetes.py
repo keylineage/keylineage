@@ -65,7 +65,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -533,12 +533,22 @@ def overlapping(document: dict, scopes: Sequence[Scope]) -> str:
     nodes = {str(node.get("id", "")): node.get("attrs") or {} for node in document.get("nodes", [])}
     objects = _objects(document, nodes)
     recorded = document.get("kustomizations")
-    # A graph without the record is refused before it is judged; here it has none. A kustomization
-    # another takes in (a base, a component) is read in the unit of what takes it in: never one of its own.
-    based = document.get("kustomization_bases")
+    # A graph without the record is refused before it is judged; here it has none.
     folders = (
         frozenset(str(folder) for folder in recorded) if isinstance(recorded, list) else frozenset()
-    ) - (frozenset(str(folder) for folder in based) if isinstance(based, list) else frozenset())
+    )
+    # Each kustomization's folder, with those it takes in; and each taken in, with what takes it in.
+    resources = document.get("kustomization_resources")
+    takes_in: dict[str, frozenset[str]] = {
+        str(folder): frozenset(str(child) for child in taken)
+        for folder, taken in (resources.items() if isinstance(resources, dict) else ())
+        if isinstance(taken, list)
+    }
+    taken_by: dict[str, set[str]] = defaultdict(set)
+    for folder, taken in takes_in.items():
+        for child in taken:
+            taken_by[child].add(folder)
+    tree = _Kustomized(folders, takes_in, taken_by)
     read: dict[str, list[str]] = defaultdict(list)
     for _, _, unit, found in objects:
         read[unit] += found
@@ -553,7 +563,7 @@ def overlapping(document: dict, scopes: Sequence[Scope]) -> str:
                 # The same paths: one set of manifests, deployed to two clusters, unless it holds overlays.
                 alike = set(first.paths) == set(second.paths)
                 # Every glob both name is too broad: none of them is one folder both deploy.
-                broad = [_judged(judged, glob, folders, read) for glob in sorted(both)]
+                broad = [_judged(judged, glob, tree, read) for glob in sorted(both)]
                 # One that takes it in by another glob too names it as its own, not as a folder both deploy.
                 own = [
                     (scope, other, mine - both)
@@ -587,31 +597,42 @@ def overlapping(document: dict, scopes: Sequence[Scope]) -> str:
     return ""
 
 
+@dataclass(frozen=True)
+class _Kustomized:
+    """What the scan recorded of the kustomizations: their folders, and which takes in which."""
+
+    folders: frozenset[str]
+    takes_in: Mapping[str, frozenset[str]]
+    taken_by: Mapping[str, set[str]]
+
+
 def _judged(
     judged: dict[str, tuple[str, str, bool]],
     glob: str,
-    folders: frozenset[str],
+    tree: _Kustomized,
     read: dict[str, list[str]],
 ) -> tuple[str, str, bool]:
     """`_too_broad` of a glob, worked out once in a call: each object asks it again of the same glob."""
     if glob not in judged:
-        judged[glob] = _too_broad(glob, folders, read)
+        judged[glob] = _too_broad(glob, tree, read)
     return judged[glob]
 
 
-def _too_broad(
-    glob: str, folders: frozenset[str], read: dict[str, list[str]]
-) -> tuple[str, str, bool]:
+def _too_broad(glob: str, tree: _Kustomized, read: dict[str, list[str]]) -> tuple[str, str, bool]:
     """Why one glob two environments name is not one folder both deploy, what to do, and whether it is plain.
 
     It is when it takes in at most one unit: a named file, `shared/**`, or one overlay deployed to two
     clusters. A unit is taken in when the glob takes in its folder, or a file read in it (a base it
-    takes in); a recorded kustomization no object was read in, and no other takes in, when the glob
-    takes in its folder (`_unread_kustomizations`).
+    takes in); a recorded kustomization no object was read in, when the glob takes in its folder
+    (`_unread_kustomizations`), unless it is a base the glob deploys with what takes it in: one that
+    takes in no other kustomization (not an overlay), each kustomization taking it in taken in by the
+    glob too and taking in nothing else (not an aggregator, nor an overlay of several bases, which
+    may each be deployed on their own). The tree cannot say whether a base is deployed on its own
+    too: one that is folded is taken to be not, and anything else counts.
 
     Args:
         glob: A glob both environments name.
-        folders: The folders the scan recorded as holding a kustomization file.
+        tree: What the scan recorded of the kustomizations.
         read: Each unit objects were read in, with the files they were read from.
 
     Returns:
@@ -627,18 +648,53 @@ def _too_broad(
         return [file for file in read[unit] if MARK not in file and matcher.fullmatch(file)]
 
     units = {unit for unit in read if MARK not in unit and (takes(unit) or files(unit))}
+    held = {folder for folder in tree.folders if takes(folder)}
+
+    def deploys(folder: str) -> bool:
+        return folder in units or takes(folder)
+
+    def folded(folder: str) -> bool:
+        return (
+            not tree.takes_in.get(folder)
+            and bool(tree.taken_by.get(folder))
+            and all(deploys(by) and len(tree.takes_in[by]) == 1 for by in tree.taken_by[folder])
+        )
+
     taken = sorted(
-        units | _unread_kustomizations(set(read), {folder for folder in folders if takes(folder)})
+        units | _unread_kustomizations(set(read), {folder for folder in held if not folded(folder)})
     )
     if len(taken) < 2:
         return ("", "", True)
+    folders = tree.folders
     plain = len([unit for unit in taken if unit in folders]) < 2
+    # The folder a remedy names by a glob of its own: the tree's top has none but `**`, which takes in all.
+    example = taken[1] if taken[0] == "." else taken[0]
+    # A kustomization the glob deploys that takes in several of what it counts, from outside its own
+    # folder: if only it is deployed, a glob of its folder alone takes in none of them.
+    several = sorted(
+        by
+        for by in {by for folder in taken if folder in held for by in tree.taken_by.get(folder, ())}
+        if deploys(by)
+        and len(tree.takes_in[by]) > 1
+        and by != "."
+        and not any(child.startswith(f"{by}/") for child in tree.takes_in[by])
+    )
+    if several:
+        child = min(tree.takes_in[several[0]] & set(taken))
+        return (
+            f"by the glob {bounded(glob)!r}, which takes in the folders {_names([bounded(unit) for unit in taken])}: "
+            f"{bounded(several[0])} takes in several kustomizations, and each may be deployed on its own",
+            f"if only {bounded(several[0])} is deployed, name {bounded(several[0])}/** in both; if each is, "
+            f"name each by a glob of its own in each (as {bounded(child)}/**)",
+            plain,
+        )
     # A unit taken in only by files read from outside its folder: a base, as that unit deploys it.
     deploying = [
         unit
         for unit in taken
         if unit in units
         and not takes(unit)
+        and unit != "."
         and not any(file.startswith(f"{unit}/") for file in files(unit))
     ]
     if deploying:
@@ -651,7 +707,7 @@ def _too_broad(
     return (
         f"by the glob {bounded(glob)!r}, which takes in the folders {_names([bounded(unit) for unit in taken])}",
         "if both deploy each, name each by a glob of its own in each (as "
-        f"{bounded(taken[0])}/**); if not, narrow it in each to that environment's own folder",
+        f"{bounded(example)}/**); if not, narrow it in each to that environment's own folder",
         plain,
     )
 
@@ -661,13 +717,13 @@ def _unread_kustomizations(every: set[str], recorded: set[str]) -> set[str]:
 
     A unit objects were read in counts as it is, whatever kustomization file is above it: one that
     takes it in reads it in its own unit, and one that does not (an empty file, a link to nothing)
-    deploys nothing of it. A kustomization no object was read in, and no other takes in (`recorded`
-    holds none such: a base is its overlay's), counts when it holds no unit: an overlay of nothing
-    but its kustomization file, or a linked one.
+    deploys nothing of it. A kustomization no object was read in counts when it holds no unit: an
+    overlay of nothing but its kustomization file, a linked one, or a base `recorded` still holds
+    (one not folded into what takes it in).
 
     Args:
         every: Every unit objects were read in.
-        recorded: The folders the scan recorded as kustomizations no other takes in, that a glob takes in.
+        recorded: The folders the scan recorded as kustomizations that a glob takes in, but the bases folded.
 
     Returns:
         Those of `recorded` that count as units.

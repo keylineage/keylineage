@@ -992,10 +992,18 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                     f"{bounded(path)} was scanned by an earlier keylineage (schema {bounded(schema)}): it does not "
                     f"{', nor '.join(lacks)}: scan again"
                 )
-            if compared and not all(
-                isinstance(loaded[path].get(key), list)
-                and all(isinstance(folder, str) for folder in loaded[path][key])
-                for key in ("kustomizations", "kustomization_bases")
+            folders, taking = (
+                loaded[path].get("kustomizations"),
+                loaded[path].get("kustomization_resources"),
+            )
+            if compared and not (
+                isinstance(folders, list)
+                and all(isinstance(folder, str) for folder in folders)
+                and isinstance(taking, dict)
+                and all(
+                    isinstance(taken, list) and all(isinstance(folder, str) for folder in taken)
+                    for taken in taking.values()
+                )
             ):
                 raise ValueError(
                     f"{bounded(path)} does not record which folders hold a kustomization, as a graph of schema "

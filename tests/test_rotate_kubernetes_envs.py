@@ -1275,7 +1275,7 @@ def test_a_kustomization_inside_one_a_glob_takes_in_is_that_one_s(tmp_path, capf
     files = OWN | {"overlays/stage/kustomization.yaml": "resources:\n  - es.yaml\n  - part\n", "overlays/stage/part/kustomization.yaml": "resources:\n  - x.yaml\n", "overlays/stage/part/x.yaml": "a: 1\n"}  # fmt: skip
     one = _two('["overlays/stage/**"]', '["overlays/stage/**"]')
     graph, space = _tree(tmp_path, files, one)
-    assert json.loads(graph.read_text())["kustomization_bases"] == ["overlays/stage/part"]
+    assert json.loads(graph.read_text())["kustomization_resources"] == {"overlays/stage": ["overlays/stage/part"]}  # fmt: skip
     code, _, err = _plan(
         capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json")
     )
@@ -1306,17 +1306,61 @@ def test_a_base_is_its_overlay_s_and_a_kustomization_above_overlays_never_joins_
     files = {"k8s/kustomization.yaml": "resources:\n  - es.yaml\n", "k8s/es.yaml": STORE + "---\n" + _es("app"), "k8s/stage/kustomization.yaml": "resources:\n  - ..\n  - es.yaml\n", "k8s/stage/es.yaml": _es_of("stage-only", "stage-creds"), "k8s/prod/kustomization.yaml": "resources:\n  - ..\n  - es.yaml\n", "k8s/prod/es.yaml": _es_of("prod-only", "prod-creds")}  # fmt: skip
     for at, (stage, prod) in enumerate((('["k8s/**"]', '["k8s/**"]'), ('["k8s/**"]', '["k8s/**", "extra/**"]'))):  # fmt: skip
         graph, space = _tree(tmp_path / f"top{at}", files, _two(stage, prod))
-        assert json.loads(graph.read_text())["kustomization_bases"] == ["k8s"]
+        assert json.loads(graph.read_text())["kustomization_resources"] == {"k8s/prod": ["k8s"], "k8s/stage": ["k8s"]}  # fmt: skip
         code, _, err = _plan(
             capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json")
         )
         assert code == 1 and "which takes in the folders k8s/prod, k8s/stage:" in err, err
 
 
+def _k(*entries: str) -> str:
+    return "resources:\n" + "".join(f"  - {entry}\n" for entry in entries)
+
+
+def _refused(capfd, tmp_path, name: str, files: dict[str, str], glob: str, prod: str = "") -> str:
+    graph, space = _tree(tmp_path / name, files, _two(glob, prod or glob))
+    code, _, err = _plan(capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
+    return err if code == 1 else ""
+
+
+def test_an_overlay_or_a_kustomization_of_several_is_never_folded_into_what_takes_it_in(tmp_path, capfd):  # fmt: skip
+    base = {"base/kustomization.yaml": "resources:\n  - es.yaml\n", "base/es.yaml": STORE + "---\n" + _es("app")}  # fmt: skip
+    stage = {"overlays/stage/es.yaml": _es_of("stage-only", "stage-creds"), "overlays/prod/es.yaml": _es_of("prod-only", "prod-creds")}  # fmt: skip
+    # Chained: prod builds on stage, which is deployed on its own too.
+    chained = base | stage | {"overlays/stage/kustomization.yaml": _k("../../base", "es.yaml"), "overlays/prod/kustomization.yaml": _k("../stage", "es.yaml")}  # fmt: skip
+    assert "which takes in the folders overlays/prod, overlays/stage:" in _refused(capfd, tmp_path, "x1", chained, '["overlays/**"]')  # fmt: skip
+    # An aggregator at the top, or nested in the glob's folder, that lists each overlay: its children count.
+    overlays = base | stage | {f"overlays/{env}/kustomization.yaml": _k("../../base", "es.yaml") for env in ("stage", "prod")}  # fmt: skip
+    top = overlays | {"kustomization.yaml": _k("overlays/stage", "overlays/prod")}
+    err = _refused(capfd, tmp_path, "x2", top, '["overlays/**"]')
+    assert "which takes in the folders ., overlays/prod, overlays/stage: each" in err and "(as overlays/prod/**)" in err, err  # fmt: skip
+    deploy = {f"deploy/{name}": text for name, text in overlays.items()}
+    nested = deploy | {"deploy/kustomization.yaml": _k("overlays/stage", "overlays/prod")}
+    err = _refused(capfd, tmp_path, "x2n", nested, '["deploy/**"]')
+    assert "deploy/overlays/prod, deploy/overlays/stage:" in err and "several" not in err, err
+    # An aggregator in a folder of its own, beside the overlays: the remedy names it.
+    aside = deploy | {"deploy/all/kustomization.yaml": _k("../overlays/stage", "../overlays/prod")}  # fmt: skip
+    for at, glob in enumerate(('["deploy/overlays/**"]', '["deploy/**"]')):
+        err = _refused(capfd, tmp_path, f"x2b{at}", aside, glob)
+        assert "deploy/all takes in several kustomizations, and each may be deployed on its own: each object" in err, err  # fmt: skip
+        assert "; if only deploy/all is deployed, name deploy/all/** in both; if each is, name each by a glob of its own in each (as deploy/overlays/prod/**)\n" in err, err  # fmt: skip
+    assert not _refused(capfd, tmp_path, "x2ball", aside, '["deploy/all/**"]')
+    # An overlay of two bases: either may be deployed on its own, so both count.
+    two = {"deploy/base/kustomization.yaml": "resources:\n  - es.yaml\n", "deploy/base/es.yaml": STORE + "---\n" + _es("app"), "deploy/common/kustomization.yaml": "resources:\n  - es.yaml\n", "deploy/common/es.yaml": _es_of("common", "common-creds"), "deploy/overlays/prod/kustomization.yaml": _k("../../base", "../../common")}  # fmt: skip
+    err = _refused(capfd, tmp_path, "two", two, '["deploy/**"]')
+    assert "which takes in the folders deploy/base, deploy/common, deploy/overlays/prod: deploy/overlays/prod takes in several kustomizations" in err, err  # fmt: skip
+    assert "; if only deploy/overlays/prod is deployed, name deploy/overlays/prod/** in both; if each is, name each by a glob of its own in each (as deploy/base/**)\n" in err  # fmt: skip
+    assert not _refused(capfd, tmp_path, "twoprod", two, '["deploy/overlays/prod/**"]')
+    # A base the glob takes in, whose overlay it does not deploy: it counts (paths not alike, as
+    # alike ones share plain folders beside one kustomization).
+    apart = {"k/base/kustomization.yaml": "resources:\n  - x.yaml\n", "k/base/x.yaml": "a: 1\n", "o/prod/kustomization.yaml": _k("../../k/base"), "k/app/es.yaml": STORE + "---\n" + _es("app")}  # fmt: skip
+    assert "which takes in the folders k/app, k/base:" in _refused(capfd, tmp_path, "apart", apart, '["k/**"]', '["k/**", "x/**"]')  # fmt: skip
+
+
 def test_a_graph_of_schema_1_9_without_the_record_is_refused(tmp_path, capfd):
     graph, space = _tree(tmp_path, KUSTOMIZED, EVERY)
     document = json.loads(graph.read_text())
-    for key, value in (("kustomizations", None), ("kustomization_bases", None), ("kustomizations", "overlays"), ("kustomization_bases", [1])):  # fmt: skip
+    for key, value in (("kustomizations", None), ("kustomization_resources", None), ("kustomizations", "overlays"), ("kustomizations", [1]), ("kustomization_resources", ["a"]), ("kustomization_resources", {"a": "b"}), ("kustomization_resources", {"a": [1]})):  # fmt: skip
         changed = {k: v for k, v in document.items() if k != key} if value is None else document | {key: value}  # fmt: skip
         graph.write_text(json.dumps(changed))
         code, _, err = _plan(capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip

@@ -1888,7 +1888,7 @@
       "repository": "."
     }
   ],
-  "kustomization_bases": [],
+  "kustomization_resources": {},
   "kustomizations": [],
   "nodes": [
     {

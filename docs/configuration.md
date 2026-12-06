@@ -815,11 +815,18 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   - It takes in at most one unit: a folder the graph's objects were read in (a plain folder, or an
     overlay with the bases it takes in), each as it is; or one the scan recorded as holding a
     kustomization file (its name in any case, a link to one included, and a linked folder that leads
-    out of the root or to nothing) that no object was read in, that holds no unit, and that no other
-    kustomization takes in. A base is its overlay's: `deploy/**` over `deploy/base` and the one
-    overlay `deploy/overlays/prod` that takes it in is one unit. A kustomization file above two
-    overlays never makes them one, whether it takes them in, is taken in by them (`k8s/` a base,
-    `k8s/stage` and `k8s/prod` each taking `..`), or neither (an empty one, a link to nothing). `overlays/**`
+    out of the root or to nothing) that no object was read in and that holds no unit. A base the
+    glob deploys with the one kustomization taking it in is that one's: `deploy/**` over
+    `deploy/base` and the one overlay `deploy/overlays/prod` that takes it in is one unit. Whether a
+    base is deployed on its own too, the tree cannot say, so a kustomization another takes in counts
+    on its own unless it takes in no other (an overlay of a base always counts, as one chained on
+    another, `resources: [../stage]`, may be deployed itself), and each kustomization taking it in
+    is taken in by the glob too and takes in nothing else. A kustomization that takes in several (an
+    aggregator listing each overlay for CI or an app of apps, or an overlay of two bases) is never
+    one with them: if only it is deployed, name its folder alone in both (`deploy/all/**`). A
+    kustomization file above two overlays never makes them one, whether it takes them in, is taken
+    in by them (`k8s/` a base, `k8s/stage` and `k8s/prod` each taking `..`), or neither (an empty
+    one, a link to nothing). `overlays/**`
     in both takes in each one's own overlay, and `**/common.yaml` each one's own `common.yaml`. If
     both do deploy each of several folders (`shared/app1`, `shared/app2`), name each by a glob of its
     own in each.
@@ -829,11 +836,11 @@ and prod may still hold it. Every plan before the last says so, naming the last.
     both and `shared/es.yaml` in prod as well, prod claims that file as its own. Drop the extra glob,
     or name it in the other environment too.
 
-  Which folders hold a kustomization, and which of them another takes in, is what the scan recorded
-  in the graph (`kustomizations` and `kustomization_bases`, graph schema 1.9), never the tree as it
+  Which folders hold a kustomization, and which kustomizations each takes in, is what the scan
+  recorded in the graph (`kustomizations` and `kustomization_resources`, graph schema 1.9), never the tree as it
   is when the plan is made, so a workspace of several roots, a linked overlay folder and a graph
   scanned elsewhere are judged alike. Where two or more environments are compared, a graph without
-  that record, or of schema 1.9 with it missing or not a list of folders, is refused by
+  that record, or of schema 1.9 with it missing or not of folders, is refused by
   `--credential`: scan again. A render both declare is the same bytes deployed to both.
   Each such plan lists what it shares in its inputs as `shared`, naming the other environment, sealed
   with its hash.

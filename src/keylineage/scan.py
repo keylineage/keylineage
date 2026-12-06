@@ -387,7 +387,9 @@ def scan(
         ]
     # Which folders are kustomizations, so a plan that takes in folders knows its overlays without the tree.
     graph["kustomizations"] = kustomizations(files, walk_notes, roots)
-    graph["kustomization_bases"] = sorted(facts.kustomize_taken_in)
+    graph["kustomization_resources"] = {
+        folder: sorted(taken) for folder, taken in sorted(facts.kustomize_takes.items())
+    }
     if several:
         graph["stated"]["roots"] = [
             {"as": item.name, "repositories": sorted(item.repositories)}
