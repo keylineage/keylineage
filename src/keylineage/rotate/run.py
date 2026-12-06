@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import IO
 
-from .. import settings
+from .. import settings, workdir
 from ..model import _NOT_SHOWN, bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
@@ -391,7 +391,12 @@ def ask_setting(profile: str, setting: str) -> tuple[int | None, str, str]:
         Its exit code, what it printed, and what went wrong (`http.ask_aws`).
     """
     command = history_command(profile, setting)
-    return ask_aws(command, _environment(command))
+    # Its environment is made where a failure to make it is answered: a gone start folder says so (`anchored`).
+    try:
+        environ = _environment(command)
+    except OSError as err:
+        return None, "", f"aws could not be run: {err.strerror or err}"
+    return ask_aws(command, environ)
 
 
 def endpoint_refusal(plan: Plan, ask: Asker) -> str:
@@ -605,9 +610,10 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     unset = (http.ADMIN_KEYS - given) | {http.KEY_LOG} | (set(CURL_UNSET) if curl else set())
     unset |= _github_unset(command)
     # No trace of a tool's HTTP traffic, which would hold the value it carries, as `copies verify` runs its tools.
+    # Nor what makes a program run other code, or read a Databricks bundle, first (`workdir.unsteered`).
     environ = {
         name: value
-        for name, value in os.environ.items()
+        for name, value in workdir.unsteered(os.environ).items()
         if name not in unset and not _TRACES.search(name)
     }
     if command[:1] == ("databricks",) and "--profile" in command:
@@ -624,13 +630,17 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
         environ = aws_environment(environ)
     # gcloud with `core/log_http` set in its configuration writes every HTTP answer to its log files: a new key's, made
     # by `keys create`, too. The variable comes before the configuration.
-    return {
-        **environ,
-        "AWS_PAGER": "",
-        "AWS_CLI_AUTO_PROMPT": "off",
-        "NO_COLOR": "1",
-        "CLOUDSDK_CORE_LOG_HTTP": "false",
-    }
+    # The program runs in `/` (`workdir.root`): a path the shell gave relative to where keylineage was started is made
+    # absolute first (`workdir.anchored`).
+    return workdir.anchored(
+        {
+            **environ,
+            "AWS_PAGER": "",
+            "AWS_CLI_AUTO_PROMPT": "off",
+            "NO_COLOR": "1",
+            "CLOUDSDK_CORE_LOG_HTTP": "false",
+        }
+    )
 
 
 def _read_step(command: tuple[str, ...]) -> tuple[bool, str, str]:
@@ -643,6 +653,7 @@ def _read_step(command: tuple[str, ...]) -> tuple[bool, str, str]:
             env=_environment(command),
             timeout=STEP_TIMEOUT_SECONDS,
             check=False,
+            cwd=workdir.root(),
         )
     except subprocess.TimeoutExpired:
         return False, "", f"no answer in {STEP_TIMEOUT_SECONDS} seconds"
@@ -784,6 +795,7 @@ def _joined(
                     if last and answers is not None
                     else subprocess.DEVNULL,
                     env=_environment(command),
+                    cwd=workdir.root(),
                 )
             except OSError as err:
                 # The program that makes the value never started: nothing ran, and it made nothing.

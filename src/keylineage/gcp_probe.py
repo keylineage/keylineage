@@ -32,7 +32,7 @@ from datetime import datetime
 
 from .aws_probe import when
 from .model import MARKER_KEY, bounded, read_json, texts
-from .probe import MAX_OUTPUT_BYTES, PROBE_SCHEMA, Runner, _stamp
+from .probe import MAX_OUTPUT_BYTES, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
 from .readers.written import GCP_LOCATION, GCP_PROJECT, GCP_SECRET
 
 KIND = "gcp-secrets"
@@ -134,8 +134,8 @@ def probe_gcp(
         return run(command)
 
     code, output, error = call(("gcloud", "config", "get-value", "project"))
-    if code == 127:
-        document["problems"].append("gcloud is not installed or cannot be run")
+    if code in (127, REFUSED):
+        document["problems"].append(not_run("gcloud", code, error))
         return finish()
     if not project:
         project = _line(output) if code == 0 else ""
