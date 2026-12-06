@@ -1355,6 +1355,16 @@ def test_an_overlay_or_a_kustomization_of_several_is_never_folded_into_what_take
     # Followed, each plan holds what its environment deploys, and only that.
     assert _alone(capfd, tmp_path / "x1s", chained, "stage", '["overlays/stage/**", "base/**"]') == "app, stage-only"  # fmt: skip
     assert _alone(capfd, tmp_path / "x1p", chained, "prod", '["overlays/**"]') == "app, prod-only, stage-only"  # fmt: skip
+    # A shared base reached by two paths in stage's chain is added to the remedy paths once.
+    diamond = stage | {
+        "base/b/kustomization.yaml": "resources:\n  - es.yaml\n",
+        "base/b/es.yaml": STORE + "---\n" + _es("app"),
+        "base/a/kustomization.yaml": _k("../b"),
+        "overlays/stage/kustomization.yaml": _k("../../base/a", "../../base/b", "es.yaml"),
+        "overlays/prod/kustomization.yaml": _k("../stage", "es.yaml"),
+    }
+    err = _refused(capfd, tmp_path, "x1d", diamond, '["overlays/**"]')
+    assert "; plan the environment whose own overlay is overlays/stage on its own (a workspace that declares only it), with paths overlays/stage/** and base/a/** and base/b/**, and the other on its own too; retire the old key only once both plans have run\n" in err, err  # fmt: skip
     # The base both name, as one overlay deploys it: that one alone, as the base is stage's own.
     err = _refused(capfd, tmp_path, "x1c", chained, '["overlays/stage/**", "base/**"]', '["overlays/prod/**", "base/**"]')  # fmt: skip
     assert "which takes in a base as the overlay overlays/prod deploys it:" in err, err
@@ -1549,7 +1559,7 @@ def test_an_overlay_is_told_in_a_workspace_of_several_roots(tmp_path, capfd):
 
 
 def test_a_linked_overlay_is_recorded_by_its_name_in_the_tree_and_never_read_through(
-    tmp_path, capfd
+    tmp_path, capfd, monkeypatch
 ):
     tree = tmp_path / "tree"
     files = {"overlays/stage/kustomization.yaml": "resources:\n  - es.yaml\n", "overlays/stage/es.yaml": OWN["overlays/stage/es.yaml"], "envs/prod/kustomization.yaml": "resources:\n  - es.yaml\n", "envs/prod/es.yaml": OWN["overlays/prod/es.yaml"], "envs/plain/x.yaml": "a: 1\n", "kz/kustomization.yaml": "resources: []\n"}  # fmt: skip
@@ -1589,6 +1599,11 @@ def test_a_linked_overlay_is_recorded_by_its_name_in_the_tree_and_never_read_thr
     notes = [Note(name, "symlink-not-followed") for name in ("overlays/plain", "overlays/prod")]
     assert walk.kustomizations([], notes, [walk.Root(str(tmp_path / "via"))]) == ["overlays/prod"]
     assert walk.kustomizations([], [Note("a/x", "symlink-not-followed")], [walk.Root(str(tree), "b")]) == []  # fmt: skip
+    # A linked directory that cannot be listed does not count as holding a kustomization.
+    (tree / "envs" / "locked").mkdir()
+    (tree / "overlays" / "locked").symlink_to("../envs/locked")
+    monkeypatch.setattr(walk.os, "listdir", lambda _path: (_ for _ in ()).throw(PermissionError))
+    assert walk.kustomizations([], [Note("overlays/locked", "symlink-not-followed")], [walk.Root(str(tree))]) == []  # fmt: skip
 
 
 def test_a_glob_both_name_over_plain_folders_is_shared_only_when_their_paths_are_the_same(tmp_path):
