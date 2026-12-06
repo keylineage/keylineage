@@ -811,8 +811,12 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   are refused: `deploy/**` or `**/*.yaml` in prod takes in dev's overlay too, and so does a glob naming
   one of dev's files. Two that name a folder by the same glob deploy it to two clusters, and each plan
   has its objects: one overlay both declare, or plain `shared/**` manifests beside each one's own
-  overlay. A render both declare is the same bytes deployed to both. Each such plan lists them in its
-  inputs as `shared`, naming the other environment, sealed with its hash.
+  overlay, or a file both name. The same glob counts so only when it starts with a folder, not a
+  wildcard, and takes in at most one overlay (a folder with a kustomization file, or one that takes in
+  a base) there: `**/common.yaml` in both takes in each one's own `common.yaml` too, and `overlays/**`
+  in both takes in each one's own overlay, so both are refused, "narrow the broader glob". A render
+  both declare is the same bytes deployed to both. Each such plan lists them in its inputs as
+  `shared`, naming the other environment, sealed with its hash.
 - **Which objects are an environment's.** An ExternalSecret or a workload is an environment's when
   its file matches one of its `paths`, or when it is read in a unit that does. Kustomize: the scan
   follows an overlay's `resources` and `bases` inside the tree, and reads a base once in the unit
@@ -829,7 +833,9 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   --external-secret". Name it by its name in the cluster, in a plan of that environment alone. A graph
   scanned by a keylineage before graph schema 1.8 does not list them, and `--credential` refuses it:
   scan again. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
-  overlay of the same base) is that overlay's, never the environment's own. A remote base (`git::`, `github.com/...`) is not followed, and is
+  overlay of the same base) is that overlay's, never the environment's own; nor is one a renamed
+  ExternalSecret writes the same as one of that name an unrenamed ExternalSecret of the environment
+  writes, so the renamed one is still listed. A remote base (`git::`, `github.com/...`) is not followed, and is
   listed. A transform the scan does not apply (`patches`, `components`, `replacements` and the rest)
   is listed, as before.
 - **A chart.** A chart's templates are the same files in every environment, so a chart is told apart

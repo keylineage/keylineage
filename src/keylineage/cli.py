@@ -943,7 +943,8 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
     plans = _environments(args)
     # The plan's own force-sync value: an ExternalSecret refreshes only when its annotations change.
     force_sync = datetime.now(UTC).strftime("keylineage-%Y%m%dT%H%M%SZ")
-    declared = workspace.load(args.workspace).environments if plans else ()
+    space = workspace.load(args.workspace) if plans else None
+    declared = space.environments if space else ()
     # A render is named as the workspace file names it: from the file's directory.
     here = os.path.dirname(os.path.abspath(args.workspace)) if plans else ""
     digests = {
@@ -986,7 +987,9 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
                     f"{bounded(path)} was scanned by an earlier keylineage (schema {bounded(schema)}): it does not list "
                     "what a kustomization's namePrefix or nameSuffix renames, nor apply its namespace: scan again"
                 )
-            overlap = kubernetes.overlapping(loaded[path], list(scopes.values()))
+            overlap = kubernetes.overlapping(
+                loaded[path], list(scopes.values()), space.root if space else ""
+            )
             if overlap:
                 raise ValueError(overlap)
         graph = loaded.get(path) if args.credential else None

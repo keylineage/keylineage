@@ -1131,3 +1131,132 @@ def test_environments_a_chain_leaves_out_are_named_in_each_of_its_plans(tmp_path
     code, printed, _ = _plan(capfd, graph, space, "--env", "dev,prod")
     assert code == 0 and "environments stage, qa, which the workspace declares, are not in this chain" in printed  # fmt: skip
     assert "and stage, qa, not in this chain, are refreshed" in printed
+
+
+def _es_of(name: str, secret: str) -> str:
+    return _es(name).replace("target: {name: pinecone-creds}", f"target: {{name: {secret}}}")
+
+
+COMMON = {
+    "base/store.yaml": STORE,
+    "base/es.yaml": _es("pinecone"),
+    "base/search.yaml": _reader("search"),
+    "base/kustomization.yaml": "resources:\n  - store.yaml\n  - es.yaml\n  - search.yaml\n",
+    "overlays/stage/kustomization.yaml": "resources:\n  - ../../base\n  - common.yaml\n",
+    "overlays/stage/common.yaml": _es_of("stage-common", "stage-common-creds"),
+    "overlays/prod/kustomization.yaml": "resources:\n  - ../../base\n  - common.yaml\n",
+    "overlays/prod/common.yaml": _es_of("prod-common", "prod-common-creds"),
+    "shared/store.yaml": STORE,
+    "shared/es.yaml": _es_of("shared", "shared-creds"),
+}
+
+
+def _two(stage: str, prod: str) -> str:
+    return f'[environments.stage]\ncontext = "stage-eu"\nnamespaces = ["ml"]\npaths = {stage}\n[environments.prod]\ncontext = "prod"\nnamespaces = ["ml"]\npaths = {prod}\n'  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("stage", "prod", "refused"),
+    [
+        # a: a plain folder both name by one glob is in both plans.
+        ('["overlays/stage/**", "shared/**"]', '["overlays/prod/**", "shared/**"]', ""),
+        # c: so are files both name.
+        ('["overlays/stage/**", "shared/es.yaml"]', '["overlays/prod/**", "shared/es.yaml"]', ""),
+        # b: one glob that starts with a wildcard takes in each one's own file too.
+        (
+            '["overlays/stage/**", "**/common.yaml"]',
+            '["overlays/prod/**", "**/common.yaml"]',
+            "by the glob '**/common.yaml', which starts with a wildcard: it takes in each one's own files too",
+        ),
+        # e: one glob over every overlay takes in each one's own overlay too.
+        (
+            '["overlays/**"]',
+            '["overlays/**"]',
+            "by the glob 'overlays/**', which takes in the overlays overlays/prod and overlays/stage: each one's own overlay too",
+        ),
+        # One glob both name that is one folder both deploy is enough, beside one too broad.
+        (
+            '["overlays/stage/**", "shared/**", "sh*/**"]',
+            '["overlays/prod/**", "shared/**", "sh*/**"]',
+            "",
+        ),
+        # One that names a file under the shared folder by a glob of its own too claims it as its own.
+        (
+            '["overlays/stage/**", "shared/**"]',
+            '["overlays/prod/**", "shared/**", "shared/es.yaml"]',
+            "by the glob 'shared/**', and prod's 'shared/es.yaml' too",
+        ),
+    ],
+)
+def test_one_glob_two_environments_name_is_shared_only_when_it_is_one_folder_both_deploy(tmp_path, capfd, stage, prod, refused):  # fmt: skip
+    graph, space = _tree(tmp_path, COMMON, _two(stage, prod))
+    code, _, err = _plan(capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
+    if refused:
+        assert code == 1 and refused in err and "narrow the broader glob" in err, err
+        return
+    assert code == 0, err
+    for env, other in (("stage", "prod"), ("prod", "stage")):
+        inputs = json.loads((tmp_path / f"sync.{env}.json").read_text())["inputs"]
+        assert "shared" in inputs["external_secrets"] and f"{other}-common" not in inputs["external_secrets"]  # fmt: skip
+        assert f"the ExternalSecret shared (shared/es.yaml:10) is in environment {other}'s plan too: their paths both take it in" in inputs.values()  # fmt: skip
+
+
+def test_an_overlay_that_takes_in_no_base_is_told_by_its_kustomization_file(tmp_path, capfd):
+    # Each overlay's files are its own: only the kustomization file in its folder tells it from a plain folder.
+    own = {
+        f"overlays/{env}/es.yaml": STORE + "---\n" + _es_of(env, f"{env}-creds")
+        for env in ("stage", "prod")
+    }
+    kustomized = own | {f"overlays/{env}/kustomization.yaml": "resources:\n  - es.yaml\n" for env in ("stage", "prod")}  # fmt: skip
+    graph, space = _tree(tmp_path, kustomized, _two('["overlays/**"]', '["overlays/**"]'))
+    code, _, err = _plan(
+        capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json")
+    )
+    assert code == 1 and "which takes in the overlays overlays/prod and overlays/stage" in err, err
+    # Plain folders of one tree, which both deploy, are not overlays.
+    graph, space = _tree(tmp_path / "plain", own, _two('["overlays/**"]', '["overlays/**"]'))
+    code, _, err = _plan(
+        capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json")
+    )
+    assert code == 0, err
+    # Nor is a folder the graph names that is not down from the tree.
+    document = json.loads(graph.read_text())
+    scopes = [kubernetes.Scope("x", ("**",)), kubernetes.Scope("y", ("**",))]
+    # From prod's folder, "../stage" and "" name folders that hold one: neither is taken.
+    for unit in ("../stage", "x/../../stage", "", ".", "./"):
+        assert kubernetes._kustomized(str(tmp_path / "tree" / "overlays" / "prod"), unit) is False
+    assert kubernetes._kustomized("", "overlays/stage") is False
+    assert kubernetes._kustomized(str(tmp_path / "tree"), "overlays/stage") is True
+    assert "starts with a wildcard" in kubernetes.overlapping(
+        document, scopes, str(tmp_path / "tree")
+    )
+
+
+def test_a_renamed_external_secret_is_never_hidden_by_another_of_its_secret_s_name(tmp_path, capfd):
+    # Stage's overlay renames the base; a plain folder of stage's writes the same Secret name unrenamed.
+    files = {k: v for k, v in TREE.items() if k.startswith("base/")} | {
+        "overlays/stage/kustomization.yaml": "namePrefix: stage-\nresources:\n  - ../../base\n",
+        "shared/store.yaml": STORE,
+        "shared/es.yaml": _es("other"),
+        "shared/dep.yaml": _reader("reader"),
+    }
+    envs = '[environments.stage]\ncontext = "stage-eu"\nnamespaces = ["ml"]\npaths = ["overlays/stage/**", "shared/**"]\n'  # fmt: skip
+    graph, space = _tree(tmp_path, files, envs)
+    code, _, err = _plan(
+        capfd, graph, space, "--env", "stage", "--out", str(tmp_path / "sync.json")
+    )
+    assert code == 0, err
+    inputs = json.loads((tmp_path / "sync.stage.json").read_text())["inputs"]
+    assert (inputs["external_secrets"], inputs["workloads"]) == ("other", "Deployment/reader")
+    lines = [v for k, v in inputs.items() if k.startswith("not_handled")]
+    assert "Deployment search (base/search.yaml:11) reads the Secret pinecone-creds, made by the ExternalSecret pinecone (base/es.yaml:10), read in overlays/stage, whose namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with --external-secret" in lines  # fmt: skip
+
+
+def test_an_overlay_that_takes_in_a_base_is_told_by_the_graph_alone(tmp_path):
+    # With no tree to look in, an overlay is still one when what is read in it comes from outside its folder.
+    graph, _ = _tree(tmp_path, COMMON)
+    scopes = [
+        kubernetes.Scope("stage", ("overlays/**",)),
+        kubernetes.Scope("prod", ("overlays/**",)),
+    ]
+    assert "which takes in the overlays overlays/prod and overlays/stage" in kubernetes.overlapping(json.loads(graph.read_text()), scopes)  # fmt: skip

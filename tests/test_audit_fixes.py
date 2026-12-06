@@ -470,6 +470,7 @@ def test_rotate_plan_rejects_control_chars_unknown_programs_and_shows_matches():
         "\u2066",
         "\u200b",
         "\u200d",
+        "\u2060",
         "\ufeff",
         "\u2028",
         "\u2029",

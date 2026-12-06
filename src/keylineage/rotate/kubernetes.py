@@ -63,6 +63,7 @@ manifests it read are listed in the plan as not handled, with why (`from_graph`)
 
 from __future__ import annotations
 
+import os
 import re
 from collections import defaultdict
 from collections.abc import Callable, Sequence
@@ -72,7 +73,7 @@ from functools import cached_property
 from ..model import NOT_WRITTEN, bounded
 from ..readers.k8s import READER_RENAMED as RENAMED
 from ..rendered import MARK
-from ..walk import Glob, compile_glob
+from ..walk import KUSTOMIZATION_FILES, Glob, compile_glob
 from . import kubectl
 from .plan import MAX_STEPS, Plan, PlanError, Step
 
@@ -508,35 +509,107 @@ class Scope:
         }
 
 
-def overlapping(document: dict, scopes: Sequence[Scope]) -> str:
-    """Why two environments take in one object by different globs, when they do; else "".
+def overlapping(document: dict, scopes: Sequence[Scope], tree: str = "") -> str:
+    """Why two environments take in one object, when they may not both; else "".
 
     Two environments that deploy one folder to two clusters (an overlay, or plain `shared/` manifests)
-    each name it by the same glob, and both plans have its objects. Two that take in an object only by
-    different globs have one too broad (`deploy/**` over another's overlay, `**/*.yaml`) or one that
-    names another's file. A document of a render is taken by its digest alone: the same render in two
-    environments is the same bytes deployed to both.
+    each name it by the same glob, and both plans have its objects. A glob is that folder's only when
+    it starts with a folder of its own, not a wildcard, and takes in at most one overlay there: one
+    glob both name, as `**/common.yaml` or `overlays/**`, may still take each one's own overlay into
+    the other's plan, and is refused as too broad. So is a glob that takes in an object another
+    environment takes only by another glob (`deploy/**` over another's overlay, or one naming another's
+    file), or by another glob too. A document of a render is taken by its digest alone: the same render in two environments is
+    the same bytes deployed to both.
 
     Args:
         document: A graph document.
         scopes: Every environment the workspace declares.
+        tree: The folder the graph's paths are from, where a kustomization file marks an overlay; or "".
 
     Returns:
         Why the plans cannot be made, or "" when no object is taken in so.
     """
     nodes = {str(node.get("id", "")): node.get("attrs") or {} for node in document.get("nodes", [])}
-    for edge, source, unit, files in _objects(document, nodes):
+    objects = _objects(document, nodes)
+    overlays = _overlays(objects, tree)
+    for edge, source, unit, files in objects:
         taking = [(scope, scope.taking(unit, files)) for scope in scopes]
         taking = [(scope, globs) for scope, globs in taking if globs]
         for at, (first, theirs) in enumerate(taking):
             for second, globs in taking[at + 1 :]:
-                if not theirs & globs:
+                both = theirs & globs
+                # Every glob both name is too broad: none of them is one folder both deploy.
+                broad = [_too_broad(glob, overlays) for glob in sorted(both)]
+                # One that takes it in by another glob too names it as its own, not as a folder both deploy.
+                own = [
+                    (scope, mine - both)
+                    for scope, mine in ((first, theirs), (second, globs))
+                    if mine - both
+                ]
+                if not both:
+                    why = f"by different globs ({first.name}'s {bounded(min(theirs))!r}, {second.name}'s {bounded(min(globs))!r})"
+                elif all(broad):
+                    why = broad[0]
+                elif own:
+                    why = f"by the glob {bounded(min(both))!r}, and {own[0][0].name}'s {bounded(min(own[0][1]))!r} too"
+                else:
+                    why = ""
+                if why:
                     return (
                         f"environments {first.name} and {second.name} both take in {_what(edge, source)} ({_where(edge)}, "
-                        f"read in {bounded(unit)}), by different globs ({first.name}'s {bounded(min(theirs))!r}, "
-                        f"{second.name}'s {bounded(min(globs))!r}): each object is deployed where one environment's paths "
+                        f"read in {bounded(unit)}), {why}: each object is deployed where one environment's paths "
                         "say; narrow the broader glob, or name a folder both deploy by the same glob in each"
                     )
+    return ""
+
+
+def _overlays(objects: list[tuple[dict, dict, str, list[str]]], tree: str) -> dict[str, list[str]]:
+    """The units that are kustomizations, each with the files of its objects.
+
+    A unit is one when an object read in it comes from a file outside its folder (a base it takes in),
+    or when its folder in the tree holds a kustomization file. Only whether that file is there is
+    asked, never what it holds.
+    """
+    files: dict[str, list[str]] = defaultdict(list)
+    for _, _, unit, found in objects:
+        files[unit] += found
+    return {
+        unit: found
+        for unit, found in files.items()
+        if any(not file.startswith(f"{unit}/") for file in found if MARK not in file)
+        or _kustomized(tree, unit)
+    }
+
+
+def _kustomized(tree: str, unit: str) -> bool:
+    """Whether a unit's folder in the tree holds a kustomization file; False for one not down from it."""
+    parts = unit.split("/")
+    if not tree or MARK in unit or {"", ".", ".."} & set(parts):
+        return False
+    return any(os.path.lexists(os.path.join(tree, *parts, name)) for name in KUSTOMIZATION_FILES)
+
+
+def _too_broad(glob: str, overlays: dict[str, list[str]]) -> str:
+    """Why one glob two environments name is not one folder both deploy; "" when it is.
+
+    It is when the part before its first wildcard names a folder, and it takes in at most one overlay
+    there: a named file, `shared/**`, or one overlay deployed to two clusters.
+    """
+    parts = glob.split("/")
+    literal = next((at for at, part in enumerate(parts) if "*" in part or "?" in part), len(parts))
+    if not literal:
+        return f"by the glob {bounded(glob)!r}, which starts with a wildcard: it takes in each one's own files too"
+    matcher = compile_glob(glob)
+    taken = sorted(
+        unit
+        for unit, found in overlays.items()
+        if any(matcher.fullmatch(place) for place in (*found, unit, f"{unit}/"))
+    )
+    if len(taken) > 1:
+        return (
+            f"by the glob {bounded(glob)!r}, which takes in the overlays {bounded(taken[0])} and {bounded(taken[1])}: "
+            "each one's own overlay too"
+        )
     return ""
 
 
@@ -696,12 +769,20 @@ def from_graph(
     synced, restarted, _ = _found(mine, label, namespace, env=scope.name, covered=covered)
     # What the plan lists rather than takes is in a cluster of its own, or a namespace not known: its
     # Secrets are kept apart by unit, so a copy of one name elsewhere never stands for this cluster's.
+    # So is a Secret a renamed ExternalSecret writes: its name in the cluster is not the file's, so it is
+    # never the Secret an unrenamed one of that name writes.
     apart = frozenset(
         end.split("#", 1)[0]
         for edge in seen.get("edges", [])
         if id(edge) in listed
         for end in (str(edge.get("src", "")), str(edge.get("dst", "")))
         if end.startswith("k8s-secret:")
+    ) | frozenset(
+        str(candidate).split("#", 1)[0]
+        for entry in document.get("unresolved", [])
+        if entry.get("reader") == RENAMED
+        for candidate in entry.get("candidates", [])
+        if str(candidate).startswith("k8s-secret:")
     )
     if held is not None:
         # What the environment takes in, the objects it lists rather than plans included.
