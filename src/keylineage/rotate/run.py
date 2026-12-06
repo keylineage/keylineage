@@ -241,9 +241,8 @@ def _unwritten(command: tuple[str, ...], here: tuple[str, str | None]) -> str:
     tool, words = command[0], list(command[1:])
     if tool == "vault":
         # The one Vault read keylineage writes: a metadata field, on the server and namespace this shell already sends its token to.
+        # `vault_refusal` has already stopped a plan where this shell's address or namespace is not plain.
         address, namespace = here
-        if not address or namespace is None:
-            return "this shell's Vault address or namespace is not plain"
         if words[:-1] != [
             "read",
             f"-address={address}",

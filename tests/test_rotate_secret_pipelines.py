@@ -460,10 +460,13 @@ def test_a_linked_name_is_written_to_the_store_the_plan_links_it_in():
     # A twin is beside the store it links: the same secret's field. One elsewhere is no store of the plan's.
     for twin in (
         "vault:[secret]other/key#PINECONE__PROD__PROJECT_EDITOR",
+        "nowhere:x",
         "gh-secret:github.com/someone/else:KEY",
     ):
         moved = (*inputs, ("links", f"vault:[secret]app/key#api_key -> {twin}"))
-        with pytest.raises(PlanError, match="does not name a twin beside its store"):
+        with pytest.raises(
+            PlanError, match=r"does not name a twin beside its store|^a store is aws-sm:"
+        ):
             from_document(
                 json.loads(
                     json.dumps(
@@ -552,6 +555,10 @@ def test_each_refusal_names_the_word_that_broke_the_rule():
                 replace(step, pipeline=(step.pipeline[0], ("tee", "/tmp/x"), *step.pipeline[1:])),
             )
         )
+    # A plan that names no store has no writer to be nearest.
+    unnamed = tuple(item for item in plan.inputs if item[0] not in ("stores", "links"))
+    nameless = Plan(plan.recipe, plan.phase, unnamed, cases[f"step {step.id} carries a secret, and ends in vault kv patch"])  # fmt: skip
+    assert "(the plan names no store this keylineage writes to)" in value_refusal(nameless)
     tee = Step("again", "Again", "read", (("tee", "/tmp/x"),))
     with pytest.raises(
         PlanError, match=rf"^step {step.id}/undo/again runs tee /tmp/x: a step runs a program"
@@ -676,7 +683,7 @@ def test_an_aws_secret_named_by_its_arn_is_written_only_in_the_account_this_shel
     asked.clear()
     arn = ARN.removeprefix("aws-sm:")
     writes = Step("w", "Write", "write", (("aws", "--profile", "ops", "secretsmanager", "describe-secret", "--secret-id", arn),))  # fmt: skip
-    profiled = Plan("r", "p", (), (writes,))
+    profiled = Plan("r", "p", (), (writes, replace(writes, id="again")))
     assert rotate_run.account_refusal(profiled, reaches("123456789012")) == ""
     assert asked == [
         (
@@ -738,3 +745,11 @@ def test_at_apply_a_read_of_keylineages_own_tools_is_run_only_as_keylineage_writ
     results = rotate_run.execute(Plan("r", "p", (), (look,)), False, lambda pipeline, secret: ran.append(pipeline) or (True, "", ""))  # fmt: skip
     assert ran == [] and results[0].status == "failed"
     assert results[0].detail.startswith("it is not a read keylineage writes")
+    # A read of another program, filled in from what a run took, is checked too: no read keylineage writes is of it.
+    took = Step("took", "Take", "read", (("tool", "take"),), capture="x")
+    filled = Step("filled", "Look", "read", (("tool", "look", "<<x>>"),))
+    results = rotate_run.execute(Plan("r", "p", (), (took, filled)), False, lambda pipeline, secret: ran.append(pipeline) or (True, "abc", ""))  # fmt: skip
+    assert ran == [(("tool", "take"),)] and results[1].status == "failed"
+    assert results[1].detail.startswith(
+        "filled in, it is not a read keylineage writes: tool runs no read"
+    )

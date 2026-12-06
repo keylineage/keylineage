@@ -26,7 +26,7 @@ EFFECTS = ("read", "create", "write", "disable", "delete")
 # The tools a step may run, and the only other commands it may join to them: the filters the recipes
 # write (`stores.py`, `databricks.py`, `pinecone.py`, `openai.py`), each exactly so. `check` runs a plan's reads
 # unapproved, and `sed` with any script can write a file (its `w`), so a plan read back may hold nothing else.
-# `curl` is the one other program, and only in the shape `http.request` writes (`_allowed_programs`).
+# `curl` is the one other program, and only in the shape `http.request` writes (`_disallowed`).
 TOOLS = frozenset({"aws", "az", "databricks", "gcloud", "gh", "pc", "vault"})
 # The lists a vendor's API leaves out when they are empty, answering `{}`: Databricks' token list, with no token
 # (`choose`). Any other listing that answers `{}` is no listing, so a find after a create that may have made its key
@@ -659,10 +659,6 @@ def _disallowed(step: Step, name: str = "") -> str:
     )
 
 
-def _allowed_programs(step: Step) -> bool:
-    return not _disallowed(step)
-
-
 def at_server(command: tuple[str, ...], where: tuple[str, ...]) -> tuple[str, ...]:
     """A `vault` command with the server and namespace written in front of its own options; any other as it is.
 
@@ -953,12 +949,14 @@ def places(plan: Plan) -> Places:
             kind, _, address = spec.partition(":")
             with contextlib.suppress(PlanError, ValueError):
                 taken_as = store_module.Store(kind, address)
-                untaken.update((there(writer), (spec, str(err))) for writer in taken_as.writers())
-                if kind == "gh-secret":
-                    untaken.update(
-                        (taken_as.described(field), (spec, str(err)))
-                        for field in store_module.GITHUB_FIELDS
+                asked = store_module.GITHUB_FIELDS if kind == "gh-secret" else ()
+                untaken.update(
+                    (command, (spec, str(err)))
+                    for command in (
+                        *map(there, taken_as.writers()),
+                        *map(taken_as.described, asked),
                     )
+                )
             continue
         for writer in store.writers():
             writers[there(writer)] = _destination(store, inputs)
