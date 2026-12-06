@@ -336,6 +336,7 @@ A store is named as the graph names it, so `--credential LABEL` takes the stores
 | AWS Systems Manager Parameter Store | `aws-ssm:NAME`, or `aws-ssm:[ACCOUNT/REGION]NAME` | a new version of a SecureString that is already there, with the KMS key and tier it has |
 | Azure Key Vault | `azure-kv:VAULT/NAME` | a new version of the secret |
 | Databricks secret scope | `databricks:SCOPE/KEY`, or `databricks:[HOST]SCOPE/KEY` | the key; a scope cannot be copied from |
+| Google Cloud Secret Manager | `gcp-sm:PROJECT/NAME`, or `gcp-sm:PROJECT@LOCATION/NAME` | a new version of the secret (earlier versions stay) |
 | GitHub Actions secret of a repository | `gh-secret:HOST/OWNER/REPO:NAME` | the secret, sealed by `gh` with the repository's public key; it cannot be copied from |
 | HashiCorp Vault KV version 2 | `vault:[MOUNT]KEY#FIELD` | the one field, keeping the secret's others |
 
@@ -510,6 +511,32 @@ What the login needs, beyond what the recipe asks of it:
 The AWS managed key (`alias/aws/ssm`) takes no access policy of yours ("you cannot establish access
 control policies for the default `aws/ssm` KMS key", Parameter Store's KMS page): the KMS permissions
 above are for a customer managed key.
+
+#### A Google Cloud Secret Manager secret
+
+A secret is named by its project id and secret name (`gcp-sm:PROJECT/NAME`), or with its location
+for a regional secret (`gcp-sm:PROJECT@LOCATION/NAME`). A secret named without its project or by its
+project number is refused: probe the project so the graph resolves it to its project id, or name it
+with its project id directly. A secret name starting with `-` is refused so it is never taken for an
+option by `gcloud`.
+
+`gcloud secrets versions add NAME --project=PROJECT --data-file=-` reads the value from standard
+input and adds a new version to an existing secret, keeping its replication policy, customer-managed
+encryption key, labels, IAM bindings and earlier versions (it never creates a secret if none is
+there). When it is the first store, later stores are copied from it with
+`gcloud secrets versions access latest`. Every `gcloud` command runs with
+`CLOUDSDK_CORE_LOG_HTTP=false`, in rotation plans and `copies verify` / `copies find` alike.
+
+A reader of `latest` picks up the new version automatically; a reader of a numbered version or a
+pinned alias keeps the old value until the reference is changed by hand. With `--graph`, the plan
+lists each such pinned reader over its hash.
+
+What the login needs, beyond what the recipe asks of it:
+
+| When | Permission |
+| --- | --- |
+| The secret is written | `secretmanager.versions.add` on it (for example `roles/secretmanager.secretVersionAdder`); with a customer-managed encryption key, `cloudkms.cryptoKeyVersions.useToEncrypt` on that key |
+| It is the first store, so other stores are copied from it | `secretmanager.versions.access` on it (for example `roles/secretmanager.secretAccessor`); with a customer-managed encryption key, `cloudkms.cryptoKeyVersions.useToDecrypt` on that key |
 
 ### An OpenAI API key (`rotate plan openai-api-key`)
 

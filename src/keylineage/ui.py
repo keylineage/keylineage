@@ -42,6 +42,7 @@ STORE_KINDS = {
     "aws-secretsmanager": "aws-sm",
     "azure-keyvault": "azure-kv",
     "databricks": "databricks",
+    "gcp-secretmanager": "gcp-sm",
     "vault": "vault",
 }
 _STORE_SPEC = re.compile(
@@ -50,6 +51,7 @@ _STORE_SPEC = re.compile(
     r"|aws-sm:\[[0-9]{12}/[a-z]{2}(?:-[a-z]{1,12}){1,3}-[0-9]\][A-Za-z0-9/_+=.@-]{1,512}"
     r"|azure-kv:[A-Za-z0-9][A-Za-z0-9-]{0,23}/[0-9A-Za-z][0-9A-Za-z-]{0,126}"
     r"|databricks:(?:\[[a-z0-9.-]{1,253}\])?[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127}/[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127}"
+    r"|gcp-sm:[a-z][a-z0-9-]{4,28}[a-z0-9](?:@[a-z][a-z0-9-]{0,62})?/[A-Za-z0-9_][A-Za-z0-9_-]{0,254}"
     # a field of a Vault secret: a plan writes one field, so one named without its field is replaced by hand
     r"|vault:\[[A-Za-z0-9_.][A-Za-z0-9_./-]{0,200}\][A-Za-z0-9_.@/-]{1,512}#[A-Za-z0-9_.][A-Za-z0-9_.-]{0,127}"
 )

@@ -41,8 +41,9 @@ A rotation plan holds the commands that rotate a credential, and the store ident
 never holds the new value: that moves between the vendor tools through an operating-system pipe.
 The value is written only to the stores the plan names: AWS Secrets Manager, Parameter Store (a
 SecureString already there, under the KMS key and tier it has), Azure Key Vault, Databricks scopes,
-Vault KV version 2 and a repository's GitHub Actions secrets. Every writer takes it on standard
-input, never as an argument; `gh` seals it with the repository's public key before it sends it.
+Google Cloud Secret Manager, Vault KV version 2 and a repository's GitHub Actions secrets. Every
+writer takes it on standard input, never as an argument; `gcloud` runs with
+`CLOUDSDK_CORE_LOG_HTTP=false`; `gh` seals it with the repository's public key before it sends it.
 
 A plan is a file anyone may hand over, so keylineage checks what it would do, not only its hash:
 

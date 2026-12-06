@@ -2289,7 +2289,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="STORE",
-        help="where the credential is kept: aws-sm:SECRET_ID, aws-ssm:NAME (a SecureString), azure-kv:VAULT/NAME, databricks:[HOST]SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME (a repository's GitHub Actions secret, written to and never copied from) or vault:[MOUNT]KEY#FIELD; may be repeated",
+        help="where the credential is kept: aws-sm:SECRET_ID, aws-ssm:NAME (a SecureString), azure-kv:VAULT/NAME, databricks:[HOST]SCOPE/KEY, gcp-sm:PROJECT/NAME (or gcp-sm:PROJECT@LOCATION/NAME), gh-secret:HOST/OWNER/REPO:NAME (a repository's GitHub Actions secret, written to and never copied from) or vault:[MOUNT]KEY#FIELD; may be repeated",
     )
     plan_parser.add_argument(
         "--credential",

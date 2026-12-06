@@ -34,6 +34,17 @@ WHY_NOT = {
 LATER = {"aws-ssm": 1, "databricks": 2, "gh-secret": 2}
 
 
+def _gcp_why_not(entry: str) -> str:
+    """Why a Google Secret Manager entry cannot be written to by a recipe."""
+    address = entry.removeprefix("gcp-sm:")
+    if "/" not in address or address.startswith("@"):
+        return "a Google Secret Manager secret whose project is not stated: name it gcp-sm:PROJECT/NAME (or probe the project) and scan again"
+    project = address.rpartition("/")[0].split("@", 1)[0]
+    if project.isdigit():
+        return "a Google Secret Manager secret named by its project's number: name it by its project id (gcp-sm:PROJECT/NAME), or probe the project and scan again"
+    return "a Google Secret Manager secret not named plainly (gcp-sm:PROJECT/NAME, with a project id and a name not starting with -)"
+
+
 def _why_not(
     entry: str,
     node: dict,
@@ -66,6 +77,8 @@ def _why_not(
             kind == "gh-secret" and str(err).startswith(f"{entry}: ")
         ):
             return str(err).removeprefix(f"{entry}: ")
+        if kind == "gcp-sm":
+            return _gcp_why_not(entry)
         return WHY_NOT.get(kind, "a kind of store no recipe writes to")
     return ""
 
