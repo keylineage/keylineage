@@ -53,6 +53,7 @@ from .plan import (
     capturable,
     choose,
     fill,
+    follows_a_file,
     named,
     placeholders,
     prints_no_value,
@@ -979,6 +980,14 @@ def _one(
     if why:
         filled = "filled in, " if placeholders(step.pipeline[0]) else ""
         return _refused(step, name, f"{filled}it is not a read keylineage writes: {why}")
+    # Every command of a step that carries no secret, filled in, at apply too: it gives no tool a file or a URL to read,
+    # which a failed command could say back in what is shown and logged (the third security review of PR #29). A step
+    # that carries one runs only commands compared whole with keylineage's when the plan was read back.
+    given = next((command for command in pipeline if follows_a_file(command)), None)
+    if not step.carries_secret and given is not None:
+        return _refused(
+            step, name, f"its {given[0]} is given a file or a URL to read, which it could say back"
+        )
     if step.differs and step.differs not in captured:
         return _refused(
             step, name, f"needs <<{step.differs}>>, which no earlier step that ran has given"

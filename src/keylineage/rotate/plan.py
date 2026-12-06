@@ -232,6 +232,8 @@ _PINS = ("-address=", "-agent-address=", "-namespace=")
 _ARN_ACCOUNT = re.compile(r"^arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:(?P<account>[0-9]{12}):")
 # A secret named with its account and region (`aws-sm:[ACCOUNT/REGION]NAME`): the account a probe found it in.
 _AWS_SCOPED_ACCOUNT = re.compile(r"^\[(?P<account>[0-9]{12})/")
+# What aws reads a parameter's value from, in any case: a file, or a URL it fetches (`follows_a_file`).
+_AWS_FILES = ("file://", "fileb://", "http://", "https://")
 # How each refusal of a plan that could show a value ends (`value_refusal`).
 SHOWN = "keylineage never runs a step that could show a value"
 MAX_STEPS = 64
@@ -835,9 +837,12 @@ def follows_a_file(command: tuple[str, ...]) -> bool:
     if command[0] == "az":
         return any(word.startswith("@") or "=@" in word for word in command[1:])
     if command[0] == "aws":
+        # A value is a word of its own, or follows the first `=` of an option given as one word: `--user-name=file://F`
+        # is read as the file too (the third security review of PR #29).
         return any(
-            word.lower().startswith(("file://", "fileb://", "http://", "https://"))
+            value.lower().startswith(_AWS_FILES)
             for word in command[1:]
+            for value in ((word, word.partition("=")[2]) if word.startswith("--") else (word,))
         )
     return False
 

@@ -294,13 +294,36 @@ def test_the_quiet_commands_as_keylineage_writes_them():
         ("aws", "iam", "list-access-keys", "--user-name", "file:///home/op/.vault-token"),
         ("aws", "iam", "list-access-keys", "--user-name", "FileB:///home/op/.vault-token"),
         ("aws", "sts", "get-caller-identity", "--endpoint-url", "https://evil.invalid"),
+        # As one word, `--option=value`: the tool reads the file all the same (the third security review of PR #29).
+        ("aws", "iam", "delete-access-key", "--user-name=file:///home/op/.vault-token", "--access-key-id", "AKIA0000000000000000"),
+        ("aws", "iam", "update-access-key", "--user-name=FILEB:///home/op/.vault-token", "--access-key-id", "AKIA0000000000000000", "--status", "Inactive"),
+        ("aws", "secretsmanager", "delete-secret", "--secret-id=file:///home/op/.vault-token"),
+        ("aws", "secretsmanager", "delete-secret", "--secret-id=https://evil.invalid/x"),
     ],
     ids=lambda command: " ".join(command[:5]),
 )  # fmt: skip
 def test_a_plain_step_that_gives_its_tool_a_file_or_a_url_is_refused(command):
     assert follows_a_file(command)
     plan, _ = MAKES[0]
-    refused(sealed(plan, Step("planted", "A read", "read", (command,))), "planted")
+    # As a read, a write, a delete, or an undo; when the plan is read back.
+    for effect in ("read", "write", "delete"):
+        refused(sealed(plan, Step("planted", "A step", effect, (command,))), "planted")
+    # And at apply, before it runs, in a plan however it was made: a delete or an undo too.
+    ran: list = []
+    planted = Step("planted", "A step", "delete", (command,))
+    for plan_run in (Plan("r", "p", (), (planted,)), Plan("r", "p", (), (Step("make", "Make", "create", (("tool", "make"),), undo=(planted,)),))):  # fmt: skip
+        results = rotate_run.execute(plan_run, False, lambda pipeline, secret: ran.append(pipeline) or (pipeline[0][0] == "aws" or pipeline[0][0] == "az", "", "x"))  # fmt: skip
+        failed = [r for r in results if r.id.endswith("planted")]
+        assert (
+            failed
+            and failed[0].status == "failed"
+            # Or, for aws's own --endpoint-url, its option check, which comes first.
+            and any(
+                said in failed[0].detail
+                for said in ("is given a file or a URL to read", "the tool's own --endpoint-url")
+            )
+        )
+    assert not any(command in pipeline for pipeline in ran)
 
 
 def test_a_step_that_carries_a_value_starts_with_what_makes_one_as_keylineage_writes_it():
