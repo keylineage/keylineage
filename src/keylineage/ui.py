@@ -23,6 +23,7 @@ import html
 import json
 import re
 import shlex
+from collections.abc import Iterable
 
 from .audit import findings
 from .copies import Sent
@@ -196,7 +197,7 @@ svg.searching .node:not(.hit) { opacity: .22; }
 <script>
 "use strict";
 const DATA = JSON.parse(document.getElementById("graph").textContent);
-const graph = DATA.graph || {}, audits = DATA.audits || {}, rotations = DATA.rotations || {}, naming = DATA.naming || null, who = DATA.who || {};
+const graph = DATA.graph || {}, audits = DATA.audits || {}, rotations = DATA.rotations || {}, notOffered = DATA.not_offered || {}, naming = DATA.naming || null, who = DATA.who || {};
 const SHARED = DATA.shared || null;
 const allNodes = graph.nodes || [], allEdges = graph.edges || [], gaps = graph.gaps || [];
 const unresolved = graph.unresolved || [], notes = graph.notes || [];
@@ -841,16 +842,22 @@ function copyable(text) {
 }
 
 function rotation(id) {
-  const found = rotations[id];
-  if (!found) return;
+  const found = rotations[id], against = notOffered[id];
+  if (!found && !against) return;
   heading("Rotate");
+  if (!found) {
+    side.append(make("p", { class: "where" }, "No rotation is offered here. " + against.join(". ") + "."));
+    return;
+  }
   const told = found.providers.length ? "It is sent to " + found.providers.join(", ") + ". " : "Which credential this is, the files do not say. ";
   side.append(make("p", { class: "where" }, told + "Fill in what is in <ANGLE BRACKETS>, run it in a terminal, read the plan, then approve its hash with `keylineage rotate apply`. This page runs nothing."));
   if (found.copies.length) {
     const written = found.copies.filter((copy) => !found.by_hand.includes(copy));
+    const plain = found.by_hand.filter((copy) => !(found.refused || {})[copy]);
     side.append(make("p", { class: "where" }, "This is a copy of a credential also held in " + found.copies.join(", ") + ". " +
       (written.length ? "The plan writes " + written.join(", ") + " as well. " : "") +
-      (found.by_hand.length ? "Replace " + found.by_hand.join(", ") + " by hand, or with a plan of its own: no recipe writes there with this one." : "")));
+      (plain.length ? "Replace " + plain.join(", ") + " by hand, or with a plan of its own: no recipe writes there with this one." : "")));
+    for (const copy of Object.keys(found.refused || {})) side.append(make("p", { class: "where" }, "The plan leaves out " + copy + ". " + found.refused[copy].join(". ") + "."));
   }
   const recipes = found.suggested.length ? found.suggested : Object.keys(found.commands);
   for (const recipe of recipes) {
@@ -1045,6 +1052,35 @@ def _writes(node: dict, profiles: dict[str, str]) -> tuple[str, tuple[str, ...],
     return found if _STORE_SPEC.fullmatch(found[0]) else None
 
 
+def _profiles(nodes: Iterable[dict]) -> dict[str, str]:
+    """By workspace host, the profile its probe asked with."""
+    return {
+        str(a["host"]): str(a["profile"])
+        for n in nodes
+        if n.get("kind") == "databricks-scope"
+        and (a := n.get("attrs") or {}).get("host")
+        and _DBX_PROFILE.fullmatch(str(a.get("profile") or ""))
+    }
+
+
+def not_offered(document: dict) -> dict[str, list[str]]:
+    """Why each store entry a recipe could write is offered no rotation: what the graph says against it.
+
+    Args:
+        document: A graph document.
+
+    Returns:
+        The reasons, by entry id, for each entry `rotations` leaves out on the graph's word.
+    """
+    graph = guard.Lookup(document)
+    found: dict[str, list[str]] = {}
+    for node in document.get("nodes", []):
+        mine = _writes(node, {})
+        if mine is not None and (why := graph.refusals(mine[0])):
+            found[str(node["id"])] = why
+    return found
+
+
 def rotations(document: dict) -> dict[str, dict]:
     """Compute rotation recipe options and commands for each writable store entry.
 
@@ -1067,17 +1103,11 @@ def rotations(document: dict) -> dict[str, dict]:
             held.setdefault(str(edge.get("src", "")), set()).add(str(edge.get("dst", "")))
     found: dict[str, dict] = {}
     by_id = {str(node.get("id", "")): node for node in document.get("nodes", [])}
-    # By workspace host, the profile its probe asked with.
-    profiles = {
-        str(a["host"]): str(a["profile"])
-        for n in by_id.values()
-        if n.get("kind") == "databricks-scope"
-        and (a := n.get("attrs") or {}).get("host")
-        and _DBX_PROFILE.fullmatch(str(a.get("profile") or ""))
-    }
+    profiles = _profiles(by_id.values())
+    graph = guard.Lookup(document)
     for node in document.get("nodes", []):
         mine = _writes(node, profiles)
-        if mine is None or guard.refusals(document, [mine[0]], check_shell=False):
+        if mine is None or graph.refusals(mine[0]):
             continue
         node_id = str(node["id"])
         # A field (`#key`) is rotated with its entry, so the copies of the entry are its copies too.
@@ -1089,10 +1119,16 @@ def rotations(document: dict) -> dict[str, dict]:
         )
         writable = [(node_id, mine)]
         by_hand = []
+        refused: dict[
+            str, list[str]
+        ] = {}  # of the copies left out, what the graph says against each
         for other in siblings:
             theirs = _writes(by_id.get(other, {"id": other}), profiles)
-            if theirs is None or guard.refusals(document, [theirs[0]], check_shell=False):
+            if theirs is None:
                 by_hand.append(other)
+            elif why := graph.refusals(theirs[0]):
+                by_hand.append(other)
+                refused[other] = why
             else:
                 writable.append((other, theirs))
         elsewhere = [(entry, w) for entry, w in writable if not w[0].startswith("databricks:")]
@@ -1125,6 +1161,7 @@ def rotations(document: dict) -> dict[str, dict]:
             "store": mine[0],
             "copies": siblings,
             "by_hand": sorted(by_hand),
+            "refused": refused,
             "providers": providers,
             "suggested": suggested,
             "commands": {
@@ -1206,6 +1243,7 @@ def data(document: dict, policy: Policy | None = None, policy_path: str = "namin
         "graph": document,
         "audits": audits,
         "rotations": rotations(document),
+        "not_offered": not_offered(document),
         "who": who,
     }
     if len(repositories) > 1:

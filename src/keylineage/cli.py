@@ -1209,13 +1209,14 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
                 f"this plan runs after the plan {after}, and no apply log in {bounded(here)} shows that plan applied with "
                 f"every step ok{unread}: apply it first, here, and this one after it"
             )
-    with Progress(sys.stderr) as progress:
-        results = rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress)
-    sys.stdout.write(rotate_run.render(results))
     # Each run is logged beside its plan, a line a step, so what ran and how it ended outlasts the terminal.
     # A link planted where the log goes is refused, not written through: a later plan's order is read from it.
+    # Opened before any step runs, so a log that cannot be written stops the run while nothing has changed.
     log = f"{args.plan}.log"
     with open_to_append(log) as handle:
+        with Progress(sys.stderr) as progress:
+            results = rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress)
+        sys.stdout.write(rotate_run.render(results))
         handle.write(
             rotate_run.log_lines(
                 plan,

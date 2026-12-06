@@ -50,8 +50,8 @@ whatever `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or the profile's `endpoint_url` sa
 intercepts TLS, with its CA given to the tool through the profile's `ca_bundle`, can still read it.
 
 `rotate check` and `rotate apply` add a line for each step to a log beside the plan
-(`PLAN.json.log`). A link or anything but a regular file where the log goes is refused, not written
-through, and so is one where a plan goes.
+(`PLAN.json.log`). The log is opened before any step runs. A link or anything but a regular file where
+it goes is refused, not written through, and the run changes nothing; so is one where a plan goes.
 
 ## What it asks
 

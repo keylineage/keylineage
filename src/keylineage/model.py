@@ -11,6 +11,7 @@ import json
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import IO
 
@@ -54,12 +55,32 @@ _USERINFO = re.compile(r"(?<=://)[^/?#@\s\"'<>]*@")
 # A URL's query and its fragment (`#access_token=...`), and what follows them up to white space or a quote.
 _QUERY = re.compile(r"(?<=[A-Za-z0-9/_.~-])\?[^\s\"'<>)#]+")
 _FRAGMENT = re.compile(r"(?<=://)([^\s\"'<>#]*)#[^\s\"'<>)]+")
-# A name that says it holds a key, however it is prefixed or joined (`db_password`, `auth-token`, `"SecretString"`),
-# then `=`, `: ` or, after a quote, `:`, then its value: quoted, or up to white space or punctuation that ends it.
-_KEYISH = r"[A-Za-z0-9_.-]*(?:token|sig|signature|password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth|(?<![A-Za-z])pat(?![A-Za-z])|(?<![A-Za-z0-9_])value(?![A-Za-z0-9_]))[A-Za-z0-9_.-]*"
+# A name that says it holds a key, however it is prefixed or joined (`db_password`, `auth-token`, `"SecretString"`,
+# `GH_PAT`, `githubPat`), or `value`, as an environment entry writes a literal; then `=`, `: ` or, after a quote, `:`,
+# then its value: quoted, or words up to punctuation that ends it.
+_SAYS_KEY = (
+    r"token|sig|signature|password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth"
+    r"|(?<![A-Za-z])pat(?![A-Za-z])|(?-i:(?<=[a-z0-9])(?:Pat|PAT)(?![a-z]))|(?:github|gitlab|gh|git|ado|azure|devops)pat(?![a-z])"
+)
+_KEYISH = rf"[A-Za-z0-9_.-]*(?:{_SAYS_KEY}|(?<![A-Za-z0-9_])value(?![A-Za-z0-9_]))[A-Za-z0-9_.-]*"
+_NAMES_A_KEY = re.compile(rf"(?i){_SAYS_KEY}")
+# A quoted value, read with its backslash escapes; where no quote closes it that way (it ends in a backslash), without.
+_QUOTED = r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\"[^\"]*\"|'[^']*'"
+# An unquoted value may be several words. They stop at the next `name=` or `name:` (a word that only ends in `=`, as
+# base64 does, is no name) and at an operator on its own, where code goes on. After a reference (`$(`, `${`, `{{`) or a
+# comparison, the first word alone is taken.
+_WORD = r"[^\s;,&\"')}\]\\]+"
+_OPENS_CODE = r"\$[({]|\{\{|[=>]"
+_OPERATOR = r"(?:[=!]=?=?|=>|\|\|?|\?\??|\+|->)(?=\s|$)"
+_NEXT_NAME = r"[\"']?[A-Za-z0-9_.-]+[\"']?(?:\s+=|=(?!=*(?:\s|$|[;,&)}\]]|[\"'](?=\s|$|[;,&)}\]])))|(?<=[\"'])\s*:|:\s+)"
+_BARE = rf"(?={_OPENS_CODE}){_WORD}|{_WORD}(?:[ \t]+(?!{_OPERATOR})(?!{_NEXT_NAME}){_WORD})*"
 _SECRET_PAIR = re.compile(
     rf"(?i)(?<![A-Za-z0-9])(?P<name>[\"']?{_KEYISH}[\"']?)(?P<sep>\s*=\s*|(?<=[\"'])\s*:\s*|:\s+)"
-    r"(?!(?:bearer|basic|digest)\s)(?P<value>\\\"(?:(?!\\\").)*\\\"|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s;,&\"')}\]\\]+(?:[ \t]+(?![\"']?[A-Za-z0-9_.-]+[\"']?(?:\s*=|(?<=[\"'])\s*:|:\s+))[^\s;,&\"')}\]\\]+)*)"
+    rf"(?!(?:bearer|basic|digest)\s)(?P<value>\\\"(?:(?!\\\").)*\\\"|{_QUOTED}|{_BARE})"
+)
+# A reference that is the whole of a `value`: it names where the value is, and holds none.
+_REFERENCE = re.compile(
+    r"([\"']?)(?:\$\([A-Za-z_][\w.-]*\)|\$\{[A-Za-z_]\w*\}|\$\{\{\s*[A-Za-z_][\w.-]*\s*\}\})\1(?=\s*(?:$|[,;#}\]]))"
 )
 # A name that holds where a secret is, not the secret: `SecretName`, `secret_id`, `SecretUri`, `secret_arn`.
 _NAMES_A_PLACE = re.compile(
@@ -67,8 +88,9 @@ _NAMES_A_PLACE = re.compile(
 )
 # A credential after its scheme (an `Authorization` header's own, with no scheme, is a key's name's value), and a default a template or a placeholder gives.
 _SCHEME = re.compile(r"(?i)\b(bearer|basic|digest)\s+[A-Za-z0-9._~+/=-]+")
+# What is joined to a default's closing quote is part of it (`default=""rest`).
 _DEFAULT = re.compile(
-    r"(?i)\b(default\s*[:(]?\s*)(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s|>}]+)"
+    rf"(?i)\b(default\s*[:(=]?\s*)(?P<value>(?:{_QUOTED})[^\s|>}}),;\]]*|[^\s|>}}]+)"
 )
 _KEY_WORDS = frozenset(
     {
@@ -238,6 +260,37 @@ def _covered(value: str) -> str:
     return f"{value[0]}…{value[0]}" if value[:1] in ("'", '"') else "…"
 
 
+def _hidden(text: str, pattern: re.Pattern[str], hides: Callable[[re.Match[str]], bool]) -> str:
+    """`text` with the `value` of every match of `pattern` that `hides` accepts covered."""
+    spans: list[list[int]] = []
+    at = 0
+    while found := pattern.search(text, at):
+        start, end = found.span("value")
+        if hides(found):
+            if spans and start < spans[-1][1]:
+                spans[-1][1] = max(spans[-1][1], end)
+            else:
+                spans.append([start, end])
+        # A quoted value read with its escapes can run into the next pair (`'C:\' token='x'`): look inside it too.
+        at = start + 1 if text[start] in "\"'\\" else found.end()
+    pieces: list[str] = []
+    done = 0
+    for start, end in spans:
+        pieces += [text[done:start], _covered(text[start:end])]
+        done = end
+    return "".join([*pieces, text[done:]])
+
+
+def _is_value(found: re.Match[str]) -> bool:
+    """Whether what a pair's name is given may be a value: not where the secret is, nor a `value` that only refers."""
+    name = found["name"].strip("\"'")
+    if _NAMES_A_PLACE.search(name):
+        return False
+    return bool(_NAMES_A_KEY.search(name)) or not _REFERENCE.match(
+        found.string, found.start("value")
+    )
+
+
 def scrubbed(text: str) -> str:
     """Text quoted from a file, as `bounded`, with what may be a value in it replaced by `…`.
 
@@ -254,16 +307,9 @@ def scrubbed(text: str) -> str:
     text = _USERINFO.sub("…@", text)
     text = _FRAGMENT.sub(lambda m: f"{m[1]}#…", text)
     text = _QUERY.sub("?…", text)
-    text = _SECRET_PAIR.sub(
-        lambda m: (
-            m[0]
-            if _NAMES_A_PLACE.search(m["name"].strip("\"'"))
-            else f"{m['name']}{m['sep']}{_covered(m['value'])}"
-        ),
-        text,
-    )
+    text = _hidden(text, _SECRET_PAIR, _is_value)
     text = _SCHEME.sub(lambda m: f"{m[1]} …", text)
-    return bounded(_DEFAULT.sub(lambda m: f"{m[1]}{_covered(m[2])}", text))
+    return bounded(_hidden(text, _DEFAULT, lambda _: True))
 
 
 def read_json(path: str, limit: int, what: str) -> object:

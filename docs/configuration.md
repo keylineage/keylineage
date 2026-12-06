@@ -101,7 +101,7 @@ A probe named in `probe_for` must also be listed in `probe`. See [probing secret
 |---|---|
 | `--exclude GLOB` (`exclude`) | Leave a path unread. `**` crosses directories. Use it for vendored code. |
 | `--address DIR=HOST/OWNER/NAME` (`address`) | A directory's path does not say which repository it is. A CI checkout is `.=github.com/OWNER/REPO`. |
-| `--deploys DIR=REPOSITORY` (`deploys`) | A directory of deployment files deploys another repository's code. Its code and its environment names are then joined. |
+| `--deploys DIR=REPOSITORY` (`deploys`) | A directory of deployment files deploys another repository's code. Its code and its environment names are then joined. `.` is the whole tree, less what a statement of a directory inside it says. |
 | `--serves HOST[/BASE]=REPOSITORY` (`serves`) | A repository serves an API that others call. Each call is joined to its routes, and the keys compared. |
 | `--var-file DIR=FILE` (`var_file`) | A Terraform root module reads a variables file that is not auto-loaded, as `terraform -var-file` does. The file's path is not kept, only its hash. |
 | `--rendered CHART=FILE` (`rendered`) | A Helm chart's templates are read through what `helm template` wrote. Render with the values the environment deploys with. |

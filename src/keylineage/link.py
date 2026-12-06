@@ -183,6 +183,9 @@ RECORD_READERS = frozenset(
     }
 )
 
+# A secret's ARN: its region, then its account.
+_SECRET_ARN = re.compile(r"arn:aws[a-z-]*:secretsmanager:([a-z0-9-]+):([0-9]{12}):secret:.+")
+
 
 def _remote_address(store: StoreDef, ref: RemoteRef) -> tuple[Node, Attrs] | str:
     """The typed address a remote key names in its store, or the reason it cannot be given."""
@@ -1290,9 +1293,11 @@ def _apply_several(
     for edge in facts.edges:
         account = dict(edge.attrs).get("account")
         if edge.kind == "read-at-runtime" and edge.dst in ids and account:
-            by_account[edge.dst] |= {
+            found = {
                 at for at, probe in enumerate(probes) if str(probe.get("account", "")) == account
             }
+            if found:  # an account no probe is of places it nowhere: every probe says what it has
+                by_account[edge.dst] |= found
     for node in references:
         means: dict[int, bool] = dict.fromkeys(by_account.get(node.id, set()), True)
         # A reference placed by nothing at all (no file, no account) means every probe of its kind.
@@ -1537,13 +1542,7 @@ def _apply_aws(
                         }
                     )
             continue
-        arn = (
-            re.fullmatch(
-                r"arn:aws[a-z-]*:secretsmanager:([a-z0-9-]+):([0-9]{12}):secret:.+", written
-            )
-            if is_secret
-            else None
-        )
+        arn = _SECRET_ARN.fullmatch(written) if is_secret else None
         asked = sorted(listed_regions["secrets" if is_secret else "parameters"])
         if arn is not None and arn[2] == account and arn[1] in asked:
             gaps.append(
@@ -1992,15 +1991,18 @@ def _apply_aws_reads(facts: Facts, record: dict, probes: Sequence[dict] = ()) ->
     file's reference is, by the name or the ARN its caller wrote: in use, and never a dead candidate.
     """
     file = _told(record.get("file"))
-    # The account the record says it read in (a newer record): with one or more probes of Secrets Manager,
-    # a read in another account means none of their secrets. An older record without an account still joins.
-    account = str(record.get("account") or "")
-    account = account if re.fullmatch(r"[0-9]{12}", account) else ""
+    # The account the record says it read in (a newer record). An older record says none, and its reads still join.
+    caller = str(record.get("account") or "")
+    caller = caller if re.fullmatch(r"[0-9]{12}", caller) else ""
     aws_probes = [probe for probe in probes if probe.get("kind") == "aws-secrets"]
     wanted = {str(probe.get("account") or "") for probe in aws_probes}
-    if aws_probes and account and account not in wanted:
-        return
     for item in record["secrets"]:
+        # An ARN names the secret's own account, whoever read it. A name is looked up in the caller's: with one or
+        # more probes of Secrets Manager, a name read in an account none of them is of means none of their secrets.
+        arn = _SECRET_ARN.fullmatch(item["secret_id"])
+        account = arn[2] if arn else caller
+        if not arn and aws_probes and account and account not in wanted:
+            continue
         secret = facts.node(aws_secret(item["secret_id"]))
         for reader in item["readers"]:
             who = facts.node(runtime_reader("aws", reader["name"], reader["address"]))
