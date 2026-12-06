@@ -669,3 +669,46 @@ def test_the_page_names_the_organisations_store_and_its_secrets(tmp_path):
 
     assert '"gh-org-store:github.com/acme"' in html and f'"{SHARED}"' in html
     assert 'a.organisation ? "Organisation " + a.organisation + ": " : ""' in html
+
+
+@pytest.mark.parametrize(
+    ("what", "said"),
+    [
+        ("its environments", "not-listed"),
+        ("an environment's secrets", "not-asked"),
+        ("an environment whose name is not plain", "names-not-plain"),
+        ("a name set aside", "listed"),  # the repository's own names: no environment's
+    ],
+)
+def test_the_store_says_whether_every_environment_s_secrets_were_listed(tmp_path, what, said):
+    document = scan(
+        work(tmp_path, names=(API,)),
+        probes=[record([repository("acme/api") | NOT_MADE[what]], {"acme": listing(ORGANISATION)})],
+    )
+    (store,) = [n for n in document["nodes"] if n["id"] == f"gh-store:{API}"]
+    assert store["attrs"]["environments"] == said
+
+
+def test_a_store_whose_environments_and_their_secrets_were_listed_says_so(tmp_path):
+    held = {"production": ["OTHER"], "staging": []}
+    document = scan(
+        work(tmp_path, names=(API,)),
+        probes=[record([repository("acme/api", environments=held)], {"acme": listing()})],
+    )
+    (store,) = [n for n in document["nodes"] if n["id"] == f"gh-store:{API}"]
+    assert store["attrs"]["environments"] == "listed"
+    env_listing = {"environment": "staging"} | listing(names_not_plain=2)
+    document = scan(
+        work(tmp_path, names=(API,)),
+        probes=[
+            record(
+                [
+                    repository("acme/api", environments=held)
+                    | {"environment_secrets": [env_listing]}
+                ],
+                {"acme": listing()},
+            )
+        ],
+    )
+    (store,) = [n for n in document["nodes"] if n["id"] == f"gh-store:{API}"]
+    assert store["attrs"]["environments"] == "names-not-plain"

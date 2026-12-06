@@ -49,6 +49,12 @@ tool's history (`cli_history`, which would keep every request and answer in
 whatever `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or the profile's `endpoint_url` say. A proxy that
 intercepts TLS, with its CA given to the tool through the profile's `ca_bundle`, can still read it.
 
+`gh` asks only github.com, or a GitHub Enterprise Server host you list in keylineage's own settings
+(`~/.config/keylineage/config.toml`, `[github] hosts`): a plan or graph that names another host is
+refused before any step runs, since `gh` would send `GH_ENTERPRISE_TOKEN` there and seal the value
+with whatever key that host gave. Only `gh` is given a GitHub token, the enterprise ones only for a
+listed host, and `gh` is given no CA of the shell's (`SSL_CERT_FILE`, `SSL_CERT_DIR`).
+
 `rotate check` and `rotate apply` add a line for each step to a log beside the plan
 (`PLAN.json.log`). The log is opened before any step runs. A link or anything but a regular file where
 it goes is refused, not written through, and the run changes nothing; so is one where a plan goes.

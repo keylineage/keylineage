@@ -302,8 +302,53 @@ secret of that name (`gh api repos/OWNER/REPO/actions/secrets/NAME`, which gives
 and never its value), so a write never adds one. GitHub gives a job an environment's secret before
 the repository's, and the graph's name does not say which a workflow reads: a copy a probe listed
 in an environment is refused, to be replaced `--by-hand`, as is an organisation's secret, whose
-write would name the repositories it is given to. Without a probe of the repository, check that no
+write would name the repositories it is given to. So is a copy a workflow reads in a job of an
+environment whose secrets no probe listed, and a copy a probe of the repository did not find in
+the repository's own listing (an organisation's, or one the login could not list). Where no probe
+listed all the repository's environments, the plan names the secret above its hash: check that no
 environment holds the name.
+
+The plan also keeps when the secret was last written (`updated_at`), and reads it again after the
+write: a write GitHub does not say landed stops the plan there, with the new key in the stores
+before it. Such plans are schema 1.1. If `gh` gives no answer in time to the write, the write may
+have landed, and GitHub keeps no old value to go back to: the new key is not deleted, and the run
+says to write the secret again, or run `introduce` again. A Databricks scope is handled the same.
+
+A credential whose writable copies are only Databricks scopes and GitHub secrets cannot be planned
+whole, since neither gives its value back to copy from: name all but one `--by-hand`, or rotate with
+`--store`.
+
+`gh` takes the value from standard input and takes newlines and carriage returns off its end. A
+secret holds at most 48 KB. A run that Dependabot starts is given Dependabot's secrets, not Actions
+secrets, under the same names: a plan writes the Actions secret alone, so replace a Dependabot
+secret of that name another way. A workflow run queued before the write is given the old value in
+all its jobs: retire the old key once the runs queued before it have finished.
+
+If the check fails, the repository holds no secret of that name, or the login cannot see the
+repository (GitHub answers 404 to both). A check that passes shows the login may read the
+repository's secrets, not that it may write them. The login `gh` uses needs:
+
+| Token | To read and write a repository's secrets |
+| --- | --- |
+| classic personal access token | `repo` |
+| fine-grained personal access token, or a GitHub App | repository permission "Secrets: Read and write" (a fine-grained token, scoped to the repositories rotated, is the safer) |
+| GitHub Enterprise Server | either of the above, for that host, through `GH_ENTERPRISE_TOKEN` or `gh auth login --hostname HOST` |
+
+The host is github.com, or a GitHub Enterprise Server host listed in keylineage's own settings,
+`$XDG_CONFIG_HOME/keylineage/config.toml` (or `~/.config/keylineage/config.toml`):
+
+```toml
+[github]
+hosts = ["ghe.example.com"]
+```
+
+A plan, a graph or a probe that names another host is refused, before any step runs and in a check
+too: `gh` sends `GH_ENTERPRISE_TOKEN` to any host that is not github.com, and seals the value with
+the public key whatever host it asks gives back. keylineage does not read `gh`'s own `hosts.yml`.
+Only `gh` is given `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN`,
+and the enterprise ones only for a listed host. `gh` is not given `SSL_CERT_FILE` or
+`SSL_CERT_DIR`, which would let another CA answer for the host. A proxy in `HTTPS_PROXY` is still
+used: the proxy sees the host, and the sealed value only inside TLS.
 
 A store named with an account and region is written in that region, and the plan first checks that
 it runs in that account. One named without them (`aws-sm:NAME`, `aws-ssm:NAME`) is written in the

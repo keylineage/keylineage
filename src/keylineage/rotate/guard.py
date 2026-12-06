@@ -21,6 +21,8 @@ Two rules of item 12 (decision ai, 2026-12-01), checked when a plan is given a g
 Without a graph neither can be told, and the plan says so over its hash. With one, the reads of a
 parameter the plan writes that name one version of it are listed over the plan, not refused
 (`pinned`): each keeps the old value until its reference is changed.
+A repository's GitHub secret the plan writes is named over the plan too, where the graph cannot say
+no environment of the repository holds the name (`environments_unlisted`).
 """
 
 from __future__ import annotations
@@ -211,5 +213,45 @@ def pinned(document: dict, stores: Sequence[str]) -> list[str]:
         return []
     return [
         "Read at one version, so kept on the old value until the reference is changed by hand (not part of the plan):",
+        *lines,
+    ]
+
+
+def environments_unlisted(document: dict, stores: Sequence[str]) -> list[str]:
+    """The repository secrets a plan writes whose repository's environments the graph has not all listed. No part of the plan.
+
+    A job is given an environment's secret before the repository's, and a plan writes the repository's alone: a copy
+    an environment is listed as holding is refused (`fanout.stores_of`). Where an environment's listing was not made,
+    or no probe listed the repository, the graph cannot say none holds the name, so it is said here.
+
+    Args:
+        document: A graph document.
+        stores: The stores the plan writes to, as their specs.
+
+    Returns:
+        Lines to print over the plan: a heading and each such secret, or none.
+    """
+    nodes = {str(node.get("id", "")): node for node in document.get("nodes", [])}
+    lines: list[str] = []
+    for store in dict.fromkeys(stores):
+        if not store.startswith("gh-secret:"):
+            continue
+        repository = store.removeprefix("gh-secret:").rsplit(":", 1)[0]
+        node = nodes.get(f"gh-store:{repository}")
+        how = ((node or {}).get("attrs") or {}).get("environments")
+        if how == "listed":
+            continue
+        lines.append(
+            f"  {bounded(store)}: "
+            + (
+                f"its repository's environments were not all listed ({bounded(str(how))})"
+                if node is not None
+                else "no probe listed its repository"
+            )
+        )
+    if not lines:
+        return []
+    return [
+        "Check that no environment holds the name: a job there is given that one, which keeps the old value (not part of the plan):",
         *lines,
     ]
