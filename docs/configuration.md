@@ -13,6 +13,31 @@ optional, and each says something the files alone cannot:
 directory builds and another runs, an OpenAPI document's servers, an Ingress's host). It applies none.
 Copy the ones you agree with into your workspace file.
 
+## Settings
+
+keylineage's own settings say what only the person who runs it may say, in a file no plan, graph or
+workspace holds: `$XDG_CONFIG_HOME/keylineage/config.toml`, or `~/.config/keylineage/config.toml`
+when `XDG_CONFIG_HOME` is not set or is not an absolute path. `~` is `$HOME` when that is an
+absolute path, else your home folder in the password database; with neither, no settings are read.
+The file is optional: without it, only github.com is asked. It holds one setting today, the GitHub Enterprise Server hosts a rotation may
+write to ([Where a rotation writes](#where-a-rotation-writes-rotate-plan-store) below):
+
+```toml
+[github]
+hosts = ["ghe.example.com"]
+```
+
+A host is lower case, with at least one dot and no port. The file is read only when it is a regular
+file owned by you, writable by no one else (`chmod 600`), and at most 64 KB. It may be a link, as
+stow, chezmoi and home-manager make one, to a file that keeps to the same rules and is yours or
+root's (home-manager's, in `/nix/store`). A chain of links is resolved whole, to the file at its
+end; that file is opened without following a link, and must be the file the link names when it is
+read. A file another user owns is refused (copy it in as your own), as is one its group or others may
+write (`chmod 600`). A
+setting keylineage does not know is refused, naming it (`[github] host is not a setting keylineage
+knows`), and so is a file it cannot read as these rules say: every `rotate check` and `rotate apply`
+of a plan that runs `gh` then stops, naming the file. A plan that runs no `gh` does not read it.
+
 ## The workspace file
 
 Every input of a scan can be named in one TOML file, so the same answer can be reproduced by anyone
@@ -250,16 +275,19 @@ A step that makes a key and stores it has an undo: it finds the new key and dele
 is left that nobody holds. What it does hangs on two things.
 
 **Was the key made?** If the program that makes the key ran and a later one failed (the store, say),
-the key was made. If the program that makes it failed or could not be started, or the step was refused
-before anything ran ("nothing was run"), it is taken to have made nothing; if it gave no answer in
-time, or was curl that sent its request and had no full answer, it may have. In those cases the vendor
-may have made the key with its answer lost, or another run of the same plan may have made one of the
-same name at the same moment, and keylineage cannot tell which.
+the key was made. If that program could not be started, or the step was refused before anything ran,
+nothing ran and nothing was made: no undo step runs, not even a find, and the step says "nothing was
+run, so nothing is undone". A key of the plan's name found then could only be another run's. If the
+program that makes the key ran and failed, it is taken to have made nothing; if it gave no answer in
+time, or was curl that sent its request and had no full answer, it may have. In those two cases the
+vendor may have made the key with its answer lost, or another run of the same plan may have made one of
+the same name at the same moment, and keylineage cannot tell which.
 
 **How is the key found?**
 
 - By the name the plan gave it (`databricks-token`'s comment, `openai-api-key`'s and
-  `pinecone-api-key`'s name, `azure-app-secret`'s display name, `langsmith-api-key`'s description). The plan shows this under the find:
+  `pinecone-api-key`'s name, `azure-app-secret`'s display name, `langsmith-api-key`'s description,
+  `datadog-api-key`'s name). The plan shows this under the find:
   "found by its name, ...". Two keys of that name fail the find. After a key surely made, the find is
   asked again for up to 90 seconds, as a listing can lag, and the key is deleted. After a step that
   may have made nothing, the find is asked once, and nothing is deleted, since a key of that name could
@@ -282,6 +310,21 @@ waits (`kubernetes-sync`); the others keep 1.0, and their hashes. A plan made by
 read as before, but its finds are taken as not by name: after a step that may have made nothing, its
 undo is not run, and the step's message gives the command that looks. A plan of schema 1.0 with a find
 by name or AWS's find of the other key, which only an unreleased build made, is refused: plan again.
+
+**What a step tells when it fails (`fails`, a plan-format addition).** A step may hold one line, at most
+300 characters of plain text (no character a quoted line may not hold, as an input, and no two spaces in a
+row), that says what its failure may mean and what to do: `datadog-api-key`'s say, for one, "if the create
+was refused for its name, ... plan the next generation (--name ...__V3)". It is sealed under the plan's hash,
+shown in the plan under its step ("if it fails: ..."), and shown after the step's own error in its report
+line and its log line, at check and apply, only when that step fails, and only once its undo is decided. It
+is kept apart from the error the undo is decided by, so it never changes what is undone. It is worded "if"
+where it cannot know which failure it follows. The log bounds the step's own error at 200 characters, as it
+always has, and logs this whole after it. A plan with one is schema 1.1. A build before this refuses it: a
+Datadog plan at its select check ("select is a list key, a field, a value and the field to take"), another
+plan holding one with "a step has an unknown field 'fails'", and keylineage 0.1.0 either by its schema. An
+undo step holds none. A step's `says` may not hold two spaces in a row either. A read may wait for the key an
+earlier step made, by the name the plan gives it (`datadog-api-key`'s `new-key-id`), as well as for a
+refresh or a rollout.
 
 ### Where a rotation writes (`rotate plan --store`)
 
@@ -309,14 +352,46 @@ listed all the repository's environments, the plan names the secret above its ha
 environment holds the name.
 
 The plan also keeps when the secret was last written (`updated_at`), and reads it again after the
-write: a write GitHub does not say landed stops the plan there, with the new key in the stores
-before it. Such plans are schema 1.1. If `gh` gives no answer in time to the write, the write may
-have landed, and GitHub keeps no old value to go back to: the new key is not deleted, and the run
-says to write the secret again, or run `introduce` again. A Databricks scope is handled the same.
+write: a write GitHub does not say landed since the plan read it stops the plan there. Such plans
+are schema 1.1. A write may land and still fail (`gh` exits 1 on a connection lost after the
+request was sent), or give no answer in time, and GitHub keeps no history of the secret to go back
+to. So after a write that failed, or one `gh` said was done and GitHub says was not, the run reads
+`updated_at` again (for up to 30 seconds while it is unchanged; a read that fails otherwise is asked
+once more) before it decides:
+
+- **written**: the secret holds the new key, which is kept, and the run goes on;
+- **not written, after GitHub answered with a 4xx**: the first line `gh` writes of its failure
+  gives GitHub's status (`HTTP 422: …`), and a 4xx says GitHub refused the write, so the secret
+  keeps the old key, and the new one is deleted. The run then reads `updated_at` once more: if it
+  has now changed, the write landed after all, the secret holds the key just deleted, and the run
+  says to run introduce again. Of what `gh` writes, only that status is kept;
+- **not written, after a 5xx, a lost connection or no answer, or after `gh` said it wrote**: `gh`
+  exits 1 on any failure, and a write cut off may still land, and `gh`'s own word is stronger than
+  an unchanged read. Nothing is deleted;
+- **the read fails** (its words are shown as `gh said: …`), or its `gh` cannot start: nothing is
+  deleted.
+
+Where nothing is deleted, the run says this run made the key (its name and id), and to look with
+the `gh api ... --jq .updated_at` read: if it still prints the value the plan kept, delete the key
+with the command it gives and run the plan again; if not, keep it: introduce is then done, and the
+old key is retired once what reads the store uses the new one. A plan made before that read was
+added still loads and runs: its run says to look with the same read, and to compare the time it
+prints with the time the step began.
+
+A later store (one copied from the first) is read again the same way. Written, the run goes on;
+otherwise the first store holds the new key, and the run gives the command that copies it again,
+the step's own (`vault kv get ... | gh secret set ...`, which holds no value).
+
+A Databricks scope as the first store has no such read: after a write that failed or gave no
+answer, nothing is deleted, the run names the new key and its delete command, and says to look with
+`databricks secrets list-secrets SCOPE -o json`: if the key's `last_updated_timestamp`
+(milliseconds since the epoch) is earlier than the time the run gives, when the step began by the
+machine's clock, the store was not written. As a later store, its failed write leaves the new key in
+the first store, and the run gives the command that copies it again.
 
 A credential whose writable copies are only Databricks scopes and GitHub secrets cannot be planned
 whole, since neither gives its value back to copy from: name all but one `--by-hand`, or rotate with
-`--store`.
+`--store`, naming first a store that gives its value back.
 
 `gh` takes the value from standard input and takes newlines and carriage returns off its end. A
 secret holds at most 48 KB. A run that Dependabot starts is given Dependabot's secrets, not Actions
@@ -324,31 +399,33 @@ secrets, under the same names: a plan writes the Actions secret alone, so replac
 secret of that name another way. A workflow run queued before the write is given the old value in
 all its jobs: retire the old key once the runs queued before it have finished.
 
-If the check fails, the repository holds no secret of that name, or the login cannot see the
-repository (GitHub answers 404 to both). A check that passes shows the login may read the
-repository's secrets, not that it may write them. The login `gh` uses needs:
+If the check fails, the repository holds no secret of that name, or the login, or its token, may not
+read it (GitHub answers 404 to all three, a token missing a scope included). A check that passes
+shows the login may read the repository's secrets, not that it may write them. The user behind the
+login needs collaborator access to the repository, whatever the token's scope, and the token needs:
 
 | Token | To read and write a repository's secrets |
 | --- | --- |
 | classic personal access token | `repo` |
 | fine-grained personal access token, or a GitHub App | repository permission "Secrets: Read and write" (a fine-grained token, scoped to the repositories rotated, is the safer) |
 | GitHub Enterprise Server | either of the above, for that host, through `GH_ENTERPRISE_TOKEN` or `gh auth login --hostname HOST` |
+| GitHub Enterprise Cloud with data residency (`*.ghe.com`) | either of the above, through `GH_TOKEN` or `gh auth login --hostname HOST`; the host must still be listed in the settings |
 
-The host is github.com, or a GitHub Enterprise Server host listed in keylineage's own settings,
-`$XDG_CONFIG_HOME/keylineage/config.toml` (or `~/.config/keylineage/config.toml`):
+The host is github.com, or a host listed in keylineage's [settings](#settings) (`[github] hosts`).
+A plan, a graph or a probe (`probe github-actions-secrets --host`) that names another host is
+refused, before any step runs and in a check too: `gh` sends `GH_ENTERPRISE_TOKEN` to every host but github.com and its subdomains, `*.ghe.com`
+and `github.localhost`, and seals the value with the public key whatever host it asks gives back.
+keylineage does not read `gh`'s own `hosts.yml`. Every `gh` command of a plan, a write or a read,
+in a step or an undo, must be the one keylineage writes for its store, whole, or the plan is refused
+before any step: an option added to it (`-R`, `--repo=`, a URL given to `gh api`) would send the
+token and the value elsewhere.
 
-```toml
-[github]
-hosts = ["ghe.example.com"]
-```
-
-A plan, a graph or a probe that names another host is refused, before any step runs and in a check
-too: `gh` sends `GH_ENTERPRISE_TOKEN` to any host that is not github.com, and seals the value with
-the public key whatever host it asks gives back. keylineage does not read `gh`'s own `hosts.yml`.
 Only `gh` is given `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN`,
-and the enterprise ones only for a listed host. `gh` is not given `SSL_CERT_FILE` or
-`SSL_CERT_DIR`, which would let another CA answer for the host. A proxy in `HTTPS_PROXY` is still
-used: the proxy sees the host, and the sealed value only inside TLS.
+and the enterprise ones only for a listed host, in a plan and a probe alike. `repos` gives them to
+`gh` alone, not `glab`, and to `git` only for a GitHub host, whose credential helper is `gh`. `gh` is not given `GH_HOST` or `GH_REPO`, nor
+`SSL_CERT_FILE` or `SSL_CERT_DIR`, which would let another CA answer for the host: on Linux, a
+GitHub Enterprise Server host's CA, or a proxy's, must be in the system trust store. A proxy in
+`HTTPS_PROXY` is still used: the proxy sees the host, and the sealed value only inside TLS.
 
 A store named with an account and region is written in that region, and the plan first checks that
 it runs in that account. One named without them (`aws-sm:NAME`, `aws-ssm:NAME`) is written in the
@@ -358,11 +435,41 @@ Before any step runs, in `rotate check` too, the plan asks the aws tool whether 
 passes through keeps the tool's history (`aws configure get cli_history`). With `cli_history =
 enabled` the tool keeps every request and answer, the new key's value in them, in
 `~/.aws/cli/history/history.db`, so the plan stops: turn it off with `aws configure set cli_history
-disabled`. `copies verify` reads no AWS copy under such a profile. Every `aws` command goes to AWS's
-own endpoint: `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_<SERVICE>` are not given to it, nor is
-`AWS_CA_BUNDLE`, and an `endpoint_url` in the profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`).
-A `ca_bundle` in the profile, and a proxy in `HTTPS_PROXY`, are still used: a proxy that intercepts
-TLS, with its CA given to the tool, can read what the tool sends.
+disabled`. `copies verify` and `copies find --read-values` read no AWS copy under such a profile.
+Every `aws` command keylineage runs is also given `AWS_CLI_HISTORY_FILE=/dev/null`, so it keeps no
+history whatever the profile says.
+
+**Nothing is run against a stand-in for AWS.** Every `aws` command keylineage runs goes to AWS's
+own endpoint: `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` and `AWS_DATA_PATH` (whose endpoint rule sets
+may name any host) are not given to the tool, and an `endpoint_url` or `services` section in the
+profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`). So where `AWS_ENDPOINT_URL` is set,
+or `AWS_ENDPOINT_URL_<SERVICE>` of a service the commands call (`IAM`, `SECRETS_MANAGER`, `SSM`
+and `STS`; a probe's `EC2` and `CLOUDTRAIL` too; and always `STS`, `SSO`, `SSO_OIDC` and `SIGNIN`,
+which the tool may ask for a profile's credentials; another service's, such as `_S3`, stops nothing),
+or a profile the `aws` commands run under names an `endpoint_url`, a `services` section (whatever
+services it names), a `data_path` or a `ca_bundle` (`aws configure get endpoint_url`, `services`,
+`data_path`, `ca_bundle`),
+as for LocalStack or moto, nothing is run: `rotate check` and `rotate
+apply` stop before the first step, `copies verify` and `copies find --read-values` read no AWS
+copy (each is "not compared", with the reason), and `probe aws-secrets` and `probe
+aws-secret-reads` stop before their first `aws` command. Run them where none is set, against the
+account you mean. A question that ends with 0 or 1 and prints nothing is a setting not set, whatever
+the tool writes to stderr; it is asked with `AWS_EC2_METADATA_DISABLED=true`, so the tool asks no
+instance metadata service for a region. The same holds where `~/.aws/cli/alias` names an alias for
+a command keylineage runs (a top-level one, such as `ssm`, or a `[command ssm]` section, or one of
+`configure`), which the tool would run in its place, or is not a regular file or cannot be read;
+and where `~/.aws/models` is there at all: a service's model there, or `partitions.json` at its root,
+may name any host. Both are under
+`$HOME`, whatever `AWS_CONFIG_FILE` says. A plugin the config's `[plugins]` section loads is not
+looked at: it runs inside the tool. A proxy in `HTTPS_PROXY` is still used; with no CA given to the
+tool, one that intercepts TLS is not trusted.
+
+A plan's `aws` command gives the tool none of its own options but `--profile`, `--region`,
+`--output` and `--query`, each spelled whole: one that gives `--endpoint-url`, `--ca-bundle`,
+`--no-verify-ssl`, `--debug` or any other, in either form, abbreviated (`--prof` included), or
+before the service, is refused when the
+plan is read, and again once filled in, before the step runs. Each `aws` command is not yet
+compared whole with the one keylineage writes, as a `gh` or `curl` command is.
 
 #### A Parameter Store parameter
 
@@ -371,11 +478,13 @@ written in the account that owns it. Before it is written, the plan reads its ty
 tier, and none of its value (`aws ssm describe-parameters`, filtered to its exact name): a parameter
 that is not there, or is not a SecureString, stops the plan before any key is made, and the write
 names the key and tier it read, so that neither changes. What `put-parameter --overwrite` keeps,
-and what can make it fail once the key is made (the undo then deletes the key, as for any store
-written first):
+and what can make it fail once the key is made (the undo then deletes the key when the parameter
+is the first store; as a later store, the stores before it keep the new key):
 
 - **Its policies.** "All existing policies are preserved until you send new policies" (PutParameter),
   and the plan sends none: an `Expiration` policy deletes the parameter, the new key in it, on its date.
+- **A policy that denies `ssm:Overwrite`.** The read before cannot see it: the write is refused
+  after the key is made.
 - **Its history.** The old value stays as an earlier version until 100 newer versions push it out.
   If 100 versions are there and the oldest has a label, the write fails instead
   (`ParameterMaxVersionLimitExceeded`): move the label to a newer version first.
@@ -607,6 +716,99 @@ What to know before you run it:
 
 The listing of keys has no pages, so every key is read.
 
+### A Datadog API key (`rotate plan datadog-api-key`)
+
+Datadog's API is asked with `curl`, as OpenAI's and LangSmith's are. Every Datadog request sends two keys,
+and `curl` reads each from the environment itself: an API key of the organization, `DATADOG_ADMIN_API_KEY`,
+sent as `DD-API-KEY`, and an application key, `DATADOG_ADMIN_APP_KEY`, sent as `DD-APPLICATION-KEY`. Neither
+is on a command line or in a plan, and keylineage never reads them. `--dd-site` names the site whose API is
+asked, as `DD_SITE` does: `datadoghq.com` (US1, the default), `us3.datadoghq.com`, `us5.datadoghq.com`,
+`datadoghq.eu`, `ap1.datadoghq.com`, `ap2.datadoghq.com`, `uk1.datadoghq.com`, `ddog-gov.com` (US1-FED) or
+`us2.ddog-gov.com` (US2-FED); the host is `api.` and the site.
+
+Which keys to give it:
+
+- **The application key holds the permissions.** Use one of a service account whose role holds only
+  `api_keys_read`, `api_keys_write` and `api_keys_delete`, or an application key scoped to them, if Datadog
+  lets you scope one so (not confirmed: its list of scopes does not name them). `api_keys_read` alone lets its
+  holder read every API key's value: keylineage asks only for the listing, which holds none, but the key can.
+- **The API key must not be the one being rotated:** retire deletes that one, and every request after it
+  would fail. Use a low-value key of the same organization. keylineage cannot tell which key it is sent, since
+  it never reads it; retire's delete step says so.
+- **An access token, and why not `Authorization: Bearer`.** Datadog's documentation says a Personal or
+  Service Access Token (`ddpat_…`, `ddsat_…`) is taken in `DD-APPLICATION-KEY`, and that the API key is then
+  not checked: any value that is not empty does, though `DATADOG_ADMIN_API_KEY` must still be set. Such a
+  token must be given scopes, and whether any scope reaches the API-key endpoints is not confirmed: Datadog's
+  own curl examples for listing, making and deleting API keys send a token as `Authorization: Bearer`, but its
+  API reference lists no Bearer scheme on those requests and no `api_keys_*` scope. Not run here; keylineage
+  sends the key pair until the scopes are confirmed.
+
+Nothing of an API key is carried over but two settings, each given as the key listing gives it for the old
+key: whether it serves Remote Configuration, `--dd-remote-config true` or `false`
+(`remote_config_read_enabled`), and, if you give it, its category, `--dd-category` (`category`; without it
+the new key is made in Datadog's default). The plan checks the old key has each before anything is made,
+makes the new key so, and retire checks the new key has them. The old key's Remote Configuration is not
+checked again at retire: it is about to be deleted. The listing is the request keylineage sends:
+
+```sh
+read -rs DATADOG_ADMIN_API_KEY   # typed, not shown, not in the history; a shell variable, not exported
+read -rs DATADOG_ADMIN_APP_KEY
+DATADOG_ADMIN_API_KEY="$DATADOG_ADMIN_API_KEY" DATADOG_ADMIN_APP_KEY="$DATADOG_ADMIN_APP_KEY" curl --disable \
+  --silent --show-error --fail --proto =https --max-time 60 \
+  --variable %DATADOG_ADMIN_API_KEY --expand-header 'DD-API-KEY: {{DATADOG_ADMIN_API_KEY}}' \
+  --variable %DATADOG_ADMIN_APP_KEY --expand-header 'DD-APPLICATION-KEY: {{DATADOG_ADMIN_APP_KEY}}' \
+  --request GET 'https://api.datadoghq.com/api/v2/api_keys?page%5Bsize%5D=100&sort=name'
+```
+
+Each key is listed with its `id` and, in `attributes`, its `name`, `last4`, `category` and
+`remote_config_read_enabled`, never its value. The new key's name is its name by the policy, then its
+generation, as for LangSmith: a key keylineage did not make is replaced by `__V1`, then each rotation is a later
+generation. Retire is given the same `--name`, and deletes nothing unless the new key has it:
+
+```sh
+keylineage rotate plan datadog-api-key --old-key OLD_KEY_ID --dd-remote-config true \
+  --name DATADOG__PROD__AGENT__V1 --store 'vault:[secret]ml/datadog#api_key' --out datadog.json
+DATADOG_ADMIN_API_KEY="$DATADOG_ADMIN_API_KEY" DATADOG_ADMIN_APP_KEY="$DATADOG_ADMIN_APP_KEY" \
+  keylineage rotate apply datadog.json --approve HASH
+keylineage rotate plan datadog-api-key --phase retire --old-key OLD_KEY_ID --new-key NEW_KEY_ID \
+  --dd-remote-config true --name DATADOG__PROD__AGENT__V1 --out retire.json
+```
+
+`--dd-site`, `--dd-remote-config` and `--dd-category` are this recipe's: another recipe refuses them.
+
+What to know before you run it:
+
+- **Every read is of the listing**, one page of 100 keys by name: never of one key, which Datadog answers
+  with its value (a plan that asks for one is refused, at apply as at check). The plan's first Datadog reads
+  stop it when one page would not hold every key: the count Datadog gives (`meta.page.total_filtered_count`)
+  and the page after, which must be empty. Introduce needs room for the key it makes, so 99 keys at most.
+  Either failing says so: delete unused keys first.
+  An organization holds as many keys as the listing's `meta.max_allowed` says, 50 unless Datadog has raised it.
+- **Names are unique** in an organization, Datadog says, so a run that already made its key stops at
+  `not-already-made`, and a key made but not stored is found by its name and deleted.
+- **A deleted key's name may be held.** Datadog's UI keeps a revoked key, listed, for 7 days. If the name of
+  a key that was deleted is still taken (the plan stops at `not-already-made`, or Datadog refuses the create),
+  plan the next generation: `--name DATADOG__PROD__AGENT__V3` follows `V1` when `V2` was deleted. The old key
+  may be any earlier generation of the name. If `not-already-made` stops a plan that already ran to its end,
+  its key is the one listed: plan retire with `--new-key` and that id. The run's report says so where it
+  applies, and a refused create shows the status Datadog answered (`api.datadoghq.com answered 409`), so a
+  name refused can be told from a permission missing (403).
+- **A new or deleted key takes a few seconds** to reach all of Datadog: until then a new key may be refused
+  with a 401 or 403, and a deleted one may still be taken. `new-key-id` asks the listing again for a minute (no other recipe's find waits).
+  If it still does not show the key, the report says the key was made and stored in the first store, and not
+  copied: find its id by its name in the listing. Run retire only once every consumer uses the new key.
+- **Not carried over:** whether a key may enroll a Private Action Runner (Datadog does not take it when it
+  makes a key).
+- **A deleted key**: keylineage cannot undo a delete. Datadog's UI can restore a revoked key for 7 days;
+  whether a key deleted through the API is one it keeps is not documented. A retire whose delete answers 404
+  says the old key is no longer there.
+- **An application key is not rotated** by this recipe.
+- **Not yet run against Datadog itself.** Every request was checked against Datadog's API reference (its
+  OpenAPI document) and a stand-in, not against a live organization. Not known until then: that key ids are
+  lower-case UUIDs (from the reference's examples; a plan given another id is refused before it is made),
+  which categories Datadog uses, whether an API delete revokes or removes a key, and whether a revoked key's
+  name may be used again before its 7 days.
+
 ### Between introduce and retire: Kubernetes (`rotate plan kubernetes-sync`)
 
 Once `introduce` has written the new key to Vault or AWS Secrets Manager, a cluster still holds the old
@@ -811,8 +1013,55 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   are refused: `deploy/**` or `**/*.yaml` in prod takes in dev's overlay too, and so does a glob naming
   one of dev's files. Two that name a folder by the same glob deploy it to two clusters, and each plan
   has its objects: one overlay both declare, or plain `shared/**` manifests beside each one's own
-  overlay. A render both declare is the same bytes deployed to both. Each such plan lists them in its
-  inputs as `shared`, naming the other environment, sealed with its hash.
+  overlay, or a file both name. The same glob counts so only when:
+  - It takes in at most one unit: a folder the graph's objects were read in (a plain folder, or an
+    overlay with the bases it takes in), each as it is; or one the scan recorded as holding a
+    kustomization file (by another name, where that folder gives it for one of kustomize's own, a link to one included, and a linked folder that leads
+    out of the root or to nothing) that no object was read in and that holds no unit. A base the
+    glob deploys with the one kustomization taking it in is that one's: `deploy/**` over
+    `deploy/base` and the one overlay `deploy/overlays/prod` that takes it in is one unit. Whether a
+    base is deployed on its own too, the tree cannot say, so a kustomization another takes in counts
+    on its own unless it takes in no other (an overlay of a base always counts, as one chained on
+    another, `resources: [../stage]`, may be deployed itself), and each kustomization taking it in
+    is taken in by the glob too, takes in nothing else, and is in another folder (`overlays/stage`
+    taking in `../prod` takes in a sibling, not a base). So a kustomization that only one other
+    takes in, and that takes in nothing itself, is taken as that one's base: if it is also deployed
+    on its own, name it by a glob of its own in each environment. No path tells such a base from an
+    overlay one folder down taking in another (`envs/stage/eu` taking in `../../prod`), so each base
+    taken so is said over each plan, and sealed in it as a `folded_NN` input, said again at check and
+    apply: "envs/prod is taken as a base of envs/stage/eu, deployed with it by environments prod and
+    stage (the glob 'envs/**'): if envs/prod is deployed on its own, name it by a glob of its own in
+    each". Read it before approving. A kustomization that takes in several (an
+    aggregator listing each overlay for CI or an app of apps, or an overlay of two bases) is never
+    one with them: if only it is deployed, name its folder alone in both (`deploy/all/**`);
+    otherwise plan each environment on its own, as what it takes in is read in its unit alone. So
+    with an aggregator, each environment naming only its own overlay is taken, but neither plan
+    holds the base's ExternalSecret, and each says so in a not-handled line. Where each overlay is
+    one environment's own (two overlays over the same two bases), narrow the glob in each to that
+    environment's own overlay. A
+    kustomization file above two overlays never makes them one, whether it takes them in, is taken
+    in by them (`k8s/` a base, `k8s/stage` and `k8s/prod` each taking `..`), or neither (an empty
+    one, a link to nothing). `overlays/**`
+    in both takes in each one's own overlay, and `**/common.yaml` each one's own `common.yaml`. If
+    both do deploy each of several folders (`shared/app1`, `shared/app2`), name each by a glob of its
+    own in each. Chained overlays (prod's `resources: [../stage]`) are kept apart by no glob, as
+    stage's objects are read only in prod's unit: plan stage on its own, a workspace that declares
+    only stage, with the paths it deploys (`overlays/stage/**` and `base/**`), and prod on its own
+    too; retire the old key only once both plans have run.
+  - Or the two name the same `paths`, one set of manifests deployed to two clusters, and the glob
+    takes in at most one kustomization: `*.yaml` in a flat repo, or `k8s/**` over plain folders.
+  - And neither environment takes the object in by another glob of its own too: with `shared/**` in
+    both and `shared/es.yaml` in prod as well, prod claims that file as its own. Drop the extra glob,
+    or name it in the other environment too.
+
+  Which folders hold a kustomization, and which kustomizations each takes in, is what the scan
+  recorded in the graph (`kustomizations` and `kustomization_resources`, graph schema 1.9), never the tree as it
+  is when the plan is made, so a workspace of several roots, a linked overlay folder and a graph
+  scanned elsewhere are judged alike. Where the workspace declares two or more environments, a graph
+  without that record, or of schema 1.9 with it missing or not of folders, is refused by
+  `--credential`: scan again. A render both declare is the same bytes deployed to both.
+  Each such plan lists what it shares in its inputs as `shared`, naming the other environment, sealed
+  with its hash.
 - **Which objects are an environment's.** An ExternalSecret or a workload is an environment's when
   its file matches one of its `paths`, or when it is read in a unit that does. Kustomize: the scan
   follows an overlay's `resources` and `bases` inside the tree, and reads a base once in the unit
@@ -828,8 +1077,11 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with
   --external-secret". Name it by its name in the cluster, in a plan of that environment alone. A graph
   scanned by a keylineage before graph schema 1.8 does not list them, and `--credential` refuses it:
-  scan again. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
-  overlay of the same base) is that overlay's, never the environment's own. A remote base (`git::`, `github.com/...`) is not followed, and is
+  scan again. One before 1.9 does not record the kustomizations, and is refused where the workspace
+  declares two or more environments. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
+  overlay of the same base) is that overlay's, never the environment's own; nor is one a renamed
+  ExternalSecret writes the same as one of that name an unrenamed ExternalSecret of the environment
+  writes, so the renamed one is still listed. A remote base (`git::`, `github.com/...`) is not followed, and is
   listed. A transform the scan does not apply (`patches`, `components`, `replacements` and the rest)
   is listed, as before.
 - **A chart.** A chart's templates are the same files in every environment, so a chart is told apart

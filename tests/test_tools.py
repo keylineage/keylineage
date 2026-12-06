@@ -8,7 +8,7 @@ import pytest
 
 from keylineage import probe as probe_module
 from keylineage.cli import main
-from keylineage.rotate import http, langsmith
+from keylineage.rotate import datadog, http, langsmith
 from keylineage.tools import NEEDS, TOOLS, check, report
 
 TOKEN = "gho_PLANTEDTOKEN0123456789"
@@ -203,3 +203,28 @@ def test_langsmith_s_admin_key_is_asked_for_by_its_own_name(monkeypatch):
     assert able and "  LANGSMITH_ADMIN_KEY set\n" in text and TOKEN not in text
     # Every region's vendor reads the one variable the recipe asks for.
     assert {http.VENDORS[v].variable for v in langsmith.REGIONS.values()} == {"LANGSMITH_ADMIN_KEY"}
+
+
+def test_datadog_s_two_keys_are_each_asked_for_by_name(monkeypatch):
+    run, _ = machine({"curl": "curl 8.7.1 (x)"}, {})
+    both = {"DATADOG_ADMIN_API_KEY": TOKEN, "DATADOG_ADMIN_APP_KEY": TOKEN}
+    text, able = report(run, "rotate datadog-api-key", both)
+    assert (
+        able and "  DATADOG_ADMIN_API_KEY set\n" in text and "  DATADOG_ADMIN_APP_KEY set\n" in text
+    )
+    assert TOKEN not in text
+    # Either one missing or empty is not ready, and the message names the one.
+    for missing in both:
+        text, able = report(run, "rotate datadog-api-key", both | {missing: ""})
+        assert not able
+        assert (
+            f'  {missing} not set: read -rs {missing}, then run {missing}="${missing}" keylineage ...\n'
+            in text
+        )
+    # Every site's vendor reads the same two variables.
+    assert {http.VENDORS[v].keys for v in datadog.SITES.values()} == {
+        (
+            ("DATADOG_ADMIN_API_KEY", "DD-API-KEY: {{DATADOG_ADMIN_API_KEY}}"),
+            ("DATADOG_ADMIN_APP_KEY", "DD-APPLICATION-KEY: {{DATADOG_ADMIN_APP_KEY}}"),
+        )
+    }

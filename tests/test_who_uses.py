@@ -778,7 +778,14 @@ REFUSED = [
     ),
     ('[same]\n"aws-sm:a" = [3]\n', "'3' is not a read as who-uses names one"),
     ('[same]\n"aws-sm:a" = ["env: "]\n', "is not a read as who-uses names one"),
-    ('[same]\n"aws-sm:a" = ["env:r:\\u202eN"]\n', "is not a read as who-uses names one"),
+    (
+        '[same]\n"aws-sm:a" = ["env:r:\\u202eN"]\n',
+        "[same] aws-sm:a: an entry holds a control, invisible or format character (U+202E): remove it",
+    ),
+    (
+        '[same]\n"aws-sm:a\\u2800" = ["env:r"]\n',
+        "[same]: an entry holds a control, invisible or format character (U+2800): remove it",
+    ),
     (
         '[same]\n"aws-sm:a" = ["env:r:N"]\n[other]\n"aws-sm:a" = ["env:r:N"]\n',
         "env:r:N is stated of aws-sm:a under [same] and under [other]: say it once",

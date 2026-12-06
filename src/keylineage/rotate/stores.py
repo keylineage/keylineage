@@ -45,8 +45,8 @@ made. A read that fails may also be a repository the login cannot see, which Git
 that is not there.
 
 The host is github.com, or one the person running keylineage listed in its settings (`settings.py`):
-never one only a plan or a graph names, since `gh` sends `GH_ENTERPRISE_TOKEN` to any host but
-github.com, and seals the value with whatever public key the host it asks gives back. `gh` alone is
+never one only a plan or a graph names, since `gh` sends `GH_ENTERPRISE_TOKEN` to every host but
+github.com (its subdomains, `*.ghe.com` and `github.localhost` take `GH_TOKEN`), and seals the value with whatever public key the host it asks gives back. `gh` alone is
 given the GitHub tokens, and the enterprise ones only for a listed host (`run._environment`).
 
 A Parameter Store parameter is written with `put-parameter --overwrite --value file:///dev/stdin`.
@@ -78,7 +78,9 @@ from dataclasses import dataclass
 
 from .. import settings
 from ..vault_probe import MOUNT
-from .plan import NOT_EMPTY, STRIP_NEWLINES, PlanError
+from .base import NOT_EMPTY, STRIP_NEWLINES, PlanError
+from .http import ENTERPRISE_TOKENS as ENTERPRISE_TOKENS
+from .http import GITHUB_TOKENS as GITHUB_TOKENS
 
 _AWS_ID = re.compile(r"[A-Za-z0-9/_+=.@:][A-Za-z0-9/_+=.@:-]{0,2047}")
 # A secret one of several AWS probes listed, named by its account and region (`aws-sm:[ACCOUNT/REGION]NAME`).
@@ -91,9 +93,10 @@ _SSM = re.compile(_SSM_NAME)
 _SSM_SCOPED = re.compile(_AWS_PLACE + _SSM_NAME)
 # One parameter, by its exact name: unfiltered, `describe-parameters` lists them all.
 SSM_FILTER = re.compile("Key=Name,Option=Equals,Values=" + _SSM_NAME)
-# A KMS key as a parameter names it (`^([a-zA-Z0-9:/_-]+)$`, 1 to 256 characters, PutParameter): a key id, a key ARN,
-# an alias or an alias ARN. Never an option, a file or a URL.
-SSM_KEY = r"(?!.*://)[A-Za-z0-9:/_][A-Za-z0-9:/_-]{0,255}"
+# A KMS key as a parameter names it (`^([a-zA-Z0-9:/_-]+)$`, PutParameter): a key id, a key ARN, an alias or an alias
+# ARN. An alias is at most 256 characters, `alias/` included; its ARN adds about 40, so at most 300 are taken (the
+# logic re-check of #24, 3). Never an option, a file or a URL.
+SSM_KEY = r"(?!.*://)[A-Za-z0-9:/_][A-Za-z0-9:/_-]{0,299}"
 SSM_TIERS = r"Standard|Advanced"
 _KV = re.compile(
     r"(?P<vault>[A-Za-z0-9][A-Za-z0-9-]{2,23})/(?P<name>[0-9A-Za-z][0-9A-Za-z-]{0,126})"
@@ -114,13 +117,9 @@ _GH_SECRET = re.compile(
     r"(?P<repo>(?P<host>[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)/(?P<owner>[A-Za-z0-9][A-Za-z0-9-]{0,38})"
     r"/(?P<name>(?!\.\.?:)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99})):(?P<secret>(?!GITHUB_)[A-Z_][A-Z0-9_]{0,254})"
 )
+# The most of a store's spec or name a step's text gives: two in one line, and the rest of the line, fit `MAX_TEXT`.
+SHOWN = 60
 KINDS = ("aws-sm", "aws-ssm", "azure-kv", "databricks", "gh-secret", "vault")
-# The variables `gh` takes a token from: github.com's (and its tenancies'), then every other host's. No other program a
-# plan runs is given any, and `gh` is given the enterprise ones only for a host the settings list (`run._environment`).
-GITHUB_TOKENS = frozenset(
-    {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
-)
-ENTERPRISE_TOKENS = frozenset({"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"})
 # What a read of a GitHub secret prints: its name, or when it was last written (`updated_at`), never more.
 GITHUB_FIELDS = (".name", ".updated_at")
 # When a GitHub secret was last written, as GitHub's REST API gives it.
@@ -247,6 +246,15 @@ class Store:
         """
         return f"{self.kind}:{self.address}"
 
+    @property
+    def shown(self) -> str:
+        """The store's spec as a step's text names it: its start and its end, where it is too long for one line.
+
+        Returns:
+            The spec, or its first and last `SHOWN // 2` characters about an ellipsis: the command names it in full.
+        """
+        return shown(self.spec)
+
     def put(self) -> tuple[str, ...]:
         """The command that stores what it reads from standard input, and prints nothing of it.
 
@@ -294,6 +302,17 @@ class Store:
             "az", "keyvault", "secret", "set", "--vault-name", vault, "--name", name,
             "--file", "/dev/stdin", "--encoding", "utf-8", "--output", "none",
         )  # fmt: skip
+
+    def writers(self) -> tuple[tuple[str, ...], ...]:
+        """Every command keylineage writes a value to this store with: what a step that carries one may end in.
+
+        A plan read back is held to these (`plan.value_refusal`), compared whole: a writer built anywhere but here is
+        refused when its plan is loaded, so one added to a recipe is added here, where that check finds it.
+
+        Returns:
+            The commands, each as `put` gives it, before a plan pins it to its Vault server or Databricks profile.
+        """
+        return (self.put(),)
 
     def get(self) -> tuple[str, ...]:
         """The command that prints the stored value. Only ever run with its output joined to a writer.
@@ -363,6 +382,27 @@ def ssm_query(name: str) -> str:
     return f"Parameters[?Name=='{name}' && Type=='SecureString'].{{KeyId: KeyId, Tier: Tier}} | [0]"
 
 
+def shown(text: str, of: str = "") -> str:
+    """A name as a step's text gives it: whole, or its start and end about its length and a short hash.
+
+    A step's text is one short line (`plan.Step`); a parameter's name may be 1011 characters. Its command names it whole;
+    the length and the hash tell two long names apart that differ only in their middle (the contract re-check of #24).
+
+    Args:
+        text: A store's spec, or a name.
+        of: The spec of the store the name is of: what is measured and hashed, so that a store shows one length and
+            hash in every step, by name or by spec (the logic re-check of #24, 2). The text itself when empty.
+
+    Returns:
+        The text whole, when at most `SHOWN` characters; else `START…(LENGTH, #HASH)…END`, of the spec.
+    """
+    if len(text) <= SHOWN:
+        return text
+    spec = of or text
+    digest = hashlib.sha256(spec.encode("utf-8")).hexdigest()[:6]
+    return f"{text[:24]}…({len(spec)}, #{digest})…{text[-23:]}"
+
+
 def parse(spec: str, default_kind: str = "") -> Store:
     """A store from its name. A name with no kind in front takes `default_kind`, if the recipe has one.
 
@@ -392,10 +432,11 @@ def parse(spec: str, default_kind: str = "") -> Store:
     if kind == "vault" and _VAULT.fullmatch(address):
         return Store(kind, address)
     if kind == "gh-secret" and (found := _GH_SECRET.fullmatch(address)):
-        if found["host"] not in github_hosts():
+        # github.com is always allowed: the settings are read only for another host (the contract re-check of #25).
+        if found["host"] != settings.GITHUB and found["host"] not in github_hosts():
             raise PlanError(
                 f"gh-secret:{address}: {found['host']} is not github.com, nor a host listed in keylineage's settings "
-                f"([github] hosts in {settings.path()}): a GitHub Enterprise Server host is written to only once listed there"
+                f"([github] hosts in {settings.shown()}): a GitHub Enterprise Server host is written to only once listed there"
             )
         return Store(kind, address)
     raise PlanError(
@@ -412,6 +453,10 @@ def parse(spec: str, default_kind: str = "") -> Store:
     )
 
 
+class SettingsError(PlanError):
+    """keylineage's settings are there and could not be read: said as they are, wherever a store is judged."""
+
+
 def github_hosts() -> frozenset[str]:
     """The GitHub hosts keylineage's settings allow (`settings.github_hosts`), or why they could not be read.
 
@@ -424,24 +469,61 @@ def github_hosts() -> frozenset[str]:
     try:
         return settings.github_hosts()
     except ValueError as err:
-        raise PlanError(str(err)) from None
+        raise SettingsError(str(err)) from None
 
 
 def github_host(command: tuple[str, ...]) -> str:
     """The host a `gh` command asks, as a plan writes one: its `--hostname`, or the host of its `--repo`; else empty.
 
+    Empty, too, where the command names a host any other way gh takes one (`-R`, `--repo=`, `--hostname=`, a URL),
+    or names one twice: gh takes the last, which a check of the first would not see (the security re-check of #20).
+
     Args:
         command: A command starting with `gh`.
 
     Returns:
-        The host, or an empty string when the command names none, or names it twice.
+        The host, or an empty string when the command names none, names it twice, or names it otherwise.
     """
+    if any(
+        word.startswith(("-R", "--repo=", "--hostname=", "https:", "http:")) for word in command
+    ):
+        return ""
     named = [
         value if option == "--hostname" else value.split("/", 1)[0]
         for option, value in itertools.pairwise(command)
         if option in ("--hostname", "--repo")
     ]
     return named[0] if len(named) == 1 else ""
+
+
+def _github_store(repository: str, name: str) -> Store | None:
+    """A GitHub secret's store as its commands name it, by its shape alone: the host is checked once, apart."""
+    found = _GH_SECRET.fullmatch(f"{repository}:{name}")
+    return Store("gh-secret", found.group(0)) if found else None
+
+
+def github_store(command: tuple[str, ...]) -> Store | None:
+    """The store a `gh` command a plan makes writes or reads, when it is one of them, whole; else None.
+
+    Every `gh` command is compared whole with what its store makes (`Store.put`, `Store.described`), the writes too:
+    an option a plan adds (`-R evil.example/o/r`, a URL for `api`) would send the token, and the value sealed with
+    another host's key, elsewhere (the security and logic re-checks of #20).
+
+    Args:
+        command: A command starting with `gh`.
+
+    Returns:
+        The store, or None.
+    """
+    if len(command) == 8 and command[1:3] == ("secret", "set"):
+        store = _github_store(command[5], command[3])
+        return store if store is not None and store.put() == tuple(command) else None
+    if len(command) == 9 and command[6].count("/") == 5:
+        _, owner, repository, _, _, name = command[6].split("/")
+        store = _github_store(f"{command[3]}/{owner}/{repository}", name)
+        if store is not None and any(store.described(f) == tuple(command) for f in GITHUB_FIELDS):
+            return store
+    return None
 
 
 def github_read_refusal(command: tuple[str, ...]) -> str:
@@ -453,14 +535,8 @@ def github_read_refusal(command: tuple[str, ...]) -> str:
     Returns:
         Why a check may not run it unapproved; empty when it may.
     """
-    if len(command) == 9 and command[6].count("/") == 5:
-        _, owner, repository, _, _, name = command[6].split("/")
-        try:
-            store = parse(f"gh-secret:{command[3]}/{owner}/{repository}:{name}")
-        except PlanError:
-            store = None
-        if store is not None and any(store.described(f) == tuple(command) for f in GITHUB_FIELDS):
-            return ""
+    if command[1:2] == ("api",) and github_store(command) is not None:
+        return ""
     return "a gh read is only of whether a repository holds one secret, by its name or when it was written, as a plan writes it"
 
 

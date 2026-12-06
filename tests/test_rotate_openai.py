@@ -52,6 +52,14 @@ SHAPE = (
 
 
 @pytest.fixture(autouse=True)
+def _vault_here(monkeypatch):
+    # The plans are made for this Vault server, and a plan runs only where the shell asks (`run.vault_refusal`).
+    monkeypatch.setenv("VAULT_ADDR", HERE["VAULT_ADDR"])
+    monkeypatch.delenv("VAULT_AGENT_ADDR", raising=False)
+    monkeypatch.delenv("VAULT_NAMESPACE", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _admin_key(monkeypatch):
     # A plan's curl sends the admin key: a run without one is refused before anything runs.
     monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
@@ -247,8 +255,15 @@ def test_a_check_sends_only_a_get_to_a_path_the_recipe_reads():
         built.inputs,
         (built.steps[0], Step("project", "Check", "read", (post,)), *built.steps[2:]),
     )
+    # Since a POST makes a key, and is answered with it, such a plan is not read back at all; were it run, a check
+    # would still send no POST.
+    with pytest.raises(
+        PlanError,
+        match="step project carries no secret, and runs curl POST",
+    ):
+        from_document(doctored.document())
     with pytest.raises(PlanError, match="a check runs reads unapproved"):
-        rotate_run.checkable(from_document(doctored.document()), HERE)
+        rotate_run.checkable(doctored, HERE)
     elsewhere = (*SHAPE, "--request", "GET", "https://evil.example.com/v1/x")
     doctored = Plan(
         built.recipe,
