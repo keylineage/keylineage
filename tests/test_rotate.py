@@ -23,7 +23,7 @@ import pytest
 from fake_aws import NEW_KEY, SECRET
 
 from keylineage.cli import main
-from keylineage.rotate import aws_iam, guard, recipes, stores
+from keylineage.rotate import aws_iam, guard, http, recipes, stores
 from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import (
     MAX_STEPS,
@@ -1868,8 +1868,12 @@ def test_a_find_by_name_is_by_a_name_its_step_gives_whole(argument, gives):
     ("argument", "gives"),
     [
         ('{"data":{"type":"api_keys","attributes":{"name":"NAME","remote_config_read_enabled":true}}}', True),  # Datadog's
-        ('{"attributes":{"name":"NAME"}}', True),
-        ('{"name":"NAME"}', True),  # a value of the body itself, as before
+        ('{"data":{"attributes":{"name":"NAME"}}}', True),
+        # Only under `data`, where Datadog reads it (the security review of #22): not at the top, nor beside `data`.
+        ('{"attributes":{"name":"NAME"}}', False),
+        ('{"name":"NAME"}', False),
+        ('{"data":{"attributes":{"name":"OTHER"}},"x":{"attributes":{"name":"NAME"}}}', False),
+        ('{"data":{"attributes":{"name":"OTHER"}},"name":"NAME"}', False),
         ('{"data":{"attributes":{"label":"NAME"}}}', False),  # another field
         ('{"data":{"name":"NAME"}}', False),  # not where the find reads it back
         ('{"data":{"attributes":{"name":{"inner":"NAME"}}}}', False),
@@ -1879,7 +1883,8 @@ def test_a_find_by_name_is_by_a_name_its_step_gives_whole(argument, gives):
 def test_a_find_by_a_field_inside_objects_is_by_a_name_its_step_gives_at_that_field(
     argument, gives
 ):
-    look = Step("look", "read look", "read", (("tool", "look"),), select=("data", "attributes.name", "NAME", "id"), **KEEPS)  # fmt: skip
+    listing = http.request("datadog-us1", "GET", "/api/v2/api_keys?page%5Bsize%5D=100&sort=name")
+    look = Step("look", "read look", "read", (listing,), select=("data", "attributes.name", "NAME", "id"), **KEEPS)  # fmt: skip
     make = Step("break", "change break", "delete", (("tool", argument),), undo=(look,))
     if gives:
         assert Plan("r", "p", (("name", "NAME"),), (make,)).steps[0].undo[0].by_name

@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
 from .. import settings
-from ..model import bounded, open_regular, scrubbed
+from ..model import _NOT_SHOWN, bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
 from ..verify import _TRACES, HISTORY_ENABLED, PROFILE, aws_environment, history_command
@@ -893,6 +893,7 @@ def execute(
             continue
         result = _one(step, captured, run, here=here, takers=takers)
         results.append(result)
+        at = len(results) - 1
         if result.status == "failed" and not reads_only:
             undo_captured = dict(captured)
             unsure = any(said in result.detail for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN))
@@ -915,6 +916,7 @@ def execute(
                     results.append(undone)
                     if undone.status == "failed":
                         break
+            _told(results, at, step)
             done = {r.id for r in results}
             results += [
                 StepResult(later.id, later.effect, "not-run", detail="an earlier step failed")
@@ -922,7 +924,18 @@ def execute(
                 if later.id not in done
             ]
             break
+        _told(results, at, step)
     return results
+
+
+def _told(results: list[StepResult], at: int, step: Step) -> None:
+    """Add what a failed step's plan says of its failure (`Step.fails`) to its result.
+
+    It is added once the step's undo is decided, so that the words a plan gives never change what is undone.
+    """
+    if results[at].status == "failed" and step.fails:
+        told = _NOT_SHOWN.sub(" ", step.fails)
+        results[at] = replace(results[at], detail=f"{results[at].detail}; {told}")
 
 
 def succeeded(results: list[StepResult], reads_only: bool) -> bool:

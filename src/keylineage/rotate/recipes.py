@@ -117,6 +117,7 @@ def _datadog_api_key(phase: str, o: Mapping[str, object]) -> Plan:
         _policy(o),
         _text(o, "dd_remote_config"),
         _text(o, "dd_site") or "datadoghq.com",
+        _text(o, "dd_category"),
     )
 
 

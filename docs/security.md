@@ -67,7 +67,9 @@ through, and so is one where a plan goes.
   fixed shape that keylineage writes and checks, reading no `.curlrc`: `curl` sends that vendor's admin key,
   which you give keylineage's process in an environment variable (`OPENAI_ADMIN_KEY`, `LANGSMITH_ADMIN_KEY`, Datadog's `DATADOG_ADMIN_API_KEY` and `DATADOG_ADMIN_APP_KEY`), and reads it there
   itself. keylineage's process inherits it from your shell, as any program does, never reads it, and
-  passes it to no program it starts but a plan's `curl` for that vendor. Export it, and every other program your shell
+  passes it to no program it starts but a plan's `curl` for that vendor. A plan's `GET` is only to a path that
+  vendor's recipe reads, at apply as at check, and a `GET` whose answer holds a key's value (Datadog's read of one
+  API key) is never written or run. Export it, and every other program your shell
   starts gets it too: give it to the one command instead (configuration). It never holds a token, never reads a credential
   file, and never asks for a scope.
 - **No shell.** Each tool is run with an argument list, never through a shell, and only five modules

@@ -15,14 +15,15 @@ only if it is exactly that shape for a host listed here (`refusal`): a plan is a
   No other program a plan runs is given it. A vendor that asks for two keys on every request (Datadog's
   API key and application key) is sent both the same way, each from its own variable.
 - **Only HTTPS** (`--proto =https`), to the one host each vendor is listed with, with a time limit.
-- **A request body is a JSON object of plain strings**, given whole (`--json`), never read from a file. Only
-  a vendor whose API wraps a request (Datadog's `{"data": {"type": ..., "attributes": {...}}}`) is sent
-  objects within it, a few deep, and a `true` or `false` where its API asks for one.
+- **A request body is a JSON object of plain strings**, given whole (`--json`), never read from a file. A
+  vendor whose API wraps a request (Datadog's) is sent it in that one shape and no other,
+  `{"data": {"type": ..., "attributes": {...}}}`, whose attributes may hold a `true` or `false` too.
 - **A vendor that is told which organization a request is about** (LangSmith's `X-Organization-Id`) is
   sent one more header, its name fixed here and its value an id of one shape (`SCOPE`): nothing else
   can be written in a header.
-- **A check runs only a `GET`** to a path the vendor's recipe writes (`read_refusal`): a check runs a
-  plan's reads unapproved.
+- **A `GET` is only to a path the vendor's recipe reads** (`Vendor.reads`), at apply as at check, and a
+  check runs only a `GET` (`read_refusal`): a check runs a plan's reads unapproved. A path whose `GET`
+  answers with a key's value (Datadog's one key) is never asked at all.
 """
 
 from __future__ import annotations
@@ -41,14 +42,17 @@ METHODS = ("GET", "POST", "DELETE")
 # tools (aws-cli's botocore, az) too. No program keylineage starts is given it: some carry a secret's value.
 KEY_LOG = "SSLKEYLOGFILE"
 # What a path may hold: the recipes write ids and fixed words, a value a run fills in (`<<orphan_key>>`, a plain
-# id once filled), and a query of plain pairs. No `..`, no space, and a `%` only as `%5B` and `%5D` around a part of a
-# query's name: Datadog's `page[size]`, written as its own client sends it, since `curl` reads a bare `[` as a pattern.
+# id once filled), and a query of plain pairs. No `..`, no space, and no `%`; for a vendor whose API wraps a request
+# (Datadog's), a `%` only as `%5B` and `%5D` around a part of a query's name: `page[size]`, written as Datadog's own
+# client sends it, since `curl` reads a bare `[` as a pattern.
 _SEGMENT = r"(?:[A-Za-z0-9_-]+|<<[a-z][a-z0-9_]{0,31}>>)"
-_QUERY_NAME = r"[A-Za-z0-9_]+(?:%5B[A-Za-z0-9_]+%5D)?"
-_PAIR = rf"{_QUERY_NAME}=[A-Za-z0-9_-]+"
+_PLACEHOLDER = re.compile(r"<<[a-z][a-z0-9_]{0,31}>>")
+_PAIR = r"[A-Za-z0-9_]+=[A-Za-z0-9_-]+"
+_WRAPPED_PAIR = r"[A-Za-z0-9_]+(?:%5B[A-Za-z0-9_]+%5D)?=[A-Za-z0-9_-]+"
 _PATH = re.compile(rf"/{_SEGMENT}(?:/{_SEGMENT})*(?:\?{_PAIR}(?:&{_PAIR})*)?")
-# How deep a body's objects go: Datadog's request is three objects deep.
-_BODY_DEPTH = 3
+_WRAPPED_PATH = re.compile(
+    rf"/{_SEGMENT}(?:/{_SEGMENT})*(?:\?{_WRAPPED_PAIR}(?:&{_WRAPPED_PAIR})*)?"
+)
 # A body's string: a key's name is the policy's (128 characters at most) and its generation (`__V` and 6 digits).
 _PLAIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .-]{0,199}")
 # The one value a vendor's scope header carries: a UUID, in lower case as the vendor writes it.
@@ -64,10 +68,13 @@ class Vendor:
         host: The host every request goes to, over HTTPS.
         variable: The environment variable `curl` reads the admin key from.
         header: The header that carries it, with `{{variable}}` where the key goes.
-        reads: Patterns of the paths a check may `GET`, each matched in full.
+        reads: Patterns of the paths a plan may `GET`, each matched in full; a check runs only these.
         scope: The header that names, on every request, the organization it is about; none when empty.
         also: For a vendor that asks for a second key on every request: its variable and its header, as above.
-        wrapped: Whether a request's body holds objects and booleans as well as plain strings (`_plain_body`).
+        wrapped: Whether the vendor's API wraps a request, `{"data": {"type": ..., "attributes": {...}}}`, and so its
+            body is that shape (`_plain_body`), its query may name `page%5Bsize%5D`, and a plan may pick a field
+            inside the objects it lists (`plan.Step`).
+        values: Patterns of the paths whose `GET` answers with a key's value: never asked, however a plan is edited.
     """
 
     host: str
@@ -77,6 +84,7 @@ class Vendor:
     scope: str = ""
     also: tuple[tuple[str, str], ...] = ()
     wrapped: bool = False
+    values: tuple[str, ...] = ()
 
     @property
     def keys(self) -> tuple[tuple[str, str], ...]:
@@ -104,15 +112,20 @@ def _datadog(site: str) -> Vendor:
 
     Every request sends an API key and an application key (Datadog's `apiKeyAuth` and `appKeyAuth`). The application
     key holds the permissions; the API key may be any of the organization's, but not the one being rotated, which
-    retire deletes.
+    retire deletes. The listing is read a page of 100 at a time, by name, and its second page (of 99 or 100) is read to
+    prove the first holds every key. The `GET` of one key answers with its value (`FullAPIKey`).
     """
     return Vendor(
         host=f"api.{site}",
         variable="DATADOG_ADMIN_API_KEY",
         header="DD-API-KEY: {{DATADOG_ADMIN_API_KEY}}",
-        reads=(r"/api/v2/api_keys\?page%5Bsize%5D=100",),
+        reads=(
+            r"/api/v2/api_keys\?page%5Bsize%5D=100&sort=name",
+            r"/api/v2/api_keys\?page%5Bnumber%5D=1&page%5Bsize%5D=(?:99|100)&sort=name",
+        ),
         also=(("DATADOG_ADMIN_APP_KEY", "DD-APPLICATION-KEY: {{DATADOG_ADMIN_APP_KEY}}"),),
         wrapped=True,
+        values=(r"/api/v2/api_keys/[^/?]+(?:\?.*)?",),
     )
 
 
@@ -167,25 +180,51 @@ def unshared(environ: Mapping[str, str]) -> dict[str, str]:
     }
 
 
-def _plain_body(body: object, wrapped: bool, depth: int = 1) -> bool:
-    """Whether a body is a JSON object of plain names, each holding a plain string, and nothing else.
-
-    For a vendor whose API wraps a request (`Vendor.wrapped`), a name may hold a boolean or such an object too, at most
-    `_BODY_DEPTH` deep.
-    """
-    return (
-        isinstance(body, dict)
-        and depth <= (_BODY_DEPTH if wrapped else 1)
-        and all(
-            isinstance(key, str)
-            and _PLAIN.fullmatch(key)
-            and (
-                (isinstance(value, str) and _PLAIN.fullmatch(value))
-                or (wrapped and isinstance(value, bool))
-                or (isinstance(value, dict) and _plain_body(value, wrapped, depth + 1))
-            )
-            for key, value in body.items()
+def _flat(body: object, flags: bool) -> bool:
+    """Whether a body is a JSON object of plain names, each holding a plain string, or a boolean where `flags`."""
+    return isinstance(body, dict) and all(
+        isinstance(key, str)
+        and _PLAIN.fullmatch(key)
+        and (
+            (isinstance(value, str) and _PLAIN.fullmatch(value))
+            or (flags and isinstance(value, bool))
         )
+        for key, value in body.items()
+    )
+
+
+def _plain_body(body: object, wrapped: bool) -> bool:
+    """Whether a body is one keylineage writes for a vendor: a JSON object of plain names, each holding a plain string.
+
+    For a vendor whose API wraps a request (`Vendor.wrapped`), exactly that wrapping and nothing beside it:
+    `{"data": {"type": TYPE, "attributes": ATTRIBUTES}}`, whose attributes may hold a boolean too. A name a find looks
+    for is then at one place, `data.attributes` (`plan._gives`).
+    """
+    if not wrapped:
+        return _flat(body, False)
+    data = body.get("data") if isinstance(body, dict) and set(body) == {"data"} else None
+    return (
+        isinstance(data, dict)
+        and set(data) == {"type", "attributes"}
+        and isinstance(data["type"], str)
+        and bool(_PLAIN.fullmatch(data["type"]))
+        and _flat(data["attributes"], True)
+    )
+
+
+def wrapped(command: tuple[str, ...]) -> bool:
+    """Whether a command is a `curl` to a vendor whose API wraps what it takes and lists (`Vendor.wrapped`).
+
+    Args:
+        command: A command from a plan.
+
+    Returns:
+        True when the command's program is `curl` and its URL is that vendor's.
+    """
+    return command[:1] == (PROGRAM,) and any(
+        command[-1].startswith(f"https://{vendor.host}/")
+        for vendor in VENDORS.values()
+        if vendor.wrapped
     )
 
 
@@ -205,8 +244,12 @@ def request(
         The command, as a tuple.
     """
     found = VENDORS[vendor]
-    if method not in METHODS or not _PATH.fullmatch(path):
+    if method not in METHODS or not (_WRAPPED_PATH if found.wrapped else _PATH).fullmatch(path):
         raise ValueError(f"not a request keylineage writes: {bounded(method)} {bounded(path)}")
+    if method == "GET" and any(re.fullmatch(pattern, path) for pattern in found.values):
+        raise ValueError(
+            f"a GET of {bounded(path)} answers with a key's value: keylineage never asks for one"
+        )
     if (body is not None) != (method == "POST") or (
         body is not None and not _plain_body(body, found.wrapped)
     ):
@@ -264,7 +307,7 @@ def _parsed(
         except ValueError:
             return None
         # Read as any vendor's body may be: `request`, rebuilding the command, refuses one this vendor's may not be.
-        if not _plain_body(loaded, True):
+        if not (_plain_body(loaded, False) or _plain_body(loaded, True)):
             return None
         body = loaded
     scope = (
@@ -287,6 +330,12 @@ def _checked(
         return str(err), None
     if written != tuple(command):
         return "it is not a request to a vendor's API as keylineage writes one", None
+    vendor, method, path, _, _ = found
+    # A value a run fills in is a plain id (`run._filled`): read as one here, it is checked again once filled.
+    if method == "GET" and not any(
+        re.fullmatch(pattern, _PLACEHOLDER.sub("x", path)) for pattern in VENDORS[vendor].reads
+    ):
+        return f"{bounded(path)} is not a path keylineage reads from {VENDORS[vendor].host}", None
     return "", found
 
 
@@ -314,9 +363,7 @@ def read_refusal(command: tuple[str, ...]) -> str:
     why, found = _checked(command)
     if found is None:
         return why
-    vendor, method, path, _, _ = found
+    method = found[1]
     if method != "GET":
         return f"a {method} changes what the vendor holds: a check sends only a GET"
-    if not any(re.fullmatch(pattern, path) for pattern in VENDORS[vendor].reads):
-        return f"{bounded(path)} is not a path keylineage reads from {VENDORS[vendor].host}"
     return ""

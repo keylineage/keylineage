@@ -63,7 +63,7 @@ from .remote import fetch as remote_fetch
 from .remote import inventory
 from .remote.discover import discover
 from .report import explain, summary
-from .rotate import fanout, guard, kubernetes, recipes
+from .rotate import datadog, fanout, guard, kubernetes, recipes
 from .rotate import plan as rotate_plan
 from .rotate import run as rotate_run
 from .scan import AVP_BACKENDS, scan, to_json
@@ -1264,6 +1264,18 @@ def _write_whole(files: list[tuple[str, str]]) -> None:
 
 def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
     """Make a rotation plan, check it, or run it once its hash is approved."""
+    if args.rotate_command == "plan" and args.recipe != datadog.RECIPE:
+        given = [
+            option
+            for option, value in (
+                ("--dd-site", args.dd_site),
+                ("--dd-remote-config", args.dd_remote_config),
+                ("--dd-category", args.dd_category),
+            )
+            if value
+        ]
+        if given:
+            raise ValueError(f"{given[0]} is {datadog.RECIPE}'s: {args.recipe} takes no {given[0]}")
     if args.rotate_command == "plan" and args.recipe == kubernetes.RECIPE:
         return _kubernetes_sync(args)
     if args.rotate_command == "plan":
@@ -2306,7 +2318,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--dd-remote-config",
         default="",
         metavar="TRUE_OR_FALSE",
-        help="datadog-api-key: whether the old key serves Remote Configuration, true or false (remote_config_read_enabled in the key listing); introduce makes the new key so, retire finds it on both",
+        help="datadog-api-key: whether the old key serves Remote Configuration, true or false (remote_config_read_enabled in the key listing); introduce makes the new key so, retire finds it on the new key",
+    )
+    plan_parser.add_argument(
+        "--dd-category",
+        default="",
+        metavar="CATEGORY",
+        help="datadog-api-key: the old key's category (category in the key listing); introduce makes the new key in it, retire finds it on the new key. Without it, the new key takes Datadog's default",
     )
     plan_parser.add_argument(
         "--name",
