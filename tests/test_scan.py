@@ -216,9 +216,8 @@ def test_globs_match_whole_paths():
 
 def test_a_glob_of_many_stars_is_matched_at_once_not_by_backtracking():
     # As a regular expression, this glob took 49 seconds on one name of 60 characters.
-    started = (
-        time.process_time()
-    )  # the time spent, not the clock's: a loaded machine does not fail it
+    # The time spent, not the clock's: the clock's waiting under load does not count.
+    started = time.process_time()
     assert not compile_glob("**a**a**a**a**a**a**a**ab").fullmatch("a" * 60)
     assert not compile_glob("*a*a*a*a*a*a*a*ab").fullmatch("a" * 500)
     assert compile_glob("*a*a*a*a*a*a*a*a").fullmatch("a" * 500)
@@ -273,9 +272,8 @@ def test_an_alias_heavy_manifest_costs_no_more_than_its_size(tmp_path: Path):
         encoding="utf-8",
     )
 
-    started = (
-        time.process_time()
-    )  # the time spent, not the clock's: a loaded machine does not fail it
+    # The time spent, not the clock's: the clock's waiting under load does not count.
+    started = time.process_time()
     document = scan(str(tmp_path))
     elapsed = time.process_time() - started
 

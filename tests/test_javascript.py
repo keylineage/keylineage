@@ -2627,8 +2627,8 @@ def test_very_deep_and_very_wide_code_is_read_in_bounded_time(tmp_path):
             if "\n" not in code
             else code
         )
-        # The time this process spent reading (the reader's own thread included), not the time on the clock:
-        # under a loaded machine the clock ran past the bound on code that took two seconds alone.
+        # The time this process spent reading (the reader's own thread included), not the clock's: the clock's
+        # waiting under load does not count. Under load, the clock ran past the bound on code that took 1.5 s alone.
         started = time.process_time()
         document = scanned(tmp_path, lines + "\n")
         elapsed = time.process_time() - started

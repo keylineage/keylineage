@@ -99,9 +99,8 @@ def test_the_words_hidden_after_a_name_stop_where_code_goes_on(text, shown):
 
 
 def test_a_long_line_of_pairs_is_scrubbed_in_good_time():
-    started = (
-        time.process_time()
-    )  # the time spent, not the clock's: a loaded machine does not fail it
+    # The time spent, not the clock's: the clock's waiting under load does not count.
+    started = time.process_time()
     for text in ("password='a " * 400, "token=a " * 400, "password: " + "a " * 4000):
         scrubbed(text)
     assert time.process_time() - started < 10
@@ -313,9 +312,8 @@ def test_the_page_s_rotations_take_time_in_proportion_to_the_graph():
         {"src": f"file:{i}", "dst": f"aws-sm:app/{i % 4000}", "kind": "reads", "evidence": []}
         for i in range(20000)
     ]
-    started = (
-        time.process_time()
-    )  # the time spent, not the clock's: a loaded machine does not fail it
+    # The time spent, not the clock's: the clock's waiting under load does not count.
+    started = time.process_time()
     assert len(rotations({"nodes": nodes, "edges": edges, "gaps": []})) == 4000
     assert time.process_time() - started < 2
 

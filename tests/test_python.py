@@ -1026,9 +1026,8 @@ def test_a_long_file_of_reads_costs_no_more_than_its_length(tmp_path):
     lines += [f'k{i} = os.environ["KEY_{i}"]\nc{i} = OpenAI(api_key=k{i})' for i in range(4000)]
     (tmp_path / "app.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    started = (
-        time.process_time()
-    )  # the time spent, not the clock's: a loaded machine does not fail it
+    # The time spent, not the clock's: the clock's waiting under load does not count.
+    started = time.process_time()
     document = scan(str(tmp_path))
     elapsed = time.process_time() - started
 
