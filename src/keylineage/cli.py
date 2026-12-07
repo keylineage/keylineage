@@ -2348,7 +2348,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--link-names",
         action="store_true",
-        help="pinecone-api-key, create or introduce: also write the new key under its standardized name (--name without __V<n>) beside each Vault or Databricks store: the same secret's field, the same scope's key",
+        help="pinecone-api-key, create or introduce: also write the new key under its standardized name (--name without __V<n>) beside each store: the same Vault secret's field, the same scope's key, the same Key Vault's secret (- for _), the secret or parameter on the same AWS path, the same repository's GitHub secret",
     )
     plan_parser.add_argument(
         "--organization",

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- `rotate plan pinecone-api-key --link-names` writes the new key under its standardized name beside every store, not only Vault and Databricks: a secret of the same Key Vault, spelled with `-` for `_` (`PINECONE--PROD--PROJECT-EDITOR`), since Key Vault takes no `_`; a secret or parameter on the same AWS path, account and region; a secret of the same GitHub repository. A Secrets Manager twin is a new secret, made with `create-secret` under the old secret's KMS key; before anything is made, the plan reads that key and that no secret of the twin's name is there. A parameter twin keeps the old parameter's KMS key and tier, and a GitHub twin is read back by its name. A store that would not take the name has no twin, and is listed under `not_linked`: a secret named by its ARN, a Key Vault name over 127 characters, a parameter led by `aws` or `ssm`, a GitHub name led by `GITHUB_`. `rotate check` runs the two new reads, `secretsmanager list-secrets` of one name and `describe-secret` for its KMS key alone, and no other shape of them. Plans that write no such twin are unchanged.
+
 ## [0.2.0] - 2026-12-06
 
 ### Security

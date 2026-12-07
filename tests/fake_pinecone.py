@@ -270,6 +270,8 @@ def main() -> int:
         return _ssm(args, state, save)
     if tool == "kubectl":
         return _kubectl(args, state, save)
+    if tool == "az":
+        return _key_vault(args, state, save)
     if tool == "databricks" and args[:2] == ["secrets", "put-secret"]:
         state["databricks"][f"{args[2]}/{args[3]}"] = sys.stdin.read()
         save()
@@ -502,6 +504,8 @@ def _ssm(args: list[str], state: dict, save) -> int:
         )
         print(json.dumps(held, indent=4))
         return 0
+    if args[0] == "secretsmanager":
+        return _secrets_manager(args, state, save)
     name = arg("--name")
     if args[:2] == ["ssm", "get-parameter"]:
         if name not in parameters:
@@ -536,6 +540,74 @@ def _ssm(args: list[str], state: dict, save) -> int:
         }
         save()
         print(json.dumps({"Version": parameters[name]["Version"], "Tier": tier}, indent=4))
+        return 0
+    return 2
+
+
+def _secrets_manager(args: list[str], state: dict, save) -> int:
+    """Secrets Manager behind `aws secretsmanager`, as the CreateSecret, DescribeSecret and ListSecrets references say.
+
+    `describe-secret` leaves `KmsKeyId` out for a secret under Secrets Manager's own key; `create-secret` refuses a
+    name that is there; `put-secret-value` writes only one that is.
+    """
+
+    def arg(flag: str) -> str:
+        return args[args.index(flag) + 1] if flag in args else ""
+
+    secrets = state.setdefault("sm", {})
+    verb = args[1]
+    if verb == "list-secrets":
+        asked = arg("--filters").removeprefix("Key=name,Values=")
+        if (
+            arg("--query") != f"SecretList[?Name=='{asked}'].Name | [0]"
+            or arg("--output") != "json"
+        ):
+            return 2  # this stand-in answers only the one read a plan makes
+        print(json.dumps(asked if asked in secrets else None))
+        return 0
+    name = arg("--secret-id") or arg("--name")
+    if verb == "create-secret":
+        if name in secrets:
+            sys.stderr.write("An error occurred (ResourceExistsException)\n")
+            return 254
+        given = Path(arg("--secret-string").removeprefix("file://")).read_text()
+        key = arg("--kms-key-id")
+        secrets[name] = {"Value": given, **({"KmsKeyId": key} if key else {})}
+        save()
+        print(json.dumps({"ARN": f"arn:aws:secretsmanager:us-east-1:123456789012:secret:{name}-AbCdEf", "Name": name}))  # fmt: skip
+        return 0
+    if name not in secrets:
+        sys.stderr.write("An error occurred (ResourceNotFoundException)\n")
+        return 254
+    if verb == "describe-secret":
+        if arg("--query") != "KmsKeyId || 'alias/aws/secretsmanager'":
+            return 2
+        print(secrets[name].get("KmsKeyId", "alias/aws/secretsmanager"))
+        return 0
+    if verb == "get-secret-value":
+        print(secrets[name]["Value"])
+        return 0
+    if verb == "put-secret-value":
+        secrets[name]["Value"] = Path(arg("--secret-string").removeprefix("file://")).read_text()
+        save()
+        return 0
+    return 2
+
+
+def _key_vault(args: list[str], state: dict, save) -> int:
+    """Key Vault behind `az keyvault secret`: `set` makes a secret or a new version of it, by a name of any case."""
+
+    def arg(flag: str) -> str:
+        return args[args.index(flag) + 1]
+
+    secrets = state.setdefault("keyvault", {})
+    where = f"{arg('--vault-name')}/{arg('--name')}".lower()
+    if args[:3] == ["keyvault", "secret", "set"]:
+        secrets[where] = Path(arg("--file")).read_text(encoding=arg("--encoding"))
+        save()
+        return 0
+    if args[:3] == ["keyvault", "secret", "show"] and where in secrets:
+        sys.stdout.write(f"{secrets[where]}\n")
         return 0
     return 2
 

@@ -93,6 +93,7 @@ QUIET: dict[str, tuple[tuple[str, ...], ...]] = {
         ("iam", "update-access-key"),
         ("iam", "delete-access-key"),
         ("secretsmanager", "describe-secret"),
+        ("secretsmanager", "list-secrets"),
         ("secretsmanager", "delete-secret"),
         ("ssm", "describe-parameters"),
     ),
@@ -901,26 +902,39 @@ def workspace_check(profile: str, host: str) -> Step:
     )
 
 
-def _twin_refusal(link: str) -> str:
-    """Why a link is not one keylineage writes: a twin beside the store it links, in a store the plan names."""
+def _twin_of(link: str) -> tuple[store_module.Store | None, str]:
+    """The twin a link names, with its entry's address (`Store.like`), or why the link is not one keylineage writes."""
     old, _, twin = link.partition(" -> ")
     try:
         source, beside = store_module.parse(old), store_module.parse(twin)
     except PlanError as err:
-        return str(err)
-    name = (
-        beside.secret[2]
-        if beside.kind == "vault"
-        else beside.address.rpartition("/")[2]
-        if beside.kind == "databricks"
-        else ""
-    )
-    if beside.kind != source.kind or store_module.standardized(source, name) != beside:
-        return (
-            f"the link {bounded(link)} does not name a twin beside its store: a twin is the same Vault secret's field, "
-            "or the same Databricks scope's key"
+        return None, str(err)
+    if beside.kind == source.kind:
+        name = (
+            beside.secret[2]
+            if beside.kind == "vault"
+            else beside.address.rpartition("/")[2]
+            if beside.kind == "databricks"
+            else beside.address.split("/")[1].replace("-", "_")
+            if beside.kind == "azure-kv"
+            else beside.github[3]
+            if beside.kind == "gh-secret"
+            else beside.parameter[1].rpartition("/")[2]
+            if beside.kind == "aws-ssm"
+            else beside.aws_name[1].rpartition("/")[2]
         )
-    return ""
+        expected = store_module.standardized(source, name)
+        if expected is not None and expected.spec == beside.spec:
+            return expected, ""
+    return None, (
+        f"the link {bounded(link)} does not name a twin beside its store: a twin is the same Vault secret's field, "
+        "Databricks scope's key, Key Vault's secret, AWS path's secret or parameter, or repository's GitHub secret"
+    )
+
+
+def _twin_refusal(link: str) -> str:
+    """Why a link is not one keylineage writes: a twin beside the store it links, in a store the plan names."""
+    return _twin_of(link)[1]
 
 
 def _links(plan: Plan) -> list[str]:
@@ -944,7 +958,7 @@ def places(plan: Plan) -> Places:
     """
     inputs = dict(plan.inputs)
     specs = [spec for spec in inputs.get("stores", "").split(", ") if spec]
-    specs += [link.rpartition(" -> ")[2] for link in _links(plan) if not _twin_refusal(link)]
+    linked = [twin for link in _links(plan) if (twin := _twin_of(link)[0]) is not None]
     where = (
         f"{_PINS[0]}{inputs.get('vault_address', '')}",
         f"{_PINS[1]}{inputs.get('vault_address', '')}",
@@ -964,9 +978,10 @@ def places(plan: Plan) -> Places:
     described: set[tuple[str, ...]] = set()
     untaken: dict[tuple[str, ...], tuple[str, str]] = {}
     hosted: dict[tuple[str, ...], Step] = {}
+    parsed: list[store_module.Store] = []
     for spec in specs:
         try:
-            store = store_module.parse(spec)
+            parsed.append(store_module.parse(spec))
         except PlanError as err:
             # Its writer as it would be, to say which step writes a store this keylineage does not take, and why.
             kind, _, address = spec.partition(":")
@@ -980,7 +995,7 @@ def places(plan: Plan) -> Places:
                         *map(taken_as.described, asked),
                     )
                 )
-            continue
+    for store in (*parsed, *linked):
         for writer in store.writers():
             writers[there(writer)] = _destination(store, inputs)
             if store.kind == "databricks" and store.address.startswith("["):

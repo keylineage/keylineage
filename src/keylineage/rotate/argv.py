@@ -51,6 +51,7 @@ WRITERS = (
     ("databricks", "secrets", "put-secret"),
     ("az", "keyvault", "secret", "set"),
     ("aws", "secretsmanager", "put-secret-value"),
+    ("aws", "secretsmanager", "create-secret"),
     ("aws", "ssm", "put-parameter"),
     ("gh", "secret", "set"),
 )

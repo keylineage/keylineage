@@ -130,6 +130,15 @@ NO_HISTORY = {
     "databricks": ("databricks", "secrets", "put-secret"),
     "gh-secret": ("gh", "secret", "set"),
 }
+# The KMS key a Secrets Manager secret is under: `describe-secret` leaves `KmsKeyId` out for one under Secrets Manager's
+# own key, `aws/secretsmanager` ("If the secret is encrypted with the Amazon Web Services managed key
+# aws/secretsmanager, this field is omitted", DescribeSecret), which `create-secret` then takes by its alias.
+SM_KEY_QUERY = "KmsKeyId || 'alias/aws/secretsmanager'"
+# A Secrets Manager twin's name: what `list-secrets --filters` takes as one value (no `,` or `=`, which its shorthand
+# would split on) and a query takes between quotes.
+_SM_TWIN = re.compile(r"[A-Za-z0-9/_.@-]{1,512}")
+# One secret, by its name: what a read of whether it is listed filters by (`absent`).
+SM_NAME_FILTER = re.compile(r"Key=name,Values=(?P<name>" + _SM_TWIN.pattern + ")")
 
 
 @dataclass(frozen=True)
@@ -143,6 +152,9 @@ class Store:
 
     kind: str
     address: str
+    # A twin's (`standardized`): the address of the entry it stands beside, whose KMS key (and a parameter's tier) the
+    # plan reads before anything is made and writes the twin with. Empty for any other store.
+    like: str = ""
 
     @property
     def scope(self) -> tuple[str, str]:
@@ -207,8 +219,78 @@ class Store:
         Returns:
             The names of the KMS key and of the tier, as `<<name>>` placeholders take them.
         """
-        tag = hashlib.sha256(self.address.encode()).hexdigest()[:12]
+        tag = self._tag()
         return (f"ssm_key_{tag}", f"ssm_tier_{tag}")
+
+    @property
+    def kms_as(self) -> str:
+        """The name a plan keeps the KMS key of the Secrets Manager secret a twin stands beside under (`like`).
+
+        Returns:
+            The name, as a `<<name>>` placeholder takes it.
+        """
+        return f"sm_key_{self._tag()}"
+
+    def _tag(self) -> str:
+        """Twelve hex digits of the address whose KMS key and tier are kept: a twin's are its entry's (`like`)."""
+        return hashlib.sha256((self.like or self.address).encode()).hexdigest()[:12]
+
+    @property
+    def aws_name(self) -> tuple[tuple[str, ...], str]:
+        """A Secrets Manager secret's region option, where its name says it, and its name; empty for any other store.
+
+        Returns:
+            `("--region", REGION)` or nothing, and the secret's name (or ARN, as it is written).
+        """
+        if self.kind != "aws-sm":
+            return ((), "")
+        found = _AWS_SCOPED.fullmatch(self.address)
+        return (("--region", found["region"]), found["name"]) if found else ((), self.address)
+
+    def made(self) -> tuple[str, ...]:
+        """The command that makes a Secrets Manager twin of what it reads from standard input.
+
+        Under the KMS key of the secret it stands beside, read before anything is made (`kms_read`). A twin is a new
+        secret: `put-secret-value` writes only one that is there, and `create-secret` only one that is not, which the
+        plan checks first (`absent`). Its answer is the new secret's ARN, name and version, never its value.
+
+        Returns:
+            The command.
+        """
+        where, name = self.aws_name
+        return (
+            "aws", "secretsmanager", "create-secret", *where, "--name", name,
+            "--kms-key-id", f"<<{self.kms_as}>>", "--secret-string", "file:///dev/stdin",
+        )  # fmt: skip
+
+    def kms_read(self) -> tuple[str, ...]:
+        """The read of the KMS key a Secrets Manager secret is under: Secrets Manager's own when it names none.
+
+        `describe-secret` gives a secret's name, dates, tags and key, never its value; the query keeps the key alone.
+
+        Returns:
+            The command, which prints the key's id, ARN or alias.
+        """
+        where, name = self.aws_name
+        return (
+            "aws", "secretsmanager", "describe-secret", *where, "--secret-id", name,
+            "--query", SM_KEY_QUERY, "--output", "text",
+        )  # fmt: skip
+
+    def absent(self) -> tuple[str, ...]:
+        """The read of whether a Secrets Manager secret of this name is listed: `null` when none is.
+
+        `list-secrets` gives names, dates and tags, never a value; its filter matches the name's start, and the query
+        keeps the one of the exact name. As JSON, which the tool makes of every page (`ssm_query`).
+
+        Returns:
+            The command.
+        """
+        where, name = self.aws_name
+        return (
+            "aws", "secretsmanager", "list-secrets", *where, "--filters", f"Key=name,Values={name}",
+            "--query", sm_query(name), "--output", "json",
+        )  # fmt: skip
 
     def _ssm(self) -> tuple[str, ...]:
         """The parameter's name and, where its name says it, the region it is asked in."""
@@ -310,9 +392,10 @@ class Store:
         refused when its plan is loaded, so one added to a recipe is added here, where that check finds it.
 
         Returns:
-            The commands, each as `put` gives it, before a plan pins it to its Vault server or Databricks profile.
+            The commands, each as `put` gives it (and `made`, for a Secrets Manager twin), before a plan pins it to its
+            Vault server or Databricks profile.
         """
-        return (self.put(),)
+        return (self.made(),) if self.kind == "aws-sm" and self.like else (self.put(),)
 
     def get(self) -> tuple[str, ...]:
         """The command that prints the stored value. Only ever run with its output joined to a writer.
@@ -380,6 +463,18 @@ def ssm_query(name: str) -> str:
         The query, for `--query`.
     """
     return f"Parameters[?Name=='{name}' && Type=='SecureString'].{{KeyId: KeyId, Tier: Tier}} | [0]"
+
+
+def sm_query(name: str) -> str:
+    """The query of a read of whether a Secrets Manager secret of this exact name is listed.
+
+    Args:
+        name: The secret's name.
+
+    Returns:
+        The query, for `--query`: the name, or `null` when none of that name is listed.
+    """
+    return f"SecretList[?Name=='{name}'].Name | [0]"
 
 
 def shown(text: str, of: str = "") -> str:
@@ -551,19 +646,66 @@ def parse_all(specs: Sequence[str], default_kind: str = "") -> tuple[Store, ...]
         The stores, in the order given.
     """
     stores = tuple(parse(spec, default_kind) for spec in specs)
-    # Key Vault tells no names apart by case: `kv/Api-Key` and `KV/api-key` are one secret, written once (contracts).
-    if not stores or len(
-        {store.spec.lower() if store.kind == "azure-kv" else store.spec for store in stores}
-    ) != len(stores):
+    if not stores or len({same(store) for store in stores}) != len(stores):
         raise PlanError("give one or more distinct stores")
     return stores
 
 
-def standardized(store: Store, name: str) -> Store | None:
-    """Where the entry's standardized twin is: the same Vault secret's field `name`, or the same scope's key `name`.
+def same(store: Store) -> str:
+    """What two names of one store have in common: its name, but in lower case for Key Vault.
 
-    The twin holds the same key under the naming policy's name for it, so one name is written in every
-    place the key is kept (`rotate plan --link-names`). Other stores have no twin here.
+    Key Vault tells no names apart by case: `kv/Api-Key` and `KV/api-key` are one secret, written once (contracts).
+
+    Args:
+        store: The store.
+
+    Returns:
+        The text two names of the store share.
+    """
+    return store.spec.lower() if store.kind == "azure-kv" else store.spec
+
+
+def spelled(kind: str, name: str) -> str:
+    """The naming policy's name as a store of this kind holds it: Key Vault takes no `_`, so each is a `-` there.
+
+    A policy's name is `UPPER_SNAKE_CASE` segments and holds no `-` (`naming/policy.py`), so the spelling is undone
+    exactly: `PINECONE__PROD__PROJECT_EDITOR` is `PINECONE--PROD--PROJECT-EDITOR` in Key Vault, and only that. A secret
+    name there is letters, digits and `-` ("Object identifiers", Key Vault). Every other store holds the name as it is.
+
+    Args:
+        kind: The kind of store.
+        name: The name, as the naming policy gives it.
+
+    Returns:
+        The name as the store holds it.
+    """
+    return name.replace("_", "-") if kind == "azure-kv" else name
+
+
+def _twin(spec: str, like: str = "") -> Store | None:
+    """The store a twin's name makes, or None where the store would not take the name."""
+    try:
+        store = parse(spec)
+    except PlanError:
+        return None
+    return Store(store.kind, store.address, like)
+
+
+def standardized(store: Store, name: str) -> Store | None:
+    """Where the entry's standardized twin is: beside it, under the naming policy's name for the key.
+
+    The twin holds the same key under the naming policy's name for it, so one name is written in every place the key
+    is kept (`rotate plan --link-names`), as each store spells it (`spelled`):
+
+    - Vault: the same secret's field `name`; Databricks: the same scope's key `name`.
+    - Key Vault: the secret `name`, spelled with `-`, in the same vault.
+    - Secrets Manager and Parameter Store: the secret or parameter `name` on the same path (`prod/ml/NAME` beside
+      `prod/ml/pinecone`), in the same account and region. A secret named by its ARN has none: the ARN of a secret
+      not yet made is not known.
+    - GitHub: the secret `name` of the same repository.
+
+    A name the store would not take gives no twin: a Key Vault name of 128 characters, a parameter's leading `aws` or
+    `ssm`, a GitHub name starting with `GITHUB_`.
 
     Args:
         store: A store a plan writes to.
@@ -578,7 +720,27 @@ def standardized(store: Store, name: str) -> Store | None:
     if store.kind == "databricks":
         place, _, _ = store.address.rpartition("/")
         return parse(f"databricks:{place}/{name}")
-    return None
+    if store.kind == "azure-kv":
+        vault, _ = store.address.split("/")
+        return _twin(f"azure-kv:{vault}/{spelled(store.kind, name)}")
+    if store.kind == "gh-secret":
+        repository, _ = store.address.split(":")
+        return _twin(f"gh-secret:{repository}:{name}")
+    if store.kind == "aws-ssm":
+        _, held = store.parameter
+        scope = store.address[: len(store.address) - len(held)]
+        path, separator, _ = held.rpartition("/")
+        twin = f"{path}{separator}{name}"
+        # A name is not led by `aws` or `ssm`, of any case, nor is a path's first level ("Parameter naming", AWS).
+        if twin.lstrip("/").lower().startswith(("aws", "ssm")):
+            return None
+        return _twin(f"aws-ssm:{scope}{twin}", store.address)
+    _, held = store.aws_name
+    scope = store.address[: len(store.address) - len(held)]
+    path, separator, _ = held.rpartition("/")
+    twin = f"{path}{separator}{name}"
+    # An ARN holds `:`, which no twin's name does: the ARN of a secret not yet made is not known.
+    return _twin(f"aws-sm:{scope}{twin}", store.address) if _SM_TWIN.fullmatch(twin) else None
 
 
 def write_from(
