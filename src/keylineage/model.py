@@ -118,13 +118,32 @@ _KEY_WORDS = frozenset(
         "PAT",
     }
 )
+_DOMAIN_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_TLD = (
+    r"com|org|net|io|dev|app|ai|co|gov|edu|mil|int|cloud|tech|info|biz|me"
+    r"|us|uk|de|fr|ca|au|jp|nl|eu|ch|se|in|sg|br|kr|nz"
+    r"|internal|local|corp|lan|home|arpa|localhost"
+)
+_DOMAIN = rf"{_DOMAIN_LABEL}(?:\.{_DOMAIN_LABEL}){{0,10}}\.(?:{_TLD})"
 _SHAPES = (
     ("number", re.compile(r"[-+]?[0-9]+(?:\.[0-9]+)?")),
     ("boolean", re.compile(r"(?i)true|false|yes|no|on|off")),
     ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")),
     ("duration", re.compile(r"[0-9]+(?:ms|s|m|h|d)")),
+    ("log-level", re.compile(r"(?i)trace|debug|info|warn|warning|error|fatal|critical")),
+    (
+        "region",
+        re.compile(
+            r"(?:us|eu|ap|sa|ca|me|af|il|cn|us-gov)-(?:north|south|east|west|central|northeast|northwest|southeast|southwest)-[0-9]"
+            r"|(?:us|europe|asia|australia|southamerica|northamerica|me|africa)-(?:north|south|east|west|central|northeast|northwest|southeast|southwest)[0-9]"
+        ),
+    ),
+    ("domain", re.compile(_DOMAIN)),
+    ("origin", re.compile(rf"https?://(?:localhost|{_DOMAIN})(?::[0-9]{{1,5}})?/?")),
 )
-# Pure non-secret identity/location suffixes commonly stored in GitHub Actions Secrets (`DOCKER_USERNAME`, `AWS_REGION`).
+CONFIG_SHAPES = frozenset(word for word, _ in _SHAPES)
+# Pure non-secret identity/location/configuration suffixes commonly read in code or stored alongside secrets
+# (e.g., `DOCKER_USERNAME`, `AWS_REGION`, `OKTA_DOMAIN`, `DB_NAME`).
 # NEVER includes URL, URI, DSN, WEBHOOK, CONNECTION_STRING, ENDPOINT, or HOST because those frequently carry embedded keys.
 _NON_SECRET_SUFFIXES = frozenset(
     {
@@ -144,6 +163,93 @@ _NON_SECRET_SUFFIXES = frozenset(
         "REPOSITORY",
         "NAMESPACE",
         "CLUSTER",
+        "DOMAIN",
+        "TIMEZONE",
+        "TZ",
+        "LOCALE",
+        "LANGUAGE",
+        "LANG",
+        "CURRENCY",
+        "ENVIRONMENT",
+        "STAGE",
+        "ENV",
+        "TABLE",
+        "SCHEMA",
+        "QUEUE",
+        "TOPIC",
+        "WAREHOUSE",
+        "COLLECTION",
+        "TIMEOUT",
+        "TTL",
+        "RETRIES",
+        "WORKERS",
+        "THREADS",
+        "CONCURRENCY",
+        "PGDATABASE",
+        "PGUSER",
+        "PGPORT",
+        "DB_NAME",
+        "DATABASE_NAME",
+        "POSTGRES_DB",
+        "MYSQL_DB",
+        "MONGO_DB",
+        "REDIS_DB",
+        "APP_NAME",
+        "SERVICE_NAME",
+        "PROJECT_NAME",
+        "BUCKET_NAME",
+        "CLUSTER_NAME",
+        "TABLE_NAME",
+        "QUEUE_NAME",
+        "TOPIC_NAME",
+        "INDEX_NAME",
+        "ROLE_NAME",
+        "USER_NAME",
+        "CONTAINER_NAME",
+        "STACK_NAME",
+        "STAGE_NAME",
+        "ENV_NAME",
+        "WORKSPACE_NAME",
+        "ORG_NAME",
+        "ORGANIZATION_NAME",
+        "TENANT_NAME",
+        "ACCOUNT_NAME",
+        "SCHEMA_NAME",
+        "WAREHOUSE_NAME",
+        "COLLECTION_NAME",
+        "DEPLOYMENT_NAME",
+        "FUNCTION_NAME",
+        "MODEL_NAME",
+        "REGION_NAME",
+        "DOMAIN_NAME",
+        "IMAGE_NAME",
+        "RELEASE_NAME",
+        "BRANCH_NAME",
+        "REPO_NAME",
+        "REPOSITORY_NAME",
+        "NAMESPACE_NAME",
+        "TENANT_ID",
+        "ORG_ID",
+        "ORGANIZATION_ID",
+        "WORKSPACE_ID",
+        "SUBSCRIPTION_ID",
+        "USER_ID",
+        "TEAM_ID",
+        "ZONE_ID",
+        "CLUSTER_ID",
+        "VPC_ID",
+        "SUBNET_ID",
+        "BUILD_ID",
+        "RUN_ID",
+        "ENVIRONMENT_ID",
+        "LOG_LEVEL",
+        "LOG_FORMAT",
+        "PAGE_SIZE",
+        "BATCH_SIZE",
+        "POOL_SIZE",
+        "MAX_CONNECTIONS",
+        "POOL_MIN",
+        "POOL_MAX",
     }
 )
 NOT_WRITTEN = "_"  # a namespace the manifest does not state; never a valid namespace name
@@ -242,7 +348,8 @@ def literal_shape(value: str) -> str:
         value: Raw literal text read from a configuration file.
 
     Returns:
-        `'number'`, `'boolean'`, `'email'`, `'duration'`, or `''` otherwise.
+        A shape name in `CONFIG_SHAPES` (`'number'`, `'boolean'`, `'email'`, `'duration'`,
+        `'log-level'`, `'region'`, `'domain'`, `'origin'`), or `''` otherwise.
     """
     text = value.strip().strip("'\"")
     return next((word for word, pattern in _SHAPES if pattern.fullmatch(text)), "")

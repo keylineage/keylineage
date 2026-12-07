@@ -12,6 +12,7 @@ import pytest
 
 from keylineage.scan import scan
 from keylineage.ui import _TEMPLATE
+from keylineage.ui import data as ui_data
 
 SAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sample"
 
@@ -131,3 +132,50 @@ def test_a_store_lights_the_route_that_calls_with_the_key_it_holds():
     nodes, links = lit(hand_built(), "vault:v")
     assert {"vault:v", "env:key", "route:r", "endpoint:ours"} <= nodes
     assert ("route:r", "calls", "endpoint:ours") in links and "env:guard" not in nodes
+
+
+def test_non_secret_env_and_orphaned_setters_are_hidden_by_default_and_revealed_by_toggle(graph):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    payload = ui_data(graph)
+    setters_code = piece("// Files a name is set in", "const DERIVED")
+    filter_code = piece(
+        "  if (!showNonSecrets && nonSecretIds.size) {", "  const keep = filteredByNaming"
+    )
+    script = (
+        f"const DATA = {json.dumps(payload)};\n"
+        "const allNodes = DATA.graph.nodes || [], allEdges = DATA.graph.edges || [];\n"
+        f"{setters_code}\n"
+        'const nonSecretIds = new Set([...allNodes.filter((n) => (n.attrs || {}).non_secret === "yes").map((n) => n.id), ...(DATA.non_secrets || [])]);\n'
+        "function visible(showNonSecrets) {\n"
+        "  let baseKeep = new Set(allNodes.map((n) => n.id));\n"
+        f"{filter_code}\n"
+        "  return [...baseKeep];\n"
+        "}\n"
+        "console.log(JSON.stringify({count: nonSecretIds.size, off: visible(false), on: visible(true)}));\n"
+    )
+    done = subprocess.run([node, "-"], input=script, capture_output=True, text=True, check=True)
+    result = json.loads(done.stdout)
+    off, on = set(result["off"]), set(result["on"])
+
+    assert result["count"] == 5
+    for noise in (
+        "env:.:RAG_PAGE_SIZE",
+        "env:.:RAG_TWILIO_SID",
+        "env:.:RELEASE",
+        "env:.:RESEND_FROM",
+        "env:.:SMOKE_TIMEOUT",
+        "file:app/Dockerfile",
+        "file:app/.env.example",
+    ):
+        assert noise not in off
+        assert noise in on
+    # Real secrets and setter files still serving a real secret stay visible by default
+    for real in (
+        "env:.:OPENAI_API_KEY",
+        "env:.:SERVICE_API_KEY",
+        "env:.:PINECONE_API_KEY",
+        "file:web/compose.yaml",
+    ):
+        assert real in off

@@ -144,7 +144,7 @@ def scan(
         avp_backend: The store the operator stated argocd-vault-plugin placeholders read from; empty when not stated.
         deploys: The (directory, repository) pairs: the repository whose code each directory of deployment files deploys.
         copies: The copies statement, already loaded, or None.
-        non_secrets: GitHub Actions secret names the operator stated are configuration.
+        non_secrets: Store entry or environment names the operator stated are configuration.
         addresses: The (directory, repository) pairs stating which repository a directory is.
         same_key: The same-key statement, already loaded, or None.
         serves: The `HOST[/BASE]=REPOSITORY` statements, as given on the command line.

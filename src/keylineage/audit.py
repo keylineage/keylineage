@@ -43,6 +43,11 @@ ENTRY_KINDS = frozenset(
         "gcp-secretmanager",
     }
 )
+_STORE_NON_SECRET_KINDS = ENTRY_KINDS | {"k8s-secret"}
+_CONFIG_STORE_LABEL = {
+    "github-actions-secret": "GitHub Actions Secrets",
+    "k8s-secret": "Kubernetes Secrets",
+}
 PROBED = {
     "vault-kv": ("vault",),
     "databricks-secret-scopes": ("databricks",),
@@ -605,21 +610,22 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
         else {
             str(n["id"])
             for n in document.get("nodes", [])
-            if n.get("kind") == "github-actions-secret"
+            if n.get("kind") in _STORE_NON_SECRET_KINDS
             and (n.get("attrs") or {}).get("non_secret") == "yes"
         }
     )
     config_in_secrets: list[dict[str, str]] = []
     for n in sorted(document.get("nodes", []), key=lambda x: str(x.get("id", ""))):
-        if str(n.get("id", "")) not in non_secret_ids:
+        nid = str(n.get("id", ""))
+        if nid not in non_secret_ids:
             continue
-        repo = str((n.get("attrs") or {}).get("repository", ""))
-        if repository and repo != repository:
+        if repository and repository not in _about(index, {"node": nid}, repositories):
             continue
+        where = _CONFIG_STORE_LABEL.get(str(n.get("kind", "")), "a secret store")
         config_in_secrets.append(
             {
-                "node": str(n["id"]),
-                "line": f"  {_show(n['id'])}   stored in GitHub Actions Secrets, looks like non-secret config",
+                "node": nid,
+                "line": f"  {_show(nid)}   stored in {where}, looks like non-secret config",
             }
         )
     gaps = [
@@ -1009,7 +1015,7 @@ def audit(document: dict, repository: str = "", include_non_secrets: bool = Fals
     if found["config_in_secrets"]:
         lines += [
             "",
-            f"Config in secrets ({len(found['config_in_secrets'])}): stored in GitHub Actions Secrets, looks like non-secret configuration; consider moving to Actions vars.*",
+            f"Config in secrets ({len(found['config_in_secrets'])}): stored in secret stores, looks like non-secret configuration; consider moving to plain config or Actions vars.*",
             *(item["line"] for item in found["config_in_secrets"]),
         ]
     return "\n".join(lines) + "\n"

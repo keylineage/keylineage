@@ -136,7 +136,7 @@ A probe named in `probe_for` must also be listed in `probe`. See [probing secret
 | `--copies FILE` (`copies`) | Statements that store entries hold the same credential. |
 | `--same-key FILE` (`same_key`) | Statements that a read holds an entry's key, or another. |
 | `--github-owner DIR=ORG` (`github_owner`) | A Terraform root module at DIR manages a GitHub organisation's secrets (`github_actions_organization_secret`). States which organisation, over what the provider block or the workflows say. |
-| `--non-secret NAME` (`non_secret`) | A GitHub Actions secret that is configuration, not a credential. Such names are kept out of the key lists. |
+| `--non-secret NAME` (`non_secret`) | A store entry or environment name that is configuration, not a credential. Such names are kept out of the key lists and hidden on the UI canvas by default. |
 
 Example, for a Helm chart and a Terraform root module:
 
