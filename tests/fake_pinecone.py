@@ -681,10 +681,47 @@ def _openai(args: list[str], state: dict, save) -> int:
 
 
 def _gcloud(args: list[str], state: dict, save) -> int:
-    """gcloud's `iam service-accounts` commands, in the shapes the recipe writes: anything else fails, as a typo would."""
+    """gcloud's `iam service-accounts` and `secrets versions` commands, in the shapes keylineage writes."""
     gcp = state["gcp"]
     options = dict(a.split("=", 1) for a in args if a.startswith("--") and "=" in a)
     words = [a for a in args if not a.startswith("--")]
+    if words[:2] == ["secrets", "versions"]:
+        secrets = state.setdefault("gcp_secrets", {})
+        project, location = options.get("--project", ""), options.get("--location", "")
+        if (
+            words[2:] == ["add", *(words[3:4])]
+            and len(words) == 4
+            and options.get("--data-file") == "-"
+            and project
+        ):
+            name = words[3]
+            key = f"{project}@{location}/{name}" if location else f"{project}/{name}"
+            if key not in secrets:
+                sys.stderr.write("ERROR: (gcloud.secrets.versions.add) NOT_FOUND\n")
+                return 1
+            secrets[key]["versions"].append(sys.stdin.read())
+            save()
+            version = len(secrets[key]["versions"])
+            sys.stderr.write(f"Created version [{version}] of the secret [{name}].\n")
+            print(
+                json.dumps(
+                    {
+                        "name": f"projects/123456789012/secrets/{name}/versions/{version}",
+                        "state": "ENABLED",
+                    }
+                )
+            )
+            return 0
+        if words[2:] == ["access", "latest"] and "--secret" in options and project:
+            name = options["--secret"]
+            key = f"{project}@{location}/{name}" if location else f"{project}/{name}"
+            if key not in secrets or not secrets[key]["versions"]:
+                sys.stderr.write("ERROR: (gcloud.secrets.versions.access) NOT_FOUND\n")
+                return 1
+            # gcloud prints the payload bytes as they are, with no trailing newline of its own.
+            sys.stdout.write(secrets[key]["versions"][-1])
+            return 0
+        return 2
     if args == ["config", "get-value", "account"]:
         print("op@example.com")
         return 0

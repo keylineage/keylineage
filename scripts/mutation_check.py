@@ -3401,7 +3401,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('pinned: not shown over the plan', 'src/keylineage/cli.py', '                *_who_uses(graph, stores),\n                *guard.pinned(graph, stores),\n                *guard.environments_unlisted(graph, stores),\n', '                *_who_uses(graph, stores),\n                *guard.environments_unlisted(graph, stores),\n'),
     ("pinned: a scoped parameter's reader is not found", 'src/keylineage/rotate/guard.py', '        named = {store, _bare(store)}\n', '        named = {store}\n'),
     ('pinned: a reader of no version is listed', 'src/keylineage/rotate/guard.py', ' or not isinstance(version, str) or not version:\n', ' or not isinstance(version, str):\n'),
-    ("pinned: a secret's reader is listed", 'src/keylineage/rotate/guard.py', '        if not store.startswith("aws-ssm:"):\n            continue\n', ''),
+    ("pinned: a secret's reader is listed", 'src/keylineage/rotate/guard.py', '        if not store.startswith(("aws-ssm:", "gcp-sm:")):\n            continue\n', ''),
     ('pinecone create: an old key is taken', 'src/keylineage/rotate/pinecone.py', '        if old_key:\n            raise PlanError("create makes', '        if old_key == \'-\':\n            raise PlanError("create makes'),
     ("pinecone create: an old key's id is not checked in introduce", 'src/keylineage/rotate/pinecone.py', '    elif not _ID.fullmatch(old_key):', '    elif not old_key:'),
     ("pinecone create: the plan's inputs name an old key", 'src/keylineage/rotate/pinecone.py', '    if phase != "create":\n        inputs["old_key"] = old_key', '    if True:\n        inputs["old_key"] = old_key'),
@@ -4252,6 +4252,14 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("followups-27: what a plan tells follows a step none of which ran", 'src/keylineage/rotate/run.py', '    if results[at].status == "failed" and step.fails and not results[at].nothing_ran:', '    if results[at].status == "failed" and step.fails:'),
     ('aws24: an alias file is cut at the cap', 'src/keylineage/rotate/http.py', '    if len(data) > ALIAS_BYTES:\n', '    if False:\n'),
     ('aws24: an alias file is read only to the cap', 'src/keylineage/rotate/http.py', '        data = opened.read(ALIAS_BYTES + 1)\n', '        data = opened.read(ALIAS_BYTES)\n'),
+    ("gcp-sm: a secret may start with -", RSTORES, '+ r"))?/(?P<name>[A-Za-z0-9_][A-Za-z0-9_-]{0,254})"', '+ r"))?/(?P<name>[A-Za-z0-9_-]{1,255})"'),
+    ('gcp-sm: a regional secret drops --location on write', RSTORES, '                *((f"--location={location}",) if location else ()),\n                "--data-file=-",', '                "--data-file=-",'),
+    ('gcp-sm: a regional secret drops --location on read', RSTORES, '                f"--project={project}",\n                *((f"--location={location}",) if location else ()),\n            )', '                f"--project={project}",\n            )'),
+    ('gcp-sm: write does not read from stdin', RSTORES, '                "--data-file=-",\n', '                "--data-file=/dev/null",\n'),
+    ('gcp-sm: pinned warns on latest too', 'src/keylineage/rotate/guard.py', '            if store.startswith("gcp-sm:") and version == "latest":\n                continue\n', ''),
+    ('gcp-sm: verify lets gcloud log http', VERIFY, '    if read.command[0] == "gcloud":\n        plain["CLOUDSDK_CORE_LOG_HTTP"] = "false"\n', ''),
+    ('gcp-sm: argv allows extra flags on gcloud access', 'src/keylineage/rotate/argv.py', '            ("secrets", "versions", "access", "latest"): _command("--secret --project --location"),\n', '            ("secrets", "versions", "access", "latest"): _command("--secret --project --location --flags-file"),\n'),
+    ('gcp-sm: fanout gives the generic refusal', 'src/keylineage/rotate/fanout.py', '        if kind == "gcp-sm":\n            return _gcp_why_not(entry)\n', ''),
 ]
 
 
