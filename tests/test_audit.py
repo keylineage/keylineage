@@ -1136,13 +1136,13 @@ def test_a_name_code_holds_in_parts_that_go_together_is_not_known_and_not_dead(
 def test_a_graph_written_by_an_earlier_keylineage_says_so_in_its_audit():
     earlier = audit({"$keylineage": "graph", "schema": "1.0", "nodes": [], "edges": [], "gaps": []})
     assert (
-        "\n  this graph was written by an earlier keylineage (schema 1.0, now 1.8): what it could not tell then is not in it. Scan again for a full audit.\n"
+        "\n  this graph was written by an earlier keylineage (schema 1.0, now 1.9): what it could not tell then is not in it. Scan again for a full audit.\n"
         in earlier
     )
-    assert "(schema 1.4, now 1.8)" in audit(
+    assert "(schema 1.4, now 1.9)" in audit(
         {"$keylineage": "graph", "schema": "1.4", "nodes": [], "edges": [], "gaps": []}
     )
-    for schema in ("1.8", "1.9", "2.0", "1", "", None, "1.x", ["1.0"]):
+    for schema in ("1.9", "2.0", "1", "", None, "1.x", ["1.0"]):
         assert "earlier keylineage" not in audit({"schema": schema, "nodes": []}), schema
 
 

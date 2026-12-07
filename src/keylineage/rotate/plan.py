@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
 import shlex
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from ..model import _NOT_SHOWN, MARKER_KEY, bounded
-from . import http, kubectl
+from . import argv, http, kubectl
+from . import stores as store_module
+from .base import NOT_EMPTY as NOT_EMPTY
+from .base import STRIP_NEWLINES as STRIP_NEWLINES
+from .base import PlanError as PlanError
 
 PLAN_SCHEMA = "1.0"
 # A plan with a step that has any of these fields is 1.1: a build that reads only 1.0 refuses it by its
@@ -24,14 +29,12 @@ EFFECTS = ("read", "create", "write", "disable", "delete")
 # The tools a step may run, and the only other commands it may join to them: the filters the recipes
 # write (`stores.py`, `databricks.py`, `pinecone.py`, `openai.py`), each exactly so. `check` runs a plan's reads
 # unapproved, and `sed` with any script can write a file (its `w`), so a plan read back may hold nothing else.
-# `curl` is the one other program, and only in the shape `http.request` writes (`_allowed_programs`).
+# `curl` is the one other program, and only in the shape `http.request` writes (`_disallowed`).
 TOOLS = frozenset({"aws", "az", "databricks", "gcloud", "gh", "pc", "vault"})
-STRIP_NEWLINES = ("tr", "-d", "\\n")
 # The lists a vendor's API leaves out when they are empty, answering `{}`: Databricks' token list, with no token
 # (`choose`). Any other listing that answers `{}` is no listing, so a find after a create that may have made its key
 # fails, and says where to look, rather than finding nothing to undo.
 LEFT_OUT_WHEN_EMPTY = frozenset({"token_infos"})
-NOT_EMPTY = ("grep", ".")
 TOKEN_VALUE = (
     "sed",
     "-n",
@@ -77,6 +80,162 @@ FLAGS = ("true", "false")
 FILTERS = frozenset(
     {STRIP_NEWLINES, NOT_EMPTY, TOKEN_VALUE, KEY_VALUE, JSON_VALUE, JSON_KEY, ONE_LINE}
 )
+# What a step that carries no secret may run: the commands keylineage writes that print no value, each by its tool's
+# words (after `aws`'s `--profile` and `--region`). Everything else a plan runs, a create or a read of a store, prints a
+# value, so it runs only first in a step that carries what it prints to a store (`value_refusal`). A command missed here
+# is refused, not shown (the security review of PR #29). Some print a value unless given the options keylineage gives
+# them; those are taken only so (`_quiet_as_written`).
+QUIET: dict[str, tuple[tuple[str, ...], ...]] = {
+    "aws": (
+        ("sts", "get-caller-identity"),
+        ("iam", "list-access-keys"),
+        ("iam", "get-access-key-last-used"),
+        ("iam", "update-access-key"),
+        ("iam", "delete-access-key"),
+        ("secretsmanager", "describe-secret"),
+        ("secretsmanager", "delete-secret"),
+        ("ssm", "describe-parameters"),
+    ),
+    "az": (
+        ("account", "show"),
+        ("ad", "app", "credential", "list"),
+        ("ad", "app", "credential", "delete"),
+        ("keyvault", "secret", "list"),
+        ("keyvault", "secret", "delete"),
+        ("storage", "account", "keys", "list"),
+        ("storage", "account", "keys", "renew"),
+        ("cognitiveservices", "account", "keys", "list"),
+        ("cognitiveservices", "account", "keys", "regenerate"),
+    ),
+    "databricks": (
+        ("current-user", "me"),
+        ("auth", "profiles"),
+        ("tokens", "list"),
+        ("tokens", "delete"),
+    ),
+    "gcloud": (
+        ("config", "get-value", "account"),
+        ("config", "get-value", "auth/impersonate_service_account"),
+        ("iam", "service-accounts", "describe"),
+        ("iam", "service-accounts", "keys", "list"),
+        ("iam", "service-accounts", "keys", "disable"),
+        ("iam", "service-accounts", "keys", "delete"),
+    ),
+    "pc": (
+        ("auth", "whoami"),
+        ("project", "describe"),
+        ("api-key", "list"),
+        ("api-key", "describe"),
+        ("api-key", "delete"),
+    ),
+}
+# A list of keys prints the keys, unless its query keeps only their names or their number.
+KEY_QUERIES = {"join(',', sort([].keyName))", "length(@)"}
+# The Azure commands that print a value unless told not to: a list of keys prints them, a renew or a regenerate the
+# new ones, and the delete of a secret the secret. Each is taken only with the options keylineage gives it, once each.
+_AZ_LOUD = (
+    ("keys", "list"),
+    ("keys", "renew"),
+    ("keys", "regenerate"),
+    ("secret", "delete"),
+    ("credential", "list"),
+)
+# Of an app's credentials, Graph gives the first characters of each secret (`hint`): a list keeps only their ids, or
+# their number, by the display name or ids keylineage gives them (`_BY_DISPLAY_NAME`, a find's count).
+_ONE_ID = r"[A-Za-z0-9_-]{1,128}"
+_CREDENTIAL_QUERIES = re.compile(
+    rf"\[\?displayName=='{_ONE_ID}'\]\.keyId(?: \| \[0\])?"
+    rf"|length\(\[\?(?:displayName|keyId)=='{_ONE_ID}'(?: \|\| (?:displayName|keyId)=='{_ONE_ID}')*\]\)"
+)
+_AZ_OPTIONS = frozenset(
+    {
+        "--resource-group",
+        "--account-name",
+        "--name",
+        "--key",
+        "--key-name",
+        "--query",
+        "--output",
+        "--subscription",
+        "--vault-name",
+        "--id",
+    }
+)
+# A value keylineage writes into a command: a name, an id, a number. Never a file or a URL that a tool would read and
+# send or print (aws's `file://` and `fileb://`, az's `@FILE`), which a failed command could put in what it says.
+PLAIN = re.compile(r"(?!.*://)(?!fileb?:)(?!.*=@)[A-Za-z0-9_][A-Za-z0-9_.@:/+=,-]{0,511}")
+_DIGITS = re.compile(r"[0-9]{1,10}")
+# What makes a value, and prints it, as keylineage writes it: only first in a step that carries the value to one of the
+# plan's stores (`value_refusal`). Each option in this order, once, with a value of this shape (None: a flag).
+_MAKERS: dict[tuple[str, ...], tuple[tuple[str, re.Pattern[str] | None], ...]] = {
+    ("aws", "iam", "create-access-key"): (
+        ("--user-name", PLAIN),
+        (
+            "--query",
+            re.compile(
+                r"\{[A-Za-z_][A-Za-z0-9_]{0,63}: AccessKey\.AccessKeyId, "
+                r"[A-Za-z_][A-Za-z0-9_]{0,63}: AccessKey\.SecretAccessKey\}"
+            ),
+        ),
+        ("--output", re.compile("json")),
+    ),
+    ("az", "ad", "app", "credential", "reset"): (
+        ("--id", PLAIN),
+        ("--append", None),
+        ("--display-name", PLAIN),
+        ("--years", _DIGITS),
+        ("--query", re.compile("password")),
+        ("--output", re.compile("tsv")),
+    ),
+    ("az", "storage", "account", "keys", "renew"): (
+        ("--resource-group", PLAIN),
+        ("--account-name", PLAIN),
+        ("--key", re.compile("key[12]")),
+        ("--query", re.compile(r"\[\?keyName=='key[12]'\]\.value \| \[0\]")),
+        ("--output", re.compile("tsv")),
+    ),
+    ("az", "cognitiveservices", "account", "keys", "regenerate"): (
+        ("--resource-group", PLAIN),
+        ("--name", PLAIN),
+        ("--key-name", re.compile("Key[12]")),
+        ("--query", re.compile("key[12]")),
+        ("--output", re.compile("tsv")),
+    ),
+    ("databricks", "tokens", "create"): (
+        ("--comment", PLAIN),
+        ("--lifetime-seconds", _DIGITS),
+        ("--output", re.compile("json")),
+    ),
+    ("pc", "api-key", "create"): (
+        ("--id", PLAIN),
+        ("--name", PLAIN),
+        ("--roles", PLAIN),
+        ("--json", None),
+    ),
+}
+# gcloud's options are `--option=value`: a service account's key, in a project. The account is one made in a project,
+# or a default one (`gcp_iam.EMAIL`, which cannot be imported here: `gcp_iam` imports this module).
+_GCP_PROJECT = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
+_GCP_KEY_CREATE = re.compile(
+    r"iam service-accounts keys create - --iam-account=[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    rf"@(?:{_GCP_PROJECT}\.iam|developer|appspot)\.gserviceaccount\.com --key-file-type=json --project={_GCP_PROJECT}"
+)
+# A KV version 2 metadata path: a mount, one `metadata` segment, a key. No part is `.` or `..`, and no part before
+# `metadata` is `data` or `metadata`: `kv/data/metadata/x` would read a secret's data (the audit of 2026-11-29, S2).
+_PART = r"(?!\.\.?(?:/|$))(?!(?:data|metadata)(?:/|$))[^/]+"
+VAULT_METADATA = re.compile(
+    rf"{_PART}(?:/{_PART})*/metadata/(?!\.\.?(?:/|$))[^/]+(?:/(?!\.\.?(?:/|$))[^/]+)*"
+)
+# Where keylineage pins a `vault` command (`recipes.build`): the server and namespace, in this order, each once.
+_PINS = ("-address=", "-agent-address=", "-namespace=")
+# An AWS ARN's account: a secret named by its ARN is in that account, whatever account the shell's aws reaches.
+_ARN_ACCOUNT = re.compile(r"^arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:(?P<account>[0-9]{12}):")
+# A secret named with its account and region (`aws-sm:[ACCOUNT/REGION]NAME`): the account a probe found it in.
+_AWS_SCOPED_ACCOUNT = re.compile(r"^\[(?P<account>[0-9]{12})/")
+# What aws reads a parameter's value from, in any case: a file, or a URL it fetches (`follows_a_file`).
+_AWS_FILES = ("file://", "fileb://", "http://", "https://")
+# How each refusal of a plan that could show a value ends (`value_refusal`).
+SHOWN = "keylineage never runs a step that could show a value"
 MAX_STEPS = 64
 MAX_ARGUMENT = 4096
 # The longest a read step may be run again until it passes: an hour.
@@ -130,10 +289,6 @@ _CAPTURED = re.compile(r"[A-Za-z0-9_+=,.@/:][A-Za-z0-9_+=,.@/:-]{0,199}")
 
 def _no_controls(text: str) -> bool:
     return all(ord(c) >= 32 and ord(c) != 127 for c in text)
-
-
-class PlanError(ValueError):
-    """A plan that cannot be made, read or run as written."""
 
 
 @dataclass(frozen=True)
@@ -190,7 +345,7 @@ class Step:
     # Told after the step's own failure, at check and apply, once its undo is decided: what the failure may mean (a key
     # already gone, a name still held) and what to do, worded as "if", since it cannot know which failure it follows.
     # It never changes what is run or undone, and nothing is told when the step passes. Written only when given, and
-    # held to the plain text an input is (no control, bidi or zero-width character), since it is printed.
+    # held to the plain text an input is (no character a quoted line may not hold), since it is printed.
     fails: str = ""
 
     def __post_init__(self) -> None:
@@ -280,6 +435,19 @@ class Step:
             raise PlanError(
                 f"step {self.id}: an undo step's failure is told by its step, not by itself"
             )
+
+
+def fitting(texts: Iterable[str]) -> str:
+    """The first of these that fits what a step tells on failure (`MAX_FAILS`); the last, shortest, else.
+
+    Args:
+        texts: What the step would tell, longest and fullest first.
+
+    Returns:
+        The first that fits, or the last.
+    """
+    found = list(texts)
+    return next((text for text in found if len(text) <= MAX_FAILS), found[-1])
 
 
 def step_document(step: Step) -> dict:
@@ -431,8 +599,8 @@ class Plan:
                 )
         # A read run again and again is one that waits on a change keylineage made: never any other read. That is a refresh
         # or a rollout, or, after a step that makes a key, the find of that key by the name the plan gives it, which only
-        # the key made can answer, from an API that lags its create (`http.wrapped`: Datadog's listing, a few seconds
-        # behind): no other recipe's find waits.
+        # the key made can answer, from an API whose listing may lag its create (`http.lags`: Datadog's and OpenAI's):
+        # no other recipe's find waits.
         for position, step in enumerate(
             (*self.steps, *(inner for s in self.steps for inner in s.undo))
         ):
@@ -440,7 +608,7 @@ class Plan:
                 (len(step.pipeline) == 1 and kubectl.waitable(step.pipeline[0]))
                 or (
                     position < len(self.steps)
-                    and http.wrapped(step.pipeline[0])
+                    and http.lags(step.pipeline[0])
                     and any(made.effect == "create" for made in self.steps[:position])
                     and named(step) in names
                     and _keeps_one(step)
@@ -493,16 +661,489 @@ class Plan:
         return self._body() | {"hash": self.hash}
 
 
-def _allowed_programs(step: Step) -> bool:
-    return all(
-        command[0] in TOOLS
-        or tuple(command) in FILTERS
-        # `curl` only as `http.request` writes it: to a vendor's own host, sending nothing from a file.
-        or (command[0] == http.PROGRAM and not http.refusal(command))
-        # `kubectl` only in the shapes `kubectl.py` writes: one context and namespace, no Secret, no file.
-        or (command[0] == kubectl.PROGRAM and not kubectl.refusal(command))
-        for command in step.pipeline
-    ) and all(_allowed_programs(inner) for inner in step.undo)
+def _disallowed(step: Step, name: str = "") -> str:
+    """The step, as a run names it (an undo as `STEP/undo/UNDO`), and the program of it that a plan may not run; empty when none."""
+    name = name or step.id
+    for command in step.pipeline:
+        if not (
+            command[0] in TOOLS
+            or tuple(command) in FILTERS
+            # `curl` only as `http.request` writes it: to a vendor's own host, sending nothing from a file.
+            or (command[0] == http.PROGRAM and not http.refusal(command))
+            # `kubectl` only in the shapes `kubectl.py` writes: one context and namespace, no Secret, no file.
+            or (command[0] == kubectl.PROGRAM and not kubectl.refusal(command))
+        ):
+            return f"step {name} runs {bounded(shlex.join(command))}"
+    return next(
+        filter(None, (_disallowed(inner, f"{name}/undo/{inner.id}") for inner in step.undo)), ""
+    )
+
+
+def at_server(command: tuple[str, ...], where: tuple[str, ...]) -> tuple[str, ...]:
+    """A `vault` command with the server and namespace written in front of its own options; any other as it is.
+
+    Args:
+        command: A command of a plan.
+        where: The `-address=`, `-agent-address=` and `-namespace=` words, in that order.
+
+    Returns:
+        The command, pinned there if it is `vault`.
+    """
+    if command[0] != "vault":
+        return command
+    at = next(i for i, word in enumerate(command) if word.startswith("-"))
+    return (*command[:at], *where, *command[at:])
+
+
+def _pinned(words: tuple[str, ...]) -> bool:
+    """Whether three words are a `vault` command's server and namespace, as `at_server` writes them: one server."""
+    return (
+        len(words) == len(_PINS)
+        and all(word.startswith(pin) for word, pin in zip(words, _PINS, strict=True))
+        and words[0].removeprefix(_PINS[0]) == words[1].removeprefix(_PINS[1])
+    )
+
+
+def _az_loud(path: tuple[str, ...], rest: tuple[str, ...]) -> str | None:
+    """Of an Azure command that prints a value unless told not to: what makes it; None when given only keylineage's."""
+    named = rest[::2]
+    unknown = next((word for word in named if word not in _AZ_OPTIONS), None)
+    if len(rest) % 2 or unknown is not None or len(set(named)) != len(named):
+        return (
+            f"with {bounded(unknown or ' '.join(named))}"
+            if unknown
+            else "with an option given twice, or none"
+        )
+    options = dict(zip(rest[::2], rest[1::2], strict=True))
+    query = options.get("--query", "")
+    if path[-2:] == ("credential", "list"):  # it keeps only the credentials' ids, or their number
+        return (
+            None
+            if _CREDENTIAL_QUERIES.fullmatch(query)
+            else f"with --query {bounded(query) or '(none)'}"
+        )
+    if path[-1] == "list":  # it keeps only the keys' names, or their number
+        return None if query in KEY_QUERIES else f"with --query {bounded(query) or '(none)'}"
+    if "--query" in options:
+        return f"with --query {bounded(query)}"
+    return None if options.get("--output") == "none" else "with no --output none"
+
+
+def _vault_loud(words: tuple[str, ...]) -> str | None:
+    """Of a `vault` command: what of it is not the read of a version number or the delete keylineage writes."""
+    if words[:1] == ("read",):
+        # The one Vault read keylineage writes: the version number in a secret's metadata, never its data.
+        if len(words) != 7 or words[5] != "--":
+            return "with other words than keylineage's read of a version number"
+        if not _pinned(words[1:4]):
+            return "not pinned to one server and namespace"
+        if words[4] != "-field=current_version":
+            return f"with {bounded(words[4])}"
+        return None if VAULT_METADATA.fullmatch(words[6]) else f"of {bounded(words[6])}"
+    # The delete of a secret's latest version (`clean.py`): it prints that it was deleted.
+    if words[:2] == ("kv", "delete"):
+        if len(words) != 8 or not words[5].startswith("-mount=") or words[6] != "--":
+            return "with other words than keylineage's delete"
+        return None if _pinned(words[2:5]) else "not pinned to one server and namespace"
+    return ""
+
+
+def loudness(command: tuple[str, ...]) -> str | None:
+    """What of a command may print a value: None for one keylineage writes that prints none.
+
+    Args:
+        command: A command of a plan.
+
+    Returns:
+        None when it is on `QUIET` (as its options are written, where those matter), a `vault` read of a version number
+        or `clean`'s delete, a `gh` read of a secret's name or time (`Store.described`), a `curl` GET or DELETE of a
+        path keylineage sends it to, or a `kubectl` command as keylineage writes. Else the option, path or field that
+        makes it print one, or an empty string for a command not on the list at all.
+    """
+    tool, words = command[0], command[1:]
+    if tool == "vault":
+        return _vault_loud(words)
+    if tool == "gh":
+        # A read of whether a repository holds a secret, by its name or when it was written, as `Store.described`
+        # writes it, whole. GitHub never gives a value.
+        if not store_module.github_read_refusal(command):
+            return None
+        asked = words[words.index("--jq") + 1] if "--jq" in words[:-1] else ""
+        return (
+            f"with --jq {bounded(asked)}"
+            if asked and asked not in store_module.GITHUB_FIELDS
+            else ""
+        )
+    if tool == http.PROGRAM:
+        # A GET of a path keylineage reads, or a DELETE of a key: never a POST, which makes a key and is answered with it.
+        why = http.quiet_refusal(command)
+        return f"({why})" if why else None
+    if tool == kubectl.PROGRAM:
+        why = kubectl.refusal(command)
+        return f"({why})" if why else None
+    while tool == "aws" and len(words) >= 2 and words[0] in ("--profile", "--region"):
+        words = words[2:]
+    path = next((path for path in QUIET.get(tool, ()) if words[: len(path)] == path), None)
+    if path is None:
+        return ""
+    if tool == "az" and path[-2:] in _AZ_LOUD:
+        return _az_loud(path, words[len(path) :])
+    return None
+
+
+def prints_no_value(command: tuple[str, ...]) -> bool:
+    """Whether a command is one keylineage writes that prints no value: what a step that carries no secret may run.
+
+    Args:
+        command: A command of a plan.
+
+    Returns:
+        Whether it is (`loudness`).
+    """
+    return loudness(command) is None
+
+
+def makes_a_value(command: tuple[str, ...], profile: str = "") -> bool:
+    """Whether a command makes a value and prints it as keylineage writes one: a POST that makes a key, or `_MAKERS`.
+
+    Args:
+        command: The first command of a step that carries a secret.
+        profile: The plan's Databricks profile, which every `databricks` command of it is given last; empty for none.
+
+    Returns:
+        Whether it is one keylineage writes.
+    """
+    if command[0] == http.PROGRAM:
+        return not http.make_refusal(command)
+    if command[0] == "gcloud":
+        return bool(_GCP_KEY_CREATE.fullmatch(" ".join(command[1:])))
+    if command[0] == "databricks" and profile:
+        if command[-2:] != ("--profile", profile):
+            return False
+        command = command[:-2]
+    path = next((path for path in _MAKERS if command[: len(path)] == path), None)
+    if path is None:
+        return False
+    words, at = command[len(path) :], 0
+    for option, value in _MAKERS[path]:
+        if words[at : at + 1] != (option,):
+            return False
+        if value is not None and (len(words) <= at + 1 or not value.fullmatch(words[at + 1])):
+            return False
+        at += 1 if value is None else 2
+    return at == len(words)
+
+
+def follows_a_file(command: tuple[str, ...]) -> bool:
+    """Whether a command gives its tool a file or a URL to read: aws's `file://`, `fileb://` or a URL, az's `@FILE`.
+
+    The tool reads it, and sends it, or says it back when the value is wrong: what a failed step says is shown and
+    logged (the second security review of PR #29). No command keylineage writes does so, but a writer's
+    `file:///dev/stdin`, which is compared whole with the store's (`Store.writers`).
+
+    Args:
+        command: A command of a plan.
+
+    Returns:
+        Whether it does.
+    """
+    if command[0] == "az":
+        return any(word.startswith("@") or "=@" in word for word in command[1:])
+    if command[0] == "aws":
+        # A value is a word of its own, or follows the first `=` of an option given as one word: `--user-name=file://F`
+        # is read as the file too (the third security review of PR #29).
+        return any(
+            value.lower().startswith(_AWS_FILES)
+            for word in command[1:]
+            for value in ((word, word.partition("=")[2]) if word.startswith("--") else (word,))
+        )
+    return False
+
+
+@dataclass(frozen=True)
+class Places:
+    """What a plan may do with the stores it names, each command as `recipes.build` writes it there.
+
+    Attributes:
+        writers: Each command that writes a value to one, with where it goes, for a person to read.
+        reads: Each command that prints one's value: run only first in a step that carries it to a store.
+        described: Each read of whether a GitHub repository holds a secret: by its name, or when it was written.
+        untaken: Each writer, or read of whether it is there, of a store the plan names that this keylineage does not
+            take (a GitHub host not in its settings), with the store and why.
+        hosted: Each writer of a Databricks store in a workspace the plan names, with the workspace's check, which the
+            plan runs first (`workspace_check`).
+    """
+
+    writers: dict[tuple[str, ...], str]
+    reads: frozenset[tuple[str, ...]]
+    described: frozenset[tuple[str, ...]]
+    untaken: dict[tuple[str, ...], tuple[str, str]]
+    hosted: dict[tuple[str, ...], Step]
+
+
+def workspace_check(profile: str, host: str) -> Step:
+    """The read that checks a Databricks profile asks the workspace a plan's store names: first in the plan.
+
+    Args:
+        profile: The plan's Databricks profile.
+        host: The workspace's host, as the store names it (`databricks:[HOST]SCOPE/KEY`).
+
+    Returns:
+        The step.
+    """
+    return Step(
+        id="workspace-is-the-one-named",
+        says=f"Check that the profile {profile} asks the workspace {host}",
+        effect="read",
+        pipeline=(("databricks", "auth", "profiles", "--skip-validate", "--output", "json"),),
+        select=("profiles", "name", profile, "host"),
+        matches=rf"(?i)https://{re.escape(host)}(?::443)?/?",
+    )
+
+
+def _twin_refusal(link: str) -> str:
+    """Why a link is not one keylineage writes: a twin beside the store it links, in a store the plan names."""
+    old, _, twin = link.partition(" -> ")
+    try:
+        source, beside = store_module.parse(old), store_module.parse(twin)
+    except PlanError as err:
+        return str(err)
+    name = (
+        beside.secret[2]
+        if beside.kind == "vault"
+        else beside.address.rpartition("/")[2]
+        if beside.kind == "databricks"
+        else ""
+    )
+    if beside.kind != source.kind or store_module.standardized(source, name) != beside:
+        return (
+            f"the link {bounded(link)} does not name a twin beside its store: a twin is the same Vault secret's field, "
+            "or the same Databricks scope's key"
+        )
+    return ""
+
+
+def _links(plan: Plan) -> list[str]:
+    return [link for link in dict(plan.inputs).get("links", "").split(", ") if " -> " in link]
+
+
+def places(plan: Plan) -> Places:
+    """Where a plan writes and reads values, rebuilt from the stores it names (`stores.py`), as `recipes.build` writes.
+
+    Each store the plan names (`stores`, and the twins `links` writes beside them) gives its writers (`Store.writers`),
+    the read of its value (`Store.get`) and, of a GitHub secret, the reads of its name and time (`Store.described`).
+    Each `vault` command is pinned to the plan's server and namespace, and each `databricks` one given its profile, as
+    the plan was. A store the plan does not name is written to by no step; nor is one this keylineage does not take (a
+    GitHub host not in its settings), and why is kept. A link's twin not beside its store is no store of the plan's.
+
+    Args:
+        plan: A plan read back.
+
+    Returns:
+        Its places.
+    """
+    inputs = dict(plan.inputs)
+    specs = [spec for spec in inputs.get("stores", "").split(", ") if spec]
+    specs += [link.rpartition(" -> ")[2] for link in _links(plan) if not _twin_refusal(link)]
+    where = (
+        f"{_PINS[0]}{inputs.get('vault_address', '')}",
+        f"{_PINS[1]}{inputs.get('vault_address', '')}",
+        f"{_PINS[2]}{inputs.get('vault_namespace', '')}",
+    )
+    profile = inputs.get("databricks_profile", "")
+
+    def there(command: tuple[str, ...]) -> tuple[str, ...]:
+        if command[0] == "vault" and "vault_address" in inputs:
+            return at_server(command, where)
+        if command[0] == "databricks" and profile:
+            return (*command, "--profile", profile)
+        return command
+
+    writers: dict[tuple[str, ...], str] = {}
+    reads: set[tuple[str, ...]] = set()
+    described: set[tuple[str, ...]] = set()
+    untaken: dict[tuple[str, ...], tuple[str, str]] = {}
+    hosted: dict[tuple[str, ...], Step] = {}
+    for spec in specs:
+        try:
+            store = store_module.parse(spec)
+        except PlanError as err:
+            # Its writer as it would be, to say which step writes a store this keylineage does not take, and why.
+            kind, _, address = spec.partition(":")
+            with contextlib.suppress(PlanError, ValueError):
+                taken_as = store_module.Store(kind, address)
+                asked = store_module.GITHUB_FIELDS if kind == "gh-secret" else ()
+                untaken.update(
+                    (command, (spec, str(err)))
+                    for command in (
+                        *map(there, taken_as.writers()),
+                        *map(taken_as.described, asked),
+                    )
+                )
+            continue
+        for writer in store.writers():
+            writers[there(writer)] = _destination(store, inputs)
+            if store.kind == "databricks" and store.address.startswith("["):
+                hosted[there(writer)] = workspace_check(
+                    profile, store.address[1:].partition("]")[0]
+                )
+        if store.kind not in ("databricks", "gh-secret"):  # these give no value back
+            reads.add(there(store.get()))
+        if store.kind == "gh-secret":
+            described.update(store.described(field) for field in store_module.GITHUB_FIELDS)
+    return Places(writers, frozenset(reads), frozenset(described), untaken, hosted)
+
+
+def _destination(store: store_module.Store, inputs: dict[str, str]) -> str:
+    """Where a writer sends a value, as a person approving the plan reads it."""
+    if store.kind == "vault":
+        namespace = inputs.get("vault_namespace", "")
+        return (
+            f"{store.spec}, on the Vault server {inputs.get('vault_address', 'this shell asks')}"
+            + (f" in the namespace {namespace}" if namespace else "")
+        )
+    if store.kind == "databricks" and inputs.get("databricks_profile"):
+        return f"{store.spec}, in the workspace of the Databricks profile {inputs['databricks_profile']}"
+    if store.kind in ("aws-sm", "aws-ssm"):
+        account = _ARN_ACCOUNT.search(store.address) or _AWS_SCOPED_ACCOUNT.search(store.address)
+        return f"{store.spec}, in the AWS account " + (
+            account["account"] if account else "this shell's aws reaches"
+        )
+    if store.kind == "gh-secret":
+        host, owner, repository, name = store.github
+        return f"{store.spec}: the secret {name} of the repository {host}/{owner}/{repository}"
+    return store.spec
+
+
+def destinations(plan: Plan) -> list[str]:
+    """Where each step that carries a value writes it, in the plan's order, once each: for a person to read.
+
+    Args:
+        plan: A plan read back.
+
+    Returns:
+        A line for each place.
+    """
+    found = places(plan).writers
+    said: list[str] = []
+    for step in plan.steps:
+        for inner in (step, *step.undo):
+            where = found.get(inner.pipeline[-1]) if inner.carries_secret else None
+            if where and where not in said:
+                said.append(where)
+    return said
+
+
+def _what(command: tuple[str, ...]) -> str:
+    """A command, as a refusal names it: its tool's words, or for `curl` its method."""
+    if command[0] == http.PROGRAM:
+        return next((f"curl {word}" for word in command if word in http.METHODS), "curl")
+    words = command[1:]
+    while command[0] == "aws" and len(words) >= 2 and words[0] in ("--profile", "--region"):
+        words = words[2:]
+    named = next((at for at, word in enumerate(words) if word.startswith("-")), len(words))
+    return bounded(" ".join((command[0], *words[: min(named, 4)])))
+
+
+def _nearest(command: tuple[str, ...], writers: Sequence[tuple[str, ...]]) -> str:
+    """Of the writers a plan's stores give, the one most like a command, as a refusal shows it."""
+    if not writers:
+        return "the plan names no store this keylineage writes to"
+
+    def alike(writer: Sequence[str]) -> tuple[int, int]:
+        same = next(
+            (at for at, (a, b) in enumerate(zip(command, writer, strict=False)) if a != b),
+            min(len(command), len(writer)),
+        )
+        return same, -abs(len(command) - len(writer))
+
+    nearest: tuple[str, ...] = max(writers, key=alike)
+    return f"the nearest the plan's stores give: {bounded(shlex.join(nearest))}"
+
+
+def _step_shows(step: Step, found: Places, profile: str, name: str) -> str:
+    """Why a step could show a value; empty when it cannot. Each of its undo steps is asked the same."""
+    first, last = step.pipeline[0], step.pipeline[-1]
+    if untaken := found.untaken.get(last) or found.untaken.get(first):
+        spec, why = untaken
+        touches = "writes" if step.carries_secret else "reads"
+        return f"step {name} {touches} {spec}, which this keylineage does not take: {why}"
+    if not step.carries_secret:
+        loud = loudness(first)
+        if loud is not None:
+            return (
+                f"step {name} carries no secret, and runs {_what(first)}{f' {loud}' if loud else ''}, which is not a "
+                "command keylineage writes that prints no value: what prints one runs only first in a step that "
+                f"carries it to a store: {SHOWN}"
+            )
+        if first[0] == "gh" and first not in found.described:
+            return (
+                f"step {name} reads a GitHub secret that is not one of the plan's stores: {SHOWN}"
+            )
+        if follows_a_file(first):
+            return f"step {name} gives {_what(first)} a file or a URL to read, which it could say back: {SHOWN}"
+    elif not (makes_a_value(first, profile) or first in found.reads):
+        return (
+            f"step {name} carries a secret from {_what(first)}, which is not a command keylineage writes that makes "
+            f"a value, nor the read of one of the plan's stores: {SHOWN}"
+        )
+    elif filtered := next((c for c in step.pipeline[1:-1] if c not in FILTERS), None):
+        return (
+            f"step {name} carries a secret through {bounded(shlex.join(filtered))}, which is not a filter keylineage "
+            f"writes: {SHOWN}"
+        )
+    elif last not in found.writers:
+        return (
+            f"step {name} carries a secret, and ends in {bounded(shlex.join(last))}, which is not the write to one of "
+            f"the plan's stores as keylineage writes it ({_nearest(last, list(found.writers))}): {SHOWN}"
+        )
+    return next(
+        filter(
+            None,
+            (_step_shows(inner, found, profile, f"{name}/undo/{inner.id}") for inner in step.undo),
+        ),
+        "",
+    )
+
+
+def value_refusal(plan: Plan) -> str:
+    """Why a plan could show a value it makes or reads, which keylineage prints and logs as a step prints it; empty when none.
+
+    A step that carries no secret runs only a command that prints no value (`prints_no_value`), and gives it no file to
+    read (`follows_a_file`). A step that carries one starts with what makes a value as keylineage writes it
+    (`makes_a_value`) or the read of one of the plan's stores, and passes it only through filters, to the write to one
+    of the plan's stores, as keylineage writes it (`places`): so a value goes there and nowhere else. A plan edited to
+    leave the writer out, to give it another option, to send the vendor's create alone, to read a store back as a step
+    of its own, or to carry what it was not made for, is refused (finding 1 of the second security review of PR #22,
+    and the security reviews of PR #29). So is one that writes to a Databricks workspace it names without first checking
+    that its profile asks that workspace (`workspace_check`), and one that writes a store this keylineage does not take,
+    which says so.
+
+    Args:
+        plan: A plan read back.
+
+    Returns:
+        Why it is refused, or an empty string.
+    """
+    twin = next(filter(None, (_twin_refusal(link) for link in _links(plan))), "")
+    if twin:
+        return f"{twin}: {SHOWN}"
+    found = places(plan)
+    profile = dict(plan.inputs).get("databricks_profile", "")
+    refused = next(
+        filter(None, (_step_shows(step, found, profile, step.id) for step in plan.steps)), ""
+    )
+    if refused:
+        return refused
+    for step in plan.steps:
+        for inner in (step, *step.undo):
+            check = found.hosted.get(inner.pipeline[-1]) if inner.carries_secret else None
+            if check is not None and plan.steps[:1] != (check,):
+                return (
+                    f"step {step.id} writes to a Databricks workspace the plan names, and the plan does not first "
+                    f"check that the profile {profile} asks it, as keylineage writes that check ({check.id}): {SHOWN}"
+                )
+    return ""
 
 
 def from_document(document: object) -> Plan:
@@ -540,19 +1181,36 @@ def from_document(document: object) -> Plan:
             f"the plan has schema {document['schema']}, but its steps are those of schema {plan.schema}: "
             "make the plan again with this keylineage"
         )
-    # An aws command gives the tool none of its own options that say where it goes or whom it trusts.
+    # vault, databricks, az, gcloud and pc only with the commands and options keylineage gives them (`argv.py`),
+    # databricks with the profile the plan was made with (or none), and aws with none of its global options.
+    profile = dict(plan.inputs).get("databricks_profile", "")
     for step in plan.steps:
         for inner in (step, *step.undo):
-            why = next(filter(None, (http.aws_option_refusal(c) for c in inner.pipeline)), "")
+            why = argv.refusal(inner.pipeline, inner.carries_secret, profile)
+            if not why:
+                why = next(filter(None, (http.aws_option_refusal(c) for c in inner.pipeline)), "")
             if why:
-                raise PlanError(f"step {inner.id}: {why}")
-    if not all(_allowed_programs(step) for step in plan.steps):
+                name = step.id if inner is step else f"{step.id}/undo/{inner.id}"
+                raise PlanError(f"step {name}: {why}")
+    disallowed = next(filter(None, (_disallowed(step) for step in plan.steps)), "")
+    if disallowed:
         raise PlanError(
-            "a step runs a program keylineage does not run, or joins a command keylineage does not write "
-            "(or a command an older or a newer keylineage writes: make the plan again with this one)"
+            f"{disallowed}: a step runs a program keylineage does not run, or joins a command keylineage does not "
+            "write (or a command an older or a newer keylineage writes: make the plan again with this one)"
+        )
+    # An undo is written only for a step that makes a value and carries it to a store: such a step tells a program that
+    # never started from one that ran (`run.NothingRan`), so none of its undo runs when nothing of it did (the security
+    # review of PR #27).
+    loose = next((step.id for step in plan.steps if step.undo and not step.carries_secret), "")
+    if loose:
+        raise PlanError(
+            f"step {loose} has an undo, but carries no secret: keylineage writes an undo only for a step that makes a value"
         )
     if document.get("hash") != plan.hash:
         raise PlanError("the plan's hash does not fit its steps: it was changed after it was made")
+    refused = value_refusal(plan)
+    if refused:
+        raise PlanError(refused)
     return plan
 
 

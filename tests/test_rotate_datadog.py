@@ -21,6 +21,10 @@ from fake_pinecone import (
     DATADOG_LISTING,
     DATADOG_OLD,
     DATADOG_VALUE,
+    LANGSMITH_OLD,
+    LANGSMITH_ORG,
+    LANGSMITH_ORG_ROLE,
+    LANGSMITH_ROLE,
     OLD,
     OPENAI_ACCOUNT,
     OPENAI_OLD,
@@ -1055,7 +1059,8 @@ def test_what_a_step_tells_never_changes_what_is_undone(said):
     # unsure create still leave the key made deleted. (#25's review: whatever reads the detail after a failure must
     # come before what the plan tells.)
     undo = Step("delete-it", "Delete", "delete", (("tool", "del"),))
-    make = Step("make", "Make", "create", (("tool", "make"),), undo=(undo,), fails=f"see: {said}")
+    # It carries its key, as a create does: what it says on failing is keylineage's own words, which are shown.
+    make = Step("make", "Make", "create", (("tool", "make"), ("tool", "store")), carries_secret=True, undo=(undo,), fails=f"see: {said}")  # fmt: skip
     ran: list[str] = []
 
     def run(pipeline, carries_secret):
@@ -1070,7 +1075,7 @@ def test_what_a_step_tells_never_changes_what_is_undone(said):
     ]
     assert results[0].detail == "a later program failed"
     assert results[0].told == f"see: {said}"
-    assert rotate_run.render(results).startswith(
+    assert rotate_run.render(Plan("r", "p", (), (make,)), results).startswith(
         f"failed   make [create] (a later program failed; see: {said})\n"
     )
 
@@ -1118,21 +1123,41 @@ def test_only_the_find_by_its_name_of_the_key_a_step_made_waits_beside_a_refresh
 
 
 @pytest.mark.parametrize(
-    ("recipe", "options"),
+    ("recipe", "options", "waits"),
     [
-        ("openai-api-key", {"project": OPENAI_PROJECT, "service_account": OPENAI_ACCOUNT, "old_key": OPENAI_OLD, "name": "OPENAI__PROD__ADMIN__V1"}),
-        ("pinecone-api-key", {"organization": ORGANIZATION, "project": PROJECT, "old_key": OLD, "name": "PINECONE__PROD__PROJECT_EDITOR__V2"}),
+        ("openai-api-key", {"project": OPENAI_PROJECT, "service_account": OPENAI_ACCOUNT, "old_key": OPENAI_OLD, "name": "OPENAI__PROD__ADMIN__V1"}, True),
+        ("pinecone-api-key", {"organization": ORGANIZATION, "project": PROJECT, "old_key": OLD, "name": "PINECONE__PROD__PROJECT_EDITOR__V2"}, False),
+        ("langsmith-api-key", {"organization": LANGSMITH_ORG, "old_key": LANGSMITH_OLD, "langsmith_role_id": LANGSMITH_ROLE, "langsmith_org_role_id": LANGSMITH_ORG_ROLE, "name": "LANGSMITH__PROD__TRACING__V2"}, False),
     ],
 )  # fmt: skip
-def test_another_recipe_s_find_of_the_key_it_made_may_not_wait(recipe, options):
-    # The regression re-check of #22, N1: only a read from an API that lags its create (`http.wrapped`) waits.
+def test_only_a_find_from_an_api_whose_listing_lags_may_wait(recipe, options, waits):
+    # The regression re-check of #22, N1, and openai-listing-lag: a find of the key a step made may wait only when it
+    # reads an API whose listing may lag its create (`http.lags`: Datadog's and OpenAI's). Pinecone's `pc` and
+    # LangSmith's listing say nothing of a lag.
     built = recipes.build(
         recipe, "introduce", {"store": ["vault:[secret]ml/x#api_key"], **options}, HERE
     )
     found = next(s for s in built.steps if s.id == "new-key-id")
     edited = tuple(replace(s, waits=60) if s is found else s for s in built.steps)
-    with pytest.raises(PlanError, match=re.escape("only a refresh or a rollout is waited for")):
-        Plan(built.recipe, built.phase, built.inputs, edited)
+    if waits:
+        assert Plan(built.recipe, built.phase, built.inputs, edited).steps
+    else:
+        with pytest.raises(PlanError, match=re.escape("only a refresh or a rollout is waited for")):
+            Plan(built.recipe, built.phase, built.inputs, edited)
+
+
+def test_only_datadog_s_and_openai_s_listings_lag():
+    lagging = {name for name, vendor in http.VENDORS.items() if vendor.lags}
+    assert lagging == {"openai", *(name for name in http.VENDORS if name.startswith("datadog-"))}
+    assert http.lags(http.request("openai", "GET", "/v1/organization/projects/proj_1"))
+    assert not http.lags(
+        http.request(
+            "langsmith-us", "GET", "/api/v1/orgs/current/service-keys", scope=LANGSMITH_ORG
+        )
+    )
+    assert not http.lags(("pc", "api-key", "list", "--id", "x", "--json"))
+    # A command whose URL is no vendor's: no vendor, so no lag.
+    assert not http.lags(("curl", "https://example.com/v1/organization/projects/proj_1"))
 
 
 # --- A value in what is logged ---------------------------------------------------------------------------------
@@ -1199,7 +1224,7 @@ def test_a_refused_create_says_the_status_its_api_answered(tools, tmp_path, capf
         (b"curl: (35) Recv failure 42\n", ""),
         (b"curl: (56) Recv failure: <script>\n", ""),
         (b"curl: (22) it may have made its value\n", ""),
-        (b"curl: (22) nothing was run, so it made nothing\n", ""),
+        (f"curl: (22) {rotate_run.NOTHING_RUN}\n".encode(), ""),
         (b"", ""),
         (b"x" * 600, ""),
     ],
@@ -1229,11 +1254,14 @@ def test_curl_s_error_file_is_made_only_for_curl_and_if_it_cannot_be_nothing_run
         rotate_run.subprocess, "Popen", lambda command, **k: started.append(command) or 1 / 0
     )
     command = http.request("datadog-us1", "POST", "/api/v2/api_keys", json.loads(body()))
-    assert rotate_run.run_pipeline((command, ("cat",)), True) == (
+    said = rotate_run.run_pipeline((command, ("cat",)), True)
+    # Said by the flag, which `_checked` turns into the words for a step with an undo.
+    assert said == (
         False,
         "",
-        f"no file could be made for curl's error line (No space left on device); {rotate_run.NOTHING_RUN}",
+        "no file could be made for curl's error line (No space left on device)",
     )
+    assert isinstance(said[2], rotate_run.NothingRan)
     assert started == []
     # Any other program needs no file, so it runs as before.
     monkeypatch.undo()
@@ -1245,10 +1273,18 @@ def test_a_create_whose_error_file_cannot_be_made_runs_nothing_and_undoes_nothin
     tools, tmp_path, capfd, monkeypatch
 ):
     approved = planned(capfd, "--store", VAULT, "--out", str(tmp_path / "p.json"))
-    monkeypatch.setattr(rotate_run.tempfile, "TemporaryFile", _no_file)
+    theirs = datadog_key("0c0c0c0c-0000-4000-8000-000000000001", NAME)
+
+    def made_elsewhere(*args, **kwargs):
+        # Another run's key of the plan's name, made after this one checked: were this step's undo run, it would find
+        # that key by its name and delete it.
+        change(tools, keys=[*held(tools)["datadog"]["keys"], theirs])
+        _no_file()
+
+    monkeypatch.setattr(rotate_run.tempfile, "TemporaryFile", made_elsewhere)
     assert main(["rotate", "apply", str(tmp_path / "p.json"), "--approve", approved]) == 1
     out = capfd.readouterr().out
-    assert "failed   create-and-store [create] (no file could be made for curl's error line (No space left on device); nothing was run, so it made nothing" in out  # fmt: skip
+    assert "failed   create-and-store [create] (no file could be made for curl's error line (No space left on device): nothing was run, so nothing is undone)\n" in out  # fmt: skip
     assert "POST" not in methods(tools) and "DELETE" not in methods(tools)
     assert DATADOG_VALUE not in out
 

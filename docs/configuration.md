@@ -275,11 +275,13 @@ A step that makes a key and stores it has an undo: it finds the new key and dele
 is left that nobody holds. What it does hangs on two things.
 
 **Was the key made?** If the program that makes the key ran and a later one failed (the store, say),
-the key was made. If the program that makes it failed or could not be started, or the step was refused
-before anything ran ("nothing was run"), it is taken to have made nothing; if it gave no answer in
-time, or was curl that sent its request and had no full answer, it may have. In those cases the vendor
-may have made the key with its answer lost, or another run of the same plan may have made one of the
-same name at the same moment, and keylineage cannot tell which.
+the key was made. If that program could not be started, or the step was refused before anything ran,
+nothing ran and nothing was made: no undo step runs, not even a find, and the step says "nothing was
+run, so nothing is undone". A key of the plan's name found then could only be another run's. If the
+program that makes the key ran and failed, it is taken to have made nothing; if it gave no answer in
+time, or was curl that sent its request and had no full answer, it may have. In those two cases the
+vendor may have made the key with its answer lost, or another run of the same plan may have made one of
+the same name at the same moment, and keylineage cannot tell which.
 
 **How is the key found?**
 
@@ -310,7 +312,7 @@ undo is not run, and the step's message gives the command that looks. A plan of 
 by name or AWS's find of the other key, which only an unreleased build made, is refused: plan again.
 
 **What a step tells when it fails (`fails`, a plan-format addition).** A step may hold one line, at most
-300 characters of plain text (no control, bidi or zero-width character, as an input, and no two spaces in a
+300 characters of plain text (no character a quoted line may not hold, as an input, and no two spaces in a
 row), that says what its failure may mean and what to do: `datadog-api-key`'s say, for one, "if the create
 was refused for its name, ... plan the next generation (--name ...__V3)". It is sealed under the plan's hash,
 shown in the plan under its step ("if it fails: ..."), and shown after the step's own error in its report
@@ -455,7 +457,8 @@ account you mean. A question that ends with 0 or 1 and prints nothing is a setti
 the tool writes to stderr; it is asked with `AWS_EC2_METADATA_DISABLED=true`, so the tool asks no
 instance metadata service for a region. The same holds where `~/.aws/cli/alias` names an alias for
 a command keylineage runs (a top-level one, such as `ssm`, or a `[command ssm]` section, or one of
-`configure`), which the tool would run in its place, or is not a regular file or cannot be read;
+`configure`), which the tool would run in its place, or is not a regular file, cannot be read or
+is longer than 1 MiB (the tool reads all of it, so keylineage never reads it in part);
 and where `~/.aws/models` is there at all: a service's model there, or `partitions.json` at its root,
 may name any host. Both are under
 `$HOME`, whatever `AWS_CONFIG_FILE` says. A plugin the config's `[plugins]` section loads is not
@@ -543,8 +546,13 @@ exported: an exported variable reaches every program the shell starts after it.
 - **A project of 100 keys or more is refused** before anything is made: the plan finds keys by name in
   one listing of 100, and the new key must be in it. Keys someone else makes between that check and the
   create can still push the new key past the listing; then `new-key-id` finds nothing, as below.
-- **If `new-key-id` finds nothing**, the key was made and stored in the first store only: the run stops
-  before the copies. Copy it to the other stores (or make and apply a plan with `--store` for each), and
+- **A listing just after the create may not show the new key yet.** OpenAI says a listing filtered by
+  status may take time to show a change, and nothing of the unfiltered listing the plan reads, so
+  `new-key-id` asks it again for a minute while it finds no key of the new name. `not-already-made` cannot
+  wait: after a run that failed, wait a minute before running the plan again, or a second key of the name
+  may be made (OpenAI does not keep names unique).
+- **If `new-key-id` still finds nothing**, the key was made and stored in the first store only: the run stops
+  before the copies, and the step says so, with the listing to look at again in a minute. Copy it to the other stores (or make and apply a plan with `--store` for each), and
   give its id, from the dashboard, to retire. Retire before that would leave the other stores' readers
   with a deleted key.
 - **`curl` is not given** `CURL_HOME`, `SSLKEYLOGFILE`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` or `SSL_CERT_DIR`,
@@ -1011,8 +1019,55 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   are refused: `deploy/**` or `**/*.yaml` in prod takes in dev's overlay too, and so does a glob naming
   one of dev's files. Two that name a folder by the same glob deploy it to two clusters, and each plan
   has its objects: one overlay both declare, or plain `shared/**` manifests beside each one's own
-  overlay. A render both declare is the same bytes deployed to both. Each such plan lists them in its
-  inputs as `shared`, naming the other environment, sealed with its hash.
+  overlay, or a file both name. The same glob counts so only when:
+  - It takes in at most one unit: a folder the graph's objects were read in (a plain folder, or an
+    overlay with the bases it takes in), each as it is; or one the scan recorded as holding a
+    kustomization file (by another name, where that folder gives it for one of kustomize's own, a link to one included, and a linked folder that leads
+    out of the root or to nothing) that no object was read in and that holds no unit. A base the
+    glob deploys with the one kustomization taking it in is that one's: `deploy/**` over
+    `deploy/base` and the one overlay `deploy/overlays/prod` that takes it in is one unit. Whether a
+    base is deployed on its own too, the tree cannot say, so a kustomization another takes in counts
+    on its own unless it takes in no other (an overlay of a base always counts, as one chained on
+    another, `resources: [../stage]`, may be deployed itself), and each kustomization taking it in
+    is taken in by the glob too, takes in nothing else, and is in another folder (`overlays/stage`
+    taking in `../prod` takes in a sibling, not a base). So a kustomization that only one other
+    takes in, and that takes in nothing itself, is taken as that one's base: if it is also deployed
+    on its own, name it by a glob of its own in each environment. No path tells such a base from an
+    overlay one folder down taking in another (`envs/stage/eu` taking in `../../prod`), so each base
+    taken so is said over each plan, and sealed in it as a `folded_NN` input, said again at check and
+    apply: "envs/prod is taken as a base of envs/stage/eu, deployed with it by environments prod and
+    stage (the glob 'envs/**'): if envs/prod is deployed on its own, name it by a glob of its own in
+    each". Read it before approving. A kustomization that takes in several (an
+    aggregator listing each overlay for CI or an app of apps, or an overlay of two bases) is never
+    one with them: if only it is deployed, name its folder alone in both (`deploy/all/**`);
+    otherwise plan each environment on its own, as what it takes in is read in its unit alone. So
+    with an aggregator, each environment naming only its own overlay is taken, but neither plan
+    holds the base's ExternalSecret, and each says so in a not-handled line. Where each overlay is
+    one environment's own (two overlays over the same two bases), narrow the glob in each to that
+    environment's own overlay. A
+    kustomization file above two overlays never makes them one, whether it takes them in, is taken
+    in by them (`k8s/` a base, `k8s/stage` and `k8s/prod` each taking `..`), or neither (an empty
+    one, a link to nothing). `overlays/**`
+    in both takes in each one's own overlay, and `**/common.yaml` each one's own `common.yaml`. If
+    both do deploy each of several folders (`shared/app1`, `shared/app2`), name each by a glob of its
+    own in each. Chained overlays (prod's `resources: [../stage]`) are kept apart by no glob, as
+    stage's objects are read only in prod's unit: plan stage on its own, a workspace that declares
+    only stage, with the paths it deploys (`overlays/stage/**` and `base/**`), and prod on its own
+    too; retire the old key only once both plans have run.
+  - Or the two name the same `paths`, one set of manifests deployed to two clusters, and the glob
+    takes in at most one kustomization: `*.yaml` in a flat repo, or `k8s/**` over plain folders.
+  - And neither environment takes the object in by another glob of its own too: with `shared/**` in
+    both and `shared/es.yaml` in prod as well, prod claims that file as its own. Drop the extra glob,
+    or name it in the other environment too.
+
+  Which folders hold a kustomization, and which kustomizations each takes in, is what the scan
+  recorded in the graph (`kustomizations` and `kustomization_resources`, graph schema 1.9), never the tree as it
+  is when the plan is made, so a workspace of several roots, a linked overlay folder and a graph
+  scanned elsewhere are judged alike. Where the workspace declares two or more environments, a graph
+  without that record, or of schema 1.9 with it missing or not of folders, is refused by
+  `--credential`: scan again. A render both declare is the same bytes deployed to both.
+  Each such plan lists what it shares in its inputs as `shared`, naming the other environment, sealed
+  with its hash.
 - **Which objects are an environment's.** An ExternalSecret or a workload is an environment's when
   its file matches one of its `paths`, or when it is read in a unit that does. Kustomize: the scan
   follows an overlay's `resources` and `bases` inside the tree, and reads a base once in the unit
@@ -1028,8 +1083,11 @@ and prod may still hold it. Every plan before the last says so, naming the last.
   namePrefix keylineage does not apply: its name in the cluster is not pinecone; name it with
   --external-secret". Name it by its name in the cluster, in a plan of that environment alone. A graph
   scanned by a keylineage before graph schema 1.8 does not list them, and `--credential` refuses it:
-  scan again. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
-  overlay of the same base) is that overlay's, never the environment's own. A remote base (`git::`, `github.com/...`) is not followed, and is
+  scan again. One before 1.9 does not record the kustomizations, and is refused where the workspace
+  declares two or more environments. A Secret of the same name made by an overlay no environment declares (a `qa` or `preview`
+  overlay of the same base) is that overlay's, never the environment's own; nor is one a renamed
+  ExternalSecret writes the same as one of that name an unrenamed ExternalSecret of the environment
+  writes, so the renamed one is still listed. A remote base (`git::`, `github.com/...`) is not followed, and is
   listed. A transform the scan does not apply (`patches`, `components`, `replacements` and the rest)
   is listed, as before.
 - **A chart.** A chart's templates are the same files in every environment, so a chart is told apart

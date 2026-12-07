@@ -50,6 +50,7 @@ from .rotate.http import asked_environment, aws_environment, aws_place_refusal, 
 from .rotate.http import aws_setting as history_command
 from .rotate.plan import PlanError
 from .vault_probe import MOUNT
+from .workdir import anchored, root
 
 TIMEOUT_SECONDS = 60
 MAX_VALUE_BYTES = 1024 * 1024
@@ -358,6 +359,7 @@ def account_reached(options: Options) -> str:
             timeout=TIMEOUT_SECONDS,
             check=False,
             env=_aws_plain(),
+            cwd=root(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -367,12 +369,14 @@ def account_reached(options: Options) -> str:
 
 def _aws_plain() -> dict[str, str]:
     """The environment of an `aws` command `copies verify` runs: no trace of its traffic, and AWS's own endpoint."""
-    return aws_environment(
-        {
-            name: value
-            for name, value in unshared(os.environ).items()
-            if not _TRACES.search(name) and name not in stores.GITHUB_TOKENS
-        }
+    return anchored(
+        aws_environment(
+            {
+                name: value
+                for name, value in unshared(os.environ).items()
+                if not _TRACES.search(name) and name not in stores.GITHUB_TOKENS
+            }
+        )
     )
 
 
@@ -389,7 +393,7 @@ def ask_aws(command: Sequence[str], environ: Mapping[str, str]) -> tuple[int | N
     try:
         done = subprocess.run(
             list(command), stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT_SECONDS,
-            check=False, env=asked_environment(command, environ),
+            check=False, env=anchored(asked_environment(command, environ)), cwd=root(),
         )  # fmt: skip
     except subprocess.TimeoutExpired:
         return None, "", f"no answer in {TIMEOUT_SECONDS} seconds"
@@ -415,7 +419,12 @@ def history_kept(options: Options) -> str:
     """
 
     def ask(profile: str, setting: str) -> tuple[int | None, str, str]:
-        return ask_aws(history_command(profile, setting), _aws_plain())
+        # Its environment is made where a failure to make it is answered: a gone start folder says so (`anchored`).
+        try:
+            environ = _aws_plain()
+        except OSError as err:
+            return None, "", f"aws could not be run: {err.strerror or err}"
+        return ask_aws(history_command(profile, setting), environ)
 
     # A copy is read with secretsmanager or ssm, and its account asked of sts.
     elsewhere = aws_place_refusal([options.aws_profile], ask, os.environ, COPY_SERVICES)
@@ -469,11 +478,15 @@ def piped(read: Read, key: bytes, *asked: str) -> tuple[str, int, str]:
         }
     with tempfile.TemporaryFile() as said:
         try:
+            # Inside the try: a relative path is made absolute against keylineage's folder, which may have been deleted.
+            plain = anchored(plain)
+            folder = root()  # `/`, where every program keylineage starts runs
             tool = subprocess.Popen(
                 read.command,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=said,
+                cwd=folder,
                 env={
                     **(aws_environment(plain) if read.command[0] == "aws" else plain),
                     "NO_COLOR": "1",
@@ -490,6 +503,7 @@ def piped(read: Read, key: bytes, *asked: str) -> tuple[str, int, str]:
             stdin=tool.stdout,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            cwd=folder,
             env={**plain, "KEYLINEAGE_HMAC_KEY": key.hex()},
         )
         tool.stdout.close()  # type: ignore[union-attr]  # keylineage's own end: the value is never read here

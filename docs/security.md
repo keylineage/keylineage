@@ -42,7 +42,29 @@ never holds the new value: that moves between the vendor tools through an operat
 The value is written only to the stores the plan names: AWS Secrets Manager, Parameter Store (a
 SecureString already there, under the KMS key and tier it has), Azure Key Vault, Databricks scopes,
 Vault KV version 2 and a repository's GitHub Actions secrets. Every writer takes it on standard
-input, never as an argument; `gh` seals it with the repository's public key before it sends it. The
+input, never as an argument; `gh` seals it with the repository's public key before it sends it.
+
+A plan is a file anyone may hand over, so keylineage checks what it would do, not only its hash:
+
+- A step that carries a value starts with a create as keylineage writes it, option for option
+  (`aws iam create-access-key`, `az ... credential reset`, `pc api-key create`, a `curl` POST to the
+  path that makes a key, ...), or with the read of one of the plan's own stores. It passes the value
+  only through filters keylineage writes, to the write to one of the stores the plan names, rebuilt
+  from that store and compared word for word.
+- A step that carries no value runs only a command keylineage writes that prints none: a `curl` GET
+  only of a path keylineage reads, or a DELETE of a key; a `gh` read only of a store the plan names;
+  an Azure command only with the options and `--query` keylineage gives it. It gives no tool a file
+  or a URL to read (az `@FILE`, aws `file://`, `fileb://`, a URL), which a failed command could say back.
+- A plan that writes to a Databricks workspace it names first checks that its profile asks that
+  workspace.
+- Before any step runs, in a check too, a `vault` command goes only to the server and namespace this
+  shell asks (`VAULT_ADDR`, `VAULT_NAMESPACE`). An AWS secret named by its ARN is written only in the
+  account this shell's `aws` reaches. `rotate check` and `rotate apply` say where each value goes.
+
+A plan edited to leave the writer out, to give it another option, or to run a create or a store's
+read on its own is refused even when its hash fits, naming the step and what broke the rule. Were a
+step that may print a value ever run, what it printed would be neither shown nor logged: "(output not
+shown)" stands in its place. The
 aws tool writes it nowhere else: before any step runs, the plan asks whether the profile keeps the
 tool's history (`cli_history`, which would keep every request and answer in
 `~/.aws/cli/history/history.db`) and stops if it does; every aws command is given
@@ -91,6 +113,11 @@ it goes is refused, not written through, and the run changes nothing; so is one 
   file, and never asks for a scope.
 - **No shell.** Each tool is run with an argument list, never through a shell, and only five modules
   start a process. The test suite checks both.
+- **Each tool runs in `/`.** Not in the folder keylineage was started in, where a Databricks bundle
+  (`databricks.yml`) or a Python module could change what a tool does. Each is given no `PYTHONPATH`
+  (or Python's other start-up variables) and none of the Databricks CLI's bundle variables, and a
+  path variable given relative to your folder is made absolute first. Nothing runs while `/` holds a
+  bundle. `git` and `gh`, acting on a repository, run in it, without those variables too.
 - **Read-only, unless you approve a change.** Probes and scans only read. A cleanup or rotation runs
   only when you approve its hash, and `check` runs a plan's read steps without changing anything.
 - **Copies are compared by keyed digests, and only when you ask.** With `--read-values`, `copies

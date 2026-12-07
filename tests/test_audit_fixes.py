@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from remote_fakes import GHES, FakeHost
 
 from keylineage import aws_probe, azure_probe, clean, diagram, diff, probe, report, ui
 from keylineage.cli import main
+from keylineage.model import _NOT_SHOWN, bounded
 from keylineage.remote.api import Client, RemoteError
 from keylineage.remote.discover import Repository
 from keylineage.remote.fetch import fetch_one
@@ -455,6 +458,22 @@ def test_remote_fetch_refuses_bad_host_symlinks_and_gitdir_file(tmp_path):
 # --- rotate/plan.py, rotate/aws_iam.py, rotate/azure.py ---
 
 
+def test_what_is_never_shown_is_every_control_format_and_separator_and_what_shows_as_nothing():
+    # Every code point of the categories, as this Python's Unicode knows them; beyond them, only those named, or
+    # what a later Unicode may make one of them and this Python does not know yet.
+    named = {*range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0), *range(0x180B, 0x1810), 0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0}  # fmt: skip
+    taken = {point for point in range(sys.maxunicode + 1) if _NOT_SHOWN.match(chr(point))}
+    kinds = {point for point in range(sys.maxunicode + 1) if unicodedata.category(chr(point)) in {"Cc", "Cf", "Zl", "Zp"}}  # fmt: skip
+    assert kinds <= taken
+    assert {
+        point for point in taken - kinds - named if unicodedata.category(chr(point)) != "Cn"
+    } == set()
+    assert named <= taken
+    # The tag characters spell ASCII no terminal shows: "ok" and a hidden "rm" read as "ok" and two blanks.
+    assert bounded("ok\U000e0072\U000e006d") == "ok  "
+    assert not _NOT_SHOWN.search("naïve — ok, café, 東京, emoji \U0001f600")
+
+
 def test_rotate_plan_rejects_control_chars_unknown_programs_and_shows_matches():
     with pytest.raises(PlanError, match="plain arguments"):
         Step("s", "say", "read", (("aws", "\x1b[31mhi"),))
@@ -470,6 +489,7 @@ def test_rotate_plan_rejects_control_chars_unknown_programs_and_shows_matches():
         "\u2066",
         "\u200b",
         "\u200d",
+        "\u2060",
         "\ufeff",
         "\u2028",
         "\u2029",
@@ -518,18 +538,28 @@ def test_rotate_plan_rejects_control_chars_unknown_programs_and_shows_matches():
     filtered = Plan(
         "r",
         "p",
-        (),
+        (("stores", "aws-sm:app/key"),),
         (
             Step(
                 "s",
                 "say",
                 "write",
                 (
-                    ("databricks", "x"),
+                    (
+                        "databricks",
+                        "tokens",
+                        "create",
+                        "--comment",
+                        "keylineage-1",
+                        "--lifetime-seconds",
+                        "60",
+                        "--output",
+                        "json",
+                    ),
                     databricks_recipe.TOKEN_VALUE,
                     stores.NOT_EMPTY,
                     stores.STRIP_NEWLINES,
-                    ("aws", "y"),
+                    stores.parse("aws-sm:app/key").put(),
                 ),
                 carries_secret=True,
             ),

@@ -35,12 +35,15 @@ finds a key by name in one listing of 100, and the new key must be in it, so the
 Keys someone else makes between that read and the create can still push the new key past 100: then `new-key-id`
 finds nothing (the key is stored in the first store only), or the undo's find misses it, as below.
 
-**A listing just after the create.** OpenAI says a listing filtered by status may take time to show a change; the
-plan's listings are not filtered, and nothing is said of them, so they are not retried: a retry is no step a plan
-holds. If `new-key-id` finds nothing, the key was made and stored in the first store only, since the copies come
-after it: copy it to the others, and give its id, from the dashboard, to retire.
-If the undo's `find-the-new-key` finds nothing, a key may have been made and not stored: look for one of the new
-name in the dashboard, and delete it.
+**A listing just after the create.** OpenAI says "status-filtered lists may take time to reflect changes"; the
+plan's listings are not filtered, and nothing is said of them, so they are taken to lag too (`http.Vendor.lags`).
+`new-key-id` asks again for a minute (`waits`) while it finds no key of the new name. If it still finds none, the key
+was made and stored in the first store only, since the copies come after it, and the step says so: look again in a
+minute, copy it to the others, and give its id to retire. The undo's `find-the-new-key` is asked again for 90 seconds
+after a key surely made (`run.UNDO_WAIT_SECONDS`); after a create that may have made nothing it is asked once, and
+says "no key of that name is listed now (a listing can lag)" with the command to look again in a minute.
+`not-already-made` cannot wait: a listing that has yet to show a key would pass it. After a run that failed, wait a
+minute before running the plan again, or a second key of the name is made (OpenAI's names need not be unique).
 
 **Retire, run again.** The old key is read with `include_disabled=true`, so a revoked one can still be deleted.
 After a retire that deleted it, a 404 at that read or at the delete means the old key is already gone.
@@ -57,11 +60,13 @@ from . import http
 from . import stores as store_module
 from .aws_iam import copies
 from .names import generation
-from .plan import JSON_VALUE, Plan, PlanError, Step
+from .plan import JSON_VALUE, Plan, PlanError, Step, fitting
 
 RECIPE = "openai-api-key"
 PHASES = ("introduce", "retire")
 LISTED = 100  # the most keys one listing gives
+# How long `new-key-id` asks again for the key it made, while the listing may not show it yet.
+LISTED_WITHIN = 60
 # A project's, a service account's and a key's id: `proj_...`, `svc_acct_...`, `key_...` in the reference's examples.
 # A project's and a key's prefix is required. A service account's is not, since only the examples show it; it may not
 # start `sk-`, as a secret key does, so a key given where an id goes is refused and never printed.
@@ -259,14 +264,33 @@ def plan(
                     ),
                 ),
             ),
-            # The new id is shown before any copy is made: a copy that fails stops the run, and retire needs the id.
-            _listed(
-                "new-key-id",
-                "Show the new key's id (an id, not a secret): the retire phase needs it",
-                project,
-                name,
-                matches=KEY_ID,
-                capture="new_key",
+            # The new id is shown before any copy is made: a copy that fails stops the run, and retire needs the id. Asked
+            # again while the listing has yet to show the key.
+            replace(
+                _listed(
+                    "new-key-id",
+                    "Show the new key's id (an id, not a secret): the retire phase needs it",
+                    project,
+                    name,
+                    matches=KEY_ID,
+                    capture="new_key",
+                ),
+                waits=LISTED_WITHIN,
+                fails=fitting(
+                    f"if no key of that name is listed now (a listing can lag): it was made and stored in {store}, not "
+                    f"copied; look again with {look} in a minute, then copy it and plan retire with its id"
+                    for store, look in (
+                        (
+                            targets[0].spec,
+                            f"curl … GET https://api.openai.com{keys}?limit={LISTED}",
+                        ),
+                        (
+                            "the first store",
+                            f"curl … GET https://api.openai.com{keys}?limit={LISTED}",
+                        ),
+                        ("the first store", "the listing of the project's keys"),
+                    )
+                ),
             ),
             *copies(targets),
         ]

@@ -39,6 +39,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ..model import bounded
+from ..workdir import unsteered
 
 PROGRAM = "curl"
 MAX_SECONDS = "60"
@@ -102,6 +103,9 @@ AWS_OPTIONS_GIVEN = frozenset({"profile", "region", "output", "query"})
 # What a question of the aws tool's settings is given: it asks no instance metadata service (IMDS) for a region, which
 # behind a proxy fails and elsewhere waits out its time (the logic re-check of #24, 1).
 QUESTION_ENVIRONMENT = {"AWS_EC2_METADATA_DISABLED": "true"}
+# The most of `~/.aws/cli/alias` read. The tool reads the whole file, so a longer one is refused, never cut: an alias
+# past the cut would go unseen and run (the security re-check of #24, d1).
+ALIAS_BYTES = 1 << 20
 # What a profile may say that sends the aws tool elsewhere than AWS's own endpoint, each asked with `configure get`:
 # an endpoint, a `services` section of an endpoint for each service, or a data path, whose endpoint rule sets may
 # name any host. The tool is told to ignore the first two (`aws_environment`), so a profile that names one is one
@@ -125,22 +129,30 @@ class Vendor:
         variable: The environment variable `curl` reads the admin key from.
         header: The header that carries it, with `{{variable}}` where the key goes.
         reads: Patterns of the paths a plan may `GET`, each matched in full; a check runs only these.
+        creates: Patterns of the paths keylineage sends a POST to, which makes a key and is answered with it.
+        deletes: Patterns of the paths keylineage sends a DELETE to, which deletes a key and gives back none.
         scope: The header that names, on every request, the organization it is about; none when empty.
         also: For a vendor that asks for a second key on every request: its variable and its header, as above.
         wrapped: Whether the vendor's API wraps a request, `{"data": {"type": ..., "attributes": {...}}}`, and so its
             body is that shape (`_plain_body`), its query may name `page%5Bsize%5D`, and a plan may pick a field
             inside the objects it lists (`plan.Step`).
         values: Patterns of the paths whose `GET` answers with a key's value: never asked, however a plan is edited.
+        lags: Whether the vendor's listing may not show a key just made: a plan's find of that key by its name may then
+            be asked again (`plan.Plan`). Datadog says a change takes a few seconds to reach all of it; OpenAI, that a
+            listing filtered by status may take time to show one, and nothing of the unfiltered listing a plan reads.
     """
 
     host: str
     variable: str
     header: str
     reads: tuple[str, ...]
+    creates: tuple[str, ...] = ()
+    deletes: tuple[str, ...] = ()
     scope: str = ""
     also: tuple[tuple[str, str], ...] = ()
     wrapped: bool = False
     values: tuple[str, ...] = ()
+    lags: bool = False
 
     @property
     def keys(self) -> tuple[tuple[str, str], ...]:
@@ -159,6 +171,8 @@ def _langsmith(host: str) -> Vendor:
         variable="LANGSMITH_ADMIN_KEY",
         header="X-API-Key: {{LANGSMITH_ADMIN_KEY}}",
         reads=(r"/api/v1/platform/orgs/current/info", r"/api/v1/orgs/current/service-keys"),
+        creates=(r"/api/v1/orgs/current/service-keys",),
+        deletes=(r"/api/v1/orgs/current/service-keys/[A-Za-z0-9_-]+",),
         scope="X-Organization-Id",
     )
 
@@ -179,9 +193,12 @@ def _datadog(site: str) -> Vendor:
             r"/api/v2/api_keys\?page%5Bsize%5D=100&sort=name",
             r"/api/v2/api_keys\?page%5Bnumber%5D=1&page%5Bsize%5D=(?:99|100)&sort=name",
         ),
+        creates=(r"/api/v2/api_keys",),
+        deletes=(r"/api/v2/api_keys/[A-Za-z0-9_-]+",),
         also=(("DATADOG_ADMIN_APP_KEY", "DD-APPLICATION-KEY: {{DATADOG_ADMIN_APP_KEY}}"),),
         wrapped=True,
         values=(r"/api/v2/api_keys/[^/?]+(?:\?.*)?",),
+        lags=True,
     )
 
 
@@ -197,6 +214,11 @@ VENDORS = {
             r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys/[A-Za-z0-9_-]+\?include_disabled=true",
             r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys\?limit=(?:99|100)",
         ),
+        creates=(
+            r"/v1/organization/projects/[A-Za-z0-9_-]+/service_accounts/[A-Za-z0-9_-]+/api_keys",
+        ),
+        deletes=(r"/v1/organization/projects/[A-Za-z0-9_-]+/api_keys/[A-Za-z0-9_-]+",),
+        lags=True,
     ),
     # LangSmith's regions, as its documentation lists their API hosts (`langsmith.py`).
     "langsmith-us": _langsmith("api.smith.langchain.com"),
@@ -229,11 +251,16 @@ def unshared(environ: Mapping[str, str]) -> dict[str, str]:
         environ: The environment the program would be given.
 
     Returns:
-        The environment without the variables in `ADMIN_KEYS` and `KEY_LOG`.
+        The environment without the variables in `ADMIN_KEYS` and `KEY_LOG`, nor those that make a program run other
+        code, or read a Databricks bundle, first (`workdir.unsteered`).
     """
-    return {
-        name: value for name, value in environ.items() if name not in ADMIN_KEYS and name != KEY_LOG
-    }
+    return unsteered(
+        {
+            name: value
+            for name, value in environ.items()
+            if name not in ADMIN_KEYS and name != KEY_LOG
+        }
+    )
 
 
 def _flat(body: object, flags: bool) -> bool:
@@ -268,6 +295,20 @@ def _plain_body(body: object, wrapped: bool) -> bool:
     )
 
 
+def _asks(command: tuple[str, ...]) -> Vendor | None:
+    """The vendor a `curl` command asks, by its URL's host; None for any other command."""
+    if command[:1] != (PROGRAM,):
+        return None
+    return next(
+        (
+            vendor
+            for vendor in VENDORS.values()
+            if command[-1].startswith(f"https://{vendor.host}/")
+        ),
+        None,
+    )
+
+
 def wrapped(command: tuple[str, ...]) -> bool:
     """Whether a command is a `curl` to a vendor whose API wraps what it takes and lists (`Vendor.wrapped`).
 
@@ -277,11 +318,21 @@ def wrapped(command: tuple[str, ...]) -> bool:
     Returns:
         True when the command's program is `curl` and its URL is that vendor's.
     """
-    return command[:1] == (PROGRAM,) and any(
-        command[-1].startswith(f"https://{vendor.host}/")
-        for vendor in VENDORS.values()
-        if vendor.wrapped
-    )
+    vendor = _asks(command)
+    return vendor is not None and vendor.wrapped
+
+
+def lags(command: tuple[str, ...]) -> bool:
+    """Whether a command is a `curl` to a vendor whose listing may not show a key just made (`Vendor.lags`).
+
+    Args:
+        command: A command from a plan.
+
+    Returns:
+        True when the command's program is `curl` and its URL is that vendor's.
+    """
+    vendor = _asks(command)
+    return vendor is not None and vendor.lags
 
 
 def request(
@@ -407,6 +458,18 @@ def refusal(command: tuple[str, ...]) -> str:
     return _checked(command)[0]
 
 
+def posts(command: tuple[str, ...]) -> bool:
+    """Whether a command is a `curl` that sends a POST. Every POST keylineage writes makes a key, and is answered with it.
+
+    Args:
+        command: A command from a plan.
+
+    Returns:
+        Whether the command is `curl` with `POST` among its words.
+    """
+    return command[:1] == (PROGRAM,) and "POST" in command[1:]
+
+
 def read_refusal(command: tuple[str, ...]) -> str:
     """Why a `curl` command is not a read a check may run unapproved; empty when it is.
 
@@ -423,6 +486,53 @@ def read_refusal(command: tuple[str, ...]) -> str:
     if method != "GET":
         return f"a {method} changes what the vendor holds: a check sends only a GET"
     return ""
+
+
+def _sent(command: tuple[str, ...], methods: tuple[str, ...]) -> str:
+    """Why a `curl` command is not one keylineage writes, sending one of `methods` to a path it sends that to."""
+    why, found = _checked(command)
+    if found is None:
+        return why
+    vendor, method, path, _, _ = found
+    if method not in methods:
+        return (
+            "a POST makes a key, and is answered with it"
+            if method == "POST"
+            else f"a {method} is not sent here"
+        )
+    # A GET's path is held to the vendor's reads already (`_checked`).
+    paths = {"POST": VENDORS[vendor].creates, "DELETE": VENDORS[vendor].deletes}.get(
+        method, (".*",)
+    )
+    if not any(re.fullmatch(pattern, _PLACEHOLDER.sub("x", path)) for pattern in paths):
+        return f"{bounded(path)} is not a path keylineage sends a {method} to on {VENDORS[vendor].host}"
+    return ""
+
+
+def quiet_refusal(command: tuple[str, ...]) -> str:
+    """Why a `curl` command is not one that prints no value: a GET of a path keylineage reads, or a DELETE of a key.
+
+    A POST makes a key and is answered with it; a GET of another path may be answered with what is not shown.
+
+    Args:
+        command: A command from a plan.
+
+    Returns:
+        Why it is refused, or an empty string.
+    """
+    return _sent(command, ("GET", "DELETE"))
+
+
+def make_refusal(command: tuple[str, ...]) -> str:
+    """Why a `curl` command is not one keylineage sends to make a key: a POST to a path that makes one.
+
+    Args:
+        command: A command from a plan.
+
+    Returns:
+        Why it is refused, or an empty string.
+    """
+    return _sent(command, ("POST",))
 
 
 def aws_environment(environ: Mapping[str, str]) -> dict[str, str]:
@@ -571,13 +681,16 @@ def _aws_home(environ: Mapping[str, str]) -> str:
 
 
 def _regular_text(path: str) -> str:
-    """A file's text, read only when it is a regular file: a FIFO would hold the read open (`O_NONBLOCK`)."""
+    """A file's text, read only when it is a regular file (a FIFO would hold the read open) of `ALIAS_BYTES` at most."""
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     if not stat.S_ISREG(os.fstat(descriptor).st_mode):
         os.close(descriptor)
         raise OSError(f"not a regular file: {path}")
     with os.fdopen(descriptor, "rb") as opened:
-        return opened.read(1 << 20).decode("utf-8")
+        data = opened.read(ALIAS_BYTES + 1)
+    if len(data) > ALIAS_BYTES:
+        raise OSError("longer than 1 MiB")
+    return data.decode("utf-8")
 
 
 def aws_files_refusal(services: Collection[str] | None, environ: Mapping[str, str]) -> str:

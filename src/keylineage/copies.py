@@ -32,7 +32,7 @@ import re
 import tomllib
 from collections.abc import Iterable
 
-from .model import _NOT_SHOWN, bounded, open_regular
+from .model import bounded, open_regular, unshown
 
 TAG = "keylineage-credential"
 READER = "copies.statement"
@@ -185,10 +185,11 @@ def load(path: str) -> dict:
         for entry in entries:
             # The length first, then no control or reordering mark: `bounded` would cut a long entry at MAX_TEXT before
             # MAX_ENTRY could be reached. And an entry names an address after its kind (the second audit, contracts).
+            if isinstance(entry, str) and len(entry) <= MAX_ENTRY and unshown(entry):
+                raise ValueError(f"{name}: an entry {unshown(entry)}")
             if (
                 not isinstance(entry, str)
                 or len(entry) > MAX_ENTRY
-                or _NOT_SHOWN.search(entry)
                 or not kind_of(entry)
                 or not entry.split(":", 1)[1].strip()
             ):

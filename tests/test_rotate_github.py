@@ -1472,8 +1472,10 @@ def test_a_proof_read_whose_gh_cannot_start_is_asked_again_and_names_the_key():
     # (#27's merge must not return early here: its `nothing_ran` guard is for a step with an undo.)
     plan = plan_for(SECRET)
     proof = next(s for s in plan.steps if s.id == "github-secret-written-1")
-    unrun = "gh could not be run: Resource temporarily unavailable"
-    failed = rotate_run.StepResult(proof.id, "read", "failed", detail=unrun)
+    unrun = rotate_run.NothingRan("gh could not be run: Resource temporarily unavailable")
+    # As `_checked` gives it: flagged as a step none of which ran, which for a step with no undo decides nothing.
+    failed = rotate_run.StepResult(proof.id, "read", "failed", detail=unrun, nothing_ran=True)
+    assert not proof.undo
     run, asked = answers((False, "", unrun), (False, "", unrun), FOUND)
     go_on, results = rotate_run._after_failure(
         plan, proof, failed, {"github_written_1": BEFORE, "new_key": "k"}, run, {}
@@ -1541,3 +1543,39 @@ def test_a_probe_s_aws_gets_neither_an_endpoint_nor_a_github_token(monkeypatch):
     )
     assert probe._environment(("gh", "api", "x"))["GH_TOKEN"] == "planted"
     assert "GH_TOKEN" not in probe._environment(("az", "account", "show"))
+
+
+# --- Tests for the three survivors of #25's run on main 6e565c0 ------------------------------------
+
+
+def test_an_edited_gh_command_in_an_undo_is_refused_before_the_plan_runs():
+    # "gh2 whole: an undo is not checked before a step": an undo's gh commands are compared whole too.
+    plan = plan_for(SECRET)
+    create = first_write(plan)
+    proof = next(s for s in plan.steps if s.id == "github-secret-written-1")
+    evil = tuple(word.replace("github.com", "evil.example") for word in proof.pipeline[0])
+    undo = (*create.undo, dataclasses.replace(proof, id="look-elsewhere", pipeline=(evil,)))
+    edited = dataclasses.replace(
+        plan,
+        steps=tuple(dataclasses.replace(s, undo=undo) if s is create else s for s in plan.steps),
+    )
+    assert rotate_run.github_refusal(plan) == ""
+    assert "evil.example" in rotate_run.github_refusal(edited)
+
+
+def test_a_job_that_reads_a_secret_in_no_environment_does_not_stop_its_write():
+    # "gh fanout: a reader with no environment is in one": a read with no environment names none.
+    reads = {"src": "file:ci.yml", "dst": SECRET, "kind": "reads", "attrs": {}}
+    document = graph(SECRET, VAULT, edges=(reads, read_in(""), level("repository")))
+    assert fanout.stores_of(document, "pinecone-prod")[0] == [VAULT, SECRET]
+
+
+def test_a_plan_from_a_graph_that_lists_no_environments_says_to_check_them(tmp_path, capfd):
+    # "gh envs: the plan does not name them": with a graph, the lines `guard.environments_unlisted` gives are printed
+    # over the plan too.
+    found = tmp_path / "graph.json"
+    found.write_text(json.dumps(graph(SECRET, VAULT, edges=(level("repository"),))))
+    assert main(["rotate", "plan", "pinecone-api-key", f"--organization={ORGANIZATION}", "--project", PROJECT, "--old-key", OLD, "--name", NAME, "--credential", "pinecone-prod", "--graph", str(found), "--out", str(tmp_path / "p.json")]) == 0  # fmt: skip
+    out = capfd.readouterr().out
+    assert "Check that no environment holds the name: a job there is given that one" in out
+    assert f"  {SECRET}: no probe listed its repository\n" in out

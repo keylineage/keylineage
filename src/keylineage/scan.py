@@ -47,6 +47,8 @@ from .walk import (
     is_shell,
     is_spring_config,
     is_yaml,
+    kustomization_files,
+    kustomizations,
     read_text,
     repository_of,
     routed,
@@ -232,14 +234,16 @@ def scan(
     serving_stated = [serving.parse(item) for item in serves]
     for _, _, code in serving_stated:
         _check_repository(code)
-    units = unit_roots(files)
+    # Which files kustomize finds under another name: each folder asked once, here.
+    kustomized = kustomization_files(files, where)
+    units = unit_roots(files, kustomized)
     facts = Facts()
     facts.notes.update(walk_notes)
     files_read = 0
     hcl: list[tuple[str, str]] = []  # Terraform's files, read by module once all are in
     yaml_files: dict[str, tuple[str, str, LineIndex]] = {}
     kustomize_files: list[tuple[str, str, str, LineIndex]] = []
-    for rel in progress.track("reading files", [rel for rel in files if routed(rel)]):
+    for rel in progress.track("reading files", [rel for rel in files if routed(rel, kustomized)]):
         base, inner = where[rel]
         text = read_text(base, rel, inner)
         if isinstance(text, Note):
@@ -255,7 +259,7 @@ def scan(
         repository = repository_of(rel, repositories)
         if is_yaml(rel):
             yaml_files[rel] = (text, repository, index)
-        if is_kustomization(rel):
+        if is_kustomization(rel, kustomized):
             kustomize_files.append((rel, text, repository, index))
         if actions.is_workflow(rel, repository):
             actions.read(rel, text, repository, facts, index)
@@ -388,6 +392,11 @@ def scan(
         graph["stated"]["var_files"] = [
             {"directory": item.directory, "sha256": item.sha256} for item in var_files
         ]
+    # Which folders are kustomizations, so a plan that takes in folders knows its overlays without the tree.
+    graph["kustomizations"] = kustomizations(files, walk_notes, roots, kustomized)
+    graph["kustomization_resources"] = {
+        folder: sorted(taken) for folder, taken in sorted(facts.kustomize_takes.items())
+    }
     if several:
         graph["stated"]["roots"] = [
             {"as": item.name, "repositories": sorted(item.repositories)}

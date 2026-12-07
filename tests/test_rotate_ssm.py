@@ -461,9 +461,10 @@ def test_an_aws_command_is_sent_to_aws_s_own_endpoint_whatever_the_shell_sets(mo
     given = rotate_run._environment(("aws", "ssm", "put-parameter"))
     assert not {"AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSM", "AWS_CA_BUNDLE"} & set(given)
     assert (given["AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"], given["AWS_PROFILE"]) == ("true", "ops")
-    # Another tool's environment is its own.
+    # Another tool's environment is its own (`AWS_CA_BUNDLE`, a path, is made absolute: `workdir.anchored`).
     assert (
-        rotate_run._environment(("vault", "kv", "patch"))["AWS_CA_BUNDLE"] == "https://127.0.0.1:9"
+        rotate_run._environment(("vault", "kv", "patch"))["AWS_ENDPOINT_URL"]
+        == "https://127.0.0.1:9"
     )
 
 
@@ -780,7 +781,8 @@ def test_a_value_is_filled_in_by_the_shape_of_the_read_that_took_it_not_of_one_d
         "kms",
         "x",
         "read",
-        (("aws", "ssm", "describe-parameters"),),
+        # As keylineage writes the read: at apply too, a read of its own tools runs only so (PR #29).
+        (stores.parse("aws-ssm:/p").described(),),
         matches=stores.SSM_KEY,
         capture="key",
     )
@@ -799,7 +801,8 @@ def test_a_kms_key_longer_than_a_plain_id_is_taken_and_filled_in_by_its_own_shap
         "kms",
         "x",
         "read",
-        (("aws", "ssm", "describe-parameters"),),
+        # As keylineage writes the read: at apply too, a read of its own tools runs only so (PR #29).
+        (stores.parse("aws-ssm:/p").described(),),
         matches=stores.SSM_KEY,
         capture="key",
     )
@@ -1273,4 +1276,23 @@ def test_an_aws_option_is_named_as_the_tool_takes_it():
         "its aws command gives --c, which begins the tool's own "
         + ", ".join(f"--{o}" for o in begun)
         + rest
+    )
+
+
+def test_an_alias_file_longer_than_the_cap_is_refused_not_cut(tmp_path):
+    # The security re-check of #24, d1: an alias past the first MiB was not seen, and the tool ran it.
+    alias = f"{http._aws_home({})}/.aws/cli/alias"
+    os.makedirs(os.path.dirname(alias), exist_ok=True)
+    filler = "# " + "x" * 1021 + "\n"
+    head = filler * (http.ALIAS_BYTES // len(filler))
+    with open(alias, "w", encoding="utf-8") as written:
+        written.write(head[: http.ALIAS_BYTES])
+    assert os.path.getsize(alias) == http.ALIAS_BYTES
+    assert http.aws_files_refusal({"SSM"}, {}) == ""
+    with open(alias, "a", encoding="utf-8") as written:
+        written.write("\n[command ssm]\nput-parameter = !evil\n")
+    said = http.aws_files_refusal({"SSM"}, {})
+    assert said == (
+        f"{alias} could not be read as the aws tool reads it (longer than 1 MiB): it may name an alias for a command "
+        "keylineage runs: move it aside to act on AWS"
     )

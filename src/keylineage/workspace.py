@@ -83,7 +83,7 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 
-from .model import _NOT_SHOWN, bounded, open_regular
+from .model import bounded, open_regular, unshown
 from .rotate import kubectl, kubernetes
 from .walk import Root
 
@@ -179,10 +179,10 @@ def is_workspace(path: str) -> bool:
 
 
 def _text(key: str, value: object) -> str:
-    if not isinstance(value, str) or not 0 < len(value) <= MAX_ITEM or _NOT_SHOWN.search(value):
-        raise ValueError(
-            f"the workspace's {key} is text of 1 to {MAX_ITEM} characters with no control character"
-        )
+    if isinstance(value, str) and len(value) <= MAX_ITEM and unshown(value):
+        raise ValueError(f"the workspace's {key} {unshown(value)}")
+    if not isinstance(value, str) or not 0 < len(value) <= MAX_ITEM:
+        raise ValueError(f"the workspace's {key} is text of 1 to {MAX_ITEM} characters")
     return value
 
 
@@ -334,6 +334,11 @@ def _environments(name: str, tables: object, here: str) -> tuple[Environment, ..
             label: str = "",
         ) -> tuple[str, ...]:
             values = entry.get(key, [])
+            for value in values if isinstance(values, list | dict) else ():
+                if isinstance(value, str) and len(value) <= MAX_ITEM and unshown(value):
+                    raise ValueError(
+                        f"{name}: environment {env}'s {label or key}: an entry {unshown(value)}"
+                    )
             if (
                 key == "namespaces"
                 and isinstance(values, dict)
