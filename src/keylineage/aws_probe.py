@@ -30,7 +30,7 @@ from datetime import UTC, datetime
 
 from .copies import label
 from .model import MARKER_KEY, bounded, read_json, texts
-from .probe import MAX_OUTPUT_BYTES, PROBE_SCHEMA, Runner, _stamp
+from .probe import MAX_OUTPUT_BYTES, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
 
 KIND = "aws-secrets"
 DEFAULT_PAUSE_SECONDS = 1.0
@@ -171,8 +171,8 @@ def probe_aws(
 
     base = ("aws", "--profile", profile, "--output", "json")
     code, output, error = run((*base, "sts", "get-caller-identity", "--query", "Arn"))
-    if code == 127:
-        document["problems"].append("aws is not installed or cannot be run")
+    if code in (127, REFUSED):
+        document["problems"].append(not_run("aws", code, error))
         return finish()
     found = _listing(b"[" + output + b"]") if code == 0 else None
     arn = found[0] if found and isinstance(found[0], str) else ""

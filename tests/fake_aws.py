@@ -21,6 +21,17 @@ NEW_KEY = "AKIANEWNEWNEWNEWNEW2"
 
 def main(argv: list[str]) -> int:
     state = Path(os.environ["FAKE_AWS"])
+    # The settings that send the tool elsewhere (`http.AWS_PLACE_SETTINGS`): from `places.json`, else not set.
+    if argv[:2] == ["configure", "get"] and argv[2:] != ["cli_history"]:
+        places = (
+            json.loads((state / "places.json").read_text())
+            if (state / "places.json").exists()
+            else {}
+        )
+        if argv[2] not in places:
+            return 1
+        print(places[argv[2]])
+        return 0
     if argv == ["configure", "get", "cli_history"]:
         with open(state / "history-asked", "a", encoding="utf-8") as asked:
             asked.write(json.dumps(argv) + "\n")

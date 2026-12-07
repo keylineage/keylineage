@@ -42,7 +42,7 @@ the secret or parameter of that name on the same AWS path, the same repository's
 old entry and its twin then hold the same key, so the references to the old one can be renamed
 (part 3b) and the old one purged once nothing reads it. A twin is written whatever it held, since
 the name is the policy's name for this key alone; a Secrets Manager twin is made, and must not be
-there yet (`stores.twin_steps`).
+there yet (`twin_steps`).
 """
 
 from __future__ import annotations
@@ -243,6 +243,79 @@ def _links(
     return links, unlinked
 
 
+def twin_steps(
+    source: store_module.Store, links: Sequence[tuple[store_module.Store, store_module.Store]]
+) -> tuple[list[Step], list[Step]]:
+    """The reads a plan makes of its twins before anything is made, and the steps that write them.
+
+    Each twin is copied from the first store, as every further copy is. A Secrets Manager twin is a new secret, made
+    under its entry's KMS key: the key is read first, and that no secret of the twin's name is there, since one that is
+    would stop the write after the new key was made and stored. A GitHub twin is read once written, by its name: GitHub
+    gives no value back, and a write that did nothing (an answer that was not GitHub's) is not taken as done. One that
+    was there before passes that read too. Any other twin is checked by no read, since only a read of its value could.
+
+    Args:
+        source: The first store, which the twins are copied from.
+        links: Each store and its twin.
+
+    Returns:
+        The reads to make before anything is made, and the steps that write the twins and read them back.
+    """
+    before: list[Step] = []
+    writes: list[Step] = []
+    for position, (old, twin) in enumerate(links, 1):
+        writer = twin.made() if twin.kind == "aws-sm" else twin.put()
+        if twin.kind == "aws-sm":
+            _, name = twin.aws_name
+            before += [
+                Step(
+                    id=f"link-{position}-not-there",
+                    says=bounded(
+                        f"Check that no secret {store_module.shown(name, twin.spec)} is there yet, for the twin of {old.shown}"
+                    ),
+                    effect="read",
+                    pipeline=(twin.absent(),),
+                    expect="null",
+                ),
+                Step(
+                    id=f"link-{position}-kms-key",
+                    says=bounded(
+                        f"Keep the KMS key {old.shown} is under, to make its twin under it"
+                    ),
+                    effect="read",
+                    pipeline=(old.kms_read(),),
+                    matches=store_module.SSM_KEY,
+                    capture=twin.kms_as,
+                ),
+            ]
+        writes.append(
+            Step(
+                id=f"link-{position}",
+                says=f"Write the new value under its standardized name, {twin.shown}, beside {old.shown}",
+                effect="write",
+                pipeline=(
+                    source.get(),
+                    store_module.NOT_EMPTY,
+                    store_module.STRIP_NEWLINES,
+                    writer,
+                ),
+                carries_secret=True,
+            )
+        )
+        if twin.kind == "gh-secret":
+            host, owner, repository, name = twin.github
+            writes.append(
+                Step(
+                    id=f"link-{position}-there",
+                    says=bounded(f"Check that {host}/{owner}/{repository} holds the secret {name}"),
+                    effect="read",
+                    pipeline=(twin.described(),),
+                    expect=name,
+                )
+            )
+    return before, writes
+
+
 def plan(
     project: str,
     old_key: str,
@@ -332,7 +405,7 @@ def plan(
             if "project" in schema_for(policy, "pinecone").segments
             else ""
         )
-        twin_reads, link_writes = store_module.twin_steps(targets[0], links)
+        twin_reads, link_writes = twin_steps(targets[0], links)
         steps = [
             _WHO,
             *where,

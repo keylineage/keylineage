@@ -47,6 +47,8 @@ from .walk import (
     is_shell,
     is_spring_config,
     is_yaml,
+    kustomization_files,
+    kustomizations,
     read_text,
     repository_of,
     routed,
@@ -180,14 +182,18 @@ def scan(
     several = not isinstance(root, str)
     roots = [Root(root)] if isinstance(root, str) else list(root)
     files, walk_notes, repositories, where = walk_roots(roots, exclude)
+
+    def _plain_dir(directory: str) -> str:
+        return re.sub(r"^(?:\./+)+", "", directory.strip("/"))
+
     stated: list[tuple[str, str]] = []
     for directory, code in deploys:
-        directory = directory.strip("/")
+        directory = _plain_dir(directory)
         if (
             not directory
             or directory.startswith("../")
             or "/../" in f"/{directory}/"
-            or not any(rel.startswith(f"{directory}/") for rel in files)
+            or not any(directory == "." or rel.startswith(f"{directory}/") for rel in files)
         ):
             raise ValueError(
                 f"nothing was read under {bounded(directory)!r}: state a directory inside the tree that was scanned"
@@ -201,8 +207,10 @@ def scan(
     for directory, at in probe_for:
         # A directory, or a file (one deployment file for each environment, side by side), that something was
         # read under: so never one above the tree's top.
-        directory = directory.strip("/")
-        if not any(rel == directory or rel.startswith(f"{directory}/") for rel in files):
+        directory = _plain_dir(directory)
+        if not directory or not any(
+            directory == "." or rel == directory or rel.startswith(f"{directory}/") for rel in files
+        ):
             raise ValueError(
                 f"nothing was read under {bounded(directory)!r}: state a directory inside the tree that was scanned"
             )
@@ -222,14 +230,16 @@ def scan(
             raise ValueError(
                 f"{bounded(code)!r} is not a repository in this tree; they are: {', '.join(sorted(repositories)) or '.'}"
             )
-    units = unit_roots(files)
+    # Which files kustomize finds under another name: each folder asked once, here.
+    kustomized = kustomization_files(files, where)
+    units = unit_roots(files, kustomized)
     facts = Facts()
     facts.notes.update(walk_notes)
     files_read = 0
     hcl: list[tuple[str, str]] = []  # Terraform's files, read by module once all are in
     yaml_files: dict[str, tuple[str, str, LineIndex]] = {}
     kustomize_files: list[tuple[str, str, str, LineIndex]] = []
-    for rel in progress.track("reading files", [rel for rel in files if routed(rel)]):
+    for rel in progress.track("reading files", [rel for rel in files if routed(rel, kustomized)]):
         base, inner = where[rel]
         text = read_text(base, rel, inner)
         if isinstance(text, Note):
@@ -245,7 +255,7 @@ def scan(
         repository = repository_of(rel, repositories)
         if is_yaml(rel):
             yaml_files[rel] = (text, repository, index)
-        if is_kustomization(rel):
+        if is_kustomization(rel, kustomized):
             kustomize_files.append((rel, text, repository, index))
         if actions.is_workflow(rel, repository):
             actions.read(rel, text, repository, facts, index)
@@ -378,6 +388,11 @@ def scan(
         graph["stated"]["var_files"] = [
             {"directory": item.directory, "sha256": item.sha256} for item in var_files
         ]
+    # Which folders are kustomizations, so a plan that takes in folders knows its overlays without the tree.
+    graph["kustomizations"] = kustomizations(files, walk_notes, roots, kustomized)
+    graph["kustomization_resources"] = {
+        folder: sorted(taken) for folder, taken in sorted(facts.kustomize_takes.items())
+    }
     if several:
         graph["stated"]["roots"] = [
             {"as": item.name, "repositories": sorted(item.repositories)}

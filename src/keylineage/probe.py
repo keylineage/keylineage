@@ -30,7 +30,14 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 
 from .model import MARKER_KEY, PROBE_NAME, bounded, read_json
-from .rotate.http import unshared
+from .rotate.http import (
+    ENTERPRISE_TOKENS,
+    GITHUB_TOKENS,
+    asked_environment,
+    aws_environment,
+    unshared,
+)
+from .workdir import NotRun, anchored, root
 
 PROBE_SCHEMA = "1.0"  # the probes of other stores, which share it
 SCHEMA = "1.1"  # 1.1: the host, workspace id and profile of the workspace asked
@@ -39,6 +46,10 @@ DEFAULT_PAUSE_SECONDS = 2.0
 DEFAULT_MAX_SCOPES = 500
 TOOL_TIMEOUT_SECONDS = 60
 MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+# The code `run_tool` gives when keylineage did not start the program (`workdir.NotRun`: a Databricks bundle in `/`, or
+# the folder keylineage was started in gone), why being its error: no program exits with it (0 to 255, or a signal's
+# negative). 127 stays a program that could not be found or run.
+REFUSED = 1000
 
 NAME = PROBE_NAME
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -54,6 +65,34 @@ _SLOW_DOWN = ("RESOURCE_EXHAUSTED", "Too Many Requests", "rate limit")
 Runner = Callable[[Sequence[str]], tuple[int, bytes, str]]
 
 
+# What a probe's `gh` is not given, as a plan's is not (`rotate.run.GH_UNSET`): the host and repository it asks are on
+# its command line, and the CAs it trusts are the system's (the contract re-check of #25).
+GH_UNSET = frozenset({"SSL_CERT_FILE", "SSL_CERT_DIR", "GH_HOST", "GH_REPO"})
+
+
+def _environment(argv: Sequence[str]) -> dict[str, str]:
+    """A probe's tool's environment: no admin key, and no GitHub token but to `gh`, which asks GitHub with it.
+
+    Of `aws`, AWS's own endpoint and CA, as a plan's (`aws_environment`), and no instance metadata service for a
+    question of its settings (`asked_environment`). `gh` is given an enterprise token only for a command naming a
+    host other than github.com with `--hostname`: the probe asks only a host the settings list (`cli`), so that is
+    one of them. Both scrubs hold: #24's for aws, #25's for every tool but gh (their merge).
+    """
+    plain = {**unshared(os.environ), "NO_COLOR": "1"}
+    if tuple(argv[:1]) != ("gh",):
+        others = {name: value for name, value in plain.items() if name not in GITHUB_TOKENS}
+        return (
+            asked_environment(argv, aws_environment(others))
+            if tuple(argv[:1]) == ("aws",)
+            else others
+        )
+    words = list(argv)
+    at = words.index("--hostname") + 1 if "--hostname" in words else len(words)
+    enterprise = at < len(words) and words[at] != "github.com"
+    unset = GH_UNSET | (frozenset() if enterprise else ENTERPRISE_TOKENS)
+    return {name: value for name, value in plain.items() if name not in unset}
+
+
 def run_tool(argv: Sequence[str]) -> tuple[int, bytes, str]:
     """Run an external CLI tool with bounded stdout capture and timeout.
 
@@ -65,11 +104,13 @@ def run_tool(argv: Sequence[str]) -> tuple[int, bytes, str]:
     """
     try:
         done = subprocess.run(
-            list(argv), stdin=subprocess.DEVNULL, capture_output=True, env={**unshared(os.environ), "NO_COLOR": "1"},
-            timeout=TOOL_TIMEOUT_SECONDS, check=False,
+            list(argv), stdin=subprocess.DEVNULL, capture_output=True, env=anchored(_environment(argv)),
+            timeout=TOOL_TIMEOUT_SECONDS, check=False, cwd=root(),
         )  # fmt: skip
     except subprocess.TimeoutExpired:
         return 124, b"", "no answer in time"
+    except NotRun as err:
+        return REFUSED, b"", err.strerror or str(err)
     except OSError as err:
         return 127, b"", err.strerror or str(err)
     return (
@@ -77,6 +118,22 @@ def run_tool(argv: Sequence[str]) -> tuple[int, bytes, str]:
         done.stdout[: MAX_OUTPUT_BYTES + 1],
         done.stderr.decode("utf-8", "replace"),
     )
+
+
+def not_run(tool: str, code: int, error: str) -> str:
+    """Why a tool gave no answer at all (`code` 127 or `REFUSED`), as a probe says it.
+
+    Args:
+        tool: The tool's name.
+        code: What `run_tool` gave.
+        error: Its error text.
+
+    Returns:
+        Why keylineage did not start it, and what to do; or that it is not installed or cannot be run.
+    """
+    if code == REFUSED:
+        return f"{tool} was not run: {bounded(error)}"
+    return f"{tool} is not installed or cannot be run"
 
 
 def _stamp(moment: datetime) -> str:
@@ -134,8 +191,8 @@ def _workspace(run: Runner, profile: str, environ: Mapping[str, str]) -> tuple[s
     code, output, error = run(
         ("databricks", "auth", "profiles", "--skip-validate", "--output", "json")
     )
-    if code == 127:
-        return "", "", "", "databricks is not installed or cannot be run"
+    if code in (127, REFUSED):
+        return "", "", "", not_run("databricks", code, error)
     listed = _listing(output, "profiles") if code == 0 else None
     if listed is None:
         return "", "", "", f"the tool's profiles could not be listed ({_said(error, code)})"
@@ -241,8 +298,8 @@ def probe_scopes(
     given = ("--profile", chosen) if chosen else ()
 
     code, output, error = run(("databricks", "current-user", "me", "--output", "json", *given))
-    if code == 127:
-        document["problems"].append("databricks is not installed or cannot be run")
+    if code in (127, REFUSED):
+        document["problems"].append(not_run("databricks", code, error))
         return finish()
     try:
         who = json.loads(output) if code == 0 and len(output) <= 64 * 1024 else None

@@ -262,6 +262,7 @@ def find(
     run: Runner = run_each,
     key: bytes | None = None,
     reaches: verify.Reaches = verify.account_reached,
+    kept: verify.Kept | None = None,
 ) -> tuple[str, int]:
     """Which candidates hold one value, as text, and the exit code: 0 all were compared, 3 one could not be.
 
@@ -274,16 +275,24 @@ def find(
         run: Reads one candidate: runs its command and takes what the far end says of each value.
         key: The key the digests are made with; one is made when None.
         reaches: Says which AWS account the profile reaches; asked once, and only when a candidate names its account.
+        kept: Says why the aws tool may not read a value, its history being kept (`verify.history_kept` when None);
+            asked once, and only when a candidate is read with `aws`.
 
     Returns:
         The report as text, and the exit code: 0 when every candidate was compared, 3 when one could not be.
     """
     key = secrets.token_bytes(32) if key is None else key
     reached: str | None = None
+    history: str | None = None
     values: dict[str, list[Held]] = {}
     missing: list[tuple[str, str]] = []
     for candidate in found:
         how = how_to_read(candidate, options)
+        # Before the first aws command: an endpoint named (`http.aws_place_refusal`), or the tool's history kept, which
+        # would keep each value it reads (`get-secret-value`, `get-parameter --with-decryption`).
+        if not isinstance(how, str) and how.command[0] == "aws":
+            history = (kept or verify.history_kept)(options) if history is None else history
+            how = history or how
         if not isinstance(how, str) and how.account:
             reached = reaches(options) if reached is None else reached
             how = how if reached == how.account else verify._elsewhere(how, reached)

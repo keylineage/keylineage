@@ -122,7 +122,7 @@ def plan(
             ),
             Step(
                 id="create-and-store",
-                says=f"Make a second token, valid {lifetime_days} days, and put it in {targets[0].spec}",
+                says=f"Make a second token, valid {lifetime_days} days, and put it in {targets[0].shown}",
                 effect="create",
                 pipeline=store_module.write_from(
                     (

@@ -150,7 +150,7 @@ def _pair(
             exists,
             Step(
                 id="regenerate-and-store",
-                says=f"Regenerate {fresh} of {account}, which nothing should be using, and put it in {targets[0].spec}",
+                says=f"Regenerate {fresh} of {account}, which nothing should be using, and put it in {targets[0].shown}",
                 effect="create",
                 pipeline=store_module.write_from(regenerate(fresh, True), targets[0]),
                 carries_secret=True,
@@ -284,7 +284,7 @@ def app_secret(
             ),
             Step(
                 id="add-and-store",
-                says=f"Add a secret named {name}, valid {years} year(s), beside the old one, and put it in {targets[0].spec}",
+                says=f"Add a secret named {name}, valid {years} year(s), beside the old one, and put it in {targets[0].shown}",
                 effect="create",
                 pipeline=store_module.write_from(
                     (

@@ -23,7 +23,7 @@ import os
 import tomllib
 
 from .copies import MAX_BYTES, MAX_ENTRY, kind_of
-from .model import _NOT_SHOWN, bounded, open_regular
+from .model import bounded, open_regular, unshown
 
 TABLES = (("same", True), ("other", False))
 # What a read is named by: a name code reads, a name an MCP server is given, a repository's own GitHub secret.
@@ -31,8 +31,14 @@ READS = ("env:", "shell-env:", "gh-secret:")
 
 
 def _plain(text: object) -> bool:
-    """Whether text can be an id of the graph: a string of a bounded length, with no control or reordering mark."""
-    return isinstance(text, str) and 0 < len(text) <= MAX_ENTRY and not _NOT_SHOWN.search(text)
+    """Whether text can be an id of the graph: a string of a bounded length (a mark no terminal shows is refused first)."""
+    return isinstance(text, str) and 0 < len(text) <= MAX_ENTRY
+
+
+def _unshown(where: str, text: object) -> None:
+    """Refuse a value that holds a character no terminal shows, saying so."""
+    if isinstance(text, str) and len(text) <= MAX_ENTRY and unshown(text):
+        raise ValueError(f"{where}: an entry {unshown(text)}")
 
 
 def load(path: str) -> dict:
@@ -64,6 +70,7 @@ def load(path: str) -> dict:
     seen: dict[tuple[str, str], str] = {}
     for key, same in TABLES:
         for entry, stated in tables[key].items():
+            _unshown(f"[{key}]", entry)
             if not _plain(entry) or not kind_of(entry) or not entry.split(":", 1)[1].strip():
                 raise ValueError(
                     f"[{key}]: {bounded(str(entry))!r} is not a store entry as the audit names one"
@@ -71,6 +78,7 @@ def load(path: str) -> dict:
             if not isinstance(stated, list) or not stated:
                 raise ValueError(f"[{key}] {bounded(entry)}: the reads are written as a list")
             for read in stated:
+                _unshown(f"[{key}] {bounded(entry)}", read)
                 if (
                     not _plain(read)
                     or not read.startswith(READS)

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 import textwrap
 from pathlib import Path
 
 import pytest
 
+from keylineage.rotate import http as rotate_http
 from keylineage.rotate import run as rotate_run
 
 
@@ -16,15 +18,31 @@ def _no_vault_address(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No profile names an aws endpoint: a test of that asks through `run.ask_endpoint`, or its own stand-in."""
+    monkeypatch.setattr(rotate_run, "ASK", lambda profile, setting: (1, "", "exit code 1"))
+    for name in [n for n in os.environ if n.startswith("AWS_ENDPOINT_URL")]:
+        monkeypatch.delenv(name)
+
+
+@pytest.fixture(autouse=True)
+def _aws_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The aws tool's alias file and models are the user's (`~/.aws`): no test reads them; one that wants some makes its own."""
+    monkeypatch.setattr(rotate_http, "_aws_home", lambda environ: str(tmp_path / "aws-home"))
+
+
+@pytest.fixture(autouse=True)
 def _no_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """keylineage's own settings are the user's: no test reads them. A test that wants some writes its own there."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "settings"))
+    monkeypatch.setattr(rotate_run, "LISTED", set())
 
 
 @pytest.fixture(autouse=True)
 def _undo_asks_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """An undo's read that fails is asked again for 90 seconds in a real run; a test that wants that sets its own wait."""
     monkeypatch.setattr(rotate_run, "UNDO_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr(rotate_run, "SETTLE_SECONDS", 0.0)
 
 
 def write_tree(root: Path, files: dict[str, str]) -> str:

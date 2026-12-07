@@ -28,6 +28,7 @@ no environment of the repository holds the name (`environments_unlisted`).
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 
 from ..model import bounded
@@ -61,8 +62,53 @@ def _place(evidence: dict) -> str:
     return f" ({file}:{line})" if isinstance(line, int) and line else f" ({file})"
 
 
+class Lookup:
+    """A graph indexed once, for asking `refusals` of many stores: each is then asked of its own records alone."""
+
+    def __init__(self, document: dict) -> None:
+        self._writers: dict[str, list[dict]] = defaultdict(list)  # `manages` edges, by the entry
+        self._sources: dict[str, list[dict]] = defaultdict(list)  # `copied-from` edges, by the copy
+        self._held: dict[str, list[dict]] = defaultdict(list)  # nodes, by their id without a scope
+        self._gaps: dict[str, list[dict]] = defaultdict(list)  # gaps, by their node
+        for edge in document.get("edges", []):
+            if edge["kind"] == "manages":
+                self._writers[_same(edge["dst"])].append(edge)
+            elif edge["kind"] == "copied-from":
+                self._sources[_same(edge["src"])].append(edge)
+        for node in document.get("nodes", []):
+            self._held[_bare(node["id"])].append(node)
+        for gap in document.get("gaps", []):
+            self._gaps[gap["node"]].append(gap)
+
+    def refusals(self, store: str) -> list[str]:
+        """What `refusals` says of one store by the graph alone, the shell not asked.
+
+        Args:
+            store: The store, as its spec.
+
+        Returns:
+            The reasons the store may not be rotated in place; empty when there are none.
+        """
+        named = sorted({_same(store), _same(_bare(store))})
+        about = {
+            "edges": [
+                edge
+                for name in named
+                for index in (self._writers, self._sources)
+                for edge in index.get(name, [])
+            ],
+            "nodes": self._held.get(store, []),
+            "gaps": self._gaps.get(store, []),
+        }
+        return refusals(about, [store], check_shell=False)
+
+
 def refusals(
-    document: dict, stores: Sequence[str], environ: Mapping[str, str] | None = None
+    document: dict,
+    stores: Sequence[str],
+    environ: Mapping[str, str] | None = None,
+    *,
+    check_shell: bool = True,
 ) -> list[str]:
     """Why each store a plan writes to may not be rotated in place, by what the graph says; empty if nothing.
 
@@ -70,6 +116,7 @@ def refusals(
         document: A graph document.
         stores: The stores the plan writes to, as their specs.
         environ: The environment the plan's Vault commands take their server from; this process's when None.
+        check_shell: Whether to check the shell's Vault environment against probed mounts.
 
     Returns:
         The reason each store may not be rotated in place; empty when none may not.
@@ -116,7 +163,7 @@ def refusals(
         unstated = sorted(
             {gap["kind"] for gap in gaps if gap["node"] == store and gap["kind"] in NOT_PINNED}
         )
-        if store.startswith("vault:"):
+        if check_shell and store.startswith("vault:"):
             why = elsewhere(document, {store, store.split("#", 1)[0]}, environ)
             if why:
                 found.append(f"{bounded(store)}: {why}")
@@ -178,7 +225,7 @@ def environments_unlisted(document: dict, stores: Sequence[str]) -> list[str]:
     or no probe listed the repository, the graph cannot say none holds the name, so it is said here.
 
     Args:
-        document: A graph document.
+        document: A graph document; empty when no graph was given, which lists none.
         stores: The stores the plan writes to, as their specs.
 
     Returns:
@@ -194,14 +241,17 @@ def environments_unlisted(document: dict, stores: Sequence[str]) -> list[str]:
         how = ((node or {}).get("attrs") or {}).get("environments")
         if how == "listed":
             continue
-        lines.append(
-            f"  {bounded(store)}: "
-            + (
-                f"its repository's environments were not all listed ({bounded(str(how))})"
-                if node is not None
-                else "no probe listed its repository"
+        if not document:
+            why = "no --graph was given"
+        elif node is None:
+            why = "no probe listed its repository"
+        elif how is None:
+            why = (
+                "its repository was probed before keylineage recorded its environments: probe again"
             )
-        )
+        else:
+            why = f"its repository's environments were not all listed ({bounded(str(how))})"
+        lines.append(f"  {bounded(store)}: {why}")
     if not lines:
         return []
     return [

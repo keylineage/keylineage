@@ -29,7 +29,7 @@ from datetime import datetime
 from .aws_probe import when
 from .copies import label
 from .model import MARKER_KEY, bounded, read_json, texts
-from .probe import MAX_OUTPUT_BYTES, PROBE_SCHEMA, Runner, _stamp
+from .probe import MAX_OUTPUT_BYTES, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
 
 KIND = "azure-keyvault"
 DEFAULT_PAUSE_SECONDS = 1.0
@@ -121,8 +121,8 @@ def probe_azure(
     code, output, error = run(
         ("az", "account", "show", "--query", ACCOUNT_QUERY, "--output", "json")
     )
-    if code == 127:
-        document["problems"].append("az is not installed or cannot be run")
+    if code in (127, REFUSED):
+        document["problems"].append(not_run("az", code, error))
         return finish()
     found = _json(output) if code == 0 else None
     subscription = found.get("id") if isinstance(found, dict) else None

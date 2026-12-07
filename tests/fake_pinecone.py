@@ -1,4 +1,4 @@
-"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's and LangSmith's APIs), `gcloud` (a service account's keys) and `kubectl`, as one program told apart by the name it is run by.
+"""Stand-ins for `pc`, `vault`, `databricks`, `curl` (OpenAI's, LangSmith's and Datadog's APIs), `gcloud` (a service account's keys) and `kubectl`, as one program told apart by the name it is run by.
 
 Each keeps its state in the directory `FAKE_STORES` names, and logs each call. They print what the
 real tools print where the plan reads it (`pc`'s JSON, as `pinecone-io/cli` v1.0.1 writes it; `vault
@@ -19,6 +19,7 @@ import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import parse_qsl
 
 PROJECT = "pppppppp-0000-0000-0000-000000000001"
 OLD = "aaaaaaaa-0000-0000-0000-000000000001"
@@ -111,6 +112,37 @@ def langsmith_key(key_id: str, description: str, workspaces: list[str] | None = 
     }
 
 
+DATADOG_OLD = "0a0a0a0a-0000-4000-8000-0000000000dd"
+# A Datadog API key: 32 hexadecimal characters.
+DATADOG_VALUE = "0123456789abcdef" + "fedcba9876543210"
+DATADOG_LISTING = "/api/v2/api_keys?page%5Bsize%5D=100&sort=name"
+
+
+def datadog_key(
+    key_id: str, name: str, remote_config: bool | None = True, category: str = "default"
+) -> dict:
+    """An API key as Datadog lists it (`PartialAPIKey`): its value is not there, only its last four characters."""
+    attributes = {
+        "category": category,
+        "created_at": "2026-12-05T10:00:00.000000+00:00",
+        "date_last_used": None,
+        "last4": "3210",
+        "modified_at": "2026-12-05T10:00:00.000000+00:00",
+        "name": name,
+        "remote_config_read_enabled": remote_config,
+    }
+    if remote_config is None:
+        del attributes["remote_config_read_enabled"]
+    return {
+        "type": "api_keys",
+        "id": key_id,
+        "attributes": attributes,
+        "relationships": {
+            "created_by": {"data": {"type": "users", "id": "00000000-0000-4000-8000-00000000000u"}}
+        },
+    }
+
+
 def _state(root: Path) -> dict:
     path = root / "state.json"
     if path.exists():
@@ -123,6 +155,7 @@ def _state(root: Path) -> dict:
         "openai": {"keys": [{"id": OPENAI_OLD, "name": "prod", "status": "active"}]},
         "gcp": gcp_state(),
         "langsmith": {"host": "api.smith.langchain.com", "indent": False, "keys": [langsmith_key(LANGSMITH_OLD, "prod")]},
+        "datadog": {"host": "api.datadoghq.com", "keys": [datadog_key(DATADOG_OLD, "prod")]},
     }  # fmt: skip
 
 
@@ -221,6 +254,14 @@ def main() -> int:
         return _openai(args, state, save)
     if tool == "gcloud":
         return _gcloud(args, state, save)
+    if (
+        tool == "curl"
+        and "datadog" in state
+        and args[-1].startswith(f"https://{state['datadog']['host']}/")
+    ):
+        return _datadog(args, state, save)
+    if tool == "curl" and any(a.startswith("DD-") for a in args):
+        return 6  # curl: could not resolve host, or another site's: the organization is on another site
     if tool == "curl":
         return _langsmith(args, state, save)
     if tool == "gh":
@@ -245,6 +286,11 @@ def _github(args: list[str], state: dict, save) -> int:
     end, as gh does; `api` answers the one read of a secret's name, and 404 for one not there.
     """
     held = state.setdefault("github", {})
+    # How a write goes, by the files beside the state: `gh-hang` gives no answer and writes nothing, `gh-fail` fails
+    # and writes nothing, `gh-noop` says it wrote and did not, `gh-fail-landed` writes and then fails (a 502 after
+    # the PUT), `slow` writes and then gives no answer; `gh-read-fails` fails the `updated_at` read once written.
+    # `gh-fail-502` and `gh-fail-reset` write nothing and fail with a 5xx, and with a connection reset, as gh says them.
+    stores = Path(os.environ["FAKE_STORES"])
     if args[:2] == ["secret", "set"]:
         if "--body" in args or args[args.index("--app") + 1] != "actions":
             return 2
@@ -252,14 +298,32 @@ def _github(args: list[str], state: dict, save) -> int:
         if repository not in held:
             sys.stderr.write("HTTP 404: Not Found\n")
             return 1
+        if (stores / "gh-hang").exists():
+            time.sleep(30)
+        if (stores / "gh-fail").exists():
+            sys.stderr.write("HTTP 422\n")
+            return 1
+        if (stores / "gh-fail-502").exists():
+            sys.stderr.write(
+                "failed to set secret: HTTP 502: Bad Gateway (https://api.github.com/repos/x)\n"
+            )
+            return 1
+        if (stores / "gh-fail-reset").exists():
+            sys.stderr.write('Put "https://api.github.com/repos/x": read tcp 10.0.0.2:5000->140.82.112.6:443: connection reset by peer\n')  # fmt: skip
+            return 1
+        if (stores / "gh-noop").exists():
+            return 0
         held[repository][args[2]] = sys.stdin.read().rstrip("\r\n")
         # When each was written: a second later at each write, unless the state says writes land and change nothing.
         if not state.get("github_writes_nothing"):
             written = state.setdefault("github_written", {})
             written[f"{repository}:{args[2]}"] = written.get(f"{repository}:{args[2]}", 0) + 1
         save()
+        if (stores / "gh-fail-landed").exists():
+            sys.stderr.write("HTTP 502: Bad Gateway\n")
+            return 1
         # A write that lands, and whose answer never comes.
-        if (Path(os.environ["FAKE_STORES"]) / "slow").exists():
+        if (stores / "slow").exists():
             time.sleep(30)
         return 0
     if (
@@ -274,6 +338,9 @@ def _github(args: list[str], state: dict, save) -> int:
             sys.stderr.write("gh: Not Found (HTTP 404)\n")
             return 1
         times = state.get("github_written", {}).get(f"{args[2]}/{owner}/{repository}:{name}", 0)
+        if args[7] == ".updated_at" and times and (stores / "gh-read-fails").exists():
+            sys.stderr.write("HTTP 502: Bad Gateway\n")
+            return 1
         print(name if args[7] == ".name" else f"2026-12-05T10:00:{times:02d}Z")
         return 0
     return 2
@@ -409,12 +476,18 @@ def _ssm(args: list[str], state: dict, save) -> int:
         print(state.get("account", "123456789012"))
         return 0
     words = [a for a in args if a != "--profile" and a != arg("--profile")]
-    if words == ["configure", "get", "cli_history"]:
+    if words[:2] == ["configure", "get"] and words[2:] in (
+        ["cli_history"],
+        ["endpoint_url"],
+        ["services"],
+        ["data_path"],
+        ["ca_bundle"],
+    ):
         # As `configure get` answers: the setting of the profile asked, or nothing and 1 when it is not set.
-        histories = state.get("cli_history", {})
-        if arg("--profile") not in histories:
+        settings = state.get(words[2], {})
+        if arg("--profile") not in settings:
             return 1
-        print(histories[arg("--profile")])
+        print(settings[arg("--profile")])
         return 0
     if args[:2] == ["ssm", "describe-parameters"]:
         filters = arg("--parameter-filters")
@@ -562,6 +635,11 @@ def _openai(args: list[str], state: dict, save) -> int:
     if method == "GET" and rest.startswith("api_keys?limit="):
         # Oldest first, one page of `limit`, and `has_more` when there are more: a key past the page is not seen.
         limit = int(rest.removeprefix("api_keys?limit="))
+        if state["openai"].get("lag"):
+            # The listing a few reads behind a create: the keys this run made are not in it yet.
+            state["openai"]["lag"] -= 1
+            save()
+            keys = [key for key in keys if not key["id"].startswith("key_new")]
         listed = [{**key, "redacted_value": "sk-...xyz"} for key in keys]
         return answer({"object": "list", "data": listed[:limit], "has_more": len(listed) > limit})
     if method == "GET" and rest.startswith("api_keys/"):
@@ -742,6 +820,77 @@ def _langsmith(args: list[str], state: dict, save) -> int:
         held["keys"] = [key for key in keys if key not in gone]
         save()
         return answer(gone[0])
+    return 22
+
+
+def _datadog(args: list[str], state: dict, save) -> int:
+    """Datadog's API behind `curl`, on the one site `state` names: compact JSON on one line, as Datadog answers."""
+    held = state["datadog"]
+    for variable in ("DATADOG_ADMIN_API_KEY", "DATADOG_ADMIN_APP_KEY"):
+        if not os.environ.get(variable) or f"%{variable}" not in args:
+            sys.stderr.write("curl: option --variable: variable expansion failure\n")
+            return 2
+    method, path = (
+        args[args.index("--request") + 1],
+        args[-1].removeprefix(f"https://{held['host']}"),
+    )
+    keys = held["keys"]
+
+    def answer(found: object) -> int:
+        print(json.dumps(found, separators=(",", ":")))
+        return 0
+
+    if method == "GET" and path.partition("?")[0] == "/api/v2/api_keys":
+        # Ten keys a page unless asked for more, at most 100, from page 0; by name unless asked otherwise (or as made,
+        # where the state says so, to put a given key off a page).
+        asked = dict(parse_qsl(path.partition("?")[2]))
+        size = min(int(asked.get("page[size]", 10)), 100)
+        number = int(asked.get("page[number]", 0))
+        if held.get("lag"):
+            # The listing a few reads behind a create: the keys this run made are not in it yet.
+            held["lag"] -= 1
+            save()
+            keys = [key for key in keys if not key["id"].startswith("0f0f0f0f-")]
+        if asked.get("sort", "name") == "name" and not held.get("as_made"):
+            keys = sorted(keys, key=lambda key: key["attributes"]["name"])
+        page = keys[number * size : (number + 1) * size]
+        total = held.get("total", len(keys))
+        meta = (
+            {"max_allowed": 50, "page": {"total_filtered_count": total}}
+            if total is not None
+            else {}
+        )
+        return answer({"data": page, "meta": meta} if meta else {"data": page})
+    if method == "POST" and path == "/api/v2/api_keys":
+        asked = json.loads(args[args.index("--json") + 1])["data"]
+        attributes = asked["attributes"]
+        refused = held.get("refuse_create") or (
+            409 if any(key["attributes"]["name"] == attributes["name"] for key in keys) else 0
+        )
+        if refused:
+            # curl --fail: Datadog lets no two keys share a name; or a status the state names (a 403, a 429).
+            sys.stderr.write(f"curl: (22) The requested URL returned error: {refused}\n")
+            return 22
+        key = datadog_key(
+            f"0f0f0f0f-0000-4000-8000-{len(keys):012d}",
+            attributes["name"],
+            attributes.get("remote_config_read_enabled", held.get("default_remote_config", True)),
+            attributes.get("category", "default"),
+        )
+        keys.append(key)
+        save()
+        made = {**key, "attributes": {**key["attributes"], "key": DATADOG_VALUE}}
+        if held.get("second_key"):
+            made["relationships"] = {"created_by": {"data": {"key": "OTHER"}}}
+        return answer({"data": made})
+    if method == "DELETE" and path.startswith("/api/v2/api_keys/"):
+        gone = [key for key in keys if key["id"] == path.removeprefix("/api/v2/api_keys/")]
+        if not gone or held.get("deleted_elsewhere"):
+            sys.stderr.write("curl: (22) The requested URL returned error: 404\n")
+            return 22
+        held["keys"] = [key for key in keys if key not in gone]
+        save()
+        return 0  # 204, no content
     return 22
 
 

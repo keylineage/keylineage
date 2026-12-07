@@ -22,6 +22,7 @@ from keylineage.diagram import markdown
 from keylineage.probe import load, probe_scopes, run_tool, summary
 from keylineage.report import summary as graph_summary
 from keylineage.rotate import databricks, recipes
+from keylineage.rotate import run as rotate_run
 from keylineage.rotate.plan import Plan, PlanError, Step, choose, from_document, render
 from keylineage.rotate.run import NOTHING_MADE, NOTHING_TO_UNDO, execute
 from keylineage.rotate.stores import Store, parse
@@ -734,16 +735,33 @@ def test_output_of_an_unexpected_shape_stores_nothing_and_the_token_is_deleted_a
     assert tokens(dbx) == [{"token_id": OLD_TOKEN, "comment": "made by hand"}]
 
 
-def test_a_token_that_could_not_be_stored_is_deleted_again(dbx, tmp_path, capfd):
+def test_a_token_whose_store_failed_is_named_and_not_deleted(dbx, tmp_path, capfd):
+    # The logic re-check of #20, N1.3: put-secret may fail after the write landed, and nothing in the plan can tell.
     (dbx / "fail").write_text("put-secret")
     code, out = applied(tmp_path, capfd, "--store", "databricks:ml-scope/workspace-token")
 
+    assert code == 1
     assert (
-        code == 1
-        and "failed   create-and-store [create] (databricks secrets failed (exit code 1))\n" in out
+        f"failed   create-and-store [create] (databricks secrets failed (exit code 1): {rotate_run.MAYBE_STORED})\n"
+    ) in out
+    made = next(token for token in tokens(dbx) if token["token_id"] != OLD_TOKEN)
+    # The logic re-check of #25, B: the run made the key, so it says to look first, and to delete only what the store
+    # was not given; the time it began is in milliseconds, as list-secrets gives last_updated_timestamp.
+    assert re.search(
+        re.escape(
+            f"(nothing is deleted: this run made the key {made['comment']} (id {made['token_id']}), and the store may "
+            "hold it: look with databricks secrets list-secrets ml-scope -o json; if its last_updated_timestamp for "
+            "workspace-token (milliseconds since the epoch) is earlier than "
+        )
+        + r"\d{13}"
+        + re.escape(
+            f", when this step began by this machine's clock, delete it with databricks tokens delete "
+            f"{made['token_id']} and run this plan again; if not, keep it: introduce is then done (retire once what "
+            "reads the store uses the new key))\n"
+        ),
+        out,
     )
-    assert "ok       create-and-store/undo/delete-the-new-token [delete]\n" in out
-    assert tokens(dbx) == [{"token_id": OLD_TOKEN, "comment": "made by hand"}]
+    assert "delete-the-new-token" not in out and len(tokens(dbx)) == 2
 
 
 @pytest.mark.parametrize("mode", ["lost", "other-run"])
@@ -791,7 +809,10 @@ def test_the_same_plan_makes_no_second_token_and_an_unknown_old_token_stops_it(
 ):
     assert applied(tmp_path, capfd, "--store", "databricks:ml-scope/t")[0] == 0
     code, out = applied(tmp_path, capfd, "--store", "databricks:ml-scope/t")
-    assert code == 1 and f"failed   not-already-made [read]: {NEW_TOKEN_ID} (expected )\n" in out
+    assert (
+        code == 1
+        and f"failed   not-already-made [read]: {NEW_TOKEN_ID} (expected nothing)\n" in out
+    )
     assert len(tokens(dbx)) == 2
 
     (dbx / "tokens.json").write_text("[]")
@@ -1041,7 +1062,10 @@ def test_what_is_shown_is_the_chosen_value_and_never_the_whole_reply():
 @pytest.mark.parametrize(
     "select",
     [("a", "b", "c"), ("a", "b", "c", "d", "e"), ("a", "b", "c", ""), ("a b", "b", "c", "d"), ("a", "b-c", "c", "d"),
-     ("a", "b", "c", "d.e"), ("a", "b", "two\nlines", "d"), ("a", "b", 7, "d"), ("a", "b", "x" * 201, "d")],
+     ("a", "b", "c", "d..e"), ("a", "b", "c", "d."), ("a", "b", "c", ".d"), ("a", "b.", "c", "d"),
+     # A field inside objects is named by at most four fields; the list itself is the answer's own field.
+     ("a", "b", "c", "a.b.c.d.e"), ("a.b", "b", "c", "d"),
+     ("a", "b", "two\nlines", "d"), ("a", "b", 7, "d"), ("a", "b", "x" * 201, "d")],
 )  # fmt: skip
 def test_a_select_that_is_not_four_plain_parts_cannot_be_made(select):
     with pytest.raises(

@@ -52,6 +52,14 @@ SHAPE = (
 
 
 @pytest.fixture(autouse=True)
+def _vault_here(monkeypatch):
+    # The plans are made for this Vault server, and a plan runs only where the shell asks (`run.vault_refusal`).
+    monkeypatch.setenv("VAULT_ADDR", HERE["VAULT_ADDR"])
+    monkeypatch.delenv("VAULT_AGENT_ADDR", raising=False)
+    monkeypatch.delenv("VAULT_NAMESPACE", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _admin_key(monkeypatch):
     # A plan's curl sends the admin key: a run without one is refused before anything runs.
     monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
@@ -247,8 +255,15 @@ def test_a_check_sends_only_a_get_to_a_path_the_recipe_reads():
         built.inputs,
         (built.steps[0], Step("project", "Check", "read", (post,)), *built.steps[2:]),
     )
+    # Since a POST makes a key, and is answered with it, such a plan is not read back at all; were it run, a check
+    # would still send no POST.
+    with pytest.raises(
+        PlanError,
+        match="step project carries no secret, and runs curl POST",
+    ):
+        from_document(doctored.document())
     with pytest.raises(PlanError, match="a check runs reads unapproved"):
-        rotate_run.checkable(from_document(doctored.document()), HERE)
+        rotate_run.checkable(doctored, HERE)
     elsewhere = (*SHAPE, "--request", "GET", "https://evil.example.com/v1/x")
     doctored = Plan(
         built.recipe,
@@ -331,6 +346,68 @@ def test_introduce_stores_the_new_key_and_retire_deletes_the_old_one(tools, tmp_
     assert main(["rotate", "apply", str(retire), "--approve", approved]) == 0
     assert "ok       new-key-is-active [read]: active\n" in capfd.readouterr().out
     assert [key["id"] for key in held(tools)["openai"]["keys"]] == ["key_new000001"]
+
+
+def change(state: Path, **openai_state) -> None:
+    found = held(state)
+    found["openai"] |= openai_state
+    (state / "state.json").write_text(json.dumps(found))
+
+
+def test_new_key_id_waits_a_minute_and_says_what_a_key_not_listed_means():
+    steps = {step.id: step for step in plan_for().steps}
+    assert steps["new-key-id"].waits == openai.LISTED_WITHIN == 60
+    assert steps["new-key-id"].fails == (
+        "if no key of that name is listed now (a listing can lag): it was made and stored in "
+        f"{VAULT}, not copied; look again with curl … GET {KEYS}?limit=100 in a minute, then copy it and "
+        "plan retire with its id"
+    )
+    # A find before the create cannot wait: it would pass on a listing that has yet to show a key.
+    assert steps["not-already-made"].waits == steps["fewer-than-100-keys"].waits == 0
+    # The undo's find is asked again already, as a find by name (`run.UNDO_WAIT_SECONDS`), and waits for nothing more.
+    assert steps["create-and-store"].undo[0].by_name and not steps["create-and-store"].undo[0].waits
+
+
+def test_what_a_key_not_listed_means_is_shortened_to_fit():
+    long_store = steps_of(f"aws-sm:{'a' * 180}")["new-key-id"].fails
+    assert "stored in the first store, not copied; look again with curl … GET" in long_store
+    long_project = steps_of(project=f"proj_{'p' * 59}")["new-key-id"].fails
+    assert "look again with the listing of the project's keys in a minute" in long_project
+    for fails in (long_store, long_project):
+        assert len(fails) <= 300
+
+
+def steps_of(*specs: str, **more) -> dict:
+    return {step.id: step for step in plan_for(*specs, **more).steps}
+
+
+def test_a_listing_behind_the_create_is_asked_again_for_the_new_key_s_id(
+    tools, tmp_path, capfd, monkeypatch
+):
+    monkeypatch.setattr(rotate_run, "WAIT_SECONDS", 0.0)
+    change(tools, lag=3)
+    assert main([*BASE, "--store", VAULT, "--out", str(tmp_path / "p.json")]) == 0
+    approved = capfd.readouterr().out.strip().splitlines()[-1].removeprefix("plan hash: ")
+    assert main(["rotate", "apply", str(tmp_path / "p.json"), "--approve", approved]) == 0
+    assert "ok       new-key-id [read]: key_new000001\n" in capfd.readouterr().out
+    assert held(tools)["openai"]["lag"] == 0
+
+
+def test_a_new_key_never_listed_is_told_as_made_and_stored_and_not_copied(tools):
+    change(tools, lag=1000)
+    built = plan_for(VAULT, "databricks:ml/openai")
+    # Its wait shortened: what is told does not hang on how long it waited.
+    steps = tuple(replace(s, waits=0) if s.id == "new-key-id" else s for s in built.steps)
+    results = rotate_run.execute(Plan(built.recipe, built.phase, built.inputs, steps), reads_only=False)  # fmt: skip
+    found = {result.id: result for result in results}
+    assert found["create-and-store"].status == "ok"
+    assert found["new-key-id"].status == "failed"
+    assert (
+        found["new-key-id"].told
+        == built.steps[[s.id for s in built.steps].index("new-key-id")].fails
+    )
+    assert found["copy-to-store-2"].status == "not-run"
+    assert held(tools)["vault"]["secret/ml/openai"]["api_key"] == OPENAI_VALUE
 
 
 def test_a_key_made_that_could_not_be_stored_is_deleted_again(tools, tmp_path, capfd):

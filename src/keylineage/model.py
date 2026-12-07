@@ -11,10 +11,11 @@ import json
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import IO
 
-SCHEMA = "1.8"  # 1.8: a Kustomize object a `namePrefix` or `nameSuffix` renames is listed (`kustomize.renamed`), and a plain `namespace:` is applied to what a kustomization takes in (1.7: a Pinecone index a client opens is a node of its own, `pinecone-index:HOST` (1.6: `--serves` joins an endpoint to the route that serves it (`served-by`), and the keys on the two sides are compared (1.5: a Kustomize base's files are read in the unit of each overlay that takes them in, so their nodes are named by that unit (1.4: an organisation's GitHub Actions secret is one entry, `gh-org-secret:HOST/OWNER:NAME`, not one for each repository (1.3: shell scripts, a workflow's env, Compose files, Dockerfiles and .env files are read; 1.2: a Databricks key a probe listed is named by its workspace)))))
+SCHEMA = "1.9"  # 1.9: the folders that hold a kustomization file are listed (`kustomizations`) (1.8: a Kustomize object a `namePrefix` or `nameSuffix` renames is listed (`kustomize.renamed`), and a plain `namespace:` is applied to what a kustomization takes in (1.7: a Pinecone index a client opens is a node of its own, `pinecone-index:HOST` (1.6: `--serves` joins an endpoint to the route that serves it (`served-by`), and the keys on the two sides are compared (1.5: a Kustomize base's files are read in the unit of each overlay that takes them in, so their nodes are named by that unit (1.4: an organisation's GitHub Actions secret is one entry, `gh-org-secret:HOST/OWNER:NAME`, not one for each repository (1.3: shell scripts, a workflow's env, Compose files, Dockerfiles and .env files are read; 1.2: a Databricks key a probe listed is named by its workspace))))))
 # A Pinecone index's host, as Pinecone gives one: `NAME-SUFFIX.svc[.private].REGION.pinecone.io`
 # ("Target an index", docs.pinecone.io, read 2026-12-01). What the suffix encodes is not said, so a
 # host is matched whole and never taken apart.
@@ -40,12 +41,19 @@ PROBE_NAME = re.compile(NOT_DOTS + r"[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127}")
 Attrs = tuple[tuple[str, str], ...]
 
 
-# What text quoted from a file never carries: C0 and C1 controls, DEL, the line and paragraph separators, and the marks
-# that reorder text (bidi embeddings, overrides and isolates), which can make a line read as another (the second audit, S7).
-# Controls, C1, bidi marks and overrides, zero-width characters and line separators: each may reorder, hide
-# or act on what a terminal shows.
+# What text quoted from a file never carries, as each may reorder, hide or act on what a terminal shows: every
+# code point of the Unicode categories Cc (C0 and C1 controls, DEL), Cf (the marks that reorder text, as bidi
+# embeddings, overrides and isolates, which can make a line read as another (the second audit, S7); zero-width
+# characters; the tag characters, which can carry ASCII no terminal shows), Zl and Zp (the line and paragraph
+# separators). Written out, not worked out at each start, which takes a fifth of a second: a test holds it to
+# `unicodedata`'s categories. Beside them, what is of no such category and shows as nothing: the variation
+# selectors, the combining grapheme joiner, the Hangul fillers, the Khmer inherent vowels and the braille blank.
 _NOT_SHOWN = re.compile(
-    "[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+    "["
+    "\x00-\x1f\x7f-\x9f"
+    "\xad\u0600-\u0605\u061c\u06dd\u070f\u0890-\u0891\u08e2\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb\U000110bd\U000110cd\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0001\U000e0020-\U000e007f"
+    "\u034f\u115f-\u1160\u17b4-\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef"
+    "]"
 )
 
 
@@ -56,20 +64,46 @@ _USERINFO = re.compile(r"(?<=://)[^/?#@\s\"'<>]*@")
 # A URL's query and its fragment (`#access_token=...`), and what follows them up to white space or a quote.
 _QUERY = re.compile(r"(?<=[A-Za-z0-9/_.~-])\?[^\s\"'<>)#]+")
 _FRAGMENT = re.compile(r"(?<=://)([^\s\"'<>#]*)#[^\s\"'<>)]+")
-# A name that says it holds a key, however it is prefixed or joined (`db_password`, `auth-token`, `"SecretString"`),
-# then `=`, `: ` or, after a quote, `:`, then its value: quoted, or up to white space or punctuation that ends it.
-_KEYISH = r"[A-Za-z0-9_.-]*(?:token|sig|signature|password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth)[A-Za-z0-9_.-]*"
+# A name that says it holds a key, however it is prefixed or joined (`db_password`, `auth-token`, `"SecretString"`,
+# `GH_PAT`, `githubPat`), or `value`, as an environment entry writes a literal; then `=`, `: ` or, after a quote, `:`,
+# then its value: quoted, or words up to punctuation that ends it.
+_SAYS_KEY = (
+    r"token|sig|signature|password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth"
+    r"|(?<![A-Za-z])pat(?![A-Za-z])|(?-i:(?<=[a-z0-9])(?:Pat|PAT)(?![a-z]))|(?:github|gitlab|gh|git|ado|azure|devops)pat(?![a-z])"
+)
+_KEYISH = rf"[A-Za-z0-9_.-]*(?:{_SAYS_KEY}|(?<![A-Za-z0-9_])value(?![A-Za-z0-9_]))[A-Za-z0-9_.-]*"
+_NAMES_A_KEY = re.compile(rf"(?i){_SAYS_KEY}")
+# A quoted value, read with its backslash escapes; where no quote closes it that way (it ends in a backslash), without.
+_QUOTED = r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\"[^\"]*\"|'[^']*'"
+# An unquoted value may be several words. They stop at the next `name=` or `name:` (a word that only ends in `=`, as
+# base64 does, is no name) and at an operator on its own, where code goes on. After a reference (`$(`, `${`, `{{`) or a
+# comparison, the first word alone is taken.
+_WORD = r"[^\s;,&\"')}\]\\]+"
+_OPENS_CODE = r"\$[({]|\{\{|[=>]"
+_OPERATOR = r"(?:[=!]=?=?|=>|\|\|?|\?\??|\+|->)(?=\s|$)"
+_NEXT_NAME = r"[\"']?[A-Za-z0-9_.-]+[\"']?(?:\s+=|=(?!=*(?:\s|$|[;,&)}\]]|[\"'](?=\s|$|[;,&)}\]])))|(?<=[\"'])\s*:|:\s+)"
+_BARE = rf"(?={_OPENS_CODE}){_WORD}|{_WORD}(?:[ \t]+(?!{_OPERATOR})(?!{_NEXT_NAME}){_WORD})*"
 _SECRET_PAIR = re.compile(
     rf"(?i)(?<![A-Za-z0-9])(?P<name>[\"']?{_KEYISH}[\"']?)(?P<sep>\s*=\s*|(?<=[\"'])\s*:\s*|:\s+)"
-    r"(?!(?:bearer|basic|digest)\s)(?P<value>\\\"(?:(?!\\\").)*\\\"|\"[^\"]*\"|'[^']*'|[^\s;,&\"')}\]\\]+)"
+    rf"(?!(?:bearer|basic|digest)\s)(?P<value>\\\"(?:(?!\\\").)*\\\"|{_QUOTED}|{_BARE})"
 )
+# A reference that is the whole of a `value`: it names where the value is, and holds none.
+_REFERENCE = re.compile(
+    r"([\"']?)(?:\$\([A-Za-z_][\w.-]*\)|\$\{[A-Za-z_]\w*\}|\$\{\{\s*[A-Za-z_][\w.-]*\s*\}\})\1(?=\s*(?:$|[,;#}\]]))"
+)
+# A JSON field named only `key`, as an API answers with a key's value (Datadog's `"key": "..."`): too plain a word to
+# take anywhere else, where `key` is as often a name (`key: path`). Lower-case only: AWS's tags (`"Key": "team"`) are names.
+_JSON_KEY = re.compile(r'(?P<name>\\?"key\\?"\s*:\s*)(?P<value>\\"(?:(?!\\").)*\\"|"[^"]*")')
 # A name that holds where a secret is, not the secret: `SecretName`, `secret_id`, `SecretUri`, `secret_arn`.
 _NAMES_A_PLACE = re.compile(
     r"(?i)(?:name|uri|url|id|arn|path|ref|version|scope|mount|kind|type|file)$"
 )
 # A credential after its scheme (an `Authorization` header's own, with no scheme, is a key's name's value), and a default a template or a placeholder gives.
 _SCHEME = re.compile(r"(?i)\b(bearer|basic|digest)\s+[A-Za-z0-9._~+/=-]+")
-_DEFAULT = re.compile(r"(?i)\b(default\s*[:(]?\s*)(\"[^\"]*\"|'[^']*'|[^\s|>}]+)")
+# What is joined to a default's closing quote is part of it (`default=""rest`).
+_DEFAULT = re.compile(
+    rf"(?i)\b(default\s*[:(=]?\s*)(?P<value>(?:{_QUOTED})[^\s|>}}),;\]]*|[^\s|>}}]+)"
+)
 _KEY_WORDS = frozenset(
     {
         "TOKEN",
@@ -113,6 +147,23 @@ _NON_SECRET_SUFFIXES = frozenset(
     }
 )
 NOT_WRITTEN = "_"  # a namespace the manifest does not state; never a valid namespace name
+
+
+def unshown(text: str) -> str:
+    """Why a value written in a file keylineage reads is refused, if it holds a character `_NOT_SHOWN` names.
+
+    Args:
+        text: The value.
+
+    Returns:
+        "holds a control, invisible or format character (U+FE0F): remove it", naming the first; or "".
+    """
+    found = _NOT_SHOWN.search(text)
+    return (
+        f"holds a control, invisible or format character (U+{ord(found.group()):04X}): remove it"
+        if found
+        else ""
+    )
 
 
 def bounded(text: str) -> str:
@@ -238,12 +289,44 @@ def _covered(value: str) -> str:
     return f"{value[0]}…{value[0]}" if value[:1] in ("'", '"') else "…"
 
 
+def _hidden(text: str, pattern: re.Pattern[str], hides: Callable[[re.Match[str]], bool]) -> str:
+    """`text` with the `value` of every match of `pattern` that `hides` accepts covered."""
+    spans: list[list[int]] = []
+    at = 0
+    while found := pattern.search(text, at):
+        start, end = found.span("value")
+        if hides(found):
+            if spans and start < spans[-1][1]:
+                spans[-1][1] = max(spans[-1][1], end)
+            else:
+                spans.append([start, end])
+        # A quoted value read with its escapes can run into the next pair (`'C:\' token='x'`): look inside it too.
+        at = start + 1 if text[start] in "\"'\\" else found.end()
+    pieces: list[str] = []
+    done = 0
+    for start, end in spans:
+        pieces += [text[done:start], _covered(text[start:end])]
+        done = end
+    return "".join([*pieces, text[done:]])
+
+
+def _is_value(found: re.Match[str]) -> bool:
+    """Whether what a pair's name is given may be a value: not where the secret is, nor a `value` that only refers."""
+    name = found["name"].strip("\"'")
+    if _NAMES_A_PLACE.search(name):
+        return False
+    return bool(_NAMES_A_KEY.search(name)) or not _REFERENCE.match(
+        found.string, found.start("value")
+    )
+
+
 def scrubbed(text: str) -> str:
     """Text quoted from a file, as `bounded`, with what may be a value in it replaced by `…`.
 
     A URL's login, query and fragment; the value of a name that says it holds a key (`password="..."`,
     `db_password=...`, `"SecretString": "..."`); a credential after `Bearer`, `Basic` or `Digest`, or
-    after `Authorization:`; and a `default` given in a template or a placeholder. The audit of 2026-11-29, SL2.
+    after `Authorization:`; a JSON field named `key` (`"key": "..."`); and a `default` given in a template or a
+    placeholder. The audit of 2026-11-29, SL2.
 
     Args:
         text: A line or other text quoted from a file.
@@ -254,16 +337,10 @@ def scrubbed(text: str) -> str:
     text = _USERINFO.sub("…@", text)
     text = _FRAGMENT.sub(lambda m: f"{m[1]}#…", text)
     text = _QUERY.sub("?…", text)
-    text = _SECRET_PAIR.sub(
-        lambda m: (
-            m[0]
-            if _NAMES_A_PLACE.search(m["name"].strip("\"'"))
-            else f"{m['name']}{m['sep']}{_covered(m['value'])}"
-        ),
-        text,
-    )
+    text = _hidden(text, _SECRET_PAIR, _is_value)
+    text = _hidden(text, _JSON_KEY, lambda _: True)
     text = _SCHEME.sub(lambda m: f"{m[1]} …", text)
-    return bounded(_DEFAULT.sub(lambda m: f"{m[1]}{_covered(m[2])}", text))
+    return bounded(_hidden(text, _DEFAULT, lambda _: True))
 
 
 def read_json(path: str, limit: int, what: str) -> object:
@@ -584,6 +661,8 @@ class Facts:
     kustomize_namespaces: dict[tuple[str, str], str] = field(default_factory=dict)
     # The renames (namePrefix, nameSuffix) a top-level kustomization sets on a file's objects, unapplied.
     kustomize_renamed: dict[tuple[str, str], str] = field(default_factory=dict)
+    # Kustomize: the folders of the kustomizations each one takes in by `resources` or `bases`, by its folder.
+    kustomize_takes: dict[str, set[str]] = field(default_factory=dict)
     # Python, JavaScript and TypeScript: the clients each file makes for others to import, the calls each makes on a
     # name it imports, and (by file, then name) what each file hands on from another module: the module as written,
     # and the name there (`*` for all of them). Joined in `crossfile.py` once every file is read.
