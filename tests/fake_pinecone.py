@@ -534,7 +534,7 @@ def _key_vault(args: list[str], state: dict, save) -> int:
         save()
         return 0
     if args[:3] == ["keyvault", "secret", "show"] and where in secrets:
-        print(secrets[where])
+        sys.stdout.write(f"{secrets[where]}\n")
         return 0
     return 2
 
