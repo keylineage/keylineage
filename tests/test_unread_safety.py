@@ -476,27 +476,40 @@ def test_agent_skill_symlinks_do_not_downgrade_unused_secrets_and_skill_md_match
     root = write_tree(
         tmp_path,
         {
-            ".claude/skills/trigger-sns-context-build/SKILL.md": (
+            "repo-a/.git/HEAD": "ref: refs/heads/main\n",
+            "repo-a/.claude/skills/trigger-sns-context-build/SKILL.md": (
                 "# Trigger SNS context build\n"
-                "Uses $SNS_BUILD_TOKEN and mentions UNRELATED_DOC_WORD.\n"
+                "Uses $SNS_BUILD_TOKEN and $EXTRA_SECRET_TOKEN and mentions UNRELATED_DOC_WORD.\n"
             ),
-            "job.json": '{\n  "SNS_BUILD_TOKEN": "{{secrets/ml/sns}}"\n}\n',
-            "app.py": "x = 1\n",
+            "repo-a/job.json": '{\n  "SNS_BUILD_TOKEN": "{{secrets/ml/sns}}"\n}\n',
+            "repo-a/app.py": 'import os\nx = os.environ["EXTRA_SECRET_TOKEN"]\n',
+            "repo-b/.git/HEAD": "ref: refs/heads/main\n",
+            "repo-b/.claude/skills/empty/SKILL.md": "# No envs in this repo\n",
+            "repo-b/app.py": "x = 1\n",
         },
     )
-    gh_skills = Path(root) / ".github" / "skills"
+    gh_skills = Path(root) / "repo-a" / ".github" / "skills"
     gh_skills.mkdir(parents=True)
     (gh_skills / "trigger-sns-context-build").symlink_to(
-        Path(root) / ".claude" / "skills" / "trigger-sns-context-build"
+        Path(root) / "repo-a" / ".claude" / "skills" / "trigger-sns-context-build"
     )
+    bad_skill = Path(root) / "repo-a" / ".claude" / "skills" / "bad"
+    bad_skill.mkdir(parents=True)
+    (bad_skill / "SKILL.md").write_bytes(b"\xff\xfe\x00\n")
+
     doc = scan(root, probes=[_aws_probe("prod/unused")])
     assert doc["notes"] == []
     by_node = {g["node"]: g["kind"] for g in doc["gaps"]}
     assert by_node["aws-sm:prod/unused"] == "no-reference-read"
     edges = {(e["src"], e["kind"], e["dst"]) for e in doc["edges"]}
     assert (
-        "file:.claude/skills/trigger-sns-context-build/SKILL.md",
+        "file:repo-a/.claude/skills/trigger-sns-context-build/SKILL.md",
         "reads",
-        "env:.:SNS_BUILD_TOKEN",
+        "env:repo-a:SNS_BUILD_TOKEN",
     ) in edges
-    assert not any(n["id"] == "env:.:UNRELATED_DOC_WORD" for n in doc["nodes"])
+    assert (
+        "file:repo-a/.claude/skills/trigger-sns-context-build/SKILL.md",
+        "reads",
+        "env:repo-a:EXTRA_SECRET_TOKEN",
+    ) in edges
+    assert not any(n["id"] == "env:repo-a:UNRELATED_DOC_WORD" for n in doc["nodes"])

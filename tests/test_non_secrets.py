@@ -732,6 +732,25 @@ def test_a_name_that_may_hold_a_key_is_never_cleared_or_hidden_for_its_spelling_
     assert with_policy == hidden - {"LISTED_FLAG"}
 
 
+def test_store_field_url_under_database_parent_stays_secret_while_plain_url_is_non_secret(
+    tmp_path: Path,
+):
+    root = write_tree(
+        tmp_path,
+        {
+            "job.json": (
+                "{\n"
+                '  "DB_URL": "{{secrets/database/url}}",\n'
+                '  "APP_URL": "{{secrets/app/enterprise_url}}"\n'
+                "}\n"
+            ),
+        },
+    )
+    nodes = {n["id"]: n for n in scan(root)["nodes"]}
+    assert nodes["databricks:database/url"]["attrs"].get("non_secret") is None
+    assert nodes["databricks:app/enterprise_url"]["attrs"].get("non_secret") == "yes"
+
+
 def test_a_dotenv_secret_is_not_config_for_ending_in_env(tmp_path: Path):
     root = write_tree(
         tmp_path,

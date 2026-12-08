@@ -509,9 +509,7 @@ def _read_skill_markdown(
     for node in facts.nodes.values():
         if node.kind == "env":
             na = dict(node.attrs)
-            name = na.get("name", "")
-            if name:
-                env_by_repo.setdefault(na.get("repository", "."), set()).add(name)
+            env_by_repo.setdefault(na.get("repository", "."), set()).add(na["name"])
     for edge, evidences in facts.edges.items():
         if edge.kind in ("env", "mentions", "sets") and edge.name:
             for ev in evidences:

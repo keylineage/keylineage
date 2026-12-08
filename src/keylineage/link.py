@@ -2601,25 +2601,16 @@ def _non_secret_store_name(node: Node, parents: set[str]) -> tuple[str, bool]:
     if kind == "github-actions-secret":
         return ("" if na.get("automatic") == "yes" else na.get("name", "")), True
     if kind == "k8s-secret":
-        key = na.get("key", "")
-        if key and may_embed_key(f"{na.get('name', '')}_{key}"):
-            return "", False
-        return key, True
+        return _field_non_secret_name(na.get("name", ""), na.get("key", ""))
     if kind == "vault":
         whole = (na.get("key") or na.get("path", "")).rsplit("/", 1)[-1]
         if na.get("field"):
-            field = na["field"]
-            if whole and may_embed_key(f"{whole}_{field}"):
-                return "", False
-            return field, True
+            return _field_non_secret_name(whole, na["field"])
         return ("" if node.id in parents else whole), False
     if kind == "aws-secretsmanager":
         whole = na.get("secret_id", "").rsplit("/", 1)[-1]
         if na.get("json_key"):
-            field = na["json_key"]
-            if whole and may_embed_key(f"{whole}_{field}"):
-                return "", False
-            return field, True
+            return _field_non_secret_name(whole, na["json_key"])
         return ("" if node.id in parents else whole), False
     if kind == "aws-ssm":
         return na.get("name", "").rsplit("/", 1)[-1], True
@@ -2628,19 +2619,20 @@ def _non_secret_store_name(node: Node, parents: set[str]) -> tuple[str, bool]:
     if kind == "gcp-secretmanager":
         return na.get("name", ""), True
     if kind in ("databricks", "avp"):
-        key = na.get("key", "")
-        if key and may_embed_key(f"{na.get('scope', '')}_{key}"):
-            return "", False
-        return key, True
+        return _field_non_secret_name(na.get("scope", ""), na.get("key", ""))
     if kind == "external":
         whole = na.get("key", "").rsplit("/", 1)[-1]
         if na.get("property"):
-            prop = na["property"]
-            if whole and may_embed_key(f"{whole}_{prop}"):
-                return "", False
-            return prop, True
+            return _field_non_secret_name(whole, na["property"])
         return whole, False
     return "", False
+
+
+def _field_non_secret_name(parent: str, field: str) -> tuple[str, bool]:
+    """Return `(field, True)` unless `parent_field` may embed a key (e.g. `database` + `url` -> `database_url`)."""
+    if field and parent and may_embed_key(f"{parent}_{field}"):
+        return "", False
+    return field, True
 
 
 def credential_sinks(document: Mapping[str, object]) -> set[str]:
