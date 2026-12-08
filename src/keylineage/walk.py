@@ -58,6 +58,19 @@ WRITTEN_EXTS = frozenset(
         ".tpl",
         ".tmpl",
         ".ctmpl",
+        ".template",
+        ".gotmpl",
+        ".gtpl",
+        ".tftpl",
+        ".j2",
+        ".jinja",
+        ".jinja2",
+        ".hbs",
+        ".erb",
+        ".nomad",
+        ".ini",
+        ".cfg",
+        ".conf",
         ".toml",
         ".py",
     }
@@ -88,6 +101,10 @@ DOCKERFILE = re.compile(
     r"(?:Dockerfile|Containerfile)(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_.-]+\.[Dd]ockerfile"
 )
 DOTENV = re.compile(r"\.env(?:\.[A-Za-z0-9_.-]+)?|[A-Za-z0-9_.-]+\.env")
+_COMPOUND_DOTENV = re.compile(
+    r"[A-Za-z0-9_.-]+\.env\.(?:template|tmpl|tpl|ctmpl|gotmpl|gtpl|j2|jinja|jinja2|hbs|erb"
+    r"|example|sample|dist|local|dev|development|prod|production|staging|stage|test|testing|ci)"
+)
 
 KUSTOMIZATION_FILES = frozenset({"kustomization.yaml", "kustomization.yml", "Kustomization"})
 # A kustomization file named otherwise (`KUSTOMIZATION.YAML`, `Kustomization.yaml`) is one kustomize finds
@@ -474,9 +491,22 @@ def routed(rel: str, found: Collection[str] = frozenset()) -> bool:
         or is_spring_config(rel)
         or is_dockerfile(rel)
         or is_dotenv(rel)
+        or is_envrc(rel)
         or is_buildkite_hook(rel)
         or is_kustomization(rel, found)
     )
+
+
+def is_envrc(rel: str) -> bool:
+    """Return whether `rel` is a direnv `.envrc` script (read as shell).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file's basename is `.envrc`.
+    """
+    return posixpath.basename(rel) == ".envrc"
 
 
 def is_buildkite_hook(rel: str) -> bool:
@@ -579,7 +609,7 @@ def is_dockerfile(rel: str) -> bool:
 
 
 def is_dotenv(rel: str) -> bool:
-    """Return whether `rel` is a `.env` file.
+    """Return whether `rel` is a `.env` file (including compound templates such as `.vault_local.env.template`).
 
     Args:
         rel: The file's repository-relative path.
@@ -587,7 +617,8 @@ def is_dotenv(rel: str) -> bool:
     Returns:
         True when the file is a `.env` file.
     """
-    return DOTENV.fullmatch(posixpath.basename(rel)) is not None
+    name = posixpath.basename(rel)
+    return DOTENV.fullmatch(name) is not None or _COMPOUND_DOTENV.fullmatch(name) is not None
 
 
 def is_spring_config(rel: str) -> bool:

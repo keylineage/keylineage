@@ -46,9 +46,19 @@ from __future__ import annotations
 import posixpath
 from collections import defaultdict
 
-from .model import ClientMade, ClientUse, Edge, Evidence, Facts, Unresolved, attrs, bounded
+from .model import (
+    ClientMade,
+    ClientUse,
+    Edge,
+    Evidence,
+    Facts,
+    HeaderHelperMade,
+    Unresolved,
+    attrs,
+    bounded,
+)
 from .readers import javascript, python
-from .readers.python import operation, provider
+from .readers.python import endpoint, host, operation, provider
 
 MAX_HOPS = 4  # how many files a client may be handed on through
 # What a TypeScript or JavaScript source file ends with, in the order an import with no extension is tried.
@@ -99,6 +109,9 @@ class _Tree:
         for client in sorted(facts.clients_made):
             self.made[(client.repository, client.file)][client.name] = client
             self.named.add((client.repository, client.name))
+        self.helpers: dict[tuple[str, str], dict[str, HeaderHelperMade]] = defaultdict(dict)
+        for helper in sorted(facts.header_helpers_made):
+            self.helpers[(helper.repository, helper.file)][helper.name] = helper
 
     def modules(self, repository: str, importer: str, module: str) -> list[str]:
         """The places a Python module may be, each a path with no extension: `app/clients` for `app.clients`."""
@@ -305,3 +318,55 @@ def resolve(facts: Facts) -> None:
             )
         elif found is not None and found[1]:
             _join(facts, use, *found)
+    _resolve_header_helpers(facts, tree)
+
+
+def _resolve_header_helpers(facts: Facts, tree: _Tree) -> None:
+    """Resolve cross-file imported header helpers/dicts used in HTTP calls."""
+    for use in sorted(set(facts.header_helper_uses)):
+        candidates = tree.modules(use.repository, use.file, use.module)
+        if len(candidates) != 1:
+            continue
+        target_mod = candidates[0]
+        target_file = (
+            f"{target_mod}.py"
+            if f"{target_mod}.py" in tree.files[use.repository]
+            else f"{target_mod}/__init__.py"
+        )
+        sym = use.attr if not use.name else use.name
+        helper = tree.helpers.get((use.repository, target_file), {}).get(sym)
+        if helper is None:
+            continue
+        reader_key, reader_route = READERS[use.language]
+        facts.unresolved.discard(
+            Unresolved(
+                use.file,
+                use.line,
+                reader_key,
+                "an HTTP call passes headers that cannot be read statically",
+                bounded(f"{use.how}(headers)"),
+            )
+        )
+        target = endpoint(use.method, use.host_name, use.path)
+        shown = bounded(f"{use.method} {use.host_name}{use.path}")
+        for key_id, header_name, written in helper.keys:
+            how = f"{use.how}(headers[{header_name}]"
+            facts.edge(
+                Edge(
+                    key_id,
+                    facts.node(target),
+                    "sent-to",
+                    "",
+                    attrs(through=how, made_in=helper.file),
+                ),
+                Evidence(use.file, use.line, reader_key, bounded(f"{how}=<{written}>)")),
+            )
+            facts.edge(
+                Edge(target.id, facts.node(host(use.host_name)), "on"),
+                Evidence(use.file, use.line, reader_key, shown),
+            )
+            for served, via in use.routes:
+                facts.edge(
+                    Edge(facts.node(served), target.id, "calls", "", attrs(how=via, key=key_id)),
+                    Evidence(use.file, use.line, reader_route, shown),
+                )

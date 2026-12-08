@@ -53,7 +53,7 @@ from ..model import (
     file_node,
     says_key,
 )
-from .python import _ENV_NAME, KEY_HEADERS, host
+from .python import _ENV_NAME, host, is_key_header
 
 READER = "mcp.server"
 MAX_BYTES = 1024 * 1024
@@ -255,7 +255,7 @@ def _server(
         values = entry.get(field_name)
         if isinstance(values, dict):
             for item, value in values.items():
-                is_key = item.lower() in KEY_HEADERS if field_name == "headers" else says_key(item)
+                is_key = is_key_header(item) if field_name == "headers" else says_key(item)
                 places.append((field_name, item, value, is_key))
     for field_name in ("command", "url", "httpUrl"):
         if isinstance(entry.get(field_name), str):

@@ -304,10 +304,15 @@ def _drop_repeated_mentions(facts: Facts) -> None:
     same line is the same reference.
     """
     placed = {
-        (evidence.file, evidence.line, edge.dst)
+        (evidence.file, evidence.line, dst)
         for edge, found in facts.edges.items()
         if edge.kind != "mentions" or edge.name
         for evidence in found
+        for dst in (
+            (edge.dst, edge.dst.split("#", 1)[0])
+            if edge.dst.startswith("vault:") and "#" in edge.dst
+            else (edge.dst,)
+        )
     }
     for edge in [edge for edge in facts.edges if edge.kind == "mentions" and not edge.name]:
         kept = {e for e in facts.edges[edge] if (e.file, e.line, edge.dst) not in placed}

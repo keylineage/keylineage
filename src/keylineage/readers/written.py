@@ -125,9 +125,40 @@ _VAULT_ANNOTATION = re.compile(
 )
 _VAULT_ANNOTATION_TRIGGER = re.compile(r"vault\.hashicorp\.com/agent-inject-secret-")
 _VAULT_TEMPLATE = re.compile(
-    rf"\{{\{{-?[ \t]{{0,64}}(?:with|range)[ \t]{{1,64}}secret[ \t]{{1,64}}\"(?P<path>{_VAULT_PATH})\""
+    rf"\{{\{{-?[ \t]{{0,64}}(?:with|range)[ \t]{{1,64}}\(?[ \t]{{0,16}}secret[ \t]{{1,64}}"
+    rf"(?:\"(?P<path>{_VAULT_PATH})\"|`(?P<raw_path>{_VAULT_PATH})`)"
 )
-_VAULT_TEMPLATE_TRIGGER = re.compile(r"\{\{-?[ \t]{0,64}(?:with|range)[ \t]{1,64}secret[ \t]")
+_VAULT_TEMPLATE_TRIGGER = re.compile(
+    r"\{\{-?[ \t]{0,64}(?:with|range)[ \t]{1,64}\(?[ \t]{0,16}secret[ \t]"
+)
+# vals / Helmfile URIs: `ref+vault://path#key`, `ref+awssecrets://name#key`, `ref+awsssm:///param`,
+# `ref+gcpsecrets://project/secret`, `ref+azurekeyvault://vault/secret`.
+_VALS = re.compile(
+    r"ref\+(?P<scheme>vault|awssecrets|awsssm|gcpsecrets|azurekeyvault)://"
+    r"(?P<body_path>[A-Za-z0-9_./@:+=-]{1,512})(?:\?[A-Za-z0-9_=&%./:+-]{1,200})?"
+    r"(?:#/?(?P<key>[A-Za-z0-9_.@-]{1,200}))?"
+    r"(?![A-Za-z0-9_./$({<%\[*-])"
+)
+_VALS_TRIGGER = re.compile(r"ref\+(?:vault|awssecrets|awsssm|gcpsecrets|azurekeyvault)://")
+# Bank-Vaults (`vault-secrets-webhook`) inline URI: `vault:secret/data/app#KEY` (requires `/` and `#key`).
+_VAULT_INLINE = re.compile(
+    r'(?<!"id": ")(?<!"src": ")(?<!"dst": ")(?<!"node": ")'
+    r"(?<![A-Za-z0-9_./:-])vault:(?P<path>[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]{1,400})"
+    r"#(?P<key>[A-Za-z0-9_.@-]{1,200})(?![A-Za-z0-9_./$({<%\[*-])"
+)
+_VAULT_INLINE_TRIGGER = re.compile(
+    r'(?<!"id": ")(?<!"src": ")(?<!"dst": ")(?<!"node": ")'
+    r"(?<![A-Za-z0-9_./:-])vault:[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+#"
+)
+# GCP Secret Manager / berglas short URI: `sm://project/secret[#version]`.
+_GCP_SM_URI = re.compile(
+    r"(?<![A-Za-z0-9_./:-])sm://(?P<project>"
+    + _GCP_PROJECT
+    + r"|\$PROJECT_ID|\$\{PROJECT_ID\}|\$PROJECT_NUMBER|\$\{PROJECT_NUMBER\})"
+    r"/(?P<name>[A-Za-z0-9_-]{1,255})(?:#(?P<version>[0-9]{1,20}|latest))?"
+    r"(?![A-Za-z0-9_$({<%\[*-])"
+)
+_GCP_SM_URI_TRIGGER = re.compile(r"(?<![A-Za-z0-9_./:-])sm://")
 MAX_LINE_CONTEXT = 400
 # `NAME: <form>` or `"NAME": "<form>",` or `NAME = "<form>"`, with nothing else on the line. Only a
 # name written like an environment variable counts: a generic key such as `value` says nothing.
@@ -293,7 +324,52 @@ def _vault_annotation(match: re.Match[str], text: str) -> Read | None:
 
 
 def _vault_template(match: re.Match[str], text: str) -> Read | None:
-    return vault_path(match["path"]), "", ()
+    path = match["path"] if match["path"] is not None else match["raw_path"]
+    return vault_path(path), "", ()
+
+
+def _vault_inline(match: re.Match[str], text: str) -> Read | None:
+    return vault_path(match["path"], match["key"]), "", ()
+
+
+def _gcp_sm_uri(match: re.Match[str], text: str) -> Read | None:
+    project = "" if match["project"] in _GCP_UNWRITTEN else match["project"]
+    return gcp_secret(project, match["name"]), "", attrs(version=match["version"] or "")
+
+
+def _vals(match: re.Match[str], text: str) -> Read | None:
+    scheme, body, key = match["scheme"], match["body_path"].rstrip("/"), match["key"] or ""
+    if scheme == "vault":
+        return (
+            (vault_path(body.lstrip("/"), key), "", ())
+            if re.fullmatch(_VAULT_PATH, body.lstrip("/"))
+            else None
+        )
+    if scheme == "awssecrets":
+        return (
+            (aws_secret(body, key), "", ())
+            if _AWS_ID.fullmatch(body) or _SM_ARN_WHOLE.fullmatch(body)
+            else None
+        )
+    if scheme == "awsssm":
+        return (aws_parameter(body), "", attrs(property=key)) if _SSM_NAME.fullmatch(body) else None
+    if scheme == "gcpsecrets":
+        parts = body.split("/")
+        if (
+            len(parts) not in (2, 3)
+            or not GCP_PROJECT.fullmatch(parts[0])
+            or not GCP_SECRET.fullmatch(parts[1])
+        ):
+            return None
+        return gcp_secret(parts[0], parts[1]), "", attrs(property=key)
+    parts = body.split("/")
+    if (
+        len(parts) not in (2, 3)
+        or not _KV_VAULT.fullmatch(parts[0])
+        or not _KV_NAME.fullmatch(parts[1])
+    ):
+        return None
+    return azure_secret(parts[0], parts[1]), "", attrs(property=key)
 
 
 # --- The readers, in claiming order ----------------------------------------------------------
@@ -316,7 +392,9 @@ READERS: tuple[_Reader, ...] = (
     _Reader("aws.secretsmanager-arn", _SM_ARN, _SM_ARN_TRIGGER, _sm_arn),
     _Reader("databricks.secret-reference", _DATABRICKS, _DATABRICKS_TRIGGER, _databricks),
     _Reader("gcp.secret-name", GCP_NAME, _GCP_TRIGGER, _gcp),
+    _Reader("gcp.sm-uri", _GCP_SM_URI, _GCP_SM_URI_TRIGGER, _gcp_sm_uri),
     _Reader("avp.path-placeholder", AVP_PLACEHOLDER, _AVP_TRIGGER, _avp),
+    _Reader("vals.reference", _VALS, _VALS_TRIGGER, _vals),
     _Reader(
         "vault.agent-inject-annotation",
         _VAULT_ANNOTATION,
@@ -330,6 +408,7 @@ READERS: tuple[_Reader, ...] = (
         _vault_template,
         quote_to_closing_braces=True,
     ),
+    _Reader("vault.inline-reference", _VAULT_INLINE, _VAULT_INLINE_TRIGGER, _vault_inline),
 )
 
 

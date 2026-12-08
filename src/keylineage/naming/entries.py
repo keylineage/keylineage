@@ -60,6 +60,7 @@ _FIELD_READERS = (
     "avp.secret-placeholder",
     "eso.external-secret",
     "csi.secret-provider-class",
+    "vault.template-binding",
 )
 _SECRET_READERS = ("python.store-read", "vault.template-secret")
 # A word on a shell line: what stands before and after it.
@@ -555,8 +556,13 @@ def _template(rel: str, raw: bytes, site: Site, old: Entry, new: Entry) -> list[
         index
         for index, action in enumerate(actions)
         if text.line_of(action.start()) == site.line
-        and (opens := re.match(r'\s*with\s+secret\s+"(?P<path>[^"]+)"', action["body"]))
-        and _vault_path_of(opens["path"], *old.place[1:]) is not None
+        and (
+            opens := re.match(
+                r'\s*with\s+\(?\s*secret\s+(?:"(?P<path>[^"]+)"|`(?P<raw_path>[^`]+)`)',
+                action["body"],
+            )
+        )
+        and _vault_path_of(opens["path"] or opens["raw_path"], *old.place[1:]) is not None
     ]
     if len(opening) != 1:
         return "no one `with secret` block opens on that line"
@@ -576,7 +582,7 @@ def _template(rel: str, raw: bytes, site: Site, old: Entry, new: Entry) -> list[
             continue
         for mention in re.finditer(r"\.Data\b[.\w-]*", body):
             field = mention.group()[len(prefix) :]
-            if not mention.group().startswith(prefix) or not re.fullmatch(r"\w+", field):
+            if not mention.group().startswith(prefix) or not re.fullmatch(r"[\w-]+", field):
                 return f"a field of it is read in another way: {bounded(mention.group())}"
             if field == old.name:
                 position = action.start("body") + mention.start() + len(prefix)
@@ -612,6 +618,13 @@ def _line_edit(rel: str, raw: bytes, site: Site, old: Entry, new: Entry) -> list
         return [
             _span(rel, text, site.line, c, old.name, new.name, "config") for c in columns
         ] or "no <path:...#field> placeholder names it on that line"
+    if reader == "vault.template-binding":
+        prefix = ".Data.data." if site.reference.kv2 else ".Data."
+        pattern = re.compile(rf"{re.escape(prefix)}(?P<field>{re.escape(old.name)})(?![.\w-])")
+        columns = [m.start("field") for m in pattern.finditer(line)]
+        return [
+            _span(rel, text, site.line, c, old.name, new.name, "config") for c in columns
+        ] or f"no `{prefix}{old.name}` field reference on that line"
     keyword = "property" if reader == "eso.external-secret" else "secretKey"
     found_yaml = _sibling(text, site.line, keyword, old.name)
     if len(found_yaml) != 1:
