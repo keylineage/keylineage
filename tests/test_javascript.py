@@ -1171,13 +1171,16 @@ def test_opaque_http_headers_and_auth_are_unresolved(tmp_path):
           fetch("https://ok.example.com/v1", { headers: { Accept: "application/json" } });
           fetch("https://ok.example.com/v2");
           fetch("http://localhost:3000/v1", { headers: externalAuth.getHeaders() });
-          // Resolved axios basic auth:
+          // Resolved axios basic auth (password and user-only):
           axios.get("https://basic.example.com/v1", { auth: { username: "u", password: process.env.AX_PASS } });
+          axios.get("https://basic.example.com/v2", { auth: { username: process.env.AX_USER, password: "" } });
+          fetch("https://other.example.com/v1", { headers: new Other({ Authorization: process.env.AX_PASS }) });
         }
         """,
     )
     assert endpoints(document) == [
-        ("env:.:AX_PASS", "endpoint:GET:basic.example.com/v1", "axios.get(auth[password]")
+        ("env:.:AX_PASS", "endpoint:GET:basic.example.com/v1", "axios.get(auth[password]"),
+        ("env:.:AX_USER", "endpoint:GET:basic.example.com/v2", "axios.get(auth[user]"),
     ]
     assert [(u["line"], u["reason"], u["text"]) for u in document["unresolved"]] == [
         (7, "an HTTP call passes headers that cannot be read statically", "fetch(headers)"),
@@ -1187,6 +1190,7 @@ def test_opaque_http_headers_and_auth_are_unresolved(tmp_path):
         (11, "an HTTP call passes headers that cannot be read statically", "got.post(headers)"),
         (12, "an HTTP call passes headers that cannot be read statically", "ky.post(headers)"),
         (13, "an HTTP call passes headers that cannot be read statically", "request(headers)"),
+        (21, "an HTTP call passes headers that cannot be read statically", "fetch(headers)"),
     ]
 
 

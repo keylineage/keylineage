@@ -324,17 +324,15 @@ def resolve(facts: Facts) -> None:
 def _resolve_header_helpers(facts: Facts, tree: _Tree) -> None:
     """Resolve cross-file imported header helpers/dicts used in HTTP calls."""
     for use in sorted(set(facts.header_helper_uses)):
-        if use.language != "python":
-            continue
         candidates = tree.modules(use.repository, use.file, use.module)
         if len(candidates) != 1:
             continue
         target_mod = candidates[0]
-        target_file = f"{target_mod}.py"
-        if target_file not in tree.files[use.repository]:
-            target_file = f"{target_mod}/__init__.py"
-        if target_file not in tree.files[use.repository]:
-            continue
+        target_file = (
+            f"{target_mod}.py"
+            if f"{target_mod}.py" in tree.files[use.repository]
+            else f"{target_mod}/__init__.py"
+        )
         sym = use.attr if not use.name else use.name
         helper = tree.helpers.get((use.repository, target_file), {}).get(sym)
         if helper is None:

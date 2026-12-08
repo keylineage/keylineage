@@ -482,29 +482,61 @@ import os
 def get_headers():
     return {"Authorization": f"Bearer {os.environ['CROSS_FILE_KEY']}"}
 
-STATIC_HEADERS = {"X-API-Key": os.environ["CROSS_DICT_KEY"]}
+def literal_only_headers():
+    return {"Authorization": "Bearer hardcoded"}
+
+def not_a_helper():
+    return 123
+
+STATIC_HEADERS = {
+    "Accept": "application/json",
+    "X-Token": "hardcoded",
+    "X-API-Key": os.environ["CROSS_DICT_KEY"],
+}
+""",
+            "pkg/__init__.py": """\
+import os
+
+def pkg_headers():
+    return {"Authorization": f"Bearer {os.environ['PKG_FILE_KEY']}"}
 """,
             "app.py": """\
 import os
+from os import getenv
 import requests
+from fastapi import FastAPI
 import auth
-from auth import get_headers, STATIC_HEADERS
+from auth import get_headers, not_a_helper, STATIC_HEADERS
+from pkg import pkg_headers
+from external_pkg import ext_headers
 
+app = FastAPI()
 BOT_TOKEN = "/bot123456:PLANTED-BOT-SECRET"
 BASE64_KEY = "/9j/4AAQSkZJRg"
 HARDCODED_TOKEN = "PLANTED-VAR-SECRET"
+
+@app.get("/cross")
+def cross_route():
+    requests.put("https://api.example.com/v1/route", headers=get_headers())
+    requests.put("https://api.example.com/v1/pkg", headers=pkg_headers())
 
 def send(opaque_param, external_auth):
     # Cross-file header helpers resolve cleanly without Unresolved:
     requests.put("https://api.example.com/v1/a", headers=get_headers())
     requests.put("https://api.example.com/v1/b", headers=auth.get_headers())
     requests.put("https://api.example.com/v1/c", headers=STATIC_HEADERS)
+    # Unresolved imported helpers (missing module, non-helper symbol, stdlib):
+    requests.put("https://api.example.com/v1/ext", headers=ext_headers())
+    requests.put("https://api.example.com/v1/nh", headers=not_a_helper())
+    requests.put("https://api.example.com/v1/std1", headers=getenv())
+    requests.put("https://api.example.com/v1/std2", headers=os.getenv())
     # Path/query secret constants must NEVER leak into endpoint IDs:
     requests.post(f"https://api.telegram.org/{BOT_TOKEN}/sendMessage", headers={"Authorization": os.environ["TG_KEY"]})
     requests.post(f"https://api.telegram.org{BOT_TOKEN}/sendMessage", headers={"Authorization": os.environ["TG_KEY"]})
     requests.get(f"https://q.example.com/v1?api_key={BASE64_KEY}")
-    # Hardcoded secret in variable/f-string emits value-in-code:
+    # Hardcoded secret in variable/f-string/concat emits value-in-code:
     requests.put("https://lit.example.com/v1", headers={"Authorization": f"Bearer {HARDCODED_TOKEN}"})
+    requests.put("https://lit.example.com/v2", headers={"Authorization": "Bearer " + HARDCODED_TOKEN})
     # Opaque param mutated locally and dict updated with opaque arg MUST remain Unresolved:
     opaque_param["Accept"] = "application/json"
     requests.put("https://op.example.com/v1", headers=opaque_param)
@@ -523,6 +555,8 @@ def send(opaque_param, external_auth):
     pairs = sent(document)
     assert ("env:.:CROSS_FILE_KEY", "endpoint:PUT:api.example.com/v1/a") in pairs
     assert ("env:.:CROSS_FILE_KEY", "endpoint:PUT:api.example.com/v1/b") in pairs
+    assert ("env:.:CROSS_FILE_KEY", "endpoint:PUT:api.example.com/v1/route") in pairs
+    assert ("env:.:PKG_FILE_KEY", "endpoint:PUT:api.example.com/v1/pkg") in pairs
     assert ("env:.:CROSS_DICT_KEY", "endpoint:PUT:api.example.com/v1/c") in pairs
     assert ("env:.:TG_KEY", "endpoint:POST:api.telegram.org/{}/sendMessage") in pairs
     assert "PLANTED" not in str(document)
@@ -530,7 +564,8 @@ def send(opaque_param, external_auth):
     assert ("env:.:LATE_KEY", "endpoint:GET:order.example.com/public") not in pairs
     vic_dsts = {e["dst"] for e in edges(document, "value-in-code")}
     assert "endpoint:PUT:lit.example.com/v1" in vic_dsts
+    assert "endpoint:PUT:lit.example.com/v2" in vic_dsts
     assert "endpoint:GET:q.example.com/v1" in vic_dsts
     unresolved_lines = {u["line"] for u in document["unresolved"]}
-    assert 23 in unresolved_lines and 26 in unresolved_lines
-    assert 12 not in unresolved_lines and 13 not in unresolved_lines and 14 not in unresolved_lines
+    assert {26, 27, 28, 29, 39, 42}.issubset(unresolved_lines)
+    assert not ({17, 18, 22, 23, 24} & unresolved_lines)

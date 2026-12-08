@@ -1070,24 +1070,20 @@ def _made(f: _File, root: ast.AST | None, scope: _Scope) -> ast.Call | None:
     return None
 
 
-def _const_key(f: _File, node: ast.expr, scope: _Scope, depth: int = 0) -> bool:
+def _const_key(f: _File, node: ast.expr, scope: _Scope) -> bool:
     """Return whether `node` evaluates purely to a non-empty hardcoded string literal."""
-    if depth >= MAX_HOPS:
-        return False
-    val = _const_str(f, node, scope, depth)
+    val = _const_str(f, node, scope)
     if val is not None:
         return bool(val)
     if isinstance(node, ast.JoinedStr):
         parts = [
-            _const_str(f, p.value, scope, depth + 1)
-            if isinstance(p, ast.FormattedValue)
-            else _text(p)
+            _const_str(f, p.value, scope, 1) if isinstance(p, ast.FormattedValue) else _text(p)
             for p in node.values
         ]
         return all(p is not None for p in parts) and any(parts)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = _const_str(f, node.left, scope, depth + 1)
-        right = _const_str(f, node.right, scope, depth + 1)
+        left = _const_str(f, node.left, scope, 1)
+        right = _const_str(f, node.right, scope, 1)
         return left is not None and right is not None and bool(left + right)
     return False
 
