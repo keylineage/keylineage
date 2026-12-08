@@ -79,7 +79,7 @@ from ..model import (
     vault_path,
 )
 from .javascript import MIN_STACK_BYTES, STACK_BYTES_PER_INPUT_BYTE, _on_own_stack
-from .python import _ENV_NAME, KEY_HEADERS, _place, endpoint, env
+from .python import _ENV_NAME, _place, endpoint, env, is_key_header
 from .written import (
     _AWS_ID,
     _SM_ARN_WHOLE,
@@ -665,7 +665,7 @@ def _curl(script: _Script, command: Syntax, made: set[str]) -> None:
         said = said.strip("\"'")
         if flag in _HEADER_FLAGS and value is not None:
             header = said.split(":", 1)[0].strip().lower()
-            if header in KEY_HEADERS:
+            if is_key_header(header):
                 given.append(
                     (f"curl {flag} {header}", value, said.split(":", 1)[1] if ":" in said else "")
                 )
@@ -859,18 +859,21 @@ def _store_entries(
         return [aws_parameter(name) for name in found]
     if tool == "vault":
         path, mount = (rest[0] if rest else None), one("-mount") or one("--mount")
-        if path is _COMPUTED or mount is _COMPUTED:
+        field = one("-field") or one("--field")
+        if path is _COMPUTED or mount is _COMPUTED or field is _COMPUTED:
             return "the path is computed"
         if (
             not isinstance(path, str)
             or not _VAULT_WORDS.fullmatch(path)
             or (mount and not _VAULT_WORDS.fullmatch(str(mount)))
+            or (field and not _VAULT_WORDS.fullmatch(str(field)))
         ):
             return "no path is written plainly"
+        key_field = str(field) if isinstance(field, str) else ""
         if verb[1] == "read":
-            return [vault_path(path.strip("/"))]
+            return [vault_path(path.strip("/"), key_field)]
         # `vault kv get PATH` takes the mount from the path's start, which the server says: a mount not written.
-        return [vault_mount(str(mount).strip("/") if mount else "", path.strip("/"))]
+        return [vault_mount(str(mount).strip("/") if mount else "", path.strip("/"), key_field)]
     if tool == "gcloud":
         name, project = one("--secret"), one("--project")
         whole = rest[0] if verb[2] == "versions" and rest else rest[0] if rest else None
@@ -1058,6 +1061,31 @@ def _exported(script: _Script, declaration: Syntax) -> None:
     _assigned(script, declaration, "export")
 
 
+def _bound_store_entry(value: Syntax | None) -> Node | None:
+    """If `value` is `$(store-tool ...)` (optionally quoted or piped), return its single store entry."""
+    if value is None:
+        return None
+    if (
+        value.type == "string"
+        and len(value.named_children) == 1
+        and value.named_children[0].type == "command_substitution"
+    ):
+        value = value.named_children[0]
+    if value.type != "command_substitution" or len(value.named_children) != 1:
+        return None
+    inner = value.named_children[0]
+    if inner.type == "pipeline" and inner.named_children:
+        inner = inner.named_children[0]
+    if inner.type != "command":
+        return None
+    tool = _text(inner.child_by_field_name("name"))
+    if tool not in STORE_TOOLS:
+        return None
+    positional, options = _words(tool, _arguments(inner))
+    found = _store_entries(tool, positional, options)
+    return found[0] if isinstance(found, list) and len(found) == 1 else None
+
+
 def _assigned(script: _Script, node: Syntax, shown: str) -> None:
     """Each assignment directly under an export, or before a command: a place, with how its value is given."""
     for assignment in (
@@ -1069,6 +1097,20 @@ def _assigned(script: _Script, node: Syntax, shown: str) -> None:
         )
         name = _text(target) if target is not None and target.type == "variable_name" else ""
         if not _ENV_NAME.fullmatch(name):
+            continue
+        bound = _bound_store_entry(value)
+        if bound is not None:
+            source = file_node(script.rel)
+            script.facts.node(source)
+            script.facts.edge(
+                Edge(source.id, script.facts.node(bound), "mentions", name),
+                Evidence(
+                    script.rel,
+                    script.line(assignment),
+                    READER_STORE,
+                    bounded(f"{shown} {name}=<store read>"),
+                ),
+            )
             continue
         if value is None or _literal(value) == "":
             how = "empty"

@@ -33,6 +33,7 @@ from .readers import (
     shell,
     terraform,
     tsconfig,
+    vault_template,
     written,
 )
 from .walk import (
@@ -43,6 +44,7 @@ from .walk import (
     is_compose,
     is_dockerfile,
     is_dotenv,
+    is_envrc,
     is_go,
     is_java,
     is_javascript,
@@ -714,7 +716,7 @@ def _read_file(
         java.read(rel, text, repository, facts)
     if is_c_family(rel):
         cpp.read(rel, text, repository, facts)
-    if is_shell(rel) or buildkite.is_hook(rel, repository):
+    if is_shell(rel) or is_envrc(rel) or buildkite.is_hook(rel, repository):
         shell.read(rel, text, repository, facts)
     if is_compose(rel):
         places.read_compose(rel, text, repository, facts, index)
@@ -759,6 +761,7 @@ def _read_file(
     if expanded:
         facts.expansions[rel] = expanded
     written.read(rel, text, index, facts)
+    vault_template.read(rel, text, index, facts)
     return 1
 
 
@@ -789,6 +792,7 @@ def _read_k8s_chunk(tasks: Sequence[_K8sTask]) -> Facts:
             k8s.read(rel, text, unit, repository, chunk_facts, index, given, renamed)
         if run_written:
             written.read(rel, text, index, chunk_facts)
+            vault_template.read(rel, text, index, chunk_facts)
     return chunk_facts
 
 
@@ -829,6 +833,8 @@ def _merge_facts(target: Facts, source: Facts) -> None:
         target.kustomize_takes.setdefault(folder, set()).update(taken)
     target.clients_made.extend(source.clients_made)
     target.client_uses.extend(source.client_uses)
+    target.header_helpers_made.extend(source.header_helpers_made)
+    target.header_helper_uses.extend(source.header_helper_uses)
     target.handed_on.update(source.handed_on)
     target.module_paths.update(source.module_paths)
     target.terraform_runs.extend(source.terraform_runs)

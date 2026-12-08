@@ -769,6 +769,34 @@ class ClientUse:
     routes: tuple[tuple[Node, str], ...] = ()
 
 
+@dataclass(frozen=True, order=True)
+class HeaderHelperMade:
+    """A top-level header dict or zero-arg header helper a file exports, with the keys it carries."""
+
+    repository: str
+    file: str
+    name: str
+    keys: tuple[tuple[str, str, str], ...] = ()
+
+
+@dataclass(frozen=True, order=True)
+class HeaderHelperUse:
+    """An HTTP call passing an imported header helper or dict: resolved across files in `crossfile.py`."""
+
+    repository: str
+    file: str
+    line: int
+    language: str
+    module: str
+    name: str
+    attr: str
+    how: str
+    method: str
+    host_name: str
+    path: str
+    routes: tuple[tuple[Node, str], ...] = ()
+
+
 @dataclass(frozen=True)
 class TerraformRun:
     """A workflow step that runs Terraform: where, and the organisation `GITHUB_OWNER` names there.
@@ -837,6 +865,8 @@ class Facts:
     # and the name there (`*` for all of them). Joined in `crossfile.py` once every file is read.
     clients_made: list[ClientMade] = field(default_factory=list)
     client_uses: list[ClientUse] = field(default_factory=list)
+    header_helpers_made: list[HeaderHelperMade] = field(default_factory=list)
+    header_helper_uses: list[HeaderHelperUse] = field(default_factory=list)
     handed_on: dict[tuple[str, str], dict[str, list[tuple[str, str]]]] = field(default_factory=dict)
     # TypeScript: by the directory of each tsconfig.json or jsconfig.json, the directory bare module names are
     # resolved from (`baseUrl`, None when it states none) and its `paths`, each pattern with its targets as paths

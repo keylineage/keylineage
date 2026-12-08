@@ -28,6 +28,8 @@ from keylineage.model import (
     Edge,
     Evidence,
     Facts,
+    HeaderHelperMade,
+    HeaderHelperUse,
     Node,
     Note,
     Place,
@@ -581,6 +583,12 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         kustomize_takes={"folder1": {"base1"}},
         clients_made=[ClientMade("repo1", "a.py", "c1", "openai")],
         client_uses=[ClientUse("repo1", "a.py", 1, "python", "clients", "c1", ("call",))],
+        header_helpers_made=[HeaderHelperMade("repo1", "a.py", "h1")],
+        header_helper_uses=[
+            HeaderHelperUse(
+                "repo1", "a.py", 1, "python", "helpers", "h1", "", "headers", "GET", "api", "/v1"
+            )
+        ],
         handed_on={("repo1", "a.py"): {"x": [("./m", "x")]}},
         module_paths={"dir1": ("dir1", (("@/*", ("src/*",)),))},
         terraform_runs=[TerraformRun("infra1", "org1", "explicit", "wf1.yml", 1)],
@@ -620,6 +628,12 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         kustomize_takes={"folder1": {"base2"}, "folder2": {"base3"}},
         clients_made=[ClientMade("repo1", "b.py", "c2", "openai")],
         client_uses=[ClientUse("repo1", "b.py", 2, "python", "clients", "c2", ("call",))],
+        header_helpers_made=[HeaderHelperMade("repo1", "b.py", "h2")],
+        header_helper_uses=[
+            HeaderHelperUse(
+                "repo1", "b.py", 2, "python", "helpers", "h2", "", "headers", "POST", "api", "/v2"
+            )
+        ],
         handed_on={("repo1", "b.py"): {"y": [("./n", "y")]}},
         module_paths={"dir2": (None, ())},
         terraform_runs=[TerraformRun("infra2", "org2", "explicit", "wf2.yml", 2)],
@@ -658,6 +672,8 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
     assert [c[1] for c in target.cpp_reads] == ["CONST_T", "CONST_S"]
     assert [c.name for c in target.clients_made] == ["c1", "c2"]
     assert [c.name for c in target.client_uses] == ["c1", "c2"]
+    assert [h.name for h in target.header_helpers_made] == ["h1", "h2"]
+    assert [h.name for h in target.header_helper_uses] == ["h1", "h2"]
     assert [r.directory for r in target.terraform_runs] == ["infra1", "infra2"]
 
     # Every field of Facts must contain entries from BOTH target and source after merge
