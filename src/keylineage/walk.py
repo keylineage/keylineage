@@ -113,6 +113,14 @@ _COMPOUND_DOTENV = re.compile(
     r"[A-Za-z0-9_.-]+\.env\.(?:template|tmpl|tpl|ctmpl|gotmpl|gtpl|j2|jinja|jinja2|hbs|erb"
     r"|example|sample|dist|local|dev|development|prod|production|staging|stage|test|testing|ci)"
 )
+_SOPS_ENCRYPTED_FILE = re.compile(
+    r"(?:[A-Za-z0-9_.-]+\.)?(?:enc|sops)\.(?:ya?ml|json|env|ini)"
+    r"|(?:[A-Za-z0-9_.-]+\.)?(?:ya?ml|json|env|ini)\.enc"
+    r"|\.env\.(?:enc|sops)"
+)
+_TELLER_FILES = frozenset({".teller.yml", ".teller.yaml"})
+_SUMMON_FILES = frozenset({"secrets.yml", "secrets.yaml", "summon.yml", "summon.yaml"})
+_SOPS_CONFIG_FILES = frozenset({".sops.yaml", ".sops.yml"})
 
 KUSTOMIZATION_FILES = frozenset({"kustomization.yaml", "kustomization.yml", "Kustomization"})
 # A kustomization file named otherwise (`KUSTOMIZATION.YAML`, `Kustomization.yaml`) is one kustomize finds
@@ -527,6 +535,7 @@ def routed(rel: str, found: Collection[str] = frozenset()) -> bool:
         or is_dockerfile(rel)
         or is_dotenv(rel)
         or is_envrc(rel)
+        or is_sops_encrypted(rel)
         or is_buildkite_hook(rel)
         or is_kustomization(rel, found)
     )
@@ -702,6 +711,66 @@ def is_yaml(rel: str) -> bool:
         True when the file is a YAML file (`.yaml` or `.yml`).
     """
     return posixpath.splitext(rel)[1].lower() in YAML_EXTS
+
+
+def is_nomad(rel: str) -> bool:
+    """Return whether `rel` is a HashiCorp Nomad jobspec (`.nomad` or `.nomad.hcl`).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a Nomad jobspec.
+    """
+    return rel.lower().endswith((".nomad", ".nomad.hcl"))
+
+
+def is_teller(rel: str) -> bool:
+    """Return whether `rel` is a Teller configuration file (`.teller.yml` or `.teller.yaml`).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a Teller configuration file.
+    """
+    return posixpath.basename(rel).lower() in _TELLER_FILES
+
+
+def is_summon(rel: str) -> bool:
+    """Return whether `rel` has a Summon configuration filename (`secrets.yml`, `summon.yml`, etc.).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file's basename matches a Summon secrets manifest name.
+    """
+    return posixpath.basename(rel).lower() in _SUMMON_FILES
+
+
+def is_sops_config(rel: str) -> bool:
+    """Return whether `rel` is a `.sops.yaml` or `.sops.yml` creation-rules file.
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file's basename is `.sops.yaml` or `.sops.yml`.
+    """
+    return posixpath.basename(rel).lower() in _SOPS_CONFIG_FILES
+
+
+def is_sops_encrypted(rel: str) -> bool:
+    """Return whether `rel` has a SOPS-encrypted filename (`*.enc.yaml`, `*.enc.json`, `*.enc.env`, etc.).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file's basename matches a SOPS-encrypted naming convention.
+    """
+    return _SOPS_ENCRYPTED_FILE.fullmatch(posixpath.basename(rel).lower()) is not None
 
 
 def read_text(root: str, rel: str, inner: str = "") -> str | Note:

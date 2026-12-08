@@ -41,12 +41,14 @@ ENTRY_KINDS = frozenset(
         "external",
         "github-actions-secret",
         "gcp-secretmanager",
+        "sops",
     }
 )
 _STORE_NON_SECRET_KINDS = ENTRY_KINDS | {"k8s-secret"}
 _CONFIG_STORE_LABEL = {
     "github-actions-secret": "GitHub Actions Secrets",
     "k8s-secret": "Kubernetes Secrets",
+    "sops": "SOPS-encrypted files",
 }
 # A reference that will not resolve breaks what reads it, whether what it names is a key or configuration:
 # these are kept for an entry that looks like configuration too.
@@ -507,6 +509,12 @@ class _Uses:
                 if e.get("kind") in CONSUMES
             ]
             if readers and all(self._unnamed(edge) for edge in readers):
+                self.unread.add(node_id)
+        for node_id, node in index.nodes.items():
+            if node.get("kind") != "sops":
+                continue
+            sops_readers = [e for e in index.into.get(node_id, []) if e.get("kind") == "mentions"]
+            if sops_readers and all(self._unnamed(edge) for edge in sops_readers):
                 self.unread.add(node_id)
         # What a store, asked, said it does not have is not an entry at all.
         self.absent = {

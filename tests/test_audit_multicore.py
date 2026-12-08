@@ -37,6 +37,8 @@ from keylineage.model import (
     SessionMade,
     SessionUse,
     StoreDef,
+    SummonVar,
+    TemplateLink,
     TerraformRun,
     Unresolved,
     WorkflowEnv,
@@ -600,6 +602,13 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
             ("u1", "ns1", "cm-shared"): {"K_SHARED": {("repo1", "literal", "domain", ev1)}},
         },
         k8s_configmap_refs=[("repo1", "u1", "ns1", "cm1", "key", "k1", "ENV1", ev1)],
+        template_links=[
+            TemplateLink(
+                "vault-agent", "a.hcl", 1, "repo1", "a.ctmpl", "/out/a", "", "", "", "", "line"
+            )
+        ],
+        summon_providers={"repo1": {"vault"}},
+        summon_vars=[SummonVar("repo1", "secrets.yml", 1, "V1", "secret/data/a#k", "", "")],
     )
 
     source = Facts(
@@ -655,6 +664,11 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
             ("u2", "ns2", "cm2"): {"K2": {("repo2", "empty", "", ev2)}},
         },
         k8s_configmap_refs=[("repo2", "u2", "ns2", "cm2", "from", "", "PRE_", ev2)],
+        template_links=[
+            TemplateLink("nomad", "b.nomad", 2, "repo2", "b.tmpl", "/out/b", "", "", "", "", "line")
+        ],
+        summon_providers={"repo1": {"conjur"}, "repo2": {"aws-secrets"}},
+        summon_vars=[SummonVar("repo2", "summon.yml", 2, "V2", "prod/b#k", "file", "prod")],
     )
 
     # Every field of Facts must be populated in BOTH target and source so new fields cannot slip by.
@@ -706,6 +720,9 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
     assert [h.name for h in target.header_helper_uses] == ["h1", "h2"]
     assert [r.directory for r in target.terraform_runs] == ["infra1", "infra2"]
     assert [r[3] for r in target.k8s_configmap_refs] == ["cm1", "cm2"]
+    assert [t.source for t in target.template_links] == ["a.ctmpl", "b.tmpl"]
+    assert target.summon_providers == {"repo1": {"vault", "conjur"}, "repo2": {"aws-secrets"}}
+    assert [s.env_name for s in target.summon_vars] == ["V1", "V2"]
 
     # Every field of Facts must contain entries from BOTH target and source after merge
     for fld in dataclasses.fields(Facts):

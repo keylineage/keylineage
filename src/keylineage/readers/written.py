@@ -126,7 +126,7 @@ _VAULT_ANNOTATION = re.compile(
 _VAULT_ANNOTATION_TRIGGER = re.compile(r"vault\.hashicorp\.com/agent-inject-secret-")
 _VAULT_TEMPLATE = re.compile(
     rf"\{{\{{-?[ \t]{{0,64}}(?:with|range)[ \t]{{1,64}}\(?[ \t]{{0,16}}secret[ \t]{{1,64}}"
-    rf"(?:\"(?P<path>{_VAULT_PATH})\"|`(?P<raw_path>{_VAULT_PATH})`)"
+    rf"(?:\"(?P<path>{_VAULT_PATH})\"|\\\"(?P<esc_path>{_VAULT_PATH})\\\"[ \t)]*(?:\\\"version=[0-9]+\\\"[ \t)]*)?-?\}}\}}|`(?P<raw_path>{_VAULT_PATH})`)"
 )
 _VAULT_TEMPLATE_TRIGGER = re.compile(
     r"\{\{-?[ \t]{0,64}(?:with|range)[ \t]{1,64}\(?[ \t]{0,16}secret[ \t]"
@@ -324,7 +324,7 @@ def _vault_annotation(match: re.Match[str], text: str) -> Read | None:
 
 
 def _vault_template(match: re.Match[str], text: str) -> Read | None:
-    path = match["path"] if match["path"] is not None else match["raw_path"]
+    path = match["path"] or match["esc_path"] or match["raw_path"]
     return vault_path(path), "", ()
 
 

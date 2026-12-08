@@ -340,6 +340,7 @@ _CREDENTIAL_URL_WORDS = frozenset(
     }
 )
 NOT_WRITTEN = "_"  # a namespace the manifest does not state; never a valid namespace name
+_SOPS_CIPHERTEXT = re.compile(r"ENC\[[A-Za-z0-9_]+,.+\]", re.DOTALL)
 
 
 def unshown(text: str) -> str:
@@ -440,6 +441,18 @@ def literal_shape(value: str) -> str:
     """
     text = value.strip().strip("'\"")
     return next((word for word, pattern in _SHAPES if pattern.fullmatch(text)), "")
+
+
+def is_sops_ciphertext(value: str) -> bool:
+    """Return whether `value` is a SOPS ciphertext envelope (`ENC[...]`).
+
+    Args:
+        value: Raw scalar text read from a configuration file.
+
+    Returns:
+        True when `value` matches SOPS's `ENC[cipher,...]` envelope format.
+    """
+    return _SOPS_CIPHERTEXT.fullmatch(value.strip()) is not None
 
 
 def says_key(name: str) -> bool:
@@ -934,6 +947,38 @@ class TerraformRun:
     line: int
 
 
+@dataclass(frozen=True, order=True)
+class TemplateLink:
+    """Cross-file `template { source = ... }` reference from Vault Agent HCL or Nomad jobspecs."""
+
+    kind: str
+    file: str
+    line: int
+    repository: str
+    source: str
+    destination: str
+    server: str
+    namespace: str
+    policies: str
+    role: str
+    env_mode: str
+    delimiters: tuple[str, str] = ("{{", "}}")
+    nomad_node: Node | None = None
+
+
+@dataclass(frozen=True, order=True)
+class SummonVar:
+    """Deferred Summon `!var` / `!var:file` mapping resolved once repository provider hints are merged."""
+
+    repository: str
+    file: str
+    line: int
+    env_name: str
+    path: str
+    delivery: str
+    environment: str
+
+
 @dataclass
 class Facts:
     """What the readers found, before linking."""
@@ -1011,6 +1056,11 @@ class Facts:
     k8s_configmap_refs: list[tuple[str, str, str, str, str, str, str, Evidence]] = field(
         default_factory=list
     )
+    # Vault Agent and Nomad cross-file `template { source = "..." }` references.
+    template_links: list[TemplateLink] = field(default_factory=list)
+    # Summon provider hints (`summon -p <provider>`, `SUMMON_PROVIDER=...`) per repository, and deferred `!var` items.
+    summon_providers: dict[str, set[str]] = field(default_factory=dict)
+    summon_vars: list[SummonVar] = field(default_factory=list)
 
     def node(self, node: Node) -> str:
         """Register `node` if absent and return its canonical identifier.
@@ -1336,4 +1386,64 @@ def workload(unit: str, kind: str, namespace: str, name: str) -> Node:
         f"workload:{unit}:{kind}/{namespace}/{name}",
         "workload",
         attrs(unit=unit, workload_kind=kind, namespace=namespace, name=name),
+    )
+
+
+def nomad_task(
+    repository: str, job: str, group: str, task: str, namespace: str = "", **extra: str
+) -> Node:
+    """Create a HashiCorp Nomad task workload node scoped by `repository`, optional `namespace`, `job`, `group`, and `task`.
+
+    Args:
+        repository: The repository the jobspec belongs to.
+        job: The Nomad job name.
+        group: The Nomad task group name (`_` when a task sits directly under `job`).
+        task: The Nomad task name.
+        namespace: The Nomad job namespace when written; empty otherwise.
+        **extra: Optional Vault policy/namespace/role metadata attributes.
+
+    Returns:
+        The Nomad task workload node.
+    """
+    prefix = f"[{namespace}]" if namespace else ""
+    return Node(
+        f"nomad-task:{repository}:{prefix}{job}/{group}/{task}",
+        "nomad-task",
+        attrs(repository=repository, namespace=namespace, job=job, group=group, task=task, **extra),
+    )
+
+
+def sops_entry(repository: str, file: str, key: str) -> Node:
+    """Create a SOPS-encrypted config key entry node scoped by `repository`, `file`, and `key`.
+
+    Args:
+        repository: The repository the SOPS file belongs to.
+        file: Repository-relative POSIX path of the SOPS-encrypted file.
+        key: Plaintext key name or dotted key path holding an `ENC[...]` value.
+
+    Returns:
+        The SOPS secret entry node.
+    """
+    return Node(
+        f"sops:{repository}:{file}#{key}",
+        "sops",
+        attrs(repository=repository, file=file, key=key),
+    )
+
+
+def kms_key(provider: str, key_id: str, **extra: str) -> Node:
+    """Create an encryption master-key node (`aws`, `gcp`, `age`, or `pgp`) referenced by SOPS.
+
+    Args:
+        provider: Key provider identifier (`aws`, `gcp`, `age`, or `pgp`).
+        key_id: Canonical ARN, Cloud KMS resource path, age public recipient, or PGP fingerprint.
+        **extra: Optional metadata attributes (such as `role` or `profile`).
+
+    Returns:
+        The `kms-key` node.
+    """
+    return Node(
+        f"kms:{provider}:{key_id}",
+        "kms-key",
+        attrs(provider=provider, key_id=key_id, **extra),
     )

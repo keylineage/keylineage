@@ -76,7 +76,15 @@ _YAML_SCALAR_TAGS = frozenset(
         "tag:yaml.org,2002:bool",
     }
 )
-_SECRET_PREFIXES = ("enc(", "{cipher}", "sm://", "vault://", "kv://", "@microsoft.keyvault(")
+_SECRET_PREFIXES = (
+    "enc[",
+    "enc(",
+    "{cipher}",
+    "sm://",
+    "vault://",
+    "kv://",
+    "@microsoft.keyvault(",
+)
 MAX_DEPTH = 256
 MAX_YAML_DEPTH = 32
 MAX_YAML_NODES = 10_000

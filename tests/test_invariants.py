@@ -35,6 +35,9 @@ ID_GRAMMAR = {
     "vault": re.compile(rf"vault:(?:\[[A-Za-z0-9_./-]*\])?{_REMOTE}(?:#{_REMOTE})?"),
     "aws-secretsmanager": re.compile(rf"aws-sm:{_REMOTE}(?:#{_REMOTE})?"),
     "aws-ssm": re.compile(rf"aws-ssm:{_REMOTE}"),
+    "gcp-secretmanager": re.compile(
+        r"gcp-sm:(?:(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]{1,20})?(?:@[a-z][a-z0-9-]{0,62})?/)?[A-Za-z0-9_-]{1,255}"
+    ),
     "azure-keyvault": re.compile(
         r"azure-kv:(?:[a-z0-9-]{3,24}/)?(?:(?:certificate|key):)?[0-9A-Za-z-]{1,127}"
     ),
@@ -54,9 +57,14 @@ ID_GRAMMAR = {
     "avp": re.compile(rf"avp:{_REMOTE}#[A-Za-z0-9_.@-]+"),
     "k8s-secret": re.compile(r"k8s-secret:.+:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(?:#[A-Za-z0-9._-]+)?"),
     "external": re.compile(
-        rf"external:.+:(?:SecretStore|ClusterSecretStore)/[A-Za-z0-9._-]+:{_REMOTE}(?:#{_REMOTE})?"
+        rf"external:.+:(?:SecretStore|ClusterSecretStore|buildkite-secrets|nomad-variables|teller|summon)/[A-Za-z0-9._-]+:{_REMOTE}(?:#{_REMOTE})?"
     ),
     "workload": re.compile(r"workload:.+:[A-Za-z]+/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+"),
+    "nomad-task": re.compile(
+        r"nomad-task:.+:(?:\[[A-Za-z0-9_.-]+\])?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+    ),
+    "sops": re.compile(r"sops:.+:.+#.+"),
+    "kms-key": re.compile(r"kms:(?:aws|gcp|age|pgp):.+"),
 }
 
 

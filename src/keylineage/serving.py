@@ -38,6 +38,7 @@ ENTRY_KINDS = frozenset(
         "external",
         "github-actions-secret",
         "gcp-secretmanager",
+        "sops",
     }
 )
 _FOLLOW = frozenset({"bound-to", "synced-from", "in-secret", "part-of"})

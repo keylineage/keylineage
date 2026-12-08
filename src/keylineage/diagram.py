@@ -18,7 +18,7 @@ MERMAID_MAX_TEXT = 50_000
 MAX_LISTED = 50
 
 GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("readers", "Reads a secret", ("workload", "file", "route")),
+    ("readers", "Reads a secret", ("workload", "nomad-task", "file", "route")),
     ("runtime", "Read at runtime (an audit log, CloudTrail)", ("runtime-reader",)),
     ("env", "Environment variables", ("env",)),
     ("k8s", "Kubernetes Secrets", ("k8s-secret",)),
@@ -35,6 +35,8 @@ GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("vault_mounts", "Vault KV mounts", ("vault-mount",)),
     ("github", "GitHub Actions secrets", ("github-actions-secret", "github-store")),
     ("avp", "Argo vault plugin (backend not named)", ("avp",)),
+    ("sops", "SOPS-encrypted entries", ("sops",)),
+    ("kms", "Encryption keys (KMS, age, PGP)", ("kms-key",)),
     ("external", "Store not read", ("external",)),
     ("credentials", "Copies of one credential", ("credential",)),
     ("called", "Endpoints and operations", ("endpoint", "operation", "pinecone-index")),
@@ -51,6 +53,7 @@ STORE_ENTRIES = (
     "databricks",
     "github-actions-secret",
     "avp",
+    "sops",
     "external",
 )
 
@@ -108,6 +111,11 @@ def _node_label(node: dict) -> str:
     if kind == "workload":
         where = "" if attrs.get("unit", ".") == "." else f" ({attrs.get('unit')})"
         return f"{attrs.get('workload_kind', '')} {attrs.get('name', '')}{where}"
+    if kind == "nomad-task":
+        where = "" if attrs.get("repository", ".") == "." else f" ({attrs.get('repository')})"
+        return f"Nomad task {attrs.get('job', '')}/{attrs.get('group', '')}/{attrs.get('task', '')}{where}"
+    if kind == "sops":
+        return f"{attrs.get('key', '')} ({attrs.get('file', '')})"
     if kind == "file":
         return str(attrs.get("path", node.get("id", "")))
     if kind == "k8s-secret":

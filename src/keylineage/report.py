@@ -23,6 +23,8 @@ STORE_KINDS = (
     "github-store",
     "avp",
     "external",
+    "sops",
+    "kms-key",
     "provider",
     "host",
     "action",
@@ -165,7 +167,7 @@ def summary(document: dict) -> str:
                         f"      {_show(edge['kind']):13} <-  {_show(edge['src'])}   {_places(edge)}"
                     )
 
-    workloads = [n for n in nodes if n.get("kind") == "workload"]
+    workloads = [n for n in nodes if n.get("kind") in ("workload", "nomad-task")]
     if workloads:
         lines += ["", "Workloads"]
         for node in workloads:

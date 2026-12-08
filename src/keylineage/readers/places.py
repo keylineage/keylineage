@@ -41,7 +41,7 @@ import shlex
 import yaml
 
 from ..lines import LineIndex
-from ..model import Evidence, Facts, Note, Place, bounded, literal_shape
+from ..model import Evidence, Facts, Note, Place, bounded, is_sops_ciphertext, literal_shape
 from .k8s import child, compose
 from .python import _ENV_NAME
 
@@ -136,6 +136,8 @@ def read_compose(rel: str, text: str, repository: str, facts: Facts, index: Line
                 plain = isinstance(value, yaml.ScalarNode) and not (
                     value.tag == "tag:yaml.org,2002:null" and value.style is None
                 )
+                if plain and is_sops_ciphertext(value.value):
+                    continue
                 how = _how(value.value) if plain else "handed-in"
                 _place(
                     facts,
@@ -151,6 +153,8 @@ def read_compose(rel: str, text: str, repository: str, facts: Facts, index: Line
             for item in environment.value:
                 if isinstance(item, yaml.ScalarNode):
                     name, equals, value = item.value.partition("=")
+                    if equals and is_sops_ciphertext(value):
+                        continue
                     _place(
                         facts,
                         repository,
@@ -268,6 +272,8 @@ def read_dotenv(rel: str, text: str, repository: str, facts: Facts) -> None:
         repository: The repository the file belongs to.
         facts: The facts to record what is read in.
     """
+    if "sops_version=" in text or "sops_mac=ENC[" in text or ("ENC[" in text and "sops_" in text):
+        return
     is_template = any(rel.lower().endswith(ext) for ext in _TEMPLATE_EXTS)
     open_quote = ""
     for number, line in enumerate(text.split("\n"), start=1):
@@ -315,4 +321,6 @@ def read_dotenv(rel: str, text: str, repository: str, facts: Facts) -> None:
                 ),
                 unquoted,
             )
+        if is_sops_ciphertext(written):
+            continue
         _place(facts, repository, name, how, rel, number, READER_DOTENV, written)

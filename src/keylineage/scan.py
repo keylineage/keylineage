@@ -38,12 +38,17 @@ from .readers import (
     k8s,
     kustomize,
     mcp,
+    nomad,
     places,
     python,
     rust,
     shell,
+    sops,
+    summon,
+    teller,
     terraform,
     tsconfig,
+    vault_agent,
     vault_template,
     written,
 )
@@ -60,11 +65,14 @@ from .walk import (
     is_java,
     is_javascript,
     is_kustomization,
+    is_nomad,
     is_python,
     is_rust,
     is_shell,
     is_skill_md,
     is_spring_config,
+    is_summon,
+    is_teller,
     is_yaml,
     kustomization_files,
     kustomizations,
@@ -448,6 +456,8 @@ def scan(
         facts
     )  # a C or C++ read whose name is another file's constant, once every file is read
     k8s.resolve_configmaps(facts)
+    vault_agent.resolve_template_links(facts, lambda rel: _tree_text(rel, where))
+    summon.resolve(facts)
     files_read += _read_skill_markdown(files, where, repositories, facts)
     graph = link(
         facts,
@@ -800,6 +810,29 @@ def _read_file(
         hcl.append((rel, text))
     if rel.rsplit("/", 1)[-1] == "Cargo.toml":
         rust.cargo(rel, text, facts)
+    claimed_template = False
+    if is_nomad(rel):
+        nomad.read(rel, text, repository, facts)
+        claimed_template = True
+    elif vault_agent.is_candidate(rel, text):
+        claimed_template = vault_agent.read(rel, text, repository, facts)
+    if is_teller(rel):
+        teller.read(rel, text, repository, facts, index)
+    if is_summon(rel):
+        summon.read(rel, text, repository, facts, index)
+    if sops.is_candidate(rel, text):
+        sops.read(rel, text, repository, facts, index)
+    if (
+        is_shell(rel)
+        or is_envrc(rel)
+        or is_dockerfile(rel)
+        or is_dotenv(rel)
+        or actions.is_workflow(rel, repository)
+        or actions.is_action(rel)
+        or buildkite.is_pipeline(rel, repository)
+        or buildkite.is_hook(rel, repository)
+    ):
+        summon.collect_provider_hints(text, repository, facts)
     if (
         is_python(rel)
         or is_javascript(rel)
@@ -823,7 +856,8 @@ def _read_file(
     if expanded:
         facts.expansions[rel] = expanded
     written.read(rel, text, index, facts)
-    vault_template.read(rel, text, index, facts)
+    if not claimed_template:
+        vault_template.read(rel, text, index, facts)
     return 1
 
 
@@ -852,6 +886,7 @@ def _read_k8s_chunk(tasks: Sequence[_K8sTask]) -> Facts:
         index = LineIndex(text)
         for unit, given, renamed in unit_specs:
             k8s.read(rel, text, unit, repository, chunk_facts, index, given, renamed)
+            sops.read_k8s_secret_sops(rel, text, unit, given, chunk_facts, index)
         if run_written:
             written.read(rel, text, index, chunk_facts)
             vault_template.read(rel, text, index, chunk_facts)
@@ -907,6 +942,10 @@ def _merge_facts(target: Facts, source: Facts) -> None:
         for key, cm_values in entries.items():
             dst_cm.setdefault(key, set()).update(cm_values)
     target.k8s_configmap_refs.extend(source.k8s_configmap_refs)
+    target.template_links.extend(source.template_links)
+    for repository, providers in source.summon_providers.items():
+        target.summon_providers.setdefault(repository, set()).update(providers)
+    target.summon_vars.extend(source.summon_vars)
 
 
 def to_json(document: dict) -> str:
