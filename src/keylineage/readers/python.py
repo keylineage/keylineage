@@ -47,6 +47,10 @@ from ..model import (
     HeaderHelperUse,
     Node,
     Note,
+    SessionCallForm,
+    SessionKey,
+    SessionMade,
+    SessionUse,
     Unresolved,
     attrs,
     aws_parameter,
@@ -490,8 +494,9 @@ class _Scope:
 class _Session:
     """An object that sends the same headers with every call: where it points, and the keys it carries."""
 
-    def __init__(self, base: str | None) -> None:
+    def __init__(self, base: str | None, maker: str = "") -> None:
         self.base = base  # a written base URL, None when there is none, "" when it is computed
+        self.maker = maker
         self.keys: list[tuple[str, ast.expr, _Scope]] = []
         self.opaque_headers = False
         self.opaque_auth = False
@@ -1401,6 +1406,35 @@ def _http_emit(
             _reaches(f, node, scope, target, host(place[0]), f"{method} {place[0]}{place[1]}", key)
 
 
+def _imported_header_ref(
+    f: _File, scope: _Scope, headers_expr: ast.expr | None
+) -> tuple[str, str, str] | None:
+    """If `headers_expr` calls/names an imported non-stdlib symbol, return `(module, name, attr)`."""
+    target = headers_expr
+    if isinstance(target, ast.Call):
+        if target.args or target.keywords:
+            return None
+        target = target.func
+    if (
+        isinstance(target, ast.Name)
+        and target.id in f.imported
+        and scope.home(target.id) is f.module
+    ):
+        module, name = f.imported[target.id]
+        if module.split(".", 1)[0] not in sys.stdlib_module_names:
+            return module, name, ""
+    elif (
+        isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and target.value.id in f.imported
+        and scope.home(target.value.id) is f.module
+    ):
+        module, name = f.imported[target.value.id]
+        if not name and module.split(".", 1)[0] not in sys.stdlib_module_names:
+            return module, "", target.attr
+    return None
+
+
 def _record_imported_header_use(
     f: _File,
     node: ast.Call,
@@ -1411,58 +1445,107 @@ def _record_imported_header_use(
     place: tuple[str, str],
 ) -> None:
     """If `headers_expr` calls/names an imported symbol, record a `HeaderHelperUse` for cross-file resolution."""
-    target = headers_expr
-    if isinstance(target, ast.Call):
-        if target.args or target.keywords:
+    ref = _imported_header_ref(f, scope, headers_expr)
+    if ref is None:
+        return
+    module, name, attr = ref
+    f.facts.header_helper_uses.append(
+        HeaderHelperUse(
+            f.repository,
+            f.rel,
+            node.lineno,
+            "python",
+            module,
+            name,
+            attr,
+            how,
+            method,
+            place[0],
+            place[1],
+            tuple(_routes_at(f, scope)),
+        )
+    )
+
+
+def _session_keys(f: _File, raw_keys: list[tuple[str, ast.expr, _Scope]]) -> tuple[SessionKey, ...]:
+    """Convert raw `(label, expr, scope)` pairs into AST-free `SessionKey` records without mutating `f.facts`."""
+    out: list[SessionKey] = []
+    for label, value, value_scope in raw_keys:
+        traced = _trace(f, value, value_scope, in_header=True)
+        if traced == "empty":
+            continue
+        if traced == "literal":
+            out.append(SessionKey(label, "literal"))
+        elif isinstance(traced, tuple):
+            out.append(SessionKey(label, "read", traced[0], traced[1]))
+        else:
+            out.append(SessionKey(label, "unresolved"))
+    return tuple(out)
+
+
+def _record_session_use(
+    f: _File,
+    node: ast.Call,
+    scope: _Scope,
+    module: str,
+    name: str,
+    call: tuple[str, ...],
+    routes: tuple[tuple[Node, str], ...],
+) -> None:
+    """Record a candidate cross-file HTTP session call (`SessionUse`) for `crossfile.py`."""
+    verb = call[-1]
+    if verb == "send":
+        req = _prepared_request(f, _argument(node, "request", 0), scope)
+        if req is None:
             return
-        target = target.func
-    if (
-        isinstance(target, ast.Name)
-        and target.id in f.imported
-        and scope.home(target.id) is f.module
-    ):
-        module, name = f.imported[target.id]
-        if module.split(".", 1)[0] not in sys.stdlib_module_names:
-            f.facts.header_helper_uses.append(
-                HeaderHelperUse(
-                    f.repository,
-                    f.rel,
-                    node.lineno,
-                    "python",
-                    module,
-                    name,
-                    "",
-                    how,
-                    method,
-                    place[0],
-                    place[1],
-                    tuple(_routes_at(f, scope)),
-                )
-            )
-    elif (
-        isinstance(target, ast.Attribute)
-        and isinstance(target.value, ast.Name)
-        and target.value.id in f.imported
-        and scope.home(target.value.id) is f.module
-    ):
-        module, name = f.imported[target.value.id]
-        if not name and module.split(".", 1)[0] not in sys.stdlib_module_names:
-            f.facts.header_helper_uses.append(
-                HeaderHelperUse(
-                    f.repository,
-                    f.rel,
-                    node.lineno,
-                    "python",
-                    module,
-                    "",
-                    target.attr,
-                    how,
-                    method,
-                    place[0],
-                    place[1],
-                    tuple(_routes_at(f, scope)),
-                )
-            )
+        url_text, in_query = _url(f, req.url, req.scope)
+        form = SessionCallForm(
+            "",
+            "send",
+            req.method,
+            url_text,
+            None,
+            _session_keys(f, [*req.keys, *in_query]),
+            req.opaque_headers,
+            req.opaque_auth,
+        )
+        header_helper: tuple[str, str, str] | None = None
+    else:
+        by_argument = verb == "request"
+        method = verb.upper()
+        if by_argument:
+            method_text = (_text(_argument(node, "method", 0)) or "").upper()
+            method = method_text if _METHOD.fullmatch(method_text) else "*"
+        at_line = getattr(node, "lineno", 1)
+        url_text, in_query = _url(f, _argument(node, "url", 1 if by_argument else 0), scope)
+        headers_expr = _argument(node, "headers")
+        opaque_headers = not _dict_resolved(f, headers_expr, scope, at_line=at_line)
+        opaque_auth = _opaque_auth(f, node, scope)
+        form = SessionCallForm(
+            "",
+            verb,
+            method,
+            url_text,
+            None,
+            _session_keys(f, [*_keys_in(f, node, scope), *in_query]),
+            opaque_headers,
+            opaque_auth,
+        )
+        header_helper = _imported_header_ref(f, scope, headers_expr) if opaque_headers else None
+    f.facts.session_uses.append(
+        SessionUse(
+            f.repository,
+            f.rel,
+            node.lineno,
+            "python",
+            module,
+            name,
+            call,
+            routes,
+            (form,),
+            header_helper,
+        )
+    )
 
 
 def _http(
@@ -1966,7 +2049,7 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
             else:
                 written = _argument(node, "base_url")
                 base = None if written is None else (_url(f, written, scope)[0] or "")
-            session = _Session(base)
+            session = _Session(base, f"{called}()")
             session.keys = _keys_in(f, node, scope)
             session.opaque_headers = not _dict_resolved(f, _argument(node, "headers"), scope)
             session.opaque_auth = _opaque_auth(f, node, scope)
@@ -2012,6 +2095,7 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                 # A call on a name the top of the file imports: the linker knows whether another file makes a
                 # client under it (`crossfile.py`). The standard library makes none.
                 module, name = f.imported[root.id]
+                routes = tuple(_routes_at(f, scope))
                 f.facts.client_uses.append(
                     ClientUse(
                         f.repository,
@@ -2021,9 +2105,11 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                         module,
                         name,
                         tuple(names),
-                        tuple(_routes_at(f, scope)),
+                        routes,
                     )
                 )
+                if names[-1] in (*VERBS, "request", "send"):
+                    _record_session_use(f, node, scope, module, name, tuple(names), routes)
             made, rest = _root_made(f, root, names, scope)
             if made is None:
                 continue
@@ -2099,6 +2185,30 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                         f.sessions[id(made)].mutations.append(
                             (node.lineno, scope, auth_keys, False, mut_op_a)
                         )
+    # Export top-level HTTP sessions (including module-level mutations) for cross-file resolution.
+    for node_id, session in f.sessions.items():
+        if node_id not in f.made:
+            continue
+        all_keys = list(session.keys)
+        op_h = session.opaque_headers
+        op_a = session.opaque_auth
+        for _, _, mut_keys, mut_op_h, mut_op_a in session.mutations:
+            all_keys.extend(mut_keys)
+            op_h = op_h or mut_op_h
+            op_a = op_a or mut_op_a
+        f.facts.sessions_made.append(
+            SessionMade(
+                f.repository,
+                f.rel,
+                f.made[node_id],
+                session.maker,
+                "",
+                session.base,
+                _session_keys(f, all_keys),
+                op_h,
+                op_a,
+            )
+        )
 
 
 # --- Settings classes ----------------------------------------------------------------------------------------

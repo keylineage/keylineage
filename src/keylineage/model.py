@@ -865,6 +865,61 @@ class HeaderHelperUse:
 
 
 @dataclass(frozen=True)
+class SessionKey:
+    """One key carried by an HTTP session or call, traced to a read, literal, or unresolved."""
+
+    label: str
+    kind: str  # "read", "literal", or "unresolved"
+    node: Node | None = None
+    written: str = ""
+
+
+@dataclass(frozen=True)
+class SessionMade:
+    """An HTTP session a file makes at its top level under a name another file may import."""
+
+    repository: str
+    file: str
+    name: str
+    maker: str
+    library: str
+    base: str | None = None
+    keys: tuple[SessionKey, ...] = ()
+    opaque_headers: bool = False
+    opaque_auth: bool = False
+
+
+@dataclass(frozen=True)
+class SessionCallForm:
+    """One library-specific interpretation of a call site on a potentially imported HTTP session."""
+
+    library: str
+    tail: str
+    method: str
+    url: str | None
+    base_override: str | None = None
+    keys: tuple[SessionKey, ...] = ()
+    opaque_headers: bool = False
+    opaque_auth: bool = False
+
+
+@dataclass(frozen=True)
+class SessionUse:
+    """A candidate call on an imported HTTP session: joined across files in `crossfile.py`."""
+
+    repository: str
+    file: str
+    line: int
+    language: str
+    module: str
+    name: str
+    call: tuple[str, ...]
+    routes: tuple[tuple[Node, str], ...] = ()
+    forms: tuple[SessionCallForm, ...] = ()
+    header_helper: tuple[str, str, str] | None = None
+
+
+@dataclass(frozen=True)
 class TerraformRun:
     """A workflow step that runs Terraform: where, and the organisation `GITHUB_OWNER` names there.
 
@@ -932,6 +987,8 @@ class Facts:
     # and the name there (`*` for all of them). Joined in `crossfile.py` once every file is read.
     clients_made: list[ClientMade] = field(default_factory=list)
     client_uses: list[ClientUse] = field(default_factory=list)
+    sessions_made: list[SessionMade] = field(default_factory=list)
+    session_uses: list[SessionUse] = field(default_factory=list)
     header_helpers_made: list[HeaderHelperMade] = field(default_factory=list)
     header_helper_uses: list[HeaderHelperUse] = field(default_factory=list)
     handed_on: dict[tuple[str, str], dict[str, list[tuple[str, str]]]] = field(default_factory=dict)
