@@ -4347,6 +4347,21 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("sinks: defaults_for drops unless clauses", "src/keylineage/sinks.py", "        sink.symbol: tuple((item.env, item.unless) for item in sink.defaults)", "        sink.symbol: tuple((item.env, ()) for item in sink.defaults)"),
     ("sinks: python reader drops catalog CLIENTS", PY, 'CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = sinks.clients_for("python")', "CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = {}"),
     ("sinks: javascript reader drops catalog CLIENTS", JS, 'CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = sinks.clients_for("javascript")', "CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = {}"),
+    # Issue #66 (Phase 3): shared taint & call-graph IR + cross-file fixpoint solver
+    ("taint-ir: cross-file IR solver is not invoked", "src/keylineage/crossfile.py", "    _resolve_ir(facts, tree)\n", ""),
+    ("taint-ir: subscript-chain operation style is ignored", "src/keylineage/crossfile.py", '    if style == "subscript-chain":', "    if False:"),
+    ("taint-ir: ambiguous python import picks first module in IR", "src/keylineage/crossfile.py", '            if len(candidates) > 1:\n                return SEVERAL, [], ""\n', ""),
+    ("taint-ir: hop bound is ignored in _resolve_ref_sources", "src/keylineage/crossfile.py", "                if self.taint_hop[src_key] + step > MAX_HOPS:", "                if False:"),
+    ("taint-ir: cycle detection is skipped", "src/keylineage/crossfile.py", "        self._detect_cycles()\n", ""),
+    ("taint-ir: dynamic dispatch getattr is not reported as unresolved", "src/keylineage/crossfile.py", "                if mc.is_dynamic:", "                if False:"),
+    ("taint-ir: literal credential does not emit value-in-code in IR", "src/keylineage/crossfile.py", '        if src.kind == "literal":', "        if False:"),
+    ("taint-ir: cross-file HTTP key refs are not resolved", "src/keylineage/crossfile.py", "        self._emit_http_refs()\n", ""),
+    ("taint-ir: composite URI password filter propagates non-secret host", PY, "            if is_uri:\n                if (", "            if False:\n                if ("),
+    ("taint-ir: FastAPI Depends parameter binding is ignored", PY, "                    if dep is None and idx >= offset:\n                        dep = _depends_expr(f, defaults[idx - offset])\n                    if dep is not None:\n                        inner.depends[argument.arg] = dep\n", "                    if dep is None and idx >= offset:\n                        dep = _depends_expr(f, defaults[idx - offset])\n                    if False:\n                        inner.depends[argument.arg] = dep\n"),
+    ("taint-ir: BaseSettings multi-alias field guesses in IR", PY, "        for field_name, reads in sorted(model.reads.items()):\n            if len(reads) != 1:", "        for field_name, reads in sorted(model.reads.items()):\n            if not reads:"),
+    ("taint-ir: python IR emission is skipped", PY, "    _emit_ir(f, visited, module)\n", ""),
+    ("taint-ir: plain host literal without credentials emits false value-in-code", PY, "        if conn_string and not _URI_CRED_LITERAL.search(literal):", "        if False:"),
+    ("taint-ir: _merge_facts drops ir_bindings", SCAN, "    target.ir_bindings.extend(source.ir_bindings)\n", ""),
 ]
 
 

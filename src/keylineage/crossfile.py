@@ -46,6 +46,7 @@ from __future__ import annotations
 import posixpath
 from collections import defaultdict
 
+from . import sinks
 from .model import (
     ClientMade,
     ClientUse,
@@ -53,17 +54,20 @@ from .model import (
     Evidence,
     Facts,
     HeaderHelperMade,
+    IrBinding,
+    IrSource,
     SessionCallForm,
     SessionKey,
     SessionMade,
     SessionUse,
+    SinkCall,
     Unresolved,
     attrs,
     bounded,
     file_node,
 )
 from .readers import javascript, python
-from .readers.python import _place, endpoint, host, operation, provider
+from .readers.python import _place, endpoint, env, host, operation, provider
 
 MAX_HOPS = 4  # how many files a client may be handed on through
 # What a TypeScript or JavaScript source file ends with, in the order an import with no extension is tried.
@@ -81,6 +85,8 @@ READERS = {
 SEVERAL = "a client is imported from a module that may be more than one file of this repository"
 TOO_FAR = "a client is handed on through more files than are followed"
 NO_FILE = "a client is imported by a name that no tsconfig.json or jsconfig.json read here resolves to a file"
+CYCLE = "a symbol or client is imported through a cycle and cannot be resolved statically"
+DYNAMIC = "a client method is dispatched dynamically and cannot be resolved statically"
 
 Made = ClientMade | SessionMade
 Found = tuple[
@@ -331,6 +337,7 @@ def resolve(facts: Facts) -> None:
                 _join(facts, use, client, call)
     _resolve_sessions(facts, tree)
     _resolve_header_helpers(facts, tree)
+    _resolve_ir(facts, tree)
 
 
 def _session_use_key(use: SessionUse) -> tuple[object, ...]:
@@ -557,3 +564,557 @@ def _resolve_header_helpers(facts: Facts, tree: _Tree) -> None:
                     Edge(facts.node(served), target.id, "calls", "", attrs(how=via, key=key_id)),
                     Evidence(use.file, use.line, reader_route, shown),
                 )
+
+
+def _format_operation(style: str, subscripts: tuple[str, ...], chain: tuple[str, ...]) -> str:
+    """Format an operation name from `sinks.toml`'s `operation_style`, subscripts, and method chain."""
+    if style == "subscript-chain":
+        parts = [*subscripts, *chain]
+        return f"{parts[-2]}.{parts[-1]}" if len(parts) >= 2 else parts[0]
+    return ".".join(chain)
+
+
+class _FixpointSolver:
+    """Bounded, cycle-safe, deterministic cross-file taint & call-graph fixpoint solver."""
+
+    def __init__(self, facts: Facts, tree: _Tree) -> None:
+        self.facts = facts
+        self.tree = tree
+        self.bindings_sorted: list[IrBinding] = sorted(set(facts.ir_bindings))
+        self.bindings_by_key: dict[tuple[str, str, str], list[IrBinding]] = defaultdict(list)
+        for binding in self.bindings_sorted:
+            self.bindings_by_key[(binding.repository, binding.file, binding.symbol)].append(binding)
+        self._catalog: dict[str, dict[str, sinks.Sink]] = {}
+        self.sinks_by_id: dict[tuple[str, str, str], SinkCall] = {}
+        self.sink_exports: dict[tuple[str, str, str], tuple[str, str]] = {}
+        self.known_symbols: set[tuple[str, str]] = set()
+        for binding in self.bindings_sorted:
+            self.known_symbols.add((binding.repository, binding.symbol.split(".", 1)[0]))
+        for call in sorted(set(facts.ir_sink_calls)):
+            if call.symbol not in self.catalog(call.language):
+                continue
+            self.sinks_by_id[(call.repository, call.file, call.sink_id)] = call
+            if call.exported_as:
+                self.sink_exports[(call.repository, call.file, call.exported_as)] = (
+                    call.file,
+                    call.sink_id,
+                )
+                self.known_symbols.add((call.repository, call.exported_as))
+        self.taint: dict[tuple[str, str, str], set[IrSource]] = defaultdict(set)
+        self.taint_hop: dict[tuple[str, str, str], int] = {}
+        self.sink_of: dict[tuple[str, str, str], set[tuple[str, str]]] = defaultdict(set)
+        self.sink_hop: dict[tuple[str, str, str], int] = {}
+        self.errors: dict[tuple[str, str, str], str] = {}
+
+    def catalog(self, language: str) -> dict[str, sinks.Sink]:
+        """Return the cached `sinks.toml` mapping for `language`."""
+        if language not in self._catalog:
+            self._catalog[language] = sinks.for_language(language)
+        return self._catalog[language]
+
+    def _import_files(
+        self, repo: str, importer: str, language: str, module: str
+    ) -> tuple[str, list[str], str]:
+        """Resolve a language-specific import module to candidate repository files."""
+        if language == "python":
+            candidates = self.tree.modules(repo, importer, module)
+            if len(candidates) > 1:
+                return SEVERAL, [], ""
+            if not candidates:
+                return "", [], ""
+            mod_path = candidates[0]
+            files = [
+                rel
+                for rel in (f"{mod_path}.py", f"{mod_path}/__init__.py")
+                if rel in self.tree.files[repo]
+            ]
+            return "ok", files, mod_path
+        target = self.tree.file(repo, importer, module)
+        return ("ok", [target], "") if target is not None else ("", [], "")
+
+    def resolve_target(
+        self,
+        repo: str,
+        importer: str,
+        language: str,
+        module: str,
+        symbol: str,
+        attr: str,
+        hops: int = MAX_HOPS,
+        visited: frozenset[tuple[str, str]] = frozenset(),
+        require_known: bool = False,
+    ) -> tuple[str, tuple[str, str] | None, int]:
+        """Resolve `(module, symbol, attr)` to `(status, (target_file, target_sym), hops_used)`.
+
+        `status` is `"ok"`, `""` (not found), `SEVERAL`, `TOO_FAR`, or `CYCLE`.
+        """
+        full_sym = f"{symbol}.{attr}" if (symbol and attr) else (symbol or attr)
+        if not module:
+            return "ok", (importer, full_sym), 0
+        if hops <= 0:
+            head_sym = (symbol or attr).split(".", 1)[0]
+            return (
+                (TOO_FAR, None, MAX_HOPS + 1)
+                if (not require_known or (repo, head_sym) in self.known_symbols)
+                else ("", None, 0)
+            )
+        status, files, mod_path = self._import_files(repo, importer, language, module)
+        if status != "ok":
+            return status, None, 0
+        for rel in files:
+            key = (repo, rel, full_sym)
+            if (rel, full_sym) in visited:
+                head_sym = (symbol or attr).split(".", 1)[0]
+                return (
+                    (CYCLE, None, 0)
+                    if (not require_known or (repo, head_sym) in self.known_symbols)
+                    else ("", None, 0)
+                )
+            if key in self.bindings_by_key or key in self.sink_exports:
+                return "ok", (rel, full_sym), 1
+            handed = self.facts.handed_on.get((repo, rel), {})
+            head = symbol or attr.split(".", 1)[0]
+            remainder = attr if symbol else (attr.split(".", 1)[1] if "." in attr else "")
+            if head in handed:
+                for re_mod, re_sym in handed[head]:
+                    sub_status, found, sub_hops = self.resolve_target(
+                        repo,
+                        rel,
+                        language,
+                        re_mod,
+                        re_sym,
+                        remainder,
+                        hops - 1,
+                        visited | {(rel, full_sym)},
+                        require_known=require_known,
+                    )
+                    if sub_status:
+                        return sub_status, found, sub_hops + 1
+        if language == "python" and mod_path and symbol and attr:
+            for sub_rel in (f"{mod_path}/{symbol}.py", f"{mod_path}/{symbol}/__init__.py"):
+                if sub_rel in self.tree.files[repo]:
+                    sub_key = (repo, sub_rel, attr)
+                    if sub_key in self.bindings_by_key or sub_key in self.sink_exports:
+                        return "ok", (sub_rel, attr), 1
+        return "", None, 0
+
+    def _record_taint(self, key: tuple[str, str, str], items: set[IrSource], hop: int) -> bool:
+        """Merge taint sources into `key` at `hop`; return True when state changed."""
+        if hop > MAX_HOPS:
+            if key not in self.errors and not self.taint[key]:
+                self.errors[key] = TOO_FAR
+            return False
+        before = len(self.taint[key])
+        self.taint[key].update(items)
+        prev_hop = self.taint_hop.get(key)
+        if prev_hop is None or hop < prev_hop:
+            self.taint_hop[key] = hop
+            return True
+        return len(self.taint[key]) > before
+
+    def _record_sinks(
+        self, key: tuple[str, str, str], items: set[tuple[str, str]], hop: int
+    ) -> bool:
+        """Merge sink references into `key` at `hop`; return True when state changed."""
+        if hop > MAX_HOPS:
+            if key not in self.errors and not self.sink_of[key]:
+                self.errors[key] = TOO_FAR
+            return False
+        before = len(self.sink_of[key])
+        self.sink_of[key].update(items)
+        prev_hop = self.sink_hop.get(key)
+        if prev_hop is None or hop < prev_hop:
+            self.sink_hop[key] = hop
+            return True
+        return len(self.sink_of[key]) > before
+
+    def _propagate_ref(
+        self,
+        dst_key: tuple[str, str, str],
+        repo: str,
+        file: str,
+        language: str,
+        module: str,
+        symbol: str,
+        attr: str,
+        propagate_sinks: bool,
+    ) -> bool:
+        """Propagate taint (and optionally sink refs) from one symbolic reference into `dst_key`."""
+        status, target, step = self.resolve_target(repo, file, language, module, symbol, attr)
+        if status in (SEVERAL, TOO_FAR, CYCLE):
+            if dst_key not in self.errors:
+                self.errors[dst_key] = status
+                return True
+            return False
+        if status != "ok" or target is None:
+            return False
+        src_key = (repo, target[0], target[1])
+        changed = False
+        if src_key in self.errors and dst_key not in self.errors:
+            self.errors[dst_key] = self.errors[src_key]
+            changed = True
+        if self.taint.get(src_key):
+            changed |= self._record_taint(
+                dst_key, self.taint[src_key], self.taint_hop[src_key] + step
+            )
+        if propagate_sinks:
+            sinks_here = set(self.sink_of.get(src_key, ()))
+            if src_key in self.sink_exports:
+                sinks_here.add(self.sink_exports[src_key])
+            if sinks_here:
+                base_hop = self.sink_hop.get(src_key, 0)
+                changed |= self._record_sinks(dst_key, sinks_here, base_hop + step)
+        return changed
+
+    def _detect_cycles(self) -> None:
+        """Mark unresolved alias/call bindings that form an import/alias cycle with `CYCLE`."""
+        for binding in self.bindings_sorted:
+            if binding.kind not in ("alias", "call"):
+                continue
+            key = (binding.repository, binding.file, binding.symbol)
+            if self.taint.get(key) or self.sink_of.get(key) or key in self.errors:
+                continue
+            seen: set[tuple[str, str]] = {(binding.file, binding.symbol)}
+            cur: IrBinding | None = binding
+            while cur is not None and cur.kind in ("alias", "call"):
+                status, target, _ = self.resolve_target(
+                    cur.repository,
+                    cur.file,
+                    cur.language,
+                    cur.target_module,
+                    cur.target_symbol,
+                    cur.target_attr,
+                )
+                if status != "ok" or target is None:
+                    break
+                if target in seen:
+                    self.errors[key] = CYCLE
+                    break
+                seen.add(target)
+                next_list = self.bindings_by_key.get((cur.repository, target[0], target[1]), [])
+                cur = next_list[0] if next_list else None
+
+    def run(self) -> None:
+        """Compute bounded fixpoint for all IR bindings, then emit graph edges for sinks, calls, and HTTP refs."""
+        for binding in self.bindings_sorted:
+            key = (binding.repository, binding.file, binding.symbol)
+            if binding.kind == "source" and binding.sources:
+                self._record_taint(key, set(binding.sources), 0)
+            elif binding.kind == "sink" and binding.sink_id:
+                self._record_sinks(key, {(binding.file, binding.sink_id)}, 0)
+            elif binding.kind == "composite" and binding.sources:
+                self._record_taint(key, set(binding.sources), 0)
+        rounds = 0
+        changed = True
+        while changed and rounds <= MAX_HOPS + 1:
+            changed = False
+            rounds += 1
+            for binding in self.bindings_sorted:
+                key = (binding.repository, binding.file, binding.symbol)
+                if binding.kind in ("alias", "call"):
+                    changed |= self._propagate_ref(
+                        key,
+                        binding.repository,
+                        binding.file,
+                        binding.language,
+                        binding.target_module,
+                        binding.target_symbol,
+                        binding.target_attr,
+                        propagate_sinks=True,
+                    )
+                elif binding.kind == "composite":
+                    for mod, sym, attr in binding.parts:
+                        changed |= self._propagate_ref(
+                            key,
+                            binding.repository,
+                            binding.file,
+                            binding.language,
+                            mod,
+                            sym,
+                            attr,
+                            propagate_sinks=False,
+                        )
+        self._detect_cycles()
+        self._emit_sinks_and_methods()
+        self._emit_http_refs()
+
+    def _resolve_ref_sources(
+        self, repo: str, file: str, language: str, refs: tuple[tuple[str, str, str], ...]
+    ) -> tuple[list[IrSource], str]:
+        """Resolve symbolic references to their deduplicated sorted `IrSource`s and optional error."""
+        found: set[IrSource] = set()
+        error = ""
+        for mod, sym, attr in refs:
+            status, target, step = self.resolve_target(repo, file, language, mod, sym, attr)
+            if status in (SEVERAL, TOO_FAR, CYCLE):
+                error = error or status
+                continue
+            if status != "ok" or target is None:
+                continue
+            src_key = (repo, target[0], target[1])
+            if src_key in self.errors:
+                error = error or self.errors[src_key]
+            if self.taint.get(src_key):
+                if self.taint_hop[src_key] + step > MAX_HOPS:
+                    error = error or TOO_FAR
+                else:
+                    found.update(self.taint[src_key])
+        return sorted(found), error
+
+    def _emit_to_target(
+        self,
+        file: str,
+        line: int,
+        language: str,
+        target: object,
+        part_of: object | None,
+        shown: str,
+        how: str,
+        src: IrSource,
+        made_in: str,
+        routes: tuple[tuple[object, str], ...],
+        op_name: str = "",
+    ) -> None:
+        """Emit `sent-to` or `value-in-code`, `on`, and `calls` edges for one resolved `IrSource`."""
+        reader_key, reader_route = READERS[language]
+        target_id = self.facts.node(target)  # type: ignore[arg-type]
+        if src.kind == "literal":
+            origin = file_node(src.file or file)
+            self.facts.node(origin)
+            self.facts.edge(
+                Edge(origin.id, target_id, "value-in-code"),
+                Evidence(file, line, reader_key, bounded(f"{how}=<a literal>)")),
+            )
+            key_id = ""
+        else:
+            key_id = src.node_id
+            edge_attrs = attrs(through=how, made_in=made_in if made_in and made_in != file else "")
+            suffix = f".{op_name}" if op_name else ""
+            said = f"{how}=<{src.written}>){suffix}" if src.written else f"{how}{suffix}"
+            ev_reader = python.READER_DEFAULT if src.reader == python.READER_DEFAULT else reader_key
+            self.facts.edge(
+                Edge(key_id, target_id, "sent-to", "", edge_attrs),
+                Evidence(file, line, ev_reader, bounded(said)),
+            )
+        if part_of is not None:
+            self.facts.edge(
+                Edge(target_id, self.facts.node(part_of), "on"),  # type: ignore[arg-type]
+                Evidence(file, line, reader_key, bounded(shown)),
+            )
+        for served, via in routes:
+            self.facts.edge(
+                Edge(
+                    self.facts.node(served),  # type: ignore[arg-type]
+                    target_id,
+                    "calls",
+                    "",
+                    attrs(how=via, key=key_id),
+                ),
+                Evidence(file, line, reader_route, bounded(shown)),
+            )
+
+    def _resolve_sink_keys(
+        self, sc: SinkCall, sink: sinks.Sink
+    ) -> tuple[list[tuple[str, IrSource]], list[tuple[str, str]]]:
+        """Resolve all credential arguments (or defaults) for `SinkCall`; returns `(keys, errors)`."""
+        short = sc.symbol.rsplit(".", 1)[-1]
+        keys: list[tuple[str, IrSource]] = []
+        errors: list[tuple[str, str]] = []
+        for arg in sc.args:
+            how = f"{short}({arg.param}"
+            arg_sources: set[IrSource] = {s for s in arg.sources if s.kind != "computed"}
+            ref_sources, err = self._resolve_ref_sources(
+                sc.repository, sc.file, sc.language, arg.refs
+            )
+            arg_sources.update(ref_sources)
+            if arg_sources:
+                for item in sorted(arg_sources):
+                    keys.append((how, item))
+            elif err:
+                errors.append((err, f"{how}=...)"))
+            elif arg.dynamic or any(s.kind == "computed" for s in arg.sources):
+                errors.append(
+                    ("the key passed here is computed or comes from further away", f"{how}=...)")
+                )
+        if not sc.args and not sc.has_star_args and sink.defaults:
+            stated = set(sc.stated_params)
+            how = f"{short}() by its own default"
+            source_file = file_node(sc.file)
+            for idx, default in enumerate(sink.defaults):
+                if stated & set(default.unless):
+                    continue
+                read_id = self.facts.node(env(sc.repository, default.env))
+                self.facts.node(source_file)
+                rank = attrs(default="also" if idx else "first")
+                self.facts.edge(
+                    Edge(source_file.id, read_id, "reads", "", rank),
+                    Evidence(
+                        sc.file,
+                        sc.line,
+                        python.READER_DEFAULT,
+                        bounded(f"{short}() reads {default.env}"),
+                    ),
+                )
+                keys.append((how, IrSource("read", read_id, "", python.READER_DEFAULT, sc.file)))
+        return keys, errors
+
+    def _emit_sinks_and_methods(self) -> None:
+        """Resolve all `SinkCall`s and `MethodCall`s and emit graph edges and `Unresolved` items."""
+        resolved_keys: dict[tuple[str, str, str], list[tuple[str, IrSource]]] = {}
+        resolved_errors: dict[tuple[str, str, str], list[tuple[str, str]]] = {}
+        ordered_sinks = sorted(self.sinks_by_id.values())
+        for sc in ordered_sinks:
+            sink = self.catalog(sc.language)[sc.symbol]
+            keys, errs = self._resolve_sink_keys(sc, sink)
+            resolved_keys[(sc.repository, sc.file, sc.sink_id)] = keys
+            resolved_errors[(sc.repository, sc.file, sc.sink_id)] = errs
+            if sink.direct_client and keys:
+                reader_key = READERS[sc.language][0]
+                for how, _ in keys:
+                    self.facts.unresolved.discard(
+                        Unresolved(
+                            sc.file,
+                            sc.line,
+                            reader_key,
+                            "the key passed here is computed or comes from further away",
+                            bounded(f"{how}=...)"),
+                        )
+                    )
+        used_sinks: set[tuple[str, str, str]] = set()
+        for mc in sorted(set(self.facts.ir_method_calls)):
+            reader_key = READERS[mc.language][0]
+            sinks_found: set[tuple[str, str]] = set()
+            error = ""
+            if (
+                not mc.receiver_module
+                and (mc.repository, mc.file, mc.receiver_symbol) in self.sinks_by_id
+            ):
+                sinks_found.add((mc.file, mc.receiver_symbol))
+            else:
+                status, target, step = self.resolve_target(
+                    mc.repository,
+                    mc.file,
+                    mc.language,
+                    mc.receiver_module,
+                    mc.receiver_symbol,
+                    "",
+                    require_known=True,
+                )
+                if status in (SEVERAL, TOO_FAR, CYCLE):
+                    error = status
+                elif status == "ok" and target is not None:
+                    src_key = (mc.repository, target[0], target[1])
+                    if src_key in self.errors:
+                        error = self.errors[src_key]
+                    if src_key in self.sink_exports:
+                        sinks_found.add(self.sink_exports[src_key])
+                    if self.sink_of.get(src_key):
+                        if self.sink_hop[src_key] + step > MAX_HOPS:
+                            error = error or TOO_FAR
+                        else:
+                            sinks_found.update(self.sink_of[src_key])
+            if error and not sinks_found:
+                label = ".".join(part for part in (mc.receiver_symbol, *mc.chain) if part)
+                shown = f"{mc.receiver_module}: {label}" if mc.receiver_module else label
+                self.facts.unresolved.add(
+                    Unresolved(mc.file, mc.line, reader_key, error, bounded(shown))
+                )
+                continue
+            for sink_file, sink_id in sorted(sinks_found):
+                sc_key = (mc.repository, sink_file, sink_id)
+                sc_found = self.sinks_by_id[sc_key]
+                sink = self.catalog(sc_found.language)[sc_found.symbol]
+                if mc.is_dynamic:
+                    self.facts.unresolved.add(
+                        Unresolved(mc.file, mc.line, reader_key, DYNAMIC, bounded(mc.dynamic_text))
+                    )
+                    used_sinks.add(sc_key)
+                    continue
+                op_name = _format_operation(sink.operation_style, mc.subscripts, mc.chain)
+                used_sinks.add(sc_key)
+                target_node = operation(sink.provider, op_name)
+                prov_node = provider(sink.provider)
+                shown = f"{sink.provider} {op_name}"
+                for how, src in resolved_keys.get(sc_key, ()):
+                    self._emit_to_target(
+                        mc.file,
+                        mc.line,
+                        mc.language,
+                        target_node,
+                        prov_node,
+                        shown,
+                        how,
+                        src,
+                        sc_found.file,
+                        mc.enclosing_routes,
+                        op_name=op_name,
+                    )
+        for sc in ordered_sinks:
+            sc_key = (sc.repository, sc.file, sc.sink_id)
+            sink = self.catalog(sc.language)[sc.symbol]
+            reader_key = READERS[sc.language][0]
+            for reason, text in resolved_errors.get(sc_key, ()):
+                self.facts.unresolved.add(
+                    Unresolved(sc.file, sc.line, reader_key, reason, bounded(text))
+                )
+            if sc_key in used_sinks and sink.operation_style != "none":
+                continue
+            prov_node = provider(sink.provider)
+            for how, src in resolved_keys.get(sc_key, ()):
+                self._emit_to_target(
+                    sc.file,
+                    sc.line,
+                    sc.language,
+                    prov_node,
+                    None,
+                    sink.provider,
+                    how,
+                    src,
+                    sc.file,
+                    sc.enclosing_routes,
+                )
+
+    def _emit_http_refs(self) -> None:
+        """Resolve cross-file symbolic credentials passed to HTTP calls (`urllib`, `requests`, `httpx`, `aiohttp`)."""
+        for hr in sorted(set(self.facts.ir_http_refs)):
+            reader_key = READERS[hr.language][0]
+            sources, err = self._resolve_ref_sources(hr.repository, hr.file, hr.language, hr.refs)
+            if sources:
+                self.facts.unresolved.discard(
+                    Unresolved(
+                        hr.file,
+                        hr.line,
+                        reader_key,
+                        "the key passed here is computed or comes from further away",
+                        bounded(f"{hr.how}=...)"),
+                    )
+                )
+                target_node = endpoint(hr.method, hr.host_name, hr.path)
+                host_node = host(hr.host_name)
+                shown = f"{hr.method} {hr.host_name}{hr.path}"
+                for src in sources:
+                    self._emit_to_target(
+                        hr.file,
+                        hr.line,
+                        hr.language,
+                        target_node,
+                        host_node,
+                        shown,
+                        hr.how,
+                        src,
+                        src.file,
+                        hr.routes,
+                    )
+            elif err:
+                self.facts.unresolved.add(
+                    Unresolved(hr.file, hr.line, reader_key, err, bounded(f"{hr.how}=...)"))
+                )
+
+
+def _resolve_ir(facts: Facts, tree: _Tree) -> None:
+    """Run the bounded cross-file fixpoint solver on collected per-file IR facts."""
+    if not (
+        facts.ir_bindings or facts.ir_sink_calls or facts.ir_method_calls or facts.ir_http_refs
+    ):
+        return
+    _FixpointSolver(facts, tree).run()
