@@ -7,6 +7,9 @@ from pathlib import Path
 
 from conftest import write_tree
 
+from keylineage.lines import LineIndex
+from keylineage.model import Facts
+from keylineage.readers.java import config as read_spring_config
 from keylineage.scan import scan, to_json
 from keylineage.ui import data as ui_data
 
@@ -1310,3 +1313,534 @@ def test_parallel_scan_with_all_five_readers_is_byte_identical_to_sequential(tmp
     ):
         assert nodes[f"env:.:{name}"]["attrs"].get("non_secret") == "yes", name
     assert nodes["env:.:CROSS_NS_TOKEN"]["attrs"].get("non_secret") is None
+
+
+# ---------------------------------------------------------------------------
+# 7. Branch & edge-case coverage for appsettings, java, k8s, and terraform
+# ---------------------------------------------------------------------------
+
+
+def test_appsettings_yaml_and_bicep_edge_cases(tmp_path: Path):
+    deep_interp = (
+        "'" + "".join("${'" for _ in range(34)) + "x" + "".join("'}" for _ in range(34)) + "'"
+    )
+    deep_braces = "".join("{a:" for _ in range(34)) + "1" + "".join("}" for _ in range(34))
+    json_arm = json.dumps(
+        {
+            "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+            "resources": [
+                {
+                    "type": "Microsoft.Web/sites",
+                    "name": "web",
+                    "properties": {
+                        "siteConfig": {
+                            "appSettings": [
+                                "not-a-mapping",
+                                {"name": "MISSING_VALUE"},
+                                {"name": "EXTRA_KEY", "value": "ok", "extra": 1},
+                                {"name": "NULL_VAL", "value": None},
+                                {"name": "HELM_TMPL", "value": "{{ .Values.foo }}"},
+                                {"name": "VALID_YAML_PAIR", "value": "acme.okta.com"},
+                            ]
+                        }
+                    },
+                    "resources": [
+                        {
+                            "type": "config",
+                            "name": "appsettings",
+                            "properties": {
+                                "NESTED_PROP": {"a": 1},
+                                "NULL_PROP": None,
+                                "VALID_CFG_PROP": "us-east-1",
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    bicep_edge = f"""\
+// appSettings: [ {{ name: 'COMMENTED_OUT', value: 'ignored' }} ]
+param myParam string
+var arr = ['one']
+
+resource app 'Microsoft.Web/sites@2023-12-01' = {{
+  name: 'app'
+  properties: {{
+    siteConfig: {{
+      appSettings: [
+        /* block comment */
+        notAnObject
+        {{ name: 'ESCAPED_QUOTE', value: 'it\\'s ok' }}
+        {{ name: 'MULTILINE_STR', value: '''line1
+line2''' }}
+        {{ name: 'DEEP_INTERP', value: {deep_interp} }}
+        {{ name: 'DEEP_BRACES', value: {deep_braces} }}
+        {{ name: 'BLOCK_IN_EXPR', value: myParam /* block */ }}
+        {{ name: 'LINE_CMT_IN_EXPR', value: myParam // line
+        }}
+        {{ name: 'PAREN_LINE_CMT', value: concat(
+          // comment inside parens
+          'a', {{ k: 'v' }}, arr[0]) }}
+        {{ name: 'INDEX_EXPR', value: arr[0] }}
+        {{ name: 'END_EXPR', value: myParam}}
+        {{ name: 'HELM_BICEP', value: '{{{{ .Values.x }}}}' }}
+        {{ name: 'EMPTY_BICEP_OBJ' }}
+        {{}}
+        {{ 'unclosed_key
+          : 'v' }}
+        {{ name: 'NO_COLON', badkey }}
+        {{ name: 'UNCLOSED_VAL', value: }}
+        {{ name: 'VALID_ARR', value: [1, 2] }}
+        {{ name: 'NESTED_BRACE_VAL', value: {{ a: 1 }} }}
+        {{ name: 'not-an-env', value: myParam }}
+        {{ name: 'EXPR_COMMA', value: , }}
+        {{ name: 'BICEP_LITERAL', value: '30s' }}
+      ]
+    }}
+  }}
+}}
+
+resource cfgUnclosedArr 'Microsoft.Web/sites/config@2022-03-01' = {{
+  name: 'appsettings'
+  properties: {{
+    UNCLOSED_ARR: [1, 2
+  }}
+}}
+
+resource cfgEmpty 'Microsoft.Web/sites/config@2022-03-01' = {{
+  name: 'appsettings'
+}}
+
+resource cfgBadProps 'Microsoft.Web/sites/config@2022-03-01' = {{
+  name: 'appsettings'
+  properties: {{
+    123bad
+  }}
+}}
+
+resource cfgMixed 'Microsoft.Web/sites/config@2022-03-01' = {{
+  name: 'appsettings'
+  properties: {{
+    /* comment */
+    'QUOTED_CFG': 'quoted.okta.com'
+    NESTED_CFG: {{ a: 1 }}
+    DYN_CFG: myParam
+    PLAIN_CFG: 'prod.okta.com'
+  }}
+}}
+
+resource appEmptyArr 'Microsoft.Web/sites@2023-12-01' = {{
+  properties: {{
+    siteConfig: {{
+      appSettings: []
+    }}
+  }}
+}}
+
+resource appUnclosedObj 'Microsoft.Web/sites@2023-12-01' = {{
+  properties: {{
+    siteConfig: {{
+      appSettings: [ {{ name: 'UNCLOSED_OBJ' ]
+    }}
+  }}
+}}
+
+resource cfgUnclosed 'Microsoft.Web/sites/config@2022-03-01' = {{
+  name: 'appsettings'
+  properties: {{
+    appSettings: [ {{ name: 'UNCLOSED_INTERP', value: 'foo${{bar
+"""
+    bicep_eof_str = """\
+resource app2 'Microsoft.Web/sites@2023-12-01' = {
+  properties: {
+    siteConfig: {
+      appSettings: [ { name: 'EOF_STR', value: 'unclosed_eof"""
+    root = write_tree(
+        tmp_path,
+        {
+            "app.py": _py_reads(
+                "VALID_YAML_PAIR",
+                "VALID_CFG_PROP",
+                "ESCAPED_QUOTE",
+                "BICEP_LITERAL",
+                "PLAIN_CFG",
+                "DYN_CFG",
+                "HELM_TMPL",
+                "HELM_BICEP",
+            ),
+            "infra/template.json": json_arm,
+            "infra/main.bicep": bicep_edge,
+            "infra/eof.bicep": bicep_eof_str,
+        },
+    )
+    doc = scan(root)
+    nodes = _nodes(doc)
+    assert nodes["env:.:VALID_YAML_PAIR"]["attrs"].get("non_secret") == "yes"
+    assert nodes["env:.:VALID_CFG_PROP"]["attrs"].get("non_secret") == "yes"
+    assert nodes["env:.:BICEP_LITERAL"]["attrs"].get("non_secret") == "yes"
+    assert nodes["env:.:PLAIN_CFG"]["attrs"].get("non_secret") == "yes"
+    assert nodes["env:.:DYN_CFG"]["attrs"].get("non_secret") is None
+    assert nodes["env:.:HELM_TMPL"]["attrs"].get("non_secret") is None
+
+
+def test_java_spring_places_edge_cases(tmp_path: Path):
+    # Calling config() on a non-.properties/.yml/.yaml extension covers the exit branch.
+    facts = Facts()
+    read_spring_config("application.conf", "FOO = bar\n", ".", facts, LineIndex("FOO = bar\n"))
+
+    props = (
+        "app.key\\=part=us-east-1\n"
+        "line_without_separator\n"
+        "=empty_key_ignored\n"
+        "123bad=ignored\n"
+        "app.valid.host=acme.okta.com\n"
+    )
+    yaml_list_root = "- just-a-list-item\n"
+    deep_yaml = "a:\n" + "".join("  " * i + "b:\n" for i in range(1, 70)) + "  " * 70 + "c: val\n"
+    root = write_tree(
+        tmp_path,
+        {
+            "app.py": _py_reads("APP_KEY=PART", "APP_VALID_HOST"),
+            "src/main/resources/application.properties": props,
+            "src/main/resources/application-list.yml": yaml_list_root,
+            "src/main/resources/application-deep.yaml": deep_yaml,
+        },
+    )
+    doc = scan(root)
+    nodes = _nodes(doc)
+    assert nodes["env:.:APP_VALID_HOST"]["attrs"].get("non_secret") == "yes"
+
+
+def test_k8s_configmap_and_env_edge_cases(tmp_path: Path):
+    manifest = """\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: prod
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          env:
+            - name: "{{ .Values.templatedEnv }}"
+              valueFrom:
+                configMapKeyRef:
+                  name: app-cfg
+                  key: domain
+            - name: TEMPLATED_CM_REF
+              valueFrom:
+                configMapKeyRef:
+                  name: "{{ .Values.cmName }}"
+                  key: domain
+          envFrom:
+            - prefix: ONLY_PREFIX_
+            - prefix: bad-prefix
+              configMapRef:
+                name: app-cfg
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: "{{ .Release.Name }}-cm"
+  namespace: prod
+data:
+  FOO: bar
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bad-ns-cm
+  namespace: "{{ .Release.Namespace }}"
+data:
+  FOO: bar
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-cfg
+  namespace: prod
+data:
+  "bad key!": ignored
+  domain: prod.okta.com
+"""
+    root = write_tree(
+        tmp_path,
+        {
+            "app.py": _py_reads("TEMPLATED_CM_REF"),
+            "k8s/deploy.yaml": manifest,
+        },
+    )
+    doc = scan(root)
+    nodes = _nodes(doc)
+    assert nodes["env:.:TEMPLATED_CM_REF"]["attrs"].get("non_secret") is None
+
+
+def test_terraform_literal_shapes_edge_cases(tmp_path: Path):
+    deep_locals = (
+        "\n".join(f"  d{i} = local.d{i + 1}" for i in range(28))
+        + "\n  d28 = local.d29_obj"
+        + '\n  d29_obj = { "k" = "v" }'
+    )
+    deep_str_locals = (
+        "\n".join(f'  ds{i} = "${{local.ds{i + 1}}}"' for i in range(34)) + '\n  ds34 = "end"'
+    )
+    big_tuple = "[" + ", ".join(str(i) for i in range(1025)) + "]"
+    big_map = "{\n" + "\n".join(f'    K{i} = "{i}"' for i in range(1025)) + "\n  }"
+    deep_tomap = (
+        "".join("tomap(" for _ in range(34))
+        + '{ DEEP_MAP = "1" }'
+        + "".join(")" for _ in range(34))
+    )
+    deep_blocks = "".join("  " * i + "nested {\n" for i in range(1, 19)) + "".join(
+        "  " * i + "}\n" for i in range(18, 0, -1)
+    )
+    s600 = "a" * 600
+    heredoc_json = json.dumps(
+        [
+            {
+                "name": "web",
+                "environment": [
+                    "not-a-dict",
+                    {"name": "bad-name", "value": "x"},
+                    {"name": "NULL_JSON", "value": None},
+                    {"name": "OBJ_JSON", "value": {}},
+                    {"name": "PLAIN_JSON", "value": "acme.okta.com"},
+                ],
+            }
+        ]
+    )
+    main_tf = f"""\
+variable "unknown" {{}}
+variable "cond" {{ default = true }}
+variable "sens_map" {{ sensitive = true }}
+variable "unset_map" {{}}
+
+locals {{
+{deep_locals}
+{deep_str_locals}
+  nested = {{ a = {{ b = "ok" }} }}
+  arr = ["first"]
+  s600 = "{s600}"
+  obj_unk = {{ a = var.unknown }}
+}}
+
+resource "aws_ecs_task_definition" "jsonenc" {{
+  family = "jsonenc"
+  container_definitions = jsonencode([
+    {{
+      name = "app"
+      environment = [
+        {{ name = "ONLY_NAME" }},
+        {{ name = var.unknown, value = "x" }},
+        {{ name = "bad-name", value = "x" }}
+      ]
+    }}
+  ])
+}}
+
+resource "aws_ecs_task_definition" "heredoc" {{
+  family = "heredoc"
+  container_definitions = <<EOF
+{heredoc_json}
+EOF
+}}
+
+resource "aws_lambda_function" "empty_res" {{}}
+
+resource "aws_lambda_function" "values_edge" {{
+  function_name = "values-edge"
+  lifecycle {{
+    create_before_destroy = true
+  }}
+  empty_sub {{}}
+  environment {{
+    variables = {{
+      HELM_VAR = "{{{{ .Values.x }}}}"
+      EMPTY_VAR = ""
+      INT_VAR = 42
+      FLOAT_VAR = 3.14
+      BOOL_VAR = true
+      COND_VAR = true ? "yes" : "no"
+      COND_UNK = var.unknown ? "a" : "b"
+      BIG_TUPLE = {big_tuple}
+      OBJ_UNK_VAL = local.obj_unk.a
+      EACH_BARE = each[0]
+      EACH_NO_FE = each.key
+      MISSING_LOCAL = local.does_not_exist
+      NESTED_ATTR = local.nested.a.b
+      MISSING_CHAIN = local.obj_unk.a.b
+      ARR_IDX = local.arr[0]
+      DICT_IDX = local.nested["a"]["b"]
+      BAD_IDX = local.arr["bad"]
+      SPLAT_EXPR = local.arr[*]
+      BIN_OP = 1 + 2
+      STR_DEEP = "${{local.ds0}}"
+      VAL_DEEP = local.d0
+      VAL_DEEP_STR = {{ a = {{ ("${{local.ds0}}") = "x" }} }}
+      STR_ESC = "line1\\nline2"
+      STR_UNK = "pre-${{var.unknown}}"
+      STR_DIRECTIVE = "%{{if true}}a%{{endif}}"
+      STR_LONG = "${{local.s600}}${{local.s600}}"
+    }}
+  }}
+}}
+
+resource "aws_lambda_function" "maps_edge" {{
+  environment {{
+    variables = {deep_tomap}
+  }}
+}}
+
+resource "aws_lambda_function" "big_map_res" {{
+  environment {{
+    variables = {big_map}
+  }}
+}}
+
+resource "aws_lambda_function" "tomap_res" {{
+  environment {{
+    variables = tomap({{ TOMAP_K = "prod.okta.com" }})
+  }}
+}}
+
+resource "aws_lambda_function" "empty_merge_res" {{
+  environment {{
+    variables = merge()
+  }}
+}}
+
+resource "aws_lambda_function" "cond_map_true" {{
+  environment {{
+    variables = var.cond ? {{ COND_M = "prod.okta.com" }} : {{ COND_M2 = "prod.okta.com" }}
+  }}
+}}
+
+resource "aws_lambda_function" "cond_map_unk" {{
+  environment {{
+    variables = var.unknown ? {{ A = "1" }} : {{ B = "2" }}
+  }}
+}}
+
+resource "aws_lambda_function" "data_map" {{
+  environment {{
+    variables = data.aws_ssm_parameter.foo
+  }}
+}}
+
+resource "aws_lambda_function" "sens_map_res" {{
+  environment {{
+    variables = var.sens_map
+  }}
+}}
+
+resource "aws_lambda_function" "unset_map_res" {{
+  environment {{
+    variables = var.unset_map
+  }}
+}}
+
+resource "google_cloud_run_v2_service" "nested_edge" {{
+  template {{
+    containers {{
+      dynamic "env" {{
+        for_each = []
+        content {{}}
+      }}
+      env {{
+        name = var.unknown
+        value = "1"
+      }}
+      env {{
+        name = "bad-name"
+        value = "1"
+      }}
+    }}
+  }}
+{deep_blocks}
+}}
+
+resource "aws_codebuild_project" "cb_edge" {{
+  environment {{
+    environment_variable {{
+      name = "CB_PLAIN"
+      value = "us-east-1"
+    }}
+    environment_variable {{
+      name = "CB_NO_VAL"
+    }}
+    environment_variable {{
+      name = var.unknown
+      value = "1"
+    }}
+  }}
+}}
+
+module "mod_edge" {{
+  source = "./mod"
+  non_dict_var = "not-a-dict"
+  mixed_dict = {{
+    "bad-key" = "x"
+    GOOD_MOD_KEY = "prod.okta.com"
+  }}
+  env_list = [
+    "not-a-dict",
+    {{ name = "MOD_ECS_ENV", value = "prod.okta.com" }}
+  ]
+}}
+"""
+    mod_tf = """\
+variable "non_dict_var" {}
+variable "mixed_dict" {}
+variable "env_list" {}
+
+resource "aws_ecs_task_definition" "m_ecs" {
+  family = "m-ecs"
+  container_definitions = jsonencode([
+    {
+      name = "m"
+      environment = var.env_list
+    }
+  ])
+}
+
+resource "aws_lambda_function" "m1" {
+  environment {
+    variables = var.non_dict_var
+  }
+}
+
+resource "aws_lambda_function" "m2" {
+  environment {
+    variables = var.mixed_dict
+  }
+}
+"""
+    root = write_tree(
+        tmp_path,
+        {
+            "app.py": _py_reads(
+                "MOD_ECS_ENV",
+                "PLAIN_JSON",
+                "TOMAP_K",
+                "COND_M",
+                "CB_PLAIN",
+                "GOOD_MOD_KEY",
+                "EMPTY_VAR",
+                "HELM_VAR",
+            ),
+            "main.tf": main_tf,
+            "mod/main.tf": mod_tf,
+        },
+    )
+    doc = scan(root)
+    nodes = _nodes(doc)
+    assert nodes["env:.:MOD_ECS_ENV"]["attrs"].get("non_secret") == "yes"
+    assert nodes["env:.:PLAIN_JSON"]["attrs"].get("non_secret") == "yes"
+    assert nodes["env:.:TOMAP_K"]["attrs"].get("non_secret") == "yes"
+    assert nodes["env:.:COND_M"]["attrs"].get("non_secret") == "yes"
+    assert nodes["env:.:CB_PLAIN"]["attrs"].get("non_secret") == "yes"
+    assert nodes["env:.:EMPTY_VAR"]["attrs"].get("non_secret") is None
+    assert nodes["env:.:HELM_VAR"]["attrs"].get("non_secret") is None
