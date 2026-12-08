@@ -65,6 +65,7 @@ from ..model import (
     azure_secret,
     bounded,
     databricks_secret,
+    ends_as_key,
     file_node,
     is_non_secret_name,
     may_embed_key,
@@ -230,6 +231,22 @@ KEY_PARAMS = frozenset(
         "private_key",
     }
 )
+_NON_KEY_PARAMS = frozenset(
+    {
+        "idempotency_key",
+        "cache_key",
+        "sort_key",
+        "partition_key",
+        "primary_key",
+        "foreign_key",
+        "public_key",
+        "page_token",
+        "next_page_token",
+        "continuation_token",
+    }
+)
+_BODY_WRAPPERS = frozenset({"json.dumps", "urllib.parse.urlencode"})
+_MAX_BODY_DEPTH = 3
 # where a call's body is given, by keyword: a form, or JSON
 BODIES = ("data", "json")
 # what makes a group of routes, and the argument that puts a path in front of each
@@ -254,6 +271,20 @@ def is_key_header(name: str) -> bool:
     """
     lower = name.lower()
     return lower in KEY_HEADERS or (lower not in _NON_KEY_HEADERS and says_key(name))
+
+
+def is_key_param(name: str) -> bool:
+    """Return whether a query or body parameter name carries a credential.
+
+    Args:
+        name: The query or request-body field name.
+
+    Returns:
+        True when the field carries a credential by convention or suffix.
+    """
+    lower = name.lower()
+    normalized = lower.replace("-", "_")
+    return lower in KEY_PARAMS or (normalized not in _NON_KEY_PARAMS and ends_as_key(name))
 
 
 def provider(name: str) -> Node:
@@ -941,10 +972,28 @@ def _url(
             text += piece
             continue
         named = _QUERY_KEY.search(text)
-        if named is not None and "?" in text and named[1].lower() in KEY_PARAMS:
+        if named is not None and "?" in text and is_key_param(named[1]):
             keys.append((f"query[{named[1]}]", piece[0], piece[1]))
         text += "{}"
     return text, keys
+
+
+def _url_env_name(f: _File, node: ast.expr | None, scope: _Scope) -> str:
+    """Return the env-var name when a dynamic URL expression traces to an env read, else ''."""
+    if node is None:
+        return ""
+    traced = _follow(f, node, scope)
+    if traced is not None and traced[1] is not None and traced[1].kind == "env":
+        return str(dict(traced[1].attrs).get("name", ""))
+    pieces = _url_pieces(f, node, scope)
+    if pieces:
+        for piece in pieces:
+            if not isinstance(piece, str):
+                sub = _follow(f, piece[0], piece[1])
+                if sub is not None and sub[1] is not None and sub[1].kind == "env":
+                    return str(dict(sub[1].attrs).get("name", ""))
+                break
+    return ""
 
 
 def _place(text: str | None, base: str | None) -> tuple[str, str] | None:
@@ -1069,7 +1118,13 @@ def _sent(
         )
         return None
     f.facts.edge(
-        Edge(f.facts.node(traced[0]), f.facts.node(target), "sent-to", "", attrs(through=how)),
+        Edge(
+            f.facts.node(traced[0]),
+            f.facts.node(target),
+            "sent-to",
+            "",
+            attrs(through=bounded(how)),
+        ),
         f.evidence(at, READER_KEY, f"{how}=<{traced[1]}>)"),
     )
     return traced[0].id
@@ -1260,6 +1315,30 @@ def _opaque_auth(f: _File, call: ast.Call, scope: _Scope) -> bool:
     return auth_expr is not None and not _is_none(auth_expr) and not _auth_keys(f, auth_expr, scope)
 
 
+def _body_keys(
+    f: _File,
+    argument: str,
+    node: ast.expr | None,
+    scope: _Scope,
+    at_line: int | None,
+    prefix: str = "",
+    depth: int = 0,
+) -> list[tuple[str, ast.expr, _Scope]]:
+    """Extract credential fields from a `params`/`data`/`json` dict, nested dicts, or `json.dumps`/`urlencode`."""
+    if node is None or depth >= _MAX_BODY_DEPTH:
+        return []
+    if isinstance(node, ast.Call) and f.dotted(node.func, scope) in _BODY_WRAPPERS and node.args:
+        node = node.args[0]
+    found: list[tuple[str, ast.expr, _Scope]] = []
+    for name, value, value_scope in _dict_items(f, node, scope, at_line=at_line):
+        key_path = f"{prefix}.{name}" if prefix else name
+        if isinstance(value, ast.Dict):
+            found.extend(_body_keys(f, argument, value, value_scope, at_line, key_path, depth + 1))
+        elif is_key_param(name):
+            found.append((f"{argument}[{key_path}]", value, value_scope))
+    return found
+
+
 def _keys_in(f: _File, call: ast.Call, scope: _Scope) -> list[tuple[str, ast.expr, _Scope]]:
     """The keys one call carries itself: in `headers`, `params`, body (`data=`, `json=`), and `auth=`."""
     at_line = getattr(call, "lineno", None)
@@ -1270,11 +1349,7 @@ def _keys_in(f: _File, call: ast.Call, scope: _Scope) -> list[tuple[str, ast.exp
         if is_key_header(name):
             found.append((f"headers[{name}]", value, value_scope))
     for argument in ("params", *BODIES):
-        for name, value, value_scope in _dict_items(
-            f, _argument(call, argument), scope, at_line=at_line
-        ):
-            if name.lower() in KEY_PARAMS:
-                found.append((f"{argument}[{name}]", value, value_scope))
+        found.extend(_body_keys(f, argument, _argument(call, argument), scope, at_line))
     found.extend(_auth_keys(f, _argument(call, "auth"), scope))
     return found
 
@@ -1318,6 +1393,11 @@ def _http_emit(
         _record_imported_header_use(f, node, scope, headers_expr, how, method, place)
     if not all_keys:
         return
+    dynamic_op = (
+        f"{method}(${url_env})"
+        if place is None and (url_env := _url_env_name(f, url_expr, url_scope))
+        else (method if place is None else "")
+    )
     for label, value, value_scope in all_keys:
         if place is None:
             f.unresolved(
@@ -1326,11 +1406,16 @@ def _http_emit(
                 "a key is sent to a URL that is not written out",
                 f"{how}({label})",
             )
-            continue
-        target = endpoint(method, *place)
+            target = operation("http", dynamic_op)
+            part_of: Node = provider("http")
+            shown = f"http {dynamic_op}"
+        else:
+            target = endpoint(method, *place)
+            part_of = host(place[0])
+            shown = f"{method} {place[0]}{place[1]}"
         key = _sent(f, node, target, f"{how}({label}", value, value_scope, in_header=True)
         if key is not None:
-            _reaches(f, node, scope, target, host(place[0]), f"{method} {place[0]}{place[1]}", key)
+            _reaches(f, node, scope, target, part_of, shown, key)
         else:
             _, refs, _ = _ir_extract_expr(f, value, value_scope, in_header=True)
             if refs:
@@ -1342,10 +1427,11 @@ def _http_emit(
                         "python",
                         f"{how}({label}",
                         method,
-                        place[0],
-                        place[1],
+                        place[0] if place is not None else "",
+                        place[1] if place is not None else "",
                         refs,
                         tuple(_routes_at(f, scope)),
+                        op_name=dynamic_op,
                     )
                 )
 

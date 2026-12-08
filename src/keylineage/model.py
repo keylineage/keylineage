@@ -1032,6 +1032,7 @@ class HttpKeyRef:
     path: str
     refs: tuple[tuple[str, str, str], ...] = ()
     routes: tuple[tuple[Node, str], ...] = ()
+    op_name: str = ""
 
 
 @dataclass(frozen=True)

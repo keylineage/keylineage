@@ -15,7 +15,7 @@
 
 [[env]]
 name = "GEMINI_API_KEY"
-provider = "google"
+provider = "google-genai"
 role = "secret"
 status = "reviewed"
 vendor_packages = 7
@@ -25,7 +25,7 @@ example = "google-genai/google/genai/_api_client.py:172"
 
 [[env]]
 name = "GOOGLE_API_KEY"
-provider = "google"
+provider = "google-genai"
 role = "secret"
 status = "reviewed"
 vendor_packages = 7
@@ -1115,7 +1115,7 @@ example = "github.com_pulumi_pulumi_sdk_v3/github.com/pulumi/pulumi/sdk/v3@v3.27
 
 [[env]]
 name = "GOOGLE_APPLICATION_CREDENTIALS"
-provider = "google"
+provider = "gcp"
 role = "secret-file"
 status = "reviewed"
 vendor_packages = 1
@@ -1125,7 +1125,7 @@ example = "gcloud-sdk/gcloud-sdk-0.34.1/src/auth_headers.rs:600"
 
 [[env]]
 name = "GOOGLE_CREDENTIALS"
-provider = "google"
+provider = "gcp"
 role = "secret"
 status = "reviewed"
 vendor_packages = 1
@@ -1135,7 +1135,7 @@ example = "databricks-sdk/databricks/sdk/config.py:130"
 
 [[env]]
 name = "GOOGLE_GENAI_ACCESS_TOKEN"
-provider = "google"
+provider = "google-genai"
 role = "secret"
 status = "reviewed"
 vendor_packages = 1
@@ -1145,7 +1145,7 @@ example = "google-genai/google/genai/_gaos/utils/security.py:96"
 
 [[env]]
 name = "GOOGLE_GENAI_API_KEY"
-provider = "google"
+provider = "google-genai"
 role = "secret"
 status = "reviewed"
 vendor_packages = 1
@@ -1605,7 +1605,7 @@ example = "databricks-connect/pyspark/sql/connect/session.py:1462"
 
 [[env]]
 name = "STORAGE_DISABLE_DIRECTPATH_BOUND_TOKEN"
-provider = "google-cloud"
+provider = "gcp"
 role = "not-secret"
 status = "reviewed"
 vendor_packages = 1

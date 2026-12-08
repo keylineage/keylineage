@@ -91,7 +91,6 @@ from .python import (
     _METHOD,
     _PATH,
     _URL_PATH,
-    KEY_PARAMS,
     MAX_DOTTED,
     MAX_HOPS,
     VERBS,
@@ -100,6 +99,7 @@ from .python import (
     env,
     host,
     is_key_header,
+    is_key_param,
     operation,
     provider,
     route,
@@ -1103,7 +1103,13 @@ def _sent(
         )
         return None
     f.facts.edge(
-        Edge(f.facts.node(traced[0]), f.facts.node(target), "sent-to", "", attrs(through=how)),
+        Edge(
+            f.facts.node(traced[0]),
+            f.facts.node(target),
+            "sent-to",
+            "",
+            attrs(through=bounded(how)),
+        ),
         f.evidence(at, READER_KEY, f"{how}=<{traced[1]}>)"),
     )
     return traced[0].id
@@ -1217,10 +1223,28 @@ def _url(node: Syntax | None, scope: _Scope) -> tuple[str | None, list[tuple[str
             text += piece
             continue
         named = _QUERY_KEY.search(text)
-        if named is not None and "?" in text and named[1].lower() in KEY_PARAMS:
+        if named is not None and "?" in text and is_key_param(named[1]):
             keys.append((f"query[{named[1]}]", piece[0], piece[1]))
         text += "{}"
     return text, keys
+
+
+def _url_env_name(f: _File, node: Syntax | None, scope: _Scope) -> str:
+    """Return the env-var name when a dynamic URL expression traces to an env read, else ''."""
+    if node is None:
+        return ""
+    traced = _follow(f, node, scope)
+    if traced is not None and traced[1] is not None and traced[1].kind == "env":
+        return str(dict(traced[1].attrs).get("name", ""))
+    pieces = _pieces(node, scope)
+    if pieces:
+        for piece in pieces:
+            if not isinstance(piece, str):
+                sub = _follow(f, piece[0], piece[1])
+                if sub is not None and sub[1] is not None and sub[1].kind == "env":
+                    return str(dict(sub[1].attrs).get("name", ""))
+                break
+    return ""
 
 
 def _body(f: _File, node: Syntax | None, scope: _Scope) -> tuple[Syntax, _Scope] | None:
@@ -1304,8 +1328,8 @@ def _keys_in(
     given = _pairs(f, options[0]) if options is not None else {}
     for argument, check in (
         ("headers", is_key_header),
-        (query, lambda n: n.lower() in KEY_PARAMS),
-        *((body, lambda n: n.lower() in KEY_PARAMS) for body in bodies),
+        (query, is_key_param),
+        *((body, is_key_param) for body in bodies),
     ):
         written = (
             (_body if argument in bodies else _dict)(f, given.get(argument), options[1])
@@ -1327,7 +1351,7 @@ def _sent_body(f: _File, node: Syntax | None, scope: _Scope) -> list[tuple[str, 
         [
             (f"data[{name}]", value, written[1])
             for name, value in _pairs(f, written[0]).items()
-            if name.lower() in KEY_PARAMS
+            if is_key_param(name)
         ]
         if written is not None
         else []
@@ -1420,6 +1444,11 @@ def _http(
         )
     if not carried:
         return
+    dynamic_op = (
+        f"{method}(${url_env})"
+        if place is None and (url_env := _url_env_name(f, url[0], url[1]))
+        else (method if place is None else "")
+    )
     for label, value, value_scope in carried:
         if place is None:
             f.unresolved(
@@ -1428,11 +1457,16 @@ def _http(
                 "a key is sent to a URL that is not written out",
                 f"{how}({label})",
             )
-            continue
-        target = endpoint(method, *place)
+            target = operation("http", dynamic_op)
+            part_of: Node = provider("http")
+            shown = f"http {dynamic_op}"
+        else:
+            target = endpoint(method, *place)
+            part_of = host(place[0])
+            shown = f"{method} {place[0]}{place[1]}"
         key = _sent(f, node, target, f"{how}({label}", value, value_scope, in_header=True)
         if key is not None:
-            _reaches(f, node, scope, target, host(place[0]), f"{method} {place[0]}{place[1]}", key)
+            _reaches(f, node, scope, target, part_of, shown, key)
 
 
 def _library_call(
