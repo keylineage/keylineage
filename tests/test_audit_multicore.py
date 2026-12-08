@@ -34,6 +34,8 @@ from keylineage.model import (
     Note,
     Place,
     RemoteRef,
+    SessionMade,
+    SessionUse,
     StoreDef,
     TerraformRun,
     Unresolved,
@@ -583,6 +585,8 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         kustomize_takes={"folder1": {"base1"}},
         clients_made=[ClientMade("repo1", "a.py", "c1", "openai")],
         client_uses=[ClientUse("repo1", "a.py", 1, "python", "clients", "c1", ("call",))],
+        sessions_made=[SessionMade("repo1", "a.py", "s1", "httpx.Client()", "")],
+        session_uses=[SessionUse("repo1", "a.py", 1, "python", "sessions", "s1", ("get",))],
         header_helpers_made=[HeaderHelperMade("repo1", "a.py", "h1")],
         header_helper_uses=[
             HeaderHelperUse(
@@ -632,6 +636,8 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         kustomize_takes={"folder1": {"base2"}, "folder2": {"base3"}},
         clients_made=[ClientMade("repo1", "b.py", "c2", "openai")],
         client_uses=[ClientUse("repo1", "b.py", 2, "python", "clients", "c2", ("call",))],
+        sessions_made=[SessionMade("repo1", "b.py", "s2", "httpx.Client()", "")],
+        session_uses=[SessionUse("repo1", "b.py", 2, "python", "sessions", "s2", ("get",))],
         header_helpers_made=[HeaderHelperMade("repo1", "b.py", "h2")],
         header_helper_uses=[
             HeaderHelperUse(
@@ -694,6 +700,8 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
     assert [c[1] for c in target.cpp_reads] == ["CONST_T", "CONST_S"]
     assert [c.name for c in target.clients_made] == ["c1", "c2"]
     assert [c.name for c in target.client_uses] == ["c1", "c2"]
+    assert [s.name for s in target.sessions_made] == ["s1", "s2"]
+    assert [s.name for s in target.session_uses] == ["s1", "s2"]
     assert [h.name for h in target.header_helpers_made] == ["h1", "h2"]
     assert [h.name for h in target.header_helper_uses] == ["h1", "h2"]
     assert [r.directory for r in target.terraform_runs] == ["infra1", "infra2"]
