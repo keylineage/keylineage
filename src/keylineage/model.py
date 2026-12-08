@@ -144,7 +144,8 @@ _SHAPES = (
 CONFIG_SHAPES = frozenset(word for word, _ in _SHAPES)
 # Pure non-secret identity/location/configuration suffixes commonly read in code or stored alongside secrets
 # (e.g., `DOCKER_USERNAME`, `AWS_REGION`, `OKTA_DOMAIN`, `DB_NAME`).
-# NEVER includes URL, URI, DSN, WEBHOOK, CONNECTION_STRING, ENDPOINT, or HOST because those frequently carry embedded keys.
+# NEVER includes URL, URI, DSN, WEBHOOK, CONNECTION_STRING, ENDPOINT, or HOST because those frequently carry embedded keys,
+# and never a bare `ENV`: `PROD_ENV` is as often a whole dotenv file of credentials as the name of an environment.
 _NON_SECRET_SUFFIXES = frozenset(
     {
         "USERNAME",
@@ -172,7 +173,13 @@ _NON_SECRET_SUFFIXES = frozenset(
         "CURRENCY",
         "ENVIRONMENT",
         "STAGE",
-        "ENV",
+        "NODE_ENV",
+        "APP_ENV",
+        "RAILS_ENV",
+        "RACK_ENV",
+        "FLASK_ENV",
+        "DJANGO_ENV",
+        "DEPLOY_ENV",
         "TABLE",
         "SCHEMA",
         "QUEUE",
@@ -251,6 +258,17 @@ _NON_SECRET_SUFFIXES = frozenset(
         "POOL_MIN",
         "POOL_MAX",
     }
+)
+# How a name ends when what it holds often carries a key inside it: `DATABASE_URL` (`postgres://user:pass@host/db`), `SENTRY_DSN`, `SLACK_WEBHOOK`.
+_EMBEDS_KEY = (
+    "URL",
+    "URI",
+    "DSN",
+    "WEBHOOK",
+    "ENDPOINT",
+    "HOST",
+    "CONNECTION_STRING",
+    "CONNECTIONSTRING",
 )
 NOT_WRITTEN = "_"  # a namespace the manifest does not state; never a valid namespace name
 
@@ -368,6 +386,34 @@ def says_key(name: str) -> bool:
     return any(word in _KEY_WORDS for word in re.split(r"[^A-Z0-9]+", upper)) or upper.endswith(
         ("TOKEN", "KEY", "SECRET", "PASSWORD")
     )
+
+
+def ends_as_key(name: str) -> bool:
+    """Whether a name ends by saying it holds a key (`DB_PASSWORD`, `apiKey`), not only says so on the way (`AUTH_DOMAIN`, `TOKEN_TTL`).
+
+    Args:
+        name: A variable, field or header name.
+
+    Returns:
+        True when the last word of the name is a key word, or the name ends in one.
+    """
+    upper = name.upper()
+    words = [word for word in re.split(r"[^A-Z0-9]+", upper) if word]
+    return bool(words) and (
+        words[-1] in _KEY_WORDS or upper.endswith(("TOKEN", "KEY", "SECRET", "PASSWORD"))
+    )
+
+
+def may_embed_key(name: str) -> bool:
+    """Whether a name ends as one whose value often carries a key inside it: a URL, a DSN, a webhook, a connection string.
+
+    Args:
+        name: A variable or field name.
+
+    Returns:
+        True when the name ends in `URL`, `URI`, `DSN`, `WEBHOOK`, `ENDPOINT`, `HOST` or `CONNECTION_STRING`, however it is cased.
+    """
+    return re.sub(r"[^A-Z0-9]+", "_", name.upper()).strip("_").endswith(_EMBEDS_KEY)
 
 
 def is_non_secret_name(name: str) -> bool:

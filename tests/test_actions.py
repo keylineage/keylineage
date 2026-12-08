@@ -868,9 +868,10 @@ def test_with_the_organisation_listed_a_secret_stored_nowhere_is_a_broken_refere
         ("not-in-store", "WORKFLOW_KEY"),
         ("no-reference-read", "OLD_KEY"),
     }
-    # DOCKER_USERNAME is classified as non-secret config in secrets by default (excluded from Broken references unless --include-non-secrets).
-    assert "Broken references (1)" in audit(document)
-    assert "Config in secrets (1)" in audit(document)
+    # DOCKER_USERNAME looks like non-secret config, and a reference to what no store holds is broken whatever it would
+    # hold: it stays among the broken references, and is not called config "stored in" GitHub Actions Secrets.
+    assert "Broken references (2)" in audit(document)
+    assert "Config in secrets" not in audit(document)
     assert "Broken references (2)" in audit(document, include_non_secrets=True)
 
 

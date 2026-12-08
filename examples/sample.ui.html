@@ -126,6 +126,8 @@ const COLUMNS = [
 // Files a name is set in that read, name and call nothing: they stand among the readers, and are not one.
 const doers = new Set(allEdges.filter((edge) => edge.kind !== "set-in").map((edge) => edge.src));
 const setters = new Set(allEdges.filter((edge) => edge.kind === "set-in" && !doers.has(edge.dst)).map((edge) => edge.dst));
+// What reads or sets a name: with the non-secrets hidden, one left with no link to anything shown is hidden with them.
+const readers = new Set(allNodes.filter((node) => ["workload", "file", "route"].includes(node.kind)).map((node) => node.id));
 const DERIVED = new Set(["part-of", "in-scope", "in-mount", "in-secret", "in-store"]);
 const GAP = 48, ROW = 30, TOP = 44, BOX = 22, LEFT = 12;
 const SVG = "http://www.w3.org/2000/svg";
@@ -237,7 +239,7 @@ function shown(chosen) {
 const canvas = document.getElementById("canvas"), side = document.getElementById("side");
 const picker = document.getElementById("repositories"), chosenSummary = document.getElementById("chosen"), repositoryList = document.getElementById("repository-list"), namingFilter = document.getElementById("naming");
 const nonSecretWrap = document.getElementById("non-secret-wrap"), showNonSecretsBox = document.getElementById("show-non-secrets"), nonSecretLabel = document.getElementById("non-secret-label");
-let svg, nodeShapes = new Map(), edgeShapes = [], outOf = new Map(), into = new Map(), carrying = new Map(), current = "", namingMode = "", showNonSecrets = false;
+let svg, nodeShapes = new Map(), edgeShapes = [], outOf = new Map(), into = new Map(), carrying = new Map(), current = "", namingMode = "", showNonSecrets = false, goneWithNonSecrets = new Set();
 // The repositories ticked: none is all of them, one is that one alone (`current`), more is a comparison.
 let chosen = [], onlyShared = false;
 const comparing = () => chosen.length >= 2;
@@ -391,9 +393,17 @@ function draw() {
   let baseKeep = shown(chosen);
   if (onlyShared) baseKeep = onlyWhatTheyShare(baseKeep, found);
   if (!showNonSecrets && nonSecretIds.size) {
-    for (const id of nonSecretIds) baseKeep.delete(id);
-    const liveSetters = new Set(allEdges.filter((edge) => edge.kind === "set-in" && baseKeep.has(edge.src)).map((edge) => edge.dst));
-    for (const id of setters) if (!liveSetters.has(id)) baseKeep.delete(id);
+    const hidden = new Set([...nonSecretIds].filter((id) => baseKeep.has(id)));
+    for (const id of hidden) baseKeep.delete(id);
+    // A link of any kind to what is still shown keeps a file, a route or a workload: a file a Secret is sealed in stays, though every name set in it is hidden.
+    const linked = new Set(), bare = new Set();
+    for (const edge of allEdges) {
+      if (baseKeep.has(edge.src) && baseKeep.has(edge.dst)) { linked.add(edge.src); linked.add(edge.dst); }
+      else if (hidden.has(edge.dst) && readers.has(edge.src)) bare.add(edge.src);
+      else if (hidden.has(edge.src) && readers.has(edge.dst)) bare.add(edge.dst);
+    }
+    goneWithNonSecrets = new Set([...bare].filter((id) => !linked.has(id)));
+    for (const id of goneWithNonSecrets) baseKeep.delete(id);
   }
   const keep = filteredByNaming(baseKeep);
   const nodes = allNodes.filter((node) => keep.has(node.id));
@@ -884,7 +894,7 @@ function pick(id) {
   const node = byId.get(id);
   if (!node) return;
   if (!nodeShapes.has(id)) {
-    if ((nonSecretIds.has(id) || setters.has(id)) && !showNonSecrets) { showNonSecrets = true; showNonSecretsBox.checked = true; }
+    if ((nonSecretIds.has(id) || goneWithNonSecrets.has(id)) && !showNonSecrets) { showNonSecrets = true; showNonSecretsBox.checked = true; }
     if (naming) namingMode = "";
     if (chosen.length || onlyShared) { onlyShared = false; choose([]); } else { if (naming) populateNamingFilter(); draw(); }
   }

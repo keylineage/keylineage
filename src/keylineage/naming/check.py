@@ -464,7 +464,7 @@ def evaluate(
                 continue
             else:
                 why = (
-                    "every value written for it is configuration (a number, a yes or no, an email address, a duration)"
+                    "every value written for it is configuration (a number, a yes or no, an email address, a duration, a log level, a region, a domain, an origin)"
                     if node_id in configuration
                     else "no store binds it, it is sent where no credential goes, and its name does not say it holds a key"
                 )
