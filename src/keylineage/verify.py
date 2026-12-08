@@ -476,6 +476,8 @@ def piped(read: Read, key: bytes, *asked: str) -> tuple[str, int, str]:
             for name, value in plain.items()
             if not name.startswith("DATABRICKS_") or name == "DATABRICKS_CONFIG_FILE"
         }
+    if read.command[0] == "gcloud":
+        plain["CLOUDSDK_CORE_LOG_HTTP"] = "false"
     with tempfile.TemporaryFile() as said:
         try:
             # Inside the try: a relative path is made absolute against keylineage's folder, which may have been deleted.

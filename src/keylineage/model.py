@@ -76,11 +76,25 @@ _NAMES_A_KEY = re.compile(rf"(?i){_SAYS_KEY}")
 # A quoted value, read with its backslash escapes; where no quote closes it that way (it ends in a backslash), without.
 _QUOTED = r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\"[^\"]*\"|'[^']*'"
 # An unquoted value may be several words. They stop at the next `name=` or `name:` (a word that only ends in `=`, as
-# base64 does, is no name) and at an operator on its own, where code goes on. After a reference (`$(`, `${`, `{{`) or a
+# base64 does, is no name) and at an operator on its own, where code goes on. Standalone `|` only stops a type union
+# before `=`, so passphrases with standalone `+`, `|` or `?` stay hidden. After a reference (`$(`, `${`, `{{`) or a
 # comparison, the first word alone is taken.
 _WORD = r"[^\s;,&\"')}\]\\]+"
 _OPENS_CODE = r"\$[({]|\{\{|[=>]"
-_OPERATOR = r"(?:[=!]=?=?|=>|\|\|?|\?\??|\+|->)(?=\s|$)"
+_ENV_DOT = (
+    r"(?:String\()?(?:process|import\.meta|Bun)\.env\.[A-Za-z_][A-Za-z0-9_]*"
+    r"(?:!|\.[A-Za-z_][A-Za-z0-9_]*\()?"
+)
+_ENV_CALL = (
+    r"(?:(?:process|import\.meta|Bun)\.env\[|Deno\.env\.get\("
+    r"|(?:os\.)?environ(?:\[|\.(?:get|pop)\()"
+    r"|(?:os\.|std::|System\.)?(?:getenv|Getenv|LookupEnv|secure_getenv)\("
+    r"|(?:std::)?env::var(?:_os)?\(|(?:option_)?env!\(|env\.get(?:Required)?Property\()"
+)
+_ENV_READ = re.compile(rf"\(?(?:{_ENV_DOT}|{_ENV_CALL})")
+_TYPE_PART = r"[A-Za-z_][A-Za-z0-9_.\[\]]*"
+_PIPE_TYPE = rf"\|(?=[ \t]+{_TYPE_PART}(?:[ \t]+\|[ \t]+{_TYPE_PART}){{0,4}}[ \t]+=(?!=))"
+_OPERATOR = rf"(?:[=!]=?=?|=>|\|\||\?\?|->|{_PIPE_TYPE})(?=\s|$)"
 _NEXT_NAME = r"[\"']?[A-Za-z0-9_.-]+[\"']?(?:\s+=|=(?!=*(?:\s|$|[;,&)}\]]|[\"'](?=\s|$|[;,&)}\]])))|(?<=[\"'])\s*:|:\s+)"
 _BARE = rf"(?={_OPENS_CODE}){_WORD}|{_WORD}(?:[ \t]+(?!{_OPERATOR})(?!{_NEXT_NAME}){_WORD})*"
 _SECRET_PAIR = re.compile(
@@ -464,9 +478,11 @@ def _hidden(text: str, pattern: re.Pattern[str], hides: Callable[[re.Match[str]]
 
 
 def _is_value(found: re.Match[str]) -> bool:
-    """Whether what a pair's name is given may be a value: not where the secret is, nor a `value` that only refers."""
+    """Whether what a pair's name is given may be a value: not a place, an environment read, or a `value` reference."""
     name = found["name"].strip("\"'")
     if _NAMES_A_PLACE.search(name):
+        return False
+    if _ENV_READ.fullmatch(found["value"]):
         return False
     return bool(_NAMES_A_KEY.search(name)) or not _REFERENCE.match(
         found.string, found.start("value")

@@ -54,6 +54,19 @@ def _same(node_id: str) -> str:
     return node_id.lower() if node_id.startswith("azure-kv:") else node_id
 
 
+def _gcp_aliases(edges: Sequence[dict], store: str) -> set[str]:
+    """Graph aliases (`in-secret` sources, such as project-number or unplaced nodes) for a `gcp-sm:` store."""
+    if not store.startswith("gcp-sm:"):
+        return set()
+    return {
+        str(edge["src"])
+        for edge in edges
+        if edge.get("kind") == "in-secret"
+        and edge.get("dst") == store
+        and str(edge.get("src", "")).startswith("gcp-sm:")
+    }
+
+
 def _place(evidence: dict) -> str:
     """Where a piece of evidence is written, in brackets; nothing where a saved graph does not say: a graph is a file like any other."""
     file, line = evidence.get("file"), evidence.get("line")
@@ -68,6 +81,9 @@ class Lookup:
     def __init__(self, document: dict) -> None:
         self._writers: dict[str, list[dict]] = defaultdict(list)  # `manages` edges, by the entry
         self._sources: dict[str, list[dict]] = defaultdict(list)  # `copied-from` edges, by the copy
+        self._aliases: dict[str, set[str]] = defaultdict(
+            set
+        )  # GCP `in-secret` aliases, by listed secret
         self._held: dict[str, list[dict]] = defaultdict(list)  # nodes, by their id without a scope
         self._gaps: dict[str, list[dict]] = defaultdict(list)  # gaps, by their node
         for edge in document.get("edges", []):
@@ -75,6 +91,8 @@ class Lookup:
                 self._writers[_same(edge["dst"])].append(edge)
             elif edge["kind"] == "copied-from":
                 self._sources[_same(edge["src"])].append(edge)
+            elif edge["kind"] == "in-secret" and str(edge.get("src", "")).startswith("gcp-sm:"):
+                self._aliases[str(edge["dst"])].add(str(edge["src"]))
         for node in document.get("nodes", []):
             self._held[_bare(node["id"])].append(node)
         for gap in document.get("gaps", []):
@@ -89,14 +107,16 @@ class Lookup:
         Returns:
             The reasons the store may not be rotated in place; empty when there are none.
         """
-        named = sorted({_same(store), _same(_bare(store))})
+        aliases = sorted(self._aliases.get(store, ()))
+        named = sorted({_same(store), _same(_bare(store)), *aliases})
         about = {
             "edges": [
                 edge
                 for name in named
                 for index in (self._writers, self._sources)
                 for edge in index.get(name, [])
-            ],
+            ]
+            + [{"kind": "in-secret", "src": alias, "dst": store} for alias in aliases],
             "nodes": self._held.get(store, []),
             "gaps": self._gaps.get(store, []),
         }
@@ -128,6 +148,7 @@ def refusals(
     for store in dict.fromkeys(stores):
         # A Terraform module names a secret without the scope a probe puts in its id: what it writes is the bare name's.
         named = {_same(store), _same(_bare(store))}
+        named |= _gcp_aliases(edges, store)
         writers = sorted(
             {
                 f"{text}{_place(evidence)}"
@@ -182,11 +203,11 @@ def refusals(
 
 
 def pinned(document: dict, stores: Sequence[str]) -> list[str]:
-    """The reads of a parameter the plan writes that name one version of it: each keeps the old value. No part of the plan.
+    """The reads of a parameter or Google secret the plan writes that name one version of it: each keeps the old value.
 
-    A write makes a new version, and a reader of `NAME:VERSION` (`{{resolve:ssm-secure:NAME:3}}`) keeps the one it
-    names; what moves it on is a change to the reference, by hand. A label does not move with a write either, and no
-    reader the graph has names one.
+    A write makes a new version, and a reader of `NAME:VERSION` (`{{resolve:ssm-secure:NAME:3}}`, or a Secret Manager
+    version other than `latest`) keeps the one it names; what moves it on is a change to the reference, by hand. A label
+    does not move with a write either, and no reader the graph has names one.
 
     Args:
         document: A graph document.
@@ -197,12 +218,15 @@ def pinned(document: dict, stores: Sequence[str]) -> list[str]:
     """
     lines: list[str] = []
     for store in dict.fromkeys(stores):
-        if not store.startswith("aws-ssm:"):
+        if not store.startswith(("aws-ssm:", "gcp-sm:")):
             continue
         named = {store, _bare(store)}
+        named |= _gcp_aliases(document.get("edges", []), store)
         for edge in document.get("edges", []):
             version = (edge.get("attrs") or {}).get("version")
             if edge.get("dst") not in named or not isinstance(version, str) or not version:
+                continue
+            if store.startswith("gcp-sm:") and version == "latest":
                 continue
             places = sorted({_place(evidence) for evidence in edge.get("evidence", [])}) or [""]
             lines += [

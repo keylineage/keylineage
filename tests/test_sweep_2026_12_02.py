@@ -8,8 +8,7 @@ render is the page made from its saved graph; `--exclude` is refused with a grap
 the page's Rotate section names an AWS entry by its account, one account to a plan; and `keylineage
 tools --for` knows `probe aws-secret-reads` and `pr-check`.
 
-What the sweep found and left for a decision (#111) is at the end as a strict xfail; #108, #109,
-#110, and #112 are fixed. To see #111's trace, run `pytest tests/test_sweep_2026_12_02.py --runxfail`.
+What the sweep found (#108-#112) is fixed here.
 """
 
 from __future__ import annotations
@@ -388,7 +387,7 @@ def test_tools_knows_the_command_that_reads_cloudtrail_and_the_pull_request_s_ch
     assert able is False and text.startswith(f"keylineage tools: {wanted}: NOT ready\n  {tool} ")
 
 
-# --- fixed from the sweep (#108, #109, #110, #112) and left for a decision (#111) ------------------------------
+# --- fixed from the sweep (#108, #109, #110, #111, #112) ------------------------------------------------------
 
 BUILD = """
 on: push
@@ -472,11 +471,6 @@ def test_a_directory_written_with_a_dot_in_front_is_the_same_directory(tmp_path,
     assert (code, out) == (0, expected), err
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#111: a tree with no .git is the repository `.` in every id of its graph and to "
-    "--serves, and --deploys DIR=. is refused: '.' is not a repository in this tree",
-)
 def test_the_top_of_a_tree_with_no_git_is_a_repository_deploys_can_name(tmp_path, capsys):
     root = write_tree(
         tmp_path,
@@ -487,8 +481,32 @@ def test_the_top_of_a_tree_with_no_git_is_a_repository_deploys_can_name(tmp_path
     )
     assert main(["scan", root, "--serves", "api.example.com/v1=."]) == 0  # the same name, taken
     capsys.readouterr()
-    code = main(["scan", root, "--deploys", "deploy=."])
-    assert code == 0, capsys.readouterr().err
+    code, out, err = run(capsys, "scan", root, "--deploys", "deploy=.", "--json", "-")
+    assert code == 0, err
+    document = json.loads(out)
+    assert document["stated"]["deploys"] == [{"directory": "deploy", "code": "."}]
+
+
+def test_a_mixed_tree_where_suggest_names_dot_is_accepted_by_scan(tmp_path, capsys):
+    root = write_tree(
+        tmp_path,
+        {
+            ".github/workflows/build.yml": BUILD,
+            "app.py": 'import os\nKEY = os.environ["API_KEY"]\n',
+            "deploy/.git/HEAD": "ref: refs/heads/main\n",
+            "deploy/pod.yaml": (
+                "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api\nspec:\n"
+                "  containers:\n    - name: api\n      image: ghcr.io/acme/api:1\n"
+                "      env: [{name: API_KEY, value: '{{resolve:secretsmanager:app/api}}'}]\n"
+            ),
+        },
+    )
+    assert main(["suggest", root]) == 0
+    stated = [line.split() for line in capsys.readouterr().out.splitlines() if "  --" in line]
+    assert ["--deploys", "deploy=."] in stated
+    for flag, statement in stated:
+        code, _, err = run(capsys, "scan", root, flag, statement, "--json", "-")
+        assert code == 0, (flag, statement, err)
 
 
 def test_a_read_in_an_account_the_one_probe_is_not_of_uses_nothing():
