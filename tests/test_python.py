@@ -594,9 +594,10 @@ def test_a_key_sent_to_a_url_that_is_not_written_out_is_unresolved(tmp_path, url
     )
 
     assert (
-        sent(document) == []
+        sent(document) == [("env:.:TOKEN", "operation:http:GET")]
         and node_ids(document, "host") == []
         and node_ids(document, "endpoint") == []
+        and node_ids(document, "provider") == ["provider:http"]
     )
     assert [(u["reader"], u["reason"], u["text"]) for u in document["unresolved"]] == [
         (
@@ -654,6 +655,7 @@ def test_one_key_on_a_session_goes_to_every_endpoint_the_session_calls(tmp_path)
     nvd = "services.nvd.nist.gov/rest/json"
     assert sent(document) == [
         ("env:.:ASYNC_KEY", "endpoint:GET:written.example.com/x"),
+        ("env:.:ASYNC_KEY", "operation:http:GET"),
         ("env:.:LS_KEY", "endpoint:DELETE:api.smith.langchain.com/api/v1/runs/{}"),
         ("env:.:LS_KEY", "endpoint:GET:api.smith.langchain.com/api/v1/sessions"),
         ("env:.:LS_KEY", "endpoint:GET:other.example.com/absolute"),

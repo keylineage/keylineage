@@ -439,9 +439,13 @@ def _join_session(
                     bounded(f"{how}({key.label})"),
                 )
             )
-            continue
-        target = endpoint(form.method, *place)
-        shown = bounded(f"{form.method} {place[0]}{place[1]}")
+            target = operation("http", form.method)
+            part_of = provider("http")
+            shown = bounded(f"http {form.method}")
+        else:
+            target = endpoint(form.method, *place)
+            part_of = host(place[0])
+            shown = bounded(f"{form.method} {place[0]}{place[1]}")
         if key.kind == "literal":
             src = file_node(origin_file)
             facts.node(src)
@@ -477,7 +481,7 @@ def _join_session(
             )
             continue
         facts.edge(
-            Edge(target.id, facts.node(host(place[0])), "on"),
+            Edge(target.id, facts.node(part_of), "on"),
             Evidence(use.file, use.line, reader_key, shown),
         )
         for served, via in use.routes:
@@ -605,6 +609,11 @@ class _FixpointSolver:
         self.sink_of: dict[tuple[str, str, str], set[tuple[str, str]]] = defaultdict(set)
         self.sink_hop: dict[tuple[str, str, str], int] = {}
         self.errors: dict[tuple[str, str, str], str] = {}
+        self._import_cache: dict[tuple[str, str, str, str], tuple[str, list[str], str]] = {}
+        self._target_cache: dict[
+            tuple[str, str, str, str, str, str, int, bool],
+            tuple[str, tuple[str, str] | None, int],
+        ] = {}
 
     def catalog(self, language: str) -> dict[str, sinks.Sink]:
         """Return the cached `sinks.toml` mapping for `language`."""
@@ -616,21 +625,29 @@ class _FixpointSolver:
         self, repo: str, importer: str, language: str, module: str
     ) -> tuple[str, list[str], str]:
         """Resolve a language-specific import module to candidate repository files."""
+        cache_key = (repo, importer, language, module)
+        cached = self._import_cache.get(cache_key)
+        if cached is not None:
+            return cached
         if language == "python":
             candidates = self.tree.modules(repo, importer, module)
             if len(candidates) > 1:
-                return SEVERAL, [], ""
-            if not candidates:
-                return "", [], ""
-            mod_path = candidates[0]
-            files = [
-                rel
-                for rel in (f"{mod_path}.py", f"{mod_path}/__init__.py")
-                if rel in self.tree.files[repo]
-            ]
-            return "ok", files, mod_path
-        target = self.tree.file(repo, importer, module)
-        return ("ok", [target], "") if target is not None else ("", [], "")
+                result: tuple[str, list[str], str] = (SEVERAL, [], "")
+            elif not candidates:
+                result = ("", [], "")
+            else:
+                mod_path = candidates[0]
+                files = [
+                    rel
+                    for rel in (f"{mod_path}.py", f"{mod_path}/__init__.py")
+                    if rel in self.tree.files[repo]
+                ]
+                result = ("ok", files, mod_path)
+        else:
+            target = self.tree.file(repo, importer, module)
+            result = ("ok", [target], "") if target is not None else ("", [], "")
+        self._import_cache[cache_key] = result
+        return result
 
     def resolve_target(
         self,
@@ -648,6 +665,32 @@ class _FixpointSolver:
 
         `status` is `"ok"`, `""` (not found), `SEVERAL`, `TOO_FAR`, or `CYCLE`.
         """
+        cache_key = (
+            (repo, importer, language, module, symbol, attr, hops, require_known)
+            if not visited
+            else None
+        )
+        if cache_key is not None and cache_key in self._target_cache:
+            return self._target_cache[cache_key]
+        result = self._resolve_target_uncached(
+            repo, importer, language, module, symbol, attr, hops, visited, require_known
+        )
+        if cache_key is not None:
+            self._target_cache[cache_key] = result
+        return result
+
+    def _resolve_target_uncached(
+        self,
+        repo: str,
+        importer: str,
+        language: str,
+        module: str,
+        symbol: str,
+        attr: str,
+        hops: int,
+        visited: frozenset[tuple[str, str]],
+        require_known: bool,
+    ) -> tuple[str, tuple[str, str] | None, int]:
         full_sym = f"{symbol}.{attr}" if (symbol and attr) else (symbol or attr)
         if not module:
             return "ok", (importer, full_sym), 0
@@ -768,14 +811,23 @@ class _FixpointSolver:
 
     def _detect_cycles(self) -> None:
         """Mark unresolved alias/call bindings that form an import/alias cycle with `CYCLE`."""
+        acyclic: set[tuple[str, str, str]] = set()
+        in_cycle: set[tuple[str, str, str]] = set()
         for binding in self.bindings_sorted:
             if binding.kind not in ("alias", "call"):
                 continue
             key = (binding.repository, binding.file, binding.symbol)
             if self.taint.get(key) or self.sink_of.get(key) or key in self.errors:
                 continue
+            if key in acyclic:
+                continue
+            if key in in_cycle:
+                self.errors[key] = CYCLE
+                continue
             seen: set[tuple[str, str]] = {(binding.file, binding.symbol)}
+            path_keys: list[tuple[str, str, str]] = [key]
             cur: IrBinding | None = binding
+            found_cycle = False
             while cur is not None and cur.kind in ("alias", "call"):
                 status, target, _ = self.resolve_target(
                     cur.repository,
@@ -787,12 +839,21 @@ class _FixpointSolver:
                 )
                 if status != "ok" or target is None:
                     break
-                if target in seen:
-                    self.errors[key] = CYCLE
+                next_key = (cur.repository, target[0], target[1])
+                if target in seen or next_key in in_cycle:
+                    found_cycle = True
+                    break
+                if next_key in acyclic:
                     break
                 seen.add(target)
-                next_list = self.bindings_by_key.get((cur.repository, target[0], target[1]), [])
+                path_keys.append(next_key)
+                next_list = self.bindings_by_key.get(next_key, [])
                 cur = next_list[0] if next_list else None
+            if found_cycle:
+                in_cycle.update(path_keys)
+                self.errors[key] = CYCLE
+            else:
+                acyclic.update(path_keys)
 
     def run(self) -> None:
         """Compute bounded fixpoint for all IR bindings, then emit graph edges for sinks, calls, and HTTP refs."""
@@ -888,7 +949,9 @@ class _FixpointSolver:
             key_id = ""
         else:
             key_id = src.node_id
-            edge_attrs = attrs(through=how, made_in=made_in if made_in and made_in != file else "")
+            edge_attrs = attrs(
+                through=bounded(how), made_in=made_in if made_in and made_in != file else ""
+            )
             suffix = f".{op_name}" if op_name else ""
             said = f"{how}=<{src.written}>){suffix}" if src.written else f"{how}{suffix}"
             ev_reader = python.READER_DEFAULT if src.reader == python.READER_DEFAULT else reader_key
@@ -1089,16 +1152,22 @@ class _FixpointSolver:
                         bounded(f"{hr.how}=...)"),
                     )
                 )
-                target_node = endpoint(hr.method, hr.host_name, hr.path)
-                host_node = host(hr.host_name)
-                shown = f"{hr.method} {hr.host_name}{hr.path}"
+                if hr.host_name:
+                    target_node = endpoint(hr.method, hr.host_name, hr.path)
+                    part_of_node = host(hr.host_name)
+                    shown = f"{hr.method} {hr.host_name}{hr.path}"
+                else:
+                    op_name = hr.op_name or hr.method
+                    target_node = operation("http", op_name)
+                    part_of_node = provider("http")
+                    shown = f"http {op_name}"
                 for src in sources:
                     self._emit_to_target(
                         hr.file,
                         hr.line,
                         hr.language,
                         target_node,
-                        host_node,
+                        part_of_node,
                         shown,
                         hr.how,
                         src,

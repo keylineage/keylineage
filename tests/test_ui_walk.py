@@ -353,3 +353,185 @@ def test_hiding_non_secrets_keeps_what_a_shown_node_links_to_and_drops_what_only
         assert gone not in off
         assert gone in on
     assert off < on
+
+
+def test_operation_labels_and_endpoints_column_format_db_cache_broker_rpc_and_http():
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node is not installed")
+    helpers = piece("const TEMPLATE_EXT =", "const DERIVED =")
+    label_fn = piece("function inside(", "function short(")
+    in_col = piece("  const inColumn =", "  const known =")
+    nodes = [
+        {
+            "id": "operation:mongodb:users.find",
+            "kind": "operation",
+            "attrs": {"provider": "mongodb", "call": "users.find"},
+        },
+        {
+            "id": "operation:postgres:execute",
+            "kind": "operation",
+            "attrs": {"provider": "postgres", "call": "execute"},
+        },
+        {
+            "id": "operation:redis:get",
+            "kind": "operation",
+            "attrs": {"provider": "redis", "call": "get"},
+        },
+        {
+            "id": "operation:kafka:send",
+            "kind": "operation",
+            "attrs": {"provider": "kafka", "call": "send"},
+        },
+        {
+            "id": "operation:http:POST($A_ENDPOINT)",
+            "kind": "operation",
+            "attrs": {"provider": "http", "call": "POST($A_ENDPOINT)"},
+        },
+        # Sparse attrs fallback: label() parses provider and call from node.id.
+        {"id": "operation:grpc:UserService.GetUser", "kind": "operation", "attrs": {}},
+        {"id": "provider:mongodb", "kind": "provider", "attrs": {"name": "mongodb"}},
+    ]
+    script = (
+        "const repositories = [];\n"
+        f"const allNodes = {json.dumps(nodes)}, allEdges = [];\n"
+        f"{helpers}\n{label_fn}\n"
+        "const order = (a, b) => a.id.localeCompare(b.id);\n"
+        "const nodes = allNodes;\n"
+        f"{in_col}\n"
+        "console.log(JSON.stringify({\n"
+        "  labels: Object.fromEntries(nodes.map((n) => [n.id, label(n)])),\n"
+        "  columns: used.map(([t, m]) => [t, m.map((n) => n.id)]),\n"
+        "}));\n"
+    )
+    out = json.loads(subprocess.check_output([node_bin, "-e", script], text=True))
+    assert out["labels"]["operation:mongodb:users.find"] == "mongodb: users.find"
+    assert out["labels"]["operation:postgres:execute"] == "postgres: execute"
+    assert out["labels"]["operation:redis:get"] == "redis: get"
+    assert out["labels"]["operation:kafka:send"] == "kafka: send"
+    assert out["labels"]["operation:http:POST($A_ENDPOINT)"] == "http: POST($A_ENDPOINT)"
+    assert out["labels"]["operation:grpc:UserService.GetUser"] == "grpc: UserService.GetUser"
+    cols = dict(out["columns"])
+    assert [t for t, _ in out["columns"]] == ["Sent to", "Endpoints"]
+    assert cols["Sent to"] == ["provider:mongodb"]
+    assert set(cols["Endpoints"]) == {n["id"] for n in nodes if n["kind"] == "operation"}
+
+
+def test_reach_highlights_route_operation_provider_without_fanout_to_unrelated_routes():
+    """Two unrelated routes sharing `operation:mongodb:users.find` must never fan out into each other."""
+    doc = {
+        "nodes": [
+            {"id": "vault:[secret]app/mongo_a#uri", "kind": "vault", "attrs": {}},
+            {"id": "vault:[secret]app/mongo_b#uri", "kind": "vault", "attrs": {}},
+            {"id": "env:.:MONGO_A_URI", "kind": "env", "attrs": {"name": "MONGO_A_URI"}},
+            {"id": "env:.:MONGO_B_URI", "kind": "env", "attrs": {"name": "MONGO_B_URI"}},
+            {
+                "id": "route:.:GET:/users",
+                "kind": "route",
+                "attrs": {"method": "GET", "path": "/users"},
+            },
+            {
+                "id": "route:.:POST:/admin",
+                "kind": "route",
+                "attrs": {"method": "POST", "path": "/admin"},
+            },
+            {
+                "id": "operation:mongodb:users.find",
+                "kind": "operation",
+                "attrs": {"provider": "mongodb", "call": "users.find"},
+            },
+            {
+                "id": "operation:redis:get",
+                "kind": "operation",
+                "attrs": {"provider": "redis", "call": "get"},
+            },
+            {"id": "provider:mongodb", "kind": "provider", "attrs": {"name": "mongodb"}},
+            {"id": "provider:redis", "kind": "provider", "attrs": {"name": "redis"}},
+        ],
+        "edges": [
+            {
+                "src": "env:.:MONGO_A_URI",
+                "kind": "bound-to",
+                "dst": "vault:[secret]app/mongo_a#uri",
+                "attrs": {},
+            },
+            {
+                "src": "env:.:MONGO_B_URI",
+                "kind": "bound-to",
+                "dst": "vault:[secret]app/mongo_b#uri",
+                "attrs": {},
+            },
+            {
+                "src": "env:.:MONGO_A_URI",
+                "kind": "sent-to",
+                "dst": "operation:mongodb:users.find",
+                "attrs": {},
+            },
+            {
+                "src": "env:.:MONGO_B_URI",
+                "kind": "sent-to",
+                "dst": "operation:mongodb:users.find",
+                "attrs": {},
+            },
+            {
+                "src": "env:.:MONGO_A_URI",
+                "kind": "sent-to",
+                "dst": "operation:redis:get",
+                "attrs": {},
+            },
+            {
+                "src": "route:.:GET:/users",
+                "kind": "calls",
+                "dst": "operation:mongodb:users.find",
+                "attrs": {"key": "env:.:MONGO_A_URI"},
+            },
+            {
+                "src": "route:.:POST:/admin",
+                "kind": "calls",
+                "dst": "operation:mongodb:users.find",
+                "attrs": {"key": "env:.:MONGO_B_URI"},
+            },
+            {
+                "src": "operation:mongodb:users.find",
+                "kind": "on",
+                "dst": "provider:mongodb",
+                "attrs": {},
+            },
+            {"src": "operation:redis:get", "kind": "on", "dst": "provider:redis", "attrs": {}},
+        ],
+    }
+
+    # 1. Clicking route A highlights route A -> operation -> provider + env A + vault A, NEVER route B, env B, or redis.
+    r_nodes, r_links = lit(doc, "route:.:GET:/users")
+    assert r_nodes == {
+        "route:.:GET:/users",
+        "operation:mongodb:users.find",
+        "provider:mongodb",
+        "env:.:MONGO_A_URI",
+        "vault:[secret]app/mongo_a#uri",
+    }
+    assert ("route:.:GET:/users", "calls", "operation:mongodb:users.find") in r_links
+    assert ("operation:mongodb:users.find", "on", "provider:mongodb") in r_links
+    assert "route:.:POST:/admin" not in r_nodes
+    assert "env:.:MONGO_B_URI" not in r_nodes
+    assert "operation:redis:get" not in r_nodes
+
+    # 2. Clicking vault A highlights route A and its targets, NEVER route B or env B.
+    v_nodes, _ = lit(doc, "vault:[secret]app/mongo_a#uri")
+    assert {
+        "vault:[secret]app/mongo_a#uri",
+        "env:.:MONGO_A_URI",
+        "route:.:GET:/users",
+        "operation:mongodb:users.find",
+        "provider:mongodb",
+    } <= v_nodes
+    assert "route:.:POST:/admin" not in v_nodes
+    assert "env:.:MONGO_B_URI" not in v_nodes
+
+    # 3. Clicking the shared operation highlights its provider and direct callers, NEVER unrelated operations (redis).
+    op_nodes, op_links = lit(doc, "operation:mongodb:users.find")
+    assert "provider:mongodb" in op_nodes
+    assert {"route:.:GET:/users", "route:.:POST:/admin"} <= op_nodes
+    assert "operation:redis:get" not in op_nodes
+    assert "provider:redis" not in op_nodes
+    assert {dst for _, kind, dst in op_links if kind == "calls"} == {"operation:mongodb:users.find"}

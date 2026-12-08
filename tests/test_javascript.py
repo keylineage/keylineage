@@ -1248,7 +1248,10 @@ def test_a_key_sent_to_a_url_that_is_not_written_out_is_unresolved(tmp_path, url
         fetch({url}, {{ headers: {BEARER} }});
         """,
     )
-    assert endpoints(document) == []
+    assert endpoints(document) == [
+        ("env:.:API_KEY", "operation:http:GET", "fetch(headers[Authorization]")
+    ]
+    assert not [n for n in document["nodes"] if n["kind"] in ("host", "endpoint")]
     assert [(u["line"], u["reader"], u["reason"], u["text"]) for u in document["unresolved"]] == [
         (
             4,
@@ -1689,7 +1692,9 @@ def test_what_makes_an_instance_and_where_it_points(tmp_path, making, call, outc
         """,
     )
     assert [dst for _, dst, _ in endpoints(document)] == (
-        [outcome] if outcome.startswith("endpoint:") else []
+        [outcome]
+        if outcome.startswith("endpoint:")
+        else (["operation:http:GET"] if outcome == "unresolved" else [])
     )
     assert [u["reason"] for u in document["unresolved"]] == (
         ["a key is sent to a URL that is not written out"] if outcome == "unresolved" else []
@@ -2784,9 +2789,9 @@ def test_a_url_made_by_adding_is_read_as_far_as_the_bound(tmp_path):
         (KEY, "endpoint:GET:api.example.com" + "/a" * javascript.MAX_OPERANDS)
     ]
     document = scanned(tmp_path, call(javascript.MAX_OPERANDS + 2))
-    assert sent(document) == [] and [u["reason"] for u in document["unresolved"]] == [
-        "a key is sent to a URL that is not written out"
-    ]
+    assert sent(document) == [(KEY, "operation:http:GET")] and [
+        u["reason"] for u in document["unresolved"]
+    ] == ["a key is sent to a URL that is not written out"]
 
 
 def test_a_chain_of_verbs_is_followed_to_its_path_as_far_as_the_bound(tmp_path):
@@ -3411,10 +3416,12 @@ def test_what_a_call_states_itself_comes_before_what_its_instance_was_given(tmp_
         ("env:.:INSTANCE_KEY", "endpoint:GET:one.example.com/added"),
         ("env:.:INSTANCE_KEY", "endpoint:GET:one.example.com/plain"),
         ("env:.:INSTANCE_KEY", "endpoint:GET:other.example.com/v2/moved"),
+        ("env:.:INSTANCE_KEY", "operation:http:GET"),
         ("env:.:SECOND_KEY", "endpoint:GET:one.example.com/added"),
         ("env:.:SECOND_KEY", "endpoint:GET:one.example.com/plain"),
         ("env:.:SECOND_KEY", "endpoint:GET:one.example.com/replaced"),
         ("env:.:SECOND_KEY", "endpoint:GET:other.example.com/v2/moved"),
+        ("env:.:SECOND_KEY", "operation:http:GET"),
     ]
     assert sorted({(u["line"], u["reason"]) for u in document["unresolved"]}) == [
         (5, "a key is sent to a URL that is not written out")

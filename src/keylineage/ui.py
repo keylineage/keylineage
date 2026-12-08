@@ -110,9 +110,13 @@ RECIPE_OPTIONS = {
 }
 # what an entry is sent to -> the recipe that makes that kind of credential
 BY_PROVIDER = {
+    "aws": "aws-iam-key",
+    "azure-entra": "azure-app-secret",
     "azure-openai": "azure-ai-key",
+    "azure-storage": "azure-storage-key",
     "databricks": "databricks-token",
     "datadog": "datadog-api-key",
+    "gcp": "gcp-service-account-key",
     "langsmith": "langsmith-api-key",
     "openai": "openai-api-key",
     "pinecone": "pinecone-api-key",
@@ -304,7 +308,13 @@ function label(node) {
   if (node.kind === "mcp-server") return "MCP server " + (a.name || node.id);
   if (node.kind === "route") return (a.method || "") + " " + (a.path || "");
   if (node.kind === "endpoint") return (a.method || "") + " " + (a.host || "") + (a.path || "");
-  if (node.kind === "operation") return (a.provider || "") + ": " + (a.call || "");
+  if (node.kind === "operation") {
+    const raw = node.id.startsWith("operation:") ? node.id.slice(10) : node.id;
+    const sep = raw.indexOf(":");
+    const prov = a.provider || (sep === -1 ? "" : raw.slice(0, sep));
+    const call = a.call || (sep === -1 ? raw : raw.slice(sep + 1));
+    return prov && call ? prov + ": " + call : prov || call || node.id;
+  }
   if (node.kind === "pinecone-index") return "pinecone index " + (a.host || a.name || "");
   if (node.kind === "k8s-secret") return (a.name || "") + (a.key ? " \\u00b7 " + a.key : "") + unit(a.unit);
   if (node.kind === "databricks-scope") return (a.workspace ? a.workspace + " \\u00b7 " : "") + (a.scope || "") + (a.outcome === "readable" ? "" : " (" + (a.outcome || "not asked") + ")");

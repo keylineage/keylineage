@@ -4350,7 +4350,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     # Issue #66 (Phase 3): shared taint & call-graph IR + cross-file fixpoint solver
     ("taint-ir: cross-file IR solver is not invoked", "src/keylineage/crossfile.py", "    _resolve_ir(facts, tree)\n", ""),
     ("taint-ir: subscript-chain operation style is ignored", "src/keylineage/crossfile.py", '    if style == "subscript-chain":', "    if False:"),
-    ("taint-ir: ambiguous python import picks first module in IR", "src/keylineage/crossfile.py", '            if len(candidates) > 1:\n                return SEVERAL, [], ""\n', ""),
+    ("taint-ir: ambiguous python import picks first module in IR", "src/keylineage/crossfile.py", '            if len(candidates) > 1:\n                result: tuple[str, list[str], str] = (SEVERAL, [], "")\n            elif not candidates:', '            if False:\n                result: tuple[str, list[str], str] = (SEVERAL, [], "")\n            elif not candidates:'),
     ("taint-ir: hop bound is ignored in _resolve_ref_sources", "src/keylineage/crossfile.py", "                if self.taint_hop[src_key] + step > MAX_HOPS:", "                if False:"),
     ("taint-ir: cycle detection is skipped", "src/keylineage/crossfile.py", "        self._detect_cycles()\n", ""),
     ("taint-ir: dynamic dispatch getattr is not reported as unresolved", "src/keylineage/crossfile.py", "                if mc.is_dynamic:", "                if False:"),
@@ -4362,6 +4362,21 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("taint-ir: python IR emission is skipped", PY, "    _emit_ir(f, visited, module)\n", ""),
     ("taint-ir: plain host literal without credentials emits false value-in-code", PY, "        if conn_string and not _URI_CRED_LITERAL.search(literal):", "        if False:"),
     ("taint-ir: _merge_facts drops ir_bindings", SCAN, "    target.ir_bindings.extend(source.ir_bindings)\n", ""),
+    # Issue #68 (Phase 5): provider/recipe integration, UI operation display & reach(), dynamic-URL HTTP & monorepo guardrails
+    ("phase5: ui BY_PROVIDER drops aws-iam-key", UI, '    "aws": "aws-iam-key",\n', ""),
+    ("phase5: ui BY_PROVIDER drops azure-storage-key", UI, '    "azure-storage": "azure-storage-key",\n', ""),
+    ("phase5: ui BY_PROVIDER drops gcp-service-account-key", UI, '    "gcp": "gcp-service-account-key",\n', ""),
+    ("phase5: ui operation label drops id fallback", UI, '    const prov = a.provider || (sep === -1 ? "" : raw.slice(0, sep));', '    const prov = a.provider || "";'),
+    ("phase5: ui reach fans out from operation sink to other operations", UI, 'const SINK_KINDS = new Set(["endpoint", "operation", "pinecone-index", "provider", "host", "action", "mcp-server"]);', 'const SINK_KINDS = new Set(["endpoint", "pinecone-index", "provider", "host", "action", "mcp-server"]);'),
+    ("phase5: http dynamic URL drops env name from operation", PY, '        f"{method}(${url_env})"\n        if place is None and (url_env := _url_env_name(f, url_expr, url_scope))', '        f"{method}"\n        if place is None and (url_env := _url_env_name(f, url_expr, url_scope))'),
+    ("phase5: http is_key_param drops ends_as_key suffix matching", PY, "    return lower in KEY_PARAMS or (normalized not in _NON_KEY_PARAMS and ends_as_key(name))", "    return lower in KEY_PARAMS"),
+    ("phase5: http is_key_param treats idempotency_key as secret", PY, "    return lower in KEY_PARAMS or (normalized not in _NON_KEY_PARAMS and ends_as_key(name))", "    return lower in KEY_PARAMS or ends_as_key(name)"),
+    ("phase5: http sent-to through attribute is not bounded", PY, "            attrs(through=bounded(how)),", "            attrs(through=how),"),
+    ("phase5: http nested body dict is skipped", PY, "        if isinstance(value, ast.Dict):\n            found.extend(_body_keys(f, argument, value, value_scope, at_line, key_path, depth + 1))", "        if False:\n            found.extend(_body_keys(f, argument, value, value_scope, at_line, key_path, depth + 1))"),
+    ("phase5: http json.dumps / urlencode wrapper is ignored", PY, "    if isinstance(node, ast.Call) and f.dotted(node.func, scope) in _BODY_WRAPPERS and node.args:", "    if False:"),
+    ("phase5: js dynamic URL drops env name from operation", JS, '        f"{method}(${url_env})"\n        if place is None and (url_env := _url_env_name(f, url[0], url[1]))', '        f"{method}"\n        if place is None and (url_env := _url_env_name(f, url[0], url[1]))'),
+    ("phase5: crossfile HttpKeyRef drops dynamic-URL operation fallback", "src/keylineage/crossfile.py", '                if hr.host_name:\n                    target_node = endpoint(hr.method, hr.host_name, hr.path)', '                if True:\n                    target_node = endpoint(hr.method, hr.host_name, hr.path)'),
+    ("phase5: crossfile cycle detection drops cached in_cycle error", "src/keylineage/crossfile.py", "            if key in in_cycle:\n                self.errors[key] = CYCLE\n                continue", "            if key in in_cycle:\n                continue"),
 ]
 
 
