@@ -123,10 +123,10 @@ function isTemplatedConfig(node) {
 }
 const COLUMNS = [
   ["Templated config", []],
-  ["Stores", ["vault", "aws-secretsmanager", "aws-ssm", "azure-keyvault", "databricks", "databricks-scope", "vault-mount", "avp", "external", "github-actions-secret", "github-store", "aws-store", "azure-vault", "gcp-secretmanager", "gcp-store"]],
+  ["Stores", ["vault", "aws-secretsmanager", "aws-ssm", "azure-keyvault", "databricks", "databricks-scope", "vault-mount", "avp", "external", "github-actions-secret", "github-store", "aws-store", "azure-vault", "gcp-secretmanager", "gcp-store", "sops", "kms-key"]],
   ["Kubernetes Secrets", ["k8s-secret"]],
   ["Environment names", ["env"]],
-  ["Reads or sets a name", ["workload", "file", "route"]],
+  ["Reads or sets a name", ["workload", "nomad-task", "file", "route"]],
   ["Read at runtime", ["runtime-reader"]],
   ["The developer's shell", ["shell-env"]],
   ["Credentials", ["credential"]],
@@ -137,7 +137,7 @@ const COLUMNS = [
 const doers = new Set(allEdges.filter((edge) => edge.kind !== "set-in").map((edge) => edge.src));
 const setters = new Set(allEdges.filter((edge) => edge.kind === "set-in" && !doers.has(edge.dst)).map((edge) => edge.dst));
 // What reads or sets a name: with the non-secrets hidden, one left with no link to anything shown is hidden with them.
-const readers = new Set(allNodes.filter((node) => ["workload", "file", "route"].includes(node.kind)).map((node) => node.id));
+const readers = new Set(allNodes.filter((node) => ["workload", "nomad-task", "file", "route"].includes(node.kind)).map((node) => node.id));
 const DERIVED = new Set(["part-of", "in-scope", "in-mount", "in-secret", "in-store"]);
 const GAP = 48, ROW = 30, TOP = 44, BOX = 22, LEFT = 12;
 const SVG = "http://www.w3.org/2000/svg";
@@ -171,6 +171,8 @@ function label(node) {
   const a = node.attrs || {}, own = repositoryOf(node);
   const unit = (where) => { const short = within(where || ".", own); return short && short !== "." && short !== where.split("/").pop() + "/" ? " (" + short + ")" : ""; };
   if (node.kind === "workload") return (a.workload_kind || "") + " " + (a.name || "") + unit(a.unit);
+  if (node.kind === "nomad-task") return "Nomad task " + [a.job, a.group, a.task].filter(Boolean).join("/");
+  if (node.kind === "sops") return (a.key || node.id) + " (" + within(a.file || "", own) + ")";
   if (node.kind === "file") return (setters.has(node.id) ? "set in " : "") + within(a.path || node.id, own);
   if (node.kind === "env" || node.kind === "shell-env" || node.kind === "github-actions-secret") return a.name || node.id;
   if (node.kind === "github-store") return (a.organisation ? "Organisation " + a.organisation + ": " : "") + "Actions secrets" + (a.outcome && a.outcome !== "listed" ? " (" + a.outcome + ")" : "");
@@ -258,7 +260,7 @@ const ownName = (repository) => repository === "." ? "the tree's top (.)" : last
 
 const STORE_NON_SECRET_KINDS = new Set([
   "vault", "aws-secretsmanager", "aws-ssm", "azure-keyvault", "databricks",
-  "avp", "external", "github-actions-secret", "gcp-secretmanager", "k8s-secret",
+  "avp", "external", "github-actions-secret", "gcp-secretmanager", "k8s-secret", "sops",
 ]);
 const nonSecretIds = new Set([
   ...allNodes.filter((n) => (n.attrs || {}).non_secret === "yes").map((n) => n.id),
