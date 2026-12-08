@@ -53,7 +53,7 @@ from ..model import (
     file_node,
 )
 from .javascript import MIN_STACK_BYTES, STACK_BYTES_PER_INPUT_BYTE, _on_own_stack
-from .python import _ENV_NAME, KEY_HEADERS, _place, endpoint, env
+from .python import _ENV_NAME, _place, endpoint, env, is_key_header
 from .shell import _writes_key
 from .written import _AWS_ID, _SM_ARN_WHOLE, _SSM_NAME, KV_NAME, KV_VAULT_URL
 
@@ -633,7 +633,7 @@ def _header(pieces: list[Piece]) -> tuple[str, list[Piece]] | None:
         head += written
         found = _HEADER.fullmatch(head)
         if found is not None:
-            if found[1].lower() not in KEY_HEADERS:
+            if not is_key_header(found[1]):
                 return None
             return found[1], [("text", found[2]), *pieces[index + 1 :]]
     return None

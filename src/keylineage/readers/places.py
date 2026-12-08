@@ -50,6 +50,22 @@ READER_DOCKERFILE = "dockerfile.env"
 READER_DOTENV = "dotenv.assignment"
 
 _INTERPOLATION = re.compile(r"\$(?:\{|[A-Za-z_])")
+_TEMPLATE_VALUE = re.compile(r"^(?:(?:Bearer|Basic|Token)\s+)?(?:\{\{.*\}\}|\{%.*%\}|<%.*%>)$")
+_TEMPLATE_EXTS = frozenset(
+    {
+        ".template",
+        ".tmpl",
+        ".tpl",
+        ".ctmpl",
+        ".gotmpl",
+        ".gtpl",
+        ".j2",
+        ".jinja",
+        ".jinja2",
+        ".hbs",
+        ".erb",
+    }
+)
 _SECRET_MOUNT = re.compile(r"""--mount=(?:"([^"]*)"|'([^']*)'|(\S+))""")
 _QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _ESCAPE = re.compile(r"#\s*escape\s*=\s*(\S)\s*")
@@ -252,6 +268,7 @@ def read_dotenv(rel: str, text: str, repository: str, facts: Facts) -> None:
         repository: The repository the file belongs to.
         facts: The facts to record what is read in.
     """
+    is_template = any(rel.lower().endswith(ext) for ext in _TEMPLATE_EXTS)
     open_quote = ""
     for number, line in enumerate(text.split("\n"), start=1):
         if open_quote:
@@ -266,13 +283,21 @@ def read_dotenv(rel: str, text: str, repository: str, facts: Facts) -> None:
             open_quote = value[0]  # the value goes on over the lines after this one
         quoted = _QUOTED.match(value) if value[:1] == '"' else None
         if value[:1] == "'":
-            how, written = ("literal" if value.strip("'") else "empty"), value
+            inner = value.strip("'")
+            how, written = (
+                (
+                    "handed-in"
+                    if is_template and _TEMPLATE_VALUE.fullmatch(inner.strip())
+                    else ("literal" if inner else "empty")
+                ),
+                value,
+            )
         elif quoted is not None:
             # A quoted value is what its quotes hold: a comment after them is no part of it.
             how, written = (
                 (
                     "handed-in"
-                    if _interpolates(quoted[1])
+                    if _interpolates(quoted[1]) or _TEMPLATE_VALUE.fullmatch(quoted[1].strip())
                     else ("literal" if quoted[1] else "empty")
                 ),
                 quoted[1],
@@ -285,7 +310,7 @@ def read_dotenv(rel: str, text: str, repository: str, facts: Facts) -> None:
             how, written = (
                 (
                     "handed-in"
-                    if _interpolates(unquoted)
+                    if _interpolates(unquoted) or _TEMPLATE_VALUE.fullmatch(unquoted.strip())
                     else ("literal" if unquoted.strip('"') else "empty")
                 ),
                 unquoted,

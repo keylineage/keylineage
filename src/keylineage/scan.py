@@ -29,6 +29,7 @@ from .readers import (
     shell,
     terraform,
     tsconfig,
+    vault_template,
     written,
 )
 from .walk import (
@@ -38,6 +39,7 @@ from .walk import (
     is_compose,
     is_dockerfile,
     is_dotenv,
+    is_envrc,
     is_go,
     is_java,
     is_javascript,
@@ -275,7 +277,7 @@ def scan(
             java.read(rel, text, repository, facts)
         if is_c_family(rel):
             cpp.read(rel, text, repository, facts)
-        if is_shell(rel) or buildkite.is_hook(rel, repository):
+        if is_shell(rel) or is_envrc(rel) or buildkite.is_hook(rel, repository):
             shell.read(rel, text, repository, facts)
         if is_compose(rel):
             places.read_compose(rel, text, repository, facts, index)
@@ -320,6 +322,7 @@ def scan(
         if expanded:
             facts.expansions[rel] = expanded
         written.read(rel, text, index, facts)
+        vault_template.read(rel, text, index, facts)
     units_by_file = kustomize.plan_units(
         kustomize_files, yaml_files, units, frozenset(repositories), facts
     )
@@ -349,6 +352,7 @@ def scan(
                 renamed,
             )
         written.read(rel, document.text, index, facts)
+        vault_template.read(rel, document.text, index, facts)
     by_directory = terraform.modules(hcl)
     terraform.read_modules(
         by_directory,

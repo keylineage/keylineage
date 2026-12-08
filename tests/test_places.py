@@ -54,7 +54,7 @@ def test_each_kind_of_file_is_known_by_its_name(rel, kind):
         kind == "dockerfile",
         kind == "dotenv",
     )
-    assert routed(rel) == bool(kind) or rel.endswith((".yml", ".yaml"))
+    assert routed(rel) == bool(kind) or rel.endswith((".yml", ".yaml")) or rel == ".envrc"
 
 
 def test_compose_sets_each_services_environment_in_either_form():

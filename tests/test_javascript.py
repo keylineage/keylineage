@@ -500,7 +500,7 @@ def test_every_known_client_sends_the_key_it_is_given_to_its_provider(
 
 
 def test_the_table_of_clients_holds_what_the_tests_take_it_to_hold():
-    assert len(CLIENTS) == 37 and len(CLIENT_CASES) == 55
+    assert len(CLIENTS) == 45 and len(CLIENT_CASES) == 67
     assert {name for name, _, _ in CLIENTS.values()} == {
         "anthropic", "azure-openai", "cohere", "github", "google-genai", "groq", "huggingface", "langsmith", "mistral",
         "openai", "pinecone", "resend", "sendgrid", "slack", "snowflake", "stripe", "supabase", "twilio",
@@ -1131,16 +1131,10 @@ def test_everything_called_like_fetch_is_read_like_fetch(tmp_path, dotted):
         'fetch("https://api.example.com/v1/items", { headers: { "Content-Type": process.env.API_KEY } })',
         'fetch("https://api.example.com/v1/items", { body: process.env.API_KEY })',
         'fetch("https://api.example.com/v1/items", options)',
-        'fetch("https://api.example.com/v1/items", { headers })',
-        'fetch("https://api.example.com/v1/items", { headers: makeHeaders() })',
-        'fetch("https://api.example.com/v1/items", { headers: new Map([["Authorization", process.env.API_KEY]]) })',
-        'fetch("https://api.example.com/v1/items", { headers: new Other({ Authorization: process.env.API_KEY }) })',
-        'fetch("https://api.example.com/v1/items", { headers: new lib.Headers({ Authorization: process.env.API_KEY }) })',
         'fetch("https://api.example.com/v1/items", { headers: new Headers() })',
         "fetch(`https://api.example.com/v1/items?page=${process.env.API_KEY}`)",
         "fetch(`https://api.example.com/v1/items/api_key=${process.env.API_KEY}`)",
         "fetch(`https://api.example.com/v1/items&token=${process.env.API_KEY}`)",
-        'const { h } = { h: 1, Authorization: process.env.API_KEY }; fetch("https://api.example.com/v1", { headers: h })',
         "fetch(`https://api.example.com/v1/items?api_key=x${process.env.API_KEY}`)",
         "fetch()",
         'window.fetch("https://api.example.com/v1", { headers: { Authorization: process.env.API_KEY } })',
@@ -1154,6 +1148,68 @@ def test_a_call_that_carries_no_key_goes_nowhere(tmp_path, call):
     document = scanned(tmp_path, f"{call};\n")
     assert endpoints(document) == [] and node_ids(document, "endpoint") == []
     assert [u for u in document["unresolved"] if u["reader"] == "javascript.key-sent"] == []
+
+
+def test_opaque_http_headers_and_auth_are_unresolved(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import axios from "axios";
+        import got from "got";
+        import ky from "ky";
+        import { request } from "undici";
+
+        function send(externalAuth, customAuth, payload, dynUrl) {
+          fetch("https://api.example.com/v1/items", { method: "PUT", headers: externalAuth.getHeaders() });
+          axios.put("https://ax.example.com/v1/items", payload, { headers: externalAuth.getHeaders() });
+          axios.put("https://ax.example.com/v1/items", payload, { auth: customAuth });
+          axios.put(dynUrl, payload, { auth: customAuth });
+          got.post("https://got.example.com/v1", { headers: externalAuth.getHeaders() });
+          ky.post("https://ky.example.com/v1", { headers: externalAuth.getHeaders() });
+          request("https://ud.example.com/v1", { headers: externalAuth.getHeaders() });
+          // Resolved non-auth headers and headerless calls must NOT be flagged:
+          fetch("https://ok.example.com/v1", { headers: { Accept: "application/json" } });
+          fetch("https://ok.example.com/v2");
+          fetch("http://localhost:3000/v1", { headers: externalAuth.getHeaders() });
+          // Resolved axios basic auth:
+          axios.get("https://basic.example.com/v1", { auth: { username: "u", password: process.env.AX_PASS } });
+        }
+        """,
+    )
+    assert endpoints(document) == [
+        ("env:.:AX_PASS", "endpoint:GET:basic.example.com/v1", "axios.get(auth[password]")
+    ]
+    assert [(u["line"], u["reason"], u["text"]) for u in document["unresolved"]] == [
+        (7, "an HTTP call passes headers that cannot be read statically", "fetch(headers)"),
+        (8, "an HTTP call passes headers that cannot be read statically", "axios.put(headers)"),
+        (9, "an HTTP call passes auth that cannot be read statically", "axios.put(auth)"),
+        (10, "an HTTP call passes auth that cannot be read statically", "axios.put(auth)"),
+        (11, "an HTTP call passes headers that cannot be read statically", "got.post(headers)"),
+        (12, "an HTTP call passes headers that cannot be read statically", "ky.post(headers)"),
+        (13, "an HTTP call passes headers that cannot be read statically", "request(headers)"),
+    ]
+
+
+def test_local_require_and_langchain_openai_pinecone_env_vars(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        async function run() {
+          const { OpenAI } = require("openai");
+          const { ChatOpenAI } = require("@langchain/openai");
+          const { Pinecone } = require("@pinecone-database/pinecone");
+          const oai = new OpenAI();
+          const lc = new ChatOpenAI();
+          const pc = new Pinecone();
+          return { oai, lc, pc };
+        }
+        """,
+    )
+    assert sent(document) == [
+        ("env:.:OPENAI_API_KEY", "provider:openai"),
+        ("env:.:OPENAI_API_KEY", "provider:openai"),
+        ("env:.:PINECONE_API_KEY", "provider:pinecone"),
+    ]
 
 
 @pytest.mark.parametrize(

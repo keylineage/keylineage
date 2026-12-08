@@ -86,7 +86,6 @@ from .python import (
     _METHOD,
     _PATH,
     _URL_PATH,
-    KEY_HEADERS,
     KEY_PARAMS,
     MAX_DOTTED,
     MAX_HOPS,
@@ -95,6 +94,7 @@ from .python import (
     endpoint,
     env,
     host,
+    is_key_header,
     operation,
     provider,
     route,
@@ -219,8 +219,20 @@ CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = {
     "@ai-sdk/openai:createOpenAI": ("openai", ("apiKey",), None),
     "@ai-sdk/anthropic:createAnthropic": ("anthropic", ("apiKey", "authToken"), None),
     "@langchain/openai:ChatOpenAI": ("openai", ("apiKey", "openAIApiKey"), None),
+    "@langchain/openai:OpenAI": ("openai", ("apiKey", "openAIApiKey"), None),
     "@langchain/openai:OpenAIEmbeddings": ("openai", ("apiKey", "openAIApiKey"), None),
+    "@langchain/openai:AzureChatOpenAI": ("azure-openai", ("azureOpenAIApiKey", "apiKey"), None),
+    "@langchain/openai:AzureOpenAI": ("azure-openai", ("azureOpenAIApiKey", "apiKey"), None),
+    "@langchain/openai:AzureOpenAIEmbeddings": (
+        "azure-openai",
+        ("azureOpenAIApiKey", "apiKey"),
+        None,
+    ),
     "@langchain/anthropic:ChatAnthropic": ("anthropic", ("apiKey", "anthropicApiKey"), None),
+    "@langchain/google-genai:ChatGoogleGenerativeAI": ("google-genai", ("apiKey",), None),
+    "@langchain/groq:ChatGroq": ("groq", ("apiKey",), None),
+    "@langchain/mistralai:ChatMistralAI": ("mistral", ("apiKey",), None),
+    "@langchain/cohere:ChatCohere": ("cohere", ("apiKey",), None),
 }
 
 # What a client reads from the environment when it is made with no key: each name, with the options that keep it from
@@ -253,8 +265,16 @@ DEFAULTS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
     "@ai-sdk/openai:createOpenAI": (("OPENAI_API_KEY", ()),),
     "@ai-sdk/anthropic:createAnthropic": (("ANTHROPIC_API_KEY", ()),),
     "@langchain/openai:ChatOpenAI": (("OPENAI_API_KEY", ()),),
+    "@langchain/openai:OpenAI": (("OPENAI_API_KEY", ()),),
     "@langchain/openai:OpenAIEmbeddings": (("OPENAI_API_KEY", ()),),
+    "@langchain/openai:AzureChatOpenAI": (("AZURE_OPENAI_API_KEY", ()),),
+    "@langchain/openai:AzureOpenAI": (("AZURE_OPENAI_API_KEY", ()),),
+    "@langchain/openai:AzureOpenAIEmbeddings": (("AZURE_OPENAI_API_KEY", ()),),
     "@langchain/anthropic:ChatAnthropic": (("ANTHROPIC_API_KEY", ()),),
+    "@langchain/google-genai:ChatGoogleGenerativeAI": (("GOOGLE_API_KEY", ()),),
+    "@langchain/groq:ChatGroq": (("GROQ_API_KEY", ()),),
+    "@langchain/mistralai:ChatMistralAI": (("MISTRAL_API_KEY", ()),),
+    "@langchain/cohere:ChatCohere": (("COHERE_API_KEY", ()),),
 }
 
 # A schema parsed over the environment reads each name it writes out.
@@ -435,6 +455,8 @@ class _Session:
         self.library, self.maker = library, maker
         self.base = base  # a written base URL, None when there is none, "" when it is computed
         self.keys: list[tuple[str, Syntax, _Scope]] = []
+        self.opaque_headers = False
+        self.opaque_auth = False
 
 
 class _Schema:
@@ -1302,16 +1324,78 @@ def _body(f: _File, node: Syntax | None, scope: _Scope) -> tuple[Syntax, _Scope]
     return _dict(f, node, scope)
 
 
+def _is_nullish(node: Syntax | None) -> bool:
+    if node is None:
+        return True
+    node = _unwrap(node)
+    return node.type in ("null", "undefined") or (
+        node.type == "identifier" and _str(node) == "undefined"
+    )
+
+
+def _auth_in(
+    f: _File, options: tuple[Syntax, _Scope] | None
+) -> tuple[list[tuple[str, Syntax, _Scope]], bool]:
+    """Extract `auth: { username, password }` keys or report whether `auth` is opaque."""
+    if options is None:
+        return [], False
+    given = _pairs(f, options[0])
+    auth_expr = given.get("auth")
+    if _is_nullish(auth_expr):
+        return [], False
+    auth_obj = _object(f, auth_expr, options[1])
+    if auth_obj is None:
+        return [], True
+    auth_pairs = _pairs(f, auth_obj[0])
+    found: list[tuple[str, Syntax, _Scope]] = []
+    user, password = auth_pairs.get("username"), auth_pairs.get("password")
+    pw_empty = _is_nullish(password) or _text(password) == ""
+    if not pw_empty and password is not None:
+        found.append(("auth[password]", password, auth_obj[1]))
+    if (
+        user is not None
+        and not _is_nullish(user)
+        and _text(user) != ""
+        and (_follow(f, user, auth_obj[1]) is not None or pw_empty)
+    ):
+        found.append(("auth[user]", user, auth_obj[1]))
+    return found, False
+
+
+def _opaque_headers(f: _File, options: tuple[Syntax, _Scope] | None) -> bool:
+    """Return whether `options` passes a `headers` property that cannot be resolved statically."""
+    if options is None:
+        return False
+    headers_expr = _pairs(f, options[0]).get("headers")
+    if _is_nullish(headers_expr):
+        return False
+    resolved = _dict(f, headers_expr, options[1])
+    if resolved is not None:
+        return any(
+            child.type == "spread_element"
+            and _object(f, _named(child)[0] if _named(child) else None, resolved[1]) is None
+            for child in _named(resolved[0])
+        )
+    made = _made(headers_expr, options[1])
+    return not (
+        made is not None
+        and made[0].type == "new_expression"
+        and _called(made[0]).type == "identifier"
+        and _str(_called(made[0])) == "Headers"
+        and not _arguments(made[0])
+    )
+
+
 def _keys_in(
     f: _File, options: tuple[Syntax, _Scope] | None, query: str, bodies: tuple[str, ...] = ()
 ) -> list[tuple[str, Syntax, _Scope]]:
     """The keys an options object carries: in its headers, in its query where the library has one, and in its body, by their names."""
     found: list[tuple[str, Syntax, _Scope]] = []
     given = _pairs(f, options[0]) if options is not None else {}
-    for argument, names in (
-        ("headers", KEY_HEADERS),
-        (query, KEY_PARAMS),
-        *((body, KEY_PARAMS) for body in bodies),
+    for argument, check in (
+        ("headers", is_key_header),
+        (query, lambda n: n.lower() in KEY_PARAMS),
+        *((body, lambda n: n.lower() in KEY_PARAMS) for body in bodies),
     ):
         written = (
             (_body if argument in bodies else _dict)(f, given.get(argument), options[1])
@@ -1319,8 +1403,10 @@ def _keys_in(
             else None
         )
         for name, value in _pairs(f, written[0]).items() if written is not None else ():
-            if name.lower() in names:
+            if check(name):
                 found.append((f"{argument}[{name}]", value, written[1]))  # type: ignore[index]
+    auth_keys, _ = _auth_in(f, options)
+    found.extend(auth_keys)
     return found
 
 
@@ -1395,14 +1481,35 @@ def _http(
         *own,
         *in_query,
     ]
-    if not carried:
-        return
+    _, own_opaque_auth = _auth_in(f, options)
+    opaque_auth = (session.opaque_auth if session else False) or own_opaque_auth
+    opaque_headers = (session.opaque_headers if session else False) or _opaque_headers(f, options)
     base = session.base if session else None
     given = _pairs(f, options[0]) if options is not None else {}
     for name in bases:
         if name in given and options is not None:
             base = _url(given[name], options[1])[0] or ""
     place = _place(text, base)
+    if opaque_auth:
+        f.unresolved(
+            node,
+            READER_KEY,
+            "an HTTP call passes auth that cannot be read statically",
+            f"{how}(auth)",
+        )
+    if (
+        opaque_headers
+        and place is not None
+        and not any(label.startswith("headers[") for label, _, _ in carried)
+    ):
+        f.unresolved(
+            node,
+            READER_KEY,
+            "an HTTP call passes headers that cannot be read statically",
+            f"{how}(headers)",
+        )
+    if not carried:
+        return
     for label, value, value_scope in carried:
         if place is None:
             f.unresolved(
@@ -2085,6 +2192,8 @@ def _find_carriers(f: _File) -> None:
             None if written is None or options is None else (_url(written, options[1])[0] or ""),
         )
         session.keys = _keys_in(f, options, query)
+        session.opaque_headers = _opaque_headers(f, options)
+        _, session.opaque_auth = _auth_in(f, options)
         f.sessions[node.id] = session
     for node, scope in f.calls:
         root, names = _chain(_called(node))
@@ -2132,7 +2241,7 @@ def _find_carriers(f: _File) -> None:
         root, names = _chain(_part(left, "object"))
         made = (
             _made(root, scope)
-            if header is not None and header.lower() in KEY_HEADERS and names in DEFAULT_HEADERS
+            if header is not None and is_key_header(header) and names in DEFAULT_HEADERS
             else None
         )
         target_session = f.sessions.get(made[0].id) if made is not None else None

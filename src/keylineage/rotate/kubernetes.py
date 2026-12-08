@@ -103,7 +103,12 @@ FILLED_ELSEWHERE = {
     "vso.vault-secret": "filled by the Vault Secrets Operator, which refreshes it on its own schedule and restarts only what its rolloutRestartTargets name",
     "csi.secret-provider-class": "synced by the Secrets Store CSI driver, only while a pod mounts it, and anew only when the driver's rotation is on",
 }
-INJECTED = ("vault.agent-inject-annotation", "vault.template-secret")
+INJECTED = (
+    "vault.agent-inject-annotation",
+    "vault.template-secret",
+    "vault.template-binding",
+    "vault.inline-reference",
+)
 # The readers of Kubernetes manifests, whose unresolved entries may hide what reads the credential.
 MANIFEST_READERS = ("k8s.", "eso.", "vso.", "csi.", "sealed-secrets.", "avp.", "kustomize")
 UNREAD_KIND = "k8s.unread-kind"

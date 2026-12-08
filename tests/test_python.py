@@ -568,7 +568,14 @@ def test_headers_and_parameters_of_every_kind_and_urls_of_every_shape(tmp_path):
     assert [(e["dst"], e["evidence"][0]["line"]) for e in edges(document, "value-in-code")] == [
         ("endpoint:GET:i.example.com/x", 15)
     ]
-    assert document["unresolved"] == [] and "PLANTED" not in to_json(document)
+    assert [(u["line"], u["reader"], u["reason"], u["text"]) for u in document["unresolved"]] == [
+        (
+            12,
+            "python.key-sent",
+            "an HTTP call passes headers that cannot be read statically",
+            "requests.get(headers)",
+        )
+    ] and "PLANTED" not in to_json(document)
     (in_query,) = [e for e in edges(document, "sent-to") if e["src"] == "env:.:IN_QUERY"]
     assert in_query["evidence"][0]["text"] == "requests.get(params[api_key]=<os.environ[IN_QUERY]>)"
 
