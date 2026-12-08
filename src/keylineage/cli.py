@@ -40,11 +40,13 @@ from . import (
     whouses,
     workspace,
 )
+from . import classify as classify_module
 from . import copies as copies_module
 from . import probe as probe_module
 from .audit import audit
 from .diagram import markdown
 from .diff import PR_KINDS, diff
+from .link import apply_value_shapes
 from .model import (
     _NOT_SHOWN,
     MARKER_KEY,
@@ -89,6 +91,12 @@ NOT_LEFT_OUT = "--exclude leaves files unread when a directory is read; this gra
 
 # Said before any value is read, by `copies verify` and `copies find`.
 READING = "keylineage: reading each copy's value into a keyed digest. A store records the read: Secrets Manager's last-retrieved date becomes today.\n"
+# Said before any value is read, by `classify --read-values`.
+CLASSIFYING = (
+    "keylineage: reading each remote entry's value into an isolated shape classifier. "
+    "A store records the read: Secrets Manager's last-retrieved date becomes today, "
+    "and Vault audit logs record the access.\n"
+)
 # What an option says of itself wherever a command takes it: one wording, so `--help` and the command reference agree.
 HELP_EXCLUDE = "a path glob to leave unread (`**` crosses directories); may be repeated"
 HELP_EXCLUDE_TREE = (
@@ -307,6 +315,66 @@ def _verify_copies(args: argparse.Namespace) -> int:
     with Progress(sys.stderr) as progress:
         progress.stage("comparing copies", readable)
         text, code = verify.verify(stated, options, progress.counted(verify.run_pair))
+    sys.stdout.write(text)
+    return code
+
+
+def _classify(args: argparse.Namespace) -> int:
+    """0: every candidate was classified (or dry-run plan printed); 2: an error; 3: one could not be classified."""
+    try:
+        return _classify_values(args)
+    except (OSError, ValueError) as err:
+        sys.stderr.write(f"keylineage: {err}\n")
+        return 2
+
+
+def _classify_values(args: argparse.Namespace) -> int:
+    if args.json and not args.read_values:
+        raise ValueError(
+            "--json writes classified remote shapes into a graph: give --read-values with it"
+        )
+    with Progress(sys.stderr) as progress:
+        if os.path.isdir(args.source) or workspace.is_workspace(args.source):
+            document, _ = _scan(args.source, args, progress)
+        else:
+            progress.stage("reading the graph")
+            document = _load_graph(args.source)
+        found = classify_module.candidates(document, args.entry, args.all)
+    options = _read_options(args, classify_module.profiles(document))
+    if not found:
+        if args.json == "-":
+            sys.stdout.write(to_json(document))
+            return 0
+        if args.json:
+            with open_to_write(args.json) as handle:
+                handle.write(to_json(document))
+        sys.stdout.write(
+            "No remote store entry in the graph is an ambiguous candidate. "
+            "Name one with --entry, or give --all.\n"
+        )
+        return 0
+    if not args.read_values:
+        sys.stdout.write(
+            classify_module.plan(found, options)
+            + "Nothing was read. Give --read-values to classify: each value goes from its store's tool to an isolated classifier, and not through keylineage.\n"
+        )
+        return 0
+    sys.stderr.write(CLASSIFYING)
+    readable = sum(not isinstance(classify_module.how_to_read(one, options), str) for one in found)
+    with Progress(sys.stderr) as progress:
+        progress.stage("classifying remote values", readable)
+        shapes, text, code = classify_module.classify(
+            found,
+            options,
+            progress.counted(classify_module.run_classify),
+        )
+    if args.json:
+        updated = apply_value_shapes(document, shapes)
+        if args.json == "-":
+            sys.stdout.write(to_json(updated))
+            return code
+        with open_to_write(args.json) as handle:
+            handle.write(to_json(updated))
     sys.stdout.write(text)
     return code
 
@@ -1643,6 +1711,54 @@ def build_parser() -> argparse.ArgumentParser:
             metavar="HOST=PROFILE",
             help="the profile in ~/.databrickscfg that asks a workspace's host; may be repeated",
         )
+    classify_parser = commands.add_parser(
+        "classify",
+        help="classify whether ambiguous remote store entries hold plain configuration or known credentials via an isolated pipe; reads nothing unless --read-values is given",
+    )
+    classify_parser.add_argument(
+        "source",
+        help="a graph written by `scan --json`, a workspace file (.toml), or a directory to read",
+    )
+    classify_parser.add_argument(
+        "--entry",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="a store entry (or ID#FIELD) to classify regardless of its name or current status; may be repeated",
+    )
+    classify_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="classify every store entry in the graph, not only ambiguous ones. Each readable entry is read, and its store records the read",
+    )
+    classify_parser.add_argument(
+        "--read-values",
+        action="store_true",
+        help="read each candidate's value through its store's tool into the isolated shape classifier. Without it, the commands are printed and nothing is read",
+    )
+    classify_parser.add_argument(
+        "--json",
+        default="",
+        metavar="FILE",
+        help="with --read-values, write the graph annotated with classified value shapes as JSON to FILE; `-` prints JSON and nothing else",
+    )
+    classify_parser.add_argument(
+        "--aws-profile",
+        default="",
+        help="the aws tool's profile for Secrets Manager and Parameter Store entries",
+    )
+    classify_parser.add_argument(
+        "--aws-region",
+        default="",
+        help="the region of those entries; one that names its own, aws-sm:[ACCOUNT/REGION]NAME, is read there",
+    )
+    classify_parser.add_argument(
+        "--databricks-profile",
+        action="append",
+        default=[],
+        metavar="HOST=PROFILE",
+        help="the profile in ~/.databrickscfg that asks a workspace's host; may be repeated",
+    )
     check_parser = commands.add_parser(
         "pr-check",
         help="say what a change adds: scan its base and the tree as it is, and write the comment for its pull request",
@@ -2589,6 +2705,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _pr_check(args)
         if args.command == "copies":
             return _verify(args)
+        if args.command == "classify":
+            return _classify(args)
         tree = os.path.isdir(args.source) or workspace.is_workspace(args.source)
         if (
             args.command in ("audit", "who-uses")

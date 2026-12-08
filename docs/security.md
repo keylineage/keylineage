@@ -124,6 +124,16 @@ it goes is refused, not written through, and the run changes nothing; so is one 
 - **Copies are compared by keyed digests, and only when you ask.** With `--read-values`, `copies
   verify` and `copies find` hash each value under a key made for that one run, in a separate program
   the store's tool is piped into, and the digests are compared. No value passes through keylineage.
+- **Remote value shapes are classified only when you ask.** `classify` prints its dry-run plan first
+  and reads nothing until `--read-values` is passed (never enabled during a default `scan` or `ui`
+  build). With `--read-values`, each store's tool pipes the value directly into the same isolated
+  program (`verify.HASHER`), which emits only a closed-vocabulary shape label (plain configuration
+  shapes such as `number`, `boolean`, `email`, `duration`, `log-level`, `region`, `domain`, or
+  credential-free `origin`; known vendor credential formats; or `unknown`) and never raw values,
+  prefixes, lengths, or digests. Unmatched values are never demoted by entropy heuristics. Because
+  reading values requires value-read permissions and records access in `LastAccessedDate` and Vault
+  audit logs, `classify --read-values` prints an audit-trail warning before running any store tool
+  and enforces the same AWS `cli_history` / endpoint / account and Vault server guards as `copies`.
 - **A part of a value is shown only on a second word.** `copies find --show-part` prints a vendor's
   public label inside its key, or the last four characters of a value of twenty or more, at your
   terminal. It is in no graph, plan, log or file. Nothing else shows any part of a value.

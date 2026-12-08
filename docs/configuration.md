@@ -180,6 +180,28 @@ To check that copies still hold the same value, use `keylineage copies verify`. 
 nobody has stated yet, by what they hold, use `keylineage copies find`: it prints a `[copies]` table
 to put in this file. Both read a value only with `--read-values`, into a keyed digest.
 
+### Classifying remote value shapes (`classify --read-values`)
+
+When non-secret configuration is stored under an ambiguous name inside a remote secret store (Vault
+KV, AWS Secrets Manager, AWS SSM Parameter Store, Azure Key Vault, GCP Secret Manager, or Databricks
+scopes), `keylineage classify` offers an explicit opt-in pass that classifies each value's shape
+without bringing plaintext into `keylineage`:
+
+```sh
+keylineage classify graph.json                                          # dry-run plan; reads nothing
+keylineage classify graph.json --read-values --json classified.json     # opt-in shape classification
+keylineage audit classified.json                                        # audit using classified shapes
+```
+
+Without `--read-values`, `classify` prints the candidate entries and the exact vendor CLI commands
+that would run, and executes nothing. With `--read-values`, each store's tool pipes its value
+directly into the isolated classifier (`verify.HASHER`), which returns only a closed-vocabulary
+shape label (plain configuration shapes `number`, `boolean`, `email`, `duration`, `log-level`,
+`region`, `domain`, credential-free `origin`; known vendor credential formats; or `unknown`) and
+never uses entropy heuristics to demote values. Reading remote values requires value-read
+permissions and updates Secrets Manager's `LastAccessedDate` and Vault audit logs, so it is never
+run during a default `scan` or `ui` build.
+
 ### Same key (`--same-key`)
 
 A read that names no store (`env:.:OPENAI_API_KEY` in one service) may hold an entry's key, or another

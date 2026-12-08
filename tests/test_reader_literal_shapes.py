@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from conftest import write_tree
 
 from keylineage.lines import LineIndex
 from keylineage.model import Facts
+from keylineage.readers import appsettings, terraform
 from keylineage.readers.java import config as read_spring_config
 from keylineage.scan import scan, to_json
 from keylineage.ui import data as ui_data
@@ -1844,3 +1846,41 @@ resource "aws_lambda_function" "m2" {
     assert nodes["env:.:CB_PLAIN"]["attrs"].get("non_secret") == "yes"
     assert nodes["env:.:EMPTY_VAR"]["attrs"].get("non_secret") is None
     assert nodes["env:.:HELM_VAR"]["attrs"].get("non_secret") is None
+
+
+def test_appsettings_and_terraform_reader_edge_branches(tmp_path: Path):
+    # appsettings.py: _scan_bicep_balanced depth/bounds guard & _parse_bicep_object malformed cases
+    assert appsettings._scan_bicep_balanced("{}", 0, 2, "{", "}", depth=33) == -1
+    assert appsettings._parse_bicep_object("a: {", 0, 4) is None
+    assert appsettings._parse_bicep_object("a: }", 0, 4) is None
+
+    # terraform.py: _env_value unknown collection inner type & comment inside nested sub-block
+    fake_collection = SimpleNamespace(
+        type="collection_value",
+        named_children=[SimpleNamespace(type="other", named_children=[])],
+    )
+    fake_values = SimpleNamespace(instance={}, module=SimpleNamespace(sensitive=set()))
+    assert terraform._env_value(fake_values, b"", fake_collection) is None
+
+    tf_comment_in_block = """\
+resource "google_cloud_run_v2_service" "svc" {
+  template {
+    containers {
+      env {
+        name = "APP_DOMAIN"
+        # comment inside nested block (item.type != attribute/block)
+        value = "prod.okta.com"
+      }
+    }
+  }
+}
+"""
+    root = write_tree(
+        tmp_path,
+        {
+            "app.py": _py_reads("APP_DOMAIN"),
+            "main.tf": tf_comment_in_block,
+        },
+    )
+    doc = scan(root)
+    assert _nodes(doc)["env:.:APP_DOMAIN"]["attrs"].get("non_secret") == "yes"

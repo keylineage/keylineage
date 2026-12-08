@@ -156,6 +156,38 @@ _SHAPES = (
     ("origin", re.compile(rf"https?://(?:localhost|{_DOMAIN})(?::[0-9]{{1,5}})?/?")),
 )
 CONFIG_SHAPES = frozenset(word for word, _ in _SHAPES)
+# Known vendor credential formats checked inside the isolated classifier (`verify.HASHER`) before plain config shapes.
+# Ordered so more specific prefixes (such as Anthropic `sk-ant-`) are checked before broader ones (OpenAI `sk-`).
+_CREDENTIAL_SHAPES = (
+    ("pinecone", re.compile(r"(?:pcsk|pckey)_[A-Za-z0-9]{1,24}_[A-Za-z0-9]{8,}")),
+    ("anthropic", re.compile(r"sk-ant-[a-z0-9]{2,12}-[A-Za-z0-9_-]{20,}")),
+    ("openai", re.compile(r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}")),
+    (
+        "github",
+        re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"),
+    ),
+    ("gitlab", re.compile(r"glpat-[A-Za-z0-9_-]{20,}")),
+    ("aws-access-key", re.compile(r"(?:AKIA|ASIA|ABIA|ACCA|A3T[A-Z0-9])[A-Z0-9]{16}")),
+    ("stripe", re.compile(r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}")),
+    ("slack", re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[0-9]-[A-Za-z0-9-]{10,}")),
+    ("databricks", re.compile(r"dapi[a-f0-9]{32}(?:-[0-9])?")),
+    ("vault-token", re.compile(r"(?:hvs|hvb|hvr)\.[A-Za-z0-9_-]{20,}")),
+    ("google-api-key", re.compile(r"AIza[0-9A-Za-z_-]{35}")),
+    ("huggingface", re.compile(r"hf_[A-Za-z0-9]{20,}")),
+    ("npm", re.compile(r"npm_[A-Za-z0-9]{20,}")),
+    ("pypi", re.compile(r"pypi-[A-Za-z0-9_-]{20,}")),
+    ("sendgrid", re.compile(r"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}")),
+    ("twilio", re.compile(r"SK[a-f0-9]{32}")),
+    ("langsmith", re.compile(r"lsv2_(?:pt|sk)_[a-f0-9]{32}_[a-f0-9]{10}")),
+    ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
+    ("connection-uri", re.compile(r"[a-z][a-z0-9+.-]*://[^/\s:@]*:[^/\s@]+@[^\s]+")),
+)
+CREDENTIAL_SHAPES = frozenset({word for word, _ in _CREDENTIAL_SHAPES} | {"private-key"})
+VALUE_SHAPE_LABELS = frozenset(
+    {f"config:{word}" for word in CONFIG_SHAPES | {"mixed"}}
+    | {f"credential:{word}" for word in CREDENTIAL_SHAPES | {"mixed"}}
+    | {"unknown", "mixed"}
+)
 # Pure non-secret identity/location/configuration suffixes commonly read in code or stored alongside secrets
 # (e.g., `DOCKER_USERNAME`, `AWS_REGION`, `OKTA_DOMAIN`, `DB_NAME`).
 # NEVER includes URL, URI, DSN, WEBHOOK, CONNECTION_STRING, ENDPOINT, or HOST because those frequently carry embedded keys,
