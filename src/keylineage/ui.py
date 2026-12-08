@@ -241,7 +241,12 @@ const SHARED = DATA.shared || null;
 const allNodes = graph.nodes || [], allEdges = graph.edges || [], gaps = graph.gaps || [];
 const unresolved = graph.unresolved || [], notes = graph.notes || [];
 const repositories = (graph.repositories || []).slice().sort((a, b) => b.length - a.length);
+const TEMPLATE_EXT = /\\.(?:template|tmpl|tpl|ctmpl|gotmpl|gtpl|j2|jinja|jinja2|hbs|erb)$/i;
+function isTemplatedConfig(node) {
+  return node.kind === "file" && TEMPLATE_EXT.test((node.attrs || {}).path || node.id || "");
+}
 const COLUMNS = [
+  ["Templated config", []],
   ["Stores", ["vault", "aws-secretsmanager", "aws-ssm", "azure-keyvault", "databricks", "databricks-scope", "vault-mount", "avp", "external", "github-actions-secret", "github-store", "aws-store", "azure-vault", "gcp-secretmanager", "gcp-store"]],
   ["Kubernetes Secrets", ["k8s-secret"]],
   ["Environment names", ["env"]],
@@ -596,7 +601,12 @@ function draw() {
     gaps.length + " gaps \\u00b7 " + unresolved.length + " unresolved";
   // One column per group that has nodes; within a column, a repository's nodes stay together.
   const order = (a, b) => ((repositoryOf(a) || "\\uffff") + "\\u0000" + label(a)).localeCompare((repositoryOf(b) || "\\uffff") + "\\u0000" + label(b));
-  const used = COLUMNS.map(([title, kinds]) => [title, nodes.filter((node) => kinds.includes(node.kind)).sort(order)]).filter(([, members]) => members.length);
+  const inColumn = (node, title, kinds) => {
+    if (title === "Templated config") return isTemplatedConfig(node);
+    if (node.kind === "file" && isTemplatedConfig(node)) return false;
+    return kinds.includes(node.kind);
+  };
+  const used = COLUMNS.map(([title, kinds]) => [title, nodes.filter((node) => inColumn(node, title, kinds)).sort(order)]).filter(([, members]) => members.length);
   const known = new Set(COLUMNS.flatMap(([, kinds]) => kinds));
   const other = nodes.filter((node) => !known.has(node.kind)).sort(order);
   if (other.length) used.push(["Other", other]);
