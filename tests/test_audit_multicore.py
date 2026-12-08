@@ -30,12 +30,16 @@ from keylineage.model import (
     Facts,
     HeaderHelperMade,
     HeaderHelperUse,
+    HttpKeyRef,
+    IrBinding,
+    MethodCall,
     Node,
     Note,
     Place,
     RemoteRef,
     SessionMade,
     SessionUse,
+    SinkCall,
     StoreDef,
     SummonVar,
     TemplateLink,
@@ -596,6 +600,12 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
             )
         ],
         handed_on={("repo1", "a.py"): {"x": [("./m", "x")]}},
+        ir_bindings=[IrBinding("repo1", "a.py", "python", "K1", "source")],
+        ir_sink_calls=[SinkCall("repo1", "a.py", 1, "python", "pymongo.MongoClient", "a.py:1:0")],
+        ir_method_calls=[MethodCall("repo1", "a.py", 2, "python", "", "a.py:1:0", ("find",))],
+        ir_http_refs=[
+            HttpKeyRef("repo1", "a.py", 3, "python", "urllib", "GET", "api.example.com", "/v1")
+        ],
         module_paths={"dir1": ("dir1", (("@/*", ("src/*",)),))},
         terraform_runs=[TerraformRun("infra1", "org1", "explicit", "wf1.yml", 1)],
         k8s_configmaps={
@@ -654,6 +664,12 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
             )
         ],
         handed_on={("repo1", "b.py"): {"y": [("./n", "y")]}},
+        ir_bindings=[IrBinding("repo1", "b.py", "python", "K2", "source")],
+        ir_sink_calls=[SinkCall("repo1", "b.py", 1, "python", "pymongo.MongoClient", "b.py:1:0")],
+        ir_method_calls=[MethodCall("repo1", "b.py", 2, "python", "", "b.py:1:0", ("find",))],
+        ir_http_refs=[
+            HttpKeyRef("repo1", "b.py", 3, "python", "urllib", "POST", "api.example.com", "/v2")
+        ],
         module_paths={"dir2": (None, ())},
         terraform_runs=[TerraformRun("infra2", "org2", "explicit", "wf2.yml", 2)],
         k8s_configmaps={
@@ -718,6 +734,10 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
     assert [s.name for s in target.session_uses] == ["s1", "s2"]
     assert [h.name for h in target.header_helpers_made] == ["h1", "h2"]
     assert [h.name for h in target.header_helper_uses] == ["h1", "h2"]
+    assert [b.symbol for b in target.ir_bindings] == ["K1", "K2"]
+    assert [s.sink_id for s in target.ir_sink_calls] == ["a.py:1:0", "b.py:1:0"]
+    assert [m.receiver_symbol for m in target.ir_method_calls] == ["a.py:1:0", "b.py:1:0"]
+    assert [r.path for r in target.ir_http_refs] == ["/v1", "/v2"]
     assert [r.directory for r in target.terraform_runs] == ["infra1", "infra2"]
     assert [r[3] for r in target.k8s_configmap_refs] == ["cm1", "cm2"]
     assert [t.source for t in target.template_links] == ["a.ctmpl", "b.tmpl"]

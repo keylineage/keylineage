@@ -46,12 +46,18 @@ from ..model import (
     Facts,
     HeaderHelperMade,
     HeaderHelperUse,
+    HttpKeyRef,
+    IrBinding,
+    IrSource,
+    MethodCall,
     Node,
     Note,
     SessionCallForm,
     SessionKey,
     SessionMade,
     SessionUse,
+    SinkArg,
+    SinkCall,
     Unresolved,
     attrs,
     aws_parameter,
@@ -60,6 +66,8 @@ from ..model import (
     bounded,
     databricks_secret,
     file_node,
+    is_non_secret_name,
+    may_embed_key,
     pinecone_index,
     says_key,
     vault_mount,
@@ -86,6 +94,20 @@ _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 
 # import path of the callable -> (provider, the parameters that carry the key, its position if it may be positional)
 CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = sinks.clients_for("python")
+ALL_SINKS: dict[str, sinks.Sink] = sinks.for_language("python")
+HTTP_STDLIB_SINKS = frozenset(
+    {
+        "urllib.request.urlopen",
+        "http.client.HTTPSConnection",
+        "http.client.HTTPConnection",
+    }
+)
+CONN_STRING_PARAMS = frozenset(
+    {"host", "url", "dsn", "conninfo", "broker", "backend", "servers", "address"}
+)
+_URI_CRED_LITERAL = re.compile(
+    r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}://[^/\s:@]{0,128}:[^/\s@]+@"
+)
 # a module attribute that a library reads its key from, when code assigns to it
 KEY_ATTRIBUTES = {"stripe.api_key": "stripe", "openai.api_key": "openai"}
 # The calls on a Pinecone client that open an index: `Index` and `IndexAsyncio`, and `index` in newer SDKs; the
@@ -338,6 +360,9 @@ class _Scope:
             str, ast.expr
         ] = {}  # a parameter bound nowhere else: what it is annotated as
         self.imports: dict[str, str] = {}  # local or module imports bound in this scope
+        self.depends: dict[
+            str, ast.expr
+        ] = {}  # parameter name -> Depends(fn) / Security(fn) target
 
     def bind(self, name: str, value: ast.expr | None, annotation: ast.expr | None = None) -> None:
         if name in self.bound:
@@ -477,6 +502,8 @@ class _File:
         # each name the top of the file imports, once: the module as written (its dots kept), and the name there
         # (empty when the name is the module itself)
         self.imported: dict[str, tuple[str, str]] = {}
+        self.ir_sinks: dict[int, str] = {}  # by ast.Call id: emitted SinkCall.sink_id
+        self.fn_scopes: dict[int, _Scope] = {}  # by FunctionDef/AsyncFunctionDef id: body scope
 
     def member(self, scope: _Scope, name: str) -> tuple[ast.expr, _Scope] | None:
         """The single expression `self.<name>` was assigned in `scope`'s enclosing class, else None."""
@@ -1304,6 +1331,23 @@ def _http_emit(
         key = _sent(f, node, target, f"{how}({label}", value, value_scope, in_header=True)
         if key is not None:
             _reaches(f, node, scope, target, host(place[0]), f"{method} {place[0]}{place[1]}", key)
+        else:
+            _, refs, _ = _ir_extract_expr(f, value, value_scope, in_header=True)
+            if refs:
+                f.facts.ir_http_refs.append(
+                    HttpKeyRef(
+                        f.repository,
+                        f.rel,
+                        node.lineno,
+                        "python",
+                        f"{how}({label}",
+                        method,
+                        place[0],
+                        place[1],
+                        refs,
+                        tuple(_routes_at(f, scope)),
+                    )
+                )
 
 
 def _imported_header_ref(
@@ -2625,6 +2669,8 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
                 None if isinstance(node, ast.ClassDef) else node,
                 node if isinstance(node, ast.ClassDef) else None,
             )
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                f.fn_scopes[id(node)] = inner
             arguments = getattr(node, "args", None)
             if arguments is not None:
                 for argument in [
@@ -2636,6 +2682,21 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
                 ]:
                     if argument is not None:
                         inner.bind(argument.arg, None, argument.annotation)
+                pos_args = [*arguments.posonlyargs, *arguments.args]
+                defaults = arguments.defaults
+                offset = len(pos_args) - len(defaults)
+                for idx, argument in enumerate(pos_args):
+                    dep = _depends_expr(f, argument.annotation)
+                    if dep is None and idx >= offset:
+                        dep = _depends_expr(f, defaults[idx - offset])
+                    if dep is not None:
+                        inner.depends[argument.arg] = dep
+                for argument, kw_default in zip(
+                    arguments.kwonlyargs, arguments.kw_defaults, strict=True
+                ):
+                    dep = _depends_expr(f, argument.annotation) or _depends_expr(f, kw_default)
+                    if dep is not None:
+                        inner.depends[argument.arg] = dep
         work.extend((child, inner) for child in ast.iter_child_nodes(node))
 
     # A name the top of the file binds once is what another file gets when it imports that name.
@@ -2653,6 +2714,7 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
     _read_settings(f)
     _find_routes(f, visited, module)
     _find_carriers(f, visited)
+    _emit_ir(f, visited, module)
     for node, scope in visited:
         if isinstance(node, ast.Call):
             _call(f, node, scope)
@@ -2700,3 +2762,840 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
                     ),
                     f.evidence(node, READER_ROUTE, f"<{traced[2]}>"),  # type: ignore[index]
                 )
+
+
+# --- Uniform per-file IR emission (consumed by `crossfile.py`) ------------------------------------------------
+
+
+def _depends_expr(f: _File, node: ast.AST | None) -> ast.expr | None:
+    """Return the callable expression inside `Depends(fn)` or `Security(fn)` (direct or in `Annotated[...]`)."""
+    if (
+        isinstance(node, ast.Call)
+        and f.dotted(node.func).rsplit(".", 1)[-1] in DEPENDS
+        and node.args
+    ):
+        return node.args[0]
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Tuple):
+        for elt in node.slice.elts:
+            found = _depends_expr(f, elt)
+            if found is not None:
+                return found
+    return None
+
+
+def _expr_name(expr: ast.expr) -> str:
+    """Best-effort identifier name of `expr` for secret/non-secret classification in composite strings."""
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    if isinstance(expr, ast.Subscript):
+        return _text(expr.slice) or ""
+    if isinstance(expr, ast.Call):
+        return _expr_name(expr.func)
+    return ""
+
+
+def _flatten_string_expr(expr: ast.expr) -> list[str | ast.expr] | None:
+    """Flatten an f-string, `+` concat, `.format()`, or `%` expression into literal and dynamic pieces."""
+    if isinstance(expr, ast.JoinedStr):
+        pieces: list[str | ast.expr] = []
+        for part in expr.values:
+            if isinstance(part, ast.FormattedValue):
+                pieces.append(part.value)
+            elif (txt := _text(part)) is not None:  # pragma: no branch
+                pieces.append(txt)
+        return pieces
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left_lit = _text(expr.left)
+        right_lit = _text(expr.right)
+        left_flat = (
+            [left_lit] if left_lit is not None else (_flatten_string_expr(expr.left) or [expr.left])
+        )
+        right_flat = (
+            [right_lit]
+            if right_lit is not None
+            else (_flatten_string_expr(expr.right) or [expr.right])
+        )
+        combined = [*left_flat, *right_flat]
+        return combined if any(isinstance(p, str) for p in combined) else None
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "format"
+        and (template := _text(expr.func.value)) is not None
+    ):
+        kw = {k.arg: k.value for k in expr.keywords if k.arg is not None}
+        auto = 0
+        try:
+            parsed = list(string.Formatter().parse(template))
+        except ValueError:
+            return None
+        pieces = []
+        for literal, field_name, _, _ in parsed:
+            if literal:
+                pieces.append(literal)
+            if field_name is None:
+                continue
+            head = field_name.split(".", 1)[0].split("[", 1)[0]
+            if head == "":
+                arg = expr.args[auto] if auto < len(expr.args) else None
+                auto += 1
+            elif head.isdigit():
+                idx = int(head)
+                arg = expr.args[idx] if idx < len(expr.args) else None
+            else:
+                arg = kw.get(head)
+            if arg is not None:
+                pieces.append(arg)
+        return pieces
+    if (
+        isinstance(expr, ast.BinOp)
+        and isinstance(expr.op, ast.Mod)
+        and (template := _text(expr.left)) is not None
+    ):
+        pos_args = list(expr.right.elts) if isinstance(expr.right, ast.Tuple) else [expr.right]
+        dict_args = (
+            {
+                k_str: v
+                for k, v in zip(expr.right.keys, expr.right.values, strict=True)
+                if (k_str := _text(k)) is not None
+            }
+            if isinstance(expr.right, ast.Dict)
+            else {}
+        )
+        pieces = []
+        at = 0
+        idx = 0
+        for match in _PERCENT_SPEC.finditer(template):
+            if match.start() > at:
+                pieces.append(template[at : match.start()])
+            at = match.end()
+            if match["kind"] == "%":
+                pieces.append("%")
+                continue
+            val = (
+                dict_args.get(match["name"])
+                if match["name"] is not None
+                else (pos_args[idx] if idx < len(pos_args) else None)
+            )
+            if match["name"] is None:
+                idx += 1
+            if val is not None:
+                pieces.append(val)
+        if at < len(template):
+            pieces.append(template[at:])
+        return pieces
+    return None
+
+
+def _composite_secret_exprs(pieces: list[str | ast.expr]) -> tuple[list[ast.expr], bool]:
+    """Select credential-bearing expressions from flattened string pieces; also detect literal URI passwords."""
+    all_lit = "".join(p for p in pieces if isinstance(p, str))
+    is_uri = "://" in all_lit and "@" in all_lit
+    seen_scheme = False
+    seen_colon = False
+    seen_at = False
+    has_literal_pw = False
+    selected: list[ast.expr] = []
+    for piece in pieces:
+        if isinstance(piece, str):
+            if "://" in piece:
+                seen_scheme = True
+                after = piece.split("://", 1)[1]
+                if "@" in after:
+                    userinfo = after.split("@", 1)[0]
+                    if ":" in userinfo and userinfo.split(":", 1)[1]:
+                        has_literal_pw = True
+                    seen_at = True
+                elif ":" in after:
+                    seen_colon = True
+            elif seen_scheme and not seen_at:
+                if "@" in piece:
+                    if ":" in piece.split("@", 1)[0]:
+                        seen_colon = True
+                    seen_at = True
+                elif ":" in piece:
+                    seen_colon = True
+        else:
+            name = _expr_name(piece)
+            if is_uri:
+                if (
+                    (seen_scheme and seen_colon and not seen_at)
+                    or says_key(name)
+                    or may_embed_key(name)
+                ):
+                    selected.append(piece)
+            elif not name or not is_non_secret_name(name):
+                selected.append(piece)
+    return selected, has_literal_pw
+
+
+def _unwind_access(expr: ast.expr) -> tuple[ast.expr, list[str]]:
+    """Unwind trailing `.attr` and literal `["key"]` subscripts from `expr` into `(root, parts)`."""
+    parts: list[str] = []
+    cur: ast.expr = expr
+    while len(parts) < MAX_DOTTED:
+        if isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        elif isinstance(cur, ast.Subscript) and (key := _text(cur.slice)) is not None:
+            parts.append(key)
+            cur = cur.value
+        else:
+            break
+    parts.reverse()
+    return cur, parts
+
+
+def _ir_ref_of(
+    f: _File, expr: ast.expr, scope: _Scope, depth: int = 0
+) -> tuple[str, str, str] | None:
+    """Resolve `expr` to a symbolic `(module, symbol, attr)` IR reference, or None."""
+    if depth >= MAX_HOPS:
+        return None
+    root, parts = _unwind_access(expr)
+    if isinstance(root, ast.Call) and not root.args and not root.keywords:
+        if isinstance(root.func, ast.Name):
+            if root.func.id in f.imported and scope.home(root.func.id) is f.module:
+                mod, sym = f.imported[root.func.id]
+                if mod.split(".", 1)[0] not in sys.stdlib_module_names:
+                    return mod, sym, ".".join(parts)
+            elif scope.home(root.func.id) is f.module:
+                return "", root.func.id, ".".join(parts)
+        elif (
+            isinstance(root.func, ast.Attribute)
+            and isinstance(root.func.value, ast.Name)
+            and root.func.value.id in f.imported
+            and scope.home(root.func.value.id) is f.module
+        ):
+            mod, sym = f.imported[root.func.value.id]
+            if mod.split(".", 1)[0] not in sys.stdlib_module_names:
+                return mod, sym, ".".join([root.func.attr, *parts])
+        return None
+    if isinstance(root, ast.Name):
+        if root.id in f.imported and scope.home(root.id) is f.module:
+            mod, sym = f.imported[root.id]
+            if mod.split(".", 1)[0] not in sys.stdlib_module_names:
+                return mod, sym, ".".join(parts)
+        if root.id in scope.depends:
+            dep_ref = _ir_ref_of(f, scope.depends[root.id], scope, depth + 1)
+            if dep_ref is not None:
+                joined = ".".join(p for p in (dep_ref[2], *parts) if p)
+                return dep_ref[0], dep_ref[1], joined
+        found = scope.find_with_scope(root.id)
+        if found is not None:
+            if found[1] is f.module:
+                return "", root.id, ".".join(parts)
+            inner = _ir_ref_of(f, found[0], found[1], depth + 1)
+            if inner is not None:
+                joined = ".".join(p for p in (inner[2], *parts) if p)
+                return inner[0], inner[1], joined
+        if root.id in f.module.bound and scope.home(root.id) is f.module:
+            return "", root.id, ".".join(parts)
+    return None
+
+
+def _ir_extract_expr(
+    f: _File,
+    expr: ast.expr,
+    scope: _Scope,
+    in_header: bool = False,
+    conn_string: bool = False,
+    depth: int = 0,
+) -> tuple[tuple[IrSource, ...], tuple[tuple[str, str, str], ...], bool]:
+    """Extract `(sources, symbolic_refs, dynamic)` from an expression without quoting secret values."""
+    if depth >= MAX_HOPS * 2 or _is_none(expr):
+        return (), (), False
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+        return _ir_extract_expr(f, expr.values[0], scope, in_header, conn_string, depth + 1)
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr in UNWRAPPED
+        and not expr.args
+    ):
+        return _ir_extract_expr(f, expr.func.value, scope, in_header, conn_string, depth + 1)
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "str"
+        and len(expr.args) == 1
+    ):
+        return _ir_extract_expr(f, expr.args[0], scope, in_header, conn_string, depth + 1)
+    direct = _source(f, expr, scope)
+    if direct is not None:
+        if direct[1] is None:
+            return (IrSource("computed", "", "", "", f.rel),), (), True
+        reader = READER_ENV if direct[2].startswith("os.") else READER_STORE
+        return (IrSource("read", f.facts.node(direct[1]), direct[2], reader, f.rel),), (), False
+    literal = _text(expr)
+    if literal is not None:
+        if not literal:
+            return (), (), False
+        if conn_string and not _URI_CRED_LITERAL.search(literal):
+            return (), (), False
+        return (IrSource("literal", "", "", READER_KEY, f.rel),), (), False
+    flat = _flatten_string_expr(expr)
+    if flat is not None:
+        selected, has_lit_pw = _composite_secret_exprs(flat)
+        sources: set[IrSource] = set()
+        refs: set[tuple[str, str, str]] = set()
+        any_dyn = False
+        if has_lit_pw:
+            sources.add(IrSource("literal", "", "", READER_KEY, f.rel))
+        for part in selected:
+            p_src, p_ref, p_dyn = _ir_extract_expr(
+                f, part, scope, in_header=in_header, conn_string=False, depth=depth + 1
+            )
+            sources.update(p_src)
+            refs.update(p_ref)
+            any_dyn = any_dyn or p_dyn
+        return tuple(sorted(sources)), tuple(sorted(refs)), any_dyn and not sources and not refs
+    followed = _follow(f, expr, scope)
+    if followed is not None and followed[1] is not None:
+        how = followed[2]
+        reader = (
+            READER_SETTINGS
+            if "." in how and not how.startswith("os.") and not how.startswith("dbutils.")
+            else (READER_ENV if how.startswith("os.") else READER_STORE)
+        )
+        return (IrSource("read", f.facts.node(followed[1]), how, reader, f.rel),), (), False
+    if isinstance(expr, ast.Name):
+        found_var = scope.find_with_scope(expr.id)
+        if found_var is not None and found_var[1] is not f.module:
+            return _ir_extract_expr(
+                f, found_var[0], found_var[1], in_header, conn_string, depth + 1
+            )
+    if (
+        isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == "self"
+    ):
+        member = f.member(scope, expr.attr)
+        if member is not None:
+            return _ir_extract_expr(f, member[0], member[1], in_header, conn_string, depth + 1)
+    ref = _ir_ref_of(f, expr, scope)
+    if ref is not None:
+        return (), (ref,), False
+    return (), (), True
+
+
+def _single_return_or_yield(node: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.expr | None:
+    """Return the single `return` or `yield` expression of `node`, or None."""
+    values: list[ast.expr] = []
+    for sub in ast.walk(node):
+        if (isinstance(sub, ast.Return) and sub.value is not None) or (
+            isinstance(sub, ast.Yield) and sub.value is not None
+        ):
+            values.append(sub.value)
+    return values[0] if len(values) == 1 else None
+
+
+def _sink_arg_exprs(
+    f: _File, node: ast.Call, scope: _Scope, sink: sinks.Sink
+) -> list[tuple[str, ast.expr]]:
+    """Extract `(param, expr)` pairs for a `SinkCall` from keyword, positional, dict, and tuple args."""
+    extracted: list[tuple[str, ast.expr]] = []
+    for index, param in enumerate(sink.credential_params):
+        pos = sink.credential_positions[index] if index < len(sink.credential_positions) else None
+        arg_expr = _argument(node, param, pos)
+        if arg_expr is None:
+            continue
+        if pos is not None and param not in {kw.arg for kw in node.keywords}:
+            # Handle dict-config positional arg like `confluent_kafka.Producer({"sasl.password": ...})`.
+            dict_entries = _dict_items(f, arg_expr, scope, at_line=node.lineno)
+            matched = [v for k, v, _ in dict_entries if k == param]
+            if matched:
+                extracted.append((param, matched[0]))
+                continue
+        if isinstance(arg_expr, ast.Tuple | ast.List) and len(arg_expr.elts) == 2:
+            # Handle `(user, password)` auth tuples (e.g. Neo4j `auth=(u, p)`, Elasticsearch `basic_auth=(u, p)`).
+            extracted.append((param, arg_expr.elts[1]))
+            continue
+        if (
+            isinstance(arg_expr, ast.Call)
+            and f.dotted(arg_expr.func, scope) == "pika.URLParameters"
+            and (inner := _argument(arg_expr, "url", 0)) is not None
+        ):
+            extracted.append((param, inner))
+            continue
+        extracted.append((param, arg_expr))
+    return extracted
+
+
+def _factory_returned_sinks(
+    f: _File, visited: list[tuple[ast.AST, _Scope]], module: _Scope
+) -> dict[int, str]:
+    """Map `ast.Call` id -> top-level factory function name for functions returning/yielding a cataloged sink."""
+    result: dict[int, str] = {}
+    for node, scope in visited:
+        if not (isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and scope is module):
+            continue
+        ret = _single_return_or_yield(node)
+        fn_scope = f.fn_scopes.get(id(node))
+        if ret is None or fn_scope is None:
+            continue
+        if isinstance(ret, ast.Name):
+            local_val = fn_scope.bound.get(ret.id)
+            ret = local_val if local_val is not None else None
+        if isinstance(ret, ast.Call):
+            called = f.dotted(ret.func, fn_scope)
+            if called in ALL_SINKS and called not in HTTP_STDLIB_SINKS:
+                result[id(ret)] = node.name
+    return result
+
+
+def _emit_ir_sinks(
+    f: _File, visited: list[tuple[ast.AST, _Scope]], module: _Scope
+) -> dict[int, str]:
+    """Emit `SinkCall` IR records for all cataloged Python sinks; return `factory_sinks` map."""
+    factory_sinks = _factory_returned_sinks(f, visited, module)
+    seq = 0
+    for node, scope in visited:
+        if not isinstance(node, ast.Call):
+            continue
+        called = f.dotted(node.func, scope)
+        if called not in ALL_SINKS or called in HTTP_STDLIB_SINKS:
+            continue
+        sink = ALL_SINKS[called]
+        raw_args = _sink_arg_exprs(f, node, scope, sink)
+        sink_args: list[SinkArg] = []
+        has_symbolic_ref = False
+        for param, arg_expr in raw_args:
+            sources, refs, dyn = _ir_extract_expr(
+                f, arg_expr, scope, conn_string=param in CONN_STRING_PARAMS
+            )
+            if refs:
+                has_symbolic_ref = True
+            if sources or refs or dyn:
+                sink_args.append(SinkArg(param, sources, refs, dyn))
+        # For `direct_client` sinks already handled by `_client()`, only emit IR when cross-file
+        # refs or a factory function need the fixpoint solver.
+        if sink.direct_client and not has_symbolic_ref and id(node) not in factory_sinks:
+            continue
+        sink_id = f"{f.rel}:{node.lineno}:{seq}"
+        seq += 1
+        f.ir_sinks[id(node)] = sink_id
+        exported_as = f.made.get(id(node), "")
+        has_star = any(kw.arg is None for kw in node.keywords) or any(
+            isinstance(a, ast.Starred) for a in node.args
+        )
+        stated = tuple(sorted(kw.arg for kw in node.keywords if kw.arg is not None))
+        f.facts.ir_sink_calls.append(
+            SinkCall(
+                f.repository,
+                f.rel,
+                node.lineno,
+                "python",
+                called,
+                sink_id,
+                tuple(sink_args),
+                tuple(_routes_at(f, scope)),
+                exported_as,
+                has_star,
+                stated,
+            )
+        )
+    return factory_sinks
+
+
+def _emit_dict_bindings(
+    f: _File, prefix: str, node: ast.Dict, scope: _Scope, depth: int = 0
+) -> None:
+    """Recursively emit `IrBinding` entries for string-keyed nested dict literals (e.g. Django `DATABASES`)."""
+    if depth >= 3:
+        return
+    for key_node, value in zip(node.keys, node.values, strict=True):
+        key_str = _text(key_node)
+        if key_str is None:
+            continue
+        sym = f"{prefix}.{key_str}"
+        if isinstance(value, ast.Dict):
+            _emit_dict_bindings(f, sym, value, scope, depth + 1)
+            continue
+        sources, refs, _ = _ir_extract_expr(f, value, scope)
+        _append_binding(
+            f,
+            sym,
+            getattr(value, "lineno", 1),
+            sources,
+            refs,
+            is_composite=_flatten_string_expr(value) is not None,
+        )
+
+
+def _append_binding(
+    f: _File,
+    symbol: str,
+    line: int,
+    sources: tuple[IrSource, ...],
+    refs: tuple[tuple[str, str, str], ...],
+    is_composite: bool = False,
+) -> None:
+    """Append an `IrBinding` for `symbol` from extracted `(sources, refs)`."""
+    if is_composite and (sources or refs):
+        f.facts.ir_bindings.append(
+            IrBinding(
+                f.repository,
+                f.rel,
+                "python",
+                symbol,
+                "composite",
+                line,
+                sources=sources,
+                parts=refs,
+            )
+        )
+    elif sources:
+        f.facts.ir_bindings.append(
+            IrBinding(f.repository, f.rel, "python", symbol, "source", line, sources=sources)
+        )
+    elif len(refs) == 1:
+        mod, target_sym, target_attr = refs[0]
+        f.facts.ir_bindings.append(
+            IrBinding(
+                f.repository,
+                f.rel,
+                "python",
+                symbol,
+                "alias",
+                line,
+                target_module=mod,
+                target_symbol=target_sym,
+                target_attr=target_attr,
+            )
+        )
+
+
+def _dataclass_field_value(f: _File, value: ast.expr | None) -> ast.expr | None:
+    """Unwrap a `@dataclass` field default or `field(default=...)` / `field(default_factory=lambda: ...)`."""
+    if value is None:
+        return None
+    if isinstance(value, ast.Call) and f.dotted(value.func) == "dataclasses.field":
+        default_val = _argument(value, "default")
+        if default_val is not None:
+            return default_val
+        factory = _argument(value, "default_factory")
+        if isinstance(factory, ast.Lambda):
+            return factory.body
+        return None
+    return value
+
+
+def _emit_ir_bindings(
+    f: _File,
+    visited: list[tuple[ast.AST, _Scope]],
+    module: _Scope,
+    factory_sinks: dict[int, str],
+) -> None:
+    """Emit `IrBinding` records for constants, settings, dataclasses, dicts, Flask config, and factories."""
+    # 1. Top-level constants, aliases, composite strings, nested dicts, and exported sinks.
+    for name, value in sorted(module.bound.items()):
+        if value is None:
+            continue
+        if isinstance(value, ast.Call) and id(value) in f.ir_sinks:
+            f.facts.ir_bindings.append(
+                IrBinding(
+                    f.repository,
+                    f.rel,
+                    "python",
+                    name,
+                    "sink",
+                    value.lineno,
+                    sink_id=f.ir_sinks[id(value)],
+                )
+            )
+            continue
+        if isinstance(value, ast.Dict):
+            _emit_dict_bindings(f, name, value, module)
+            continue
+        sources, refs, _ = _ir_extract_expr(f, value, module)
+        _append_binding(
+            f,
+            name,
+            getattr(value, "lineno", 1),
+            sources,
+            refs,
+            is_composite=_flatten_string_expr(value) is not None,
+        )
+    # 2. Pydantic BaseSettings classes, module instances, and factory functions returning a model.
+    for model in f.models.values():
+        if not model.version:
+            continue
+        owners: list[str] = [model.name]
+        for var_name, var_expr in sorted(module.bound.items()):
+            if var_expr is not None and _instance(f, var_expr, module) is model:
+                owners.append(var_name)
+        for fn_name, ret_ann in sorted(f.returns.items()):
+            if _model_in(f, ret_ann) is model:
+                owners.append(fn_name)
+        for field_name, reads in sorted(model.reads.items()):
+            if len(reads) != 1:
+                continue
+            ir_sources = (
+                IrSource(
+                    "read",
+                    f.facts.node(reads[0]),
+                    f"{model.name}.{field_name}",
+                    READER_SETTINGS,
+                    f.rel,
+                ),
+            )
+            for owner in owners:
+                f.facts.ir_bindings.append(
+                    IrBinding(
+                        f.repository,
+                        f.rel,
+                        "python",
+                        f"{owner}.{field_name}",
+                        "source",
+                        model.node.lineno,
+                        sources=ir_sources,
+                    )
+                )
+    # 3. @dataclass config classes and their module-level instances.
+    dataclasses_found: dict[
+        str, list[tuple[str, int, tuple[IrSource, ...], tuple[tuple[str, str, str], ...], bool]]
+    ] = {}
+    for node, scope in visited:
+        if not (isinstance(node, ast.ClassDef) and scope is module):
+            continue
+        is_dc = any(
+            f.dotted(dec.func if isinstance(dec, ast.Call) else dec) == "dataclasses.dataclass"
+            for dec in node.decorator_list
+        )
+        if not is_dc:
+            continue
+        fields_out: list[
+            tuple[str, int, tuple[IrSource, ...], tuple[tuple[str, str, str], ...], bool]
+        ] = []
+        for item in node.body:
+            if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                val = _dataclass_field_value(f, item.value)
+                if val is not None:
+                    srcs, refs, _ = _ir_extract_expr(f, val, module)
+                    if srcs or refs:
+                        fields_out.append(
+                            (
+                                item.target.id,
+                                item.lineno,
+                                srcs,
+                                refs,
+                                _flatten_string_expr(val) is not None,
+                            )
+                        )
+        if fields_out:
+            dataclasses_found[node.name] = fields_out
+            for fname, fline, srcs, refs, is_comp in fields_out:
+                _append_binding(f, f"{node.name}.{fname}", fline, srcs, refs, is_comp)
+    for var_name, var_expr in sorted(module.bound.items()):
+        if (
+            isinstance(var_expr, ast.Call)
+            and isinstance(var_expr.func, ast.Name)
+            and var_expr.func.id in dataclasses_found
+        ):
+            for fname, fline, srcs, refs, is_comp in dataclasses_found[var_expr.func.id]:
+                _append_binding(f, f"{var_name}.{fname}", fline, srcs, refs, is_comp)
+    # 4. Subscript assignments: `app.config["REDIS_URL"] = ...`, `cfg["mongo"] = uri`.
+    for node, scope in visited:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Subscript)
+            and scope is module
+        ):
+            root, parts = _unwind_access(node.targets[0])
+            if isinstance(root, ast.Name) and parts:
+                sym = ".".join([root.id, *parts])
+                sources, refs, _ = _ir_extract_expr(f, node.value, scope)
+                _append_binding(
+                    f, sym, node.lineno, sources, refs, _flatten_string_expr(node.value) is not None
+                )
+    # 5. Top-level factory & helper functions (supporting `return` and `yield`).
+    for call_id, fn_name in factory_sinks.items():
+        f.facts.ir_bindings.append(
+            IrBinding(
+                f.repository,
+                f.rel,
+                "python",
+                fn_name,
+                "sink",
+                1,
+                sink_id=f.ir_sinks[call_id],
+            )
+        )
+    for node, scope in visited:
+        if not (isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and scope is module):
+            continue
+        if node.name in factory_sinks.values():
+            continue
+        ret = _single_return_or_yield(node)
+        fn_scope = f.fn_scopes.get(id(node))
+        if ret is None or fn_scope is None:
+            continue
+        sources, refs, _ = _ir_extract_expr(f, ret, fn_scope)
+        if sources or refs:
+            _append_binding(
+                f,
+                node.name,
+                node.lineno,
+                sources,
+                refs,
+                is_composite=_flatten_string_expr(ret) is not None,
+            )
+
+
+def _unwind_receiver_chain(
+    f: _File, expr: ast.expr, scope: _Scope, depth: int = 0
+) -> tuple[ast.expr, tuple[str, ...], tuple[str, ...]]:
+    """Unwind method chain and literal subscripts across intermediate local variables."""
+    chain: list[str] = []
+    subscripts: list[str] = []
+    cur: ast.expr = expr
+    steps = 0
+    while steps < MAX_DOTTED:
+        steps += 1
+        if isinstance(cur, ast.Attribute):
+            if isinstance(cur.value, ast.Name) and cur.value.id == "self":
+                break
+            chain.append(cur.attr)
+            cur = cur.value
+        elif (
+            isinstance(cur, ast.Subscript)
+            and (key := _text(cur.slice)) is not None
+            and _PLAIN.fullmatch(key)
+        ):
+            subscripts.append(key)
+            cur = cur.value
+        elif isinstance(cur, ast.Name) and depth < MAX_HOPS:
+            found = scope.find_with_scope(cur.id)
+            if found is not None and isinstance(found[0], ast.Subscript | ast.Attribute):
+                cur = found[0]
+                scope = found[1]
+                depth += 1
+                continue
+            break
+        else:
+            break
+    chain.reverse()
+    subscripts.reverse()
+    return cur, tuple(subscripts), tuple(chain)
+
+
+def _resolve_receiver(
+    f: _File, root: ast.expr, scope: _Scope, depth: int = 0
+) -> tuple[str, str, bool] | None:
+    """Resolve receiver `root` to `(receiver_module, receiver_symbol, receiver_is_call)` or None."""
+    if depth >= MAX_HOPS:
+        return None
+    if isinstance(root, ast.Call):
+        if id(root) in f.ir_sinks:
+            return "", f.ir_sinks[id(root)], False
+        if isinstance(root.func, ast.Name):
+            if root.func.id in f.imported and scope.home(root.func.id) is f.module:
+                mod, sym = f.imported[root.func.id]
+                if mod.split(".", 1)[0] not in sys.stdlib_module_names:
+                    return mod, sym, True
+            elif scope.home(root.func.id) is f.module:
+                return "", root.func.id, True
+        return None
+    if (
+        isinstance(root, ast.Attribute)
+        and isinstance(root.value, ast.Name)
+        and root.value.id == "self"
+    ):
+        member = f.member(scope, root.attr)
+        if member is not None:
+            return _resolve_receiver(f, member[0], member[1], depth + 1)
+        return None
+    if isinstance(root, ast.Name):
+        if root.id in scope.depends:
+            dep_target = scope.depends[root.id]
+            if isinstance(dep_target, ast.Name):
+                if dep_target.id in f.imported and scope.home(dep_target.id) is f.module:
+                    mod, sym = f.imported[dep_target.id]
+                    if mod.split(".", 1)[0] not in sys.stdlib_module_names:
+                        return mod, sym, True
+                elif scope.home(dep_target.id) is f.module:
+                    return "", dep_target.id, True
+            elif (
+                isinstance(dep_target, ast.Attribute)
+                and isinstance(dep_target.value, ast.Name)
+                and dep_target.value.id in f.imported
+                and scope.home(dep_target.value.id) is f.module
+            ):
+                mod, sym = f.imported[dep_target.value.id]
+                if mod.split(".", 1)[0] not in sys.stdlib_module_names:
+                    target_mod = (
+                        (f"{mod}{sym}" if mod.endswith(".") else f"{mod}.{sym}") if sym else mod
+                    )
+                    return target_mod, dep_target.attr, True
+            return None
+        if root.id in f.imported and scope.home(root.id) is f.module:
+            mod, sym = f.imported[root.id]
+            if mod.split(".", 1)[0] not in sys.stdlib_module_names:
+                return mod, sym, False
+        found = scope.find_with_scope(root.id)
+        if found is not None:
+            return _resolve_receiver(f, found[0], found[1], depth + 1)
+    return None
+
+
+def _emit_ir_methods(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
+    """Emit `MethodCall` IR records for sink calls, subscript chains, DI receivers, and dynamic `getattr`."""
+    for node, scope in visited:
+        if not isinstance(node, ast.Call):
+            continue
+        # Dynamic dispatch: `getattr(client, name)` where `name` is not a literal string.
+        if (
+            f.dotted(node.func, scope) == "getattr"
+            and len(node.args) >= 2
+            and _text(node.args[1]) is None
+        ):
+            rec = _resolve_receiver(f, node.args[0], scope)
+            if rec is not None:
+                f.facts.ir_method_calls.append(
+                    MethodCall(
+                        f.repository,
+                        f.rel,
+                        node.lineno,
+                        "python",
+                        rec[0],
+                        rec[1],
+                        enclosing_routes=tuple(_routes_at(f, scope)),
+                        is_dynamic=True,
+                        dynamic_text=f"getattr({rec[1]}, ...)",
+                        receiver_is_call=rec[2],
+                    )
+                )
+            continue
+        if not isinstance(node.func, ast.Attribute):
+            continue
+        root, subscripts, chain = _unwind_receiver_chain(f, node.func, scope)
+        if not chain:
+            continue
+        rec = _resolve_receiver(f, root, scope)
+        if rec is None:
+            continue
+        f.facts.ir_method_calls.append(
+            MethodCall(
+                f.repository,
+                f.rel,
+                node.lineno,
+                "python",
+                rec[0],
+                rec[1],
+                chain,
+                subscripts,
+                tuple(_routes_at(f, scope)),
+                receiver_is_call=rec[2],
+            )
+        )
+
+
+def _emit_ir(f: _File, visited: list[tuple[ast.AST, _Scope]], module: _Scope) -> None:
+    """Emit language-agnostic per-file taint & call-graph IR facts for `crossfile.py`."""
+    factory_sinks = _emit_ir_sinks(f, visited, module)
+    _emit_ir_bindings(f, visited, module, factory_sinks)
+    _emit_ir_methods(f, visited)

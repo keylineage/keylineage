@@ -935,6 +935,10 @@ def _merge_facts(target: Facts, source: Facts) -> None:
     target.header_helpers_made.extend(source.header_helpers_made)
     target.header_helper_uses.extend(source.header_helper_uses)
     target.handed_on.update(source.handed_on)
+    target.ir_bindings.extend(source.ir_bindings)
+    target.ir_sink_calls.extend(source.ir_sink_calls)
+    target.ir_method_calls.extend(source.ir_method_calls)
+    target.ir_http_refs.extend(source.ir_http_refs)
     target.module_paths.update(source.module_paths)
     target.terraform_runs.extend(source.terraform_runs)
     for cm_id, entries in source.k8s_configmaps.items():

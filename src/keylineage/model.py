@@ -932,6 +932,108 @@ class SessionUse:
     header_helper: tuple[str, str, str] | None = None
 
 
+@dataclass(frozen=True, order=True)
+class IrSource:
+    """One AST-free credential source (env read, store read, settings field, or literal) in the per-file IR.
+
+    Zero-custody: `written` records only the reference form (e.g. `os.environ[MONGO_URI]`), never a
+    secret value. A literal credential sets `kind="literal"` with `node_id=""` and `written=""`.
+    """
+
+    kind: str  # "read" | "literal" | "computed"
+    node_id: str = ""
+    written: str = ""
+    reader: str = ""
+    file: str = ""
+
+
+@dataclass(frozen=True, order=True)
+class IrBinding:
+    """One language-agnostic value binding: constant, config field, dict entry, or factory return.
+
+    `kind` is one of:
+    - `"source"`: direct credential source(s) (`sources`)
+    - `"alias"`: references another symbol `(target_module, target_symbol, target_attr)` (`target_module == ""` for same file)
+    - `"call"`: return value of calling `(target_module, target_symbol, target_attr)`
+    - `"sink"`: constructs or returns the cataloged sink identified by `sink_id`
+    - `"composite"`: combines multiple symbolic `parts` and/or `sources` (e.g. connection string interpolation)
+    """
+
+    repository: str
+    file: str
+    language: str
+    symbol: str
+    kind: str
+    line: int = 1
+    sources: tuple[IrSource, ...] = ()
+    target_module: str = ""
+    target_symbol: str = ""
+    target_attr: str = ""
+    parts: tuple[tuple[str, str, str], ...] = ()
+    sink_id: str = ""
+
+
+@dataclass(frozen=True, order=True)
+class SinkArg:
+    """One credential-bearing argument passed to a cataloged `SinkCall`."""
+
+    param: str
+    sources: tuple[IrSource, ...] = ()
+    refs: tuple[tuple[str, str, str], ...] = ()
+    dynamic: bool = False
+
+
+@dataclass(frozen=True, order=True)
+class SinkCall:
+    """One invocation of a cataloged credential sink (`sinks.toml`) in a source file."""
+
+    repository: str
+    file: str
+    line: int
+    language: str
+    symbol: str
+    sink_id: str
+    args: tuple[SinkArg, ...] = ()
+    enclosing_routes: tuple[tuple[Node, str], ...] = ()
+    exported_as: str = ""
+    has_star_args: bool = False
+    stated_params: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, order=True)
+class MethodCall:
+    """One method or subscript-chain call on a receiver (client, factory result, DI param, or local)."""
+
+    repository: str
+    file: str
+    line: int
+    language: str
+    receiver_module: str
+    receiver_symbol: str
+    chain: tuple[str, ...] = ()
+    subscripts: tuple[str, ...] = ()
+    enclosing_routes: tuple[tuple[Node, str], ...] = ()
+    is_dynamic: bool = False
+    dynamic_text: str = ""
+    receiver_is_call: bool = False
+
+
+@dataclass(frozen=True, order=True)
+class HttpKeyRef:
+    """One HTTP call whose credential argument references a symbolic/cross-file binding."""
+
+    repository: str
+    file: str
+    line: int
+    language: str
+    how: str
+    method: str
+    host_name: str
+    path: str
+    refs: tuple[tuple[str, str, str], ...] = ()
+    routes: tuple[tuple[Node, str], ...] = ()
+
+
 @dataclass(frozen=True)
 class TerraformRun:
     """A workflow step that runs Terraform: where, and the organisation `GITHUB_OWNER` names there.
@@ -1037,6 +1139,11 @@ class Facts:
     header_helpers_made: list[HeaderHelperMade] = field(default_factory=list)
     header_helper_uses: list[HeaderHelperUse] = field(default_factory=list)
     handed_on: dict[tuple[str, str], dict[str, list[tuple[str, str]]]] = field(default_factory=dict)
+    # Language-agnostic per-file taint & call-graph IR, resolved to a fixpoint in `crossfile.py`.
+    ir_bindings: list[IrBinding] = field(default_factory=list)
+    ir_sink_calls: list[SinkCall] = field(default_factory=list)
+    ir_method_calls: list[MethodCall] = field(default_factory=list)
+    ir_http_refs: list[HttpKeyRef] = field(default_factory=list)
     # TypeScript: by the directory of each tsconfig.json or jsconfig.json, the directory bare module names are
     # resolved from (`baseUrl`, None when it states none) and its `paths`, each pattern with its targets as paths
     # from the tree's top.
