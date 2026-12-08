@@ -93,7 +93,8 @@ def test_a_place_a_key_is_sent_lights_no_call_to_anywhere_else(graph):
 
 def test_stores_stand_first_and_sent_to_precedes_endpoints():
     titles = re.findall(r'^  \["([^"]+)", \[', piece("const COLUMNS = [", "const DERIVED"), re.M)
-    assert titles[:4] == [
+    assert titles[:5] == [
+        "Templated config",
         "Stores",
         "Kubernetes Secrets",
         "Environment names",
@@ -101,6 +102,44 @@ def test_stores_stand_first_and_sent_to_precedes_endpoints():
     ]
     assert titles.index("Sent to") < titles.index("Endpoints")
     assert '(setters.has(node.id) ? "set in " : "")' in _TEMPLATE
+
+
+def test_templated_config_files_precede_stores_and_leave_reads_or_sets():
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node is not installed")
+    cols_def = piece("const TEMPLATE_EXT =", "// Files a name is set in")
+    in_col = piece("  const inColumn =", "  const known =")
+    nodes = [
+        {"id": "file:.env.template", "kind": "file", "attrs": {"path": ".env.template"}},
+        {
+            "id": "file:templates/.env.tmpl",
+            "kind": "file",
+            "attrs": {"path": "templates/.env.tmpl"},
+        },
+        {"id": "file:app/.env.example", "kind": "file", "attrs": {"path": "app/.env.example"}},
+        {"id": "file:app.py", "kind": "file", "attrs": {"path": "app.py"}},
+        {"id": "vault:secret/db#pw", "kind": "vault", "attrs": {}},
+        {"id": "env:.:DB_PW", "kind": "env", "attrs": {"name": "DB_PW"}},
+    ]
+    script = (
+        f"{cols_def}\n"
+        "const order = (a, b) => a.id.localeCompare(b.id);\n"
+        f"const nodes = {json.dumps(nodes)};\n"
+        f"{in_col}\n"
+        "console.log(JSON.stringify(used.map(([t, m]) => [t, m.map((n) => n.id)])));\n"
+    )
+    out = subprocess.check_output([node_bin, "-e", script], text=True)
+    used = json.loads(out)
+    assert [title for title, _ in used] == [
+        "Templated config",
+        "Stores",
+        "Environment names",
+        "Reads or sets a name",
+    ]
+    by_title = dict(used)
+    assert by_title["Templated config"] == ["file:.env.template", "file:templates/.env.tmpl"]
+    assert by_title["Reads or sets a name"] == ["file:app.py", "file:app/.env.example"]
 
 
 def test_clicking_a_secret_does_not_fan_out_through_shared_files(graph):
