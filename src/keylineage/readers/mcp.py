@@ -51,6 +51,7 @@ from ..model import (
     attrs,
     bounded,
     file_node,
+    is_sops_ciphertext,
     says_key,
 )
 from .python import _ENV_NAME, host, is_key_header
@@ -274,6 +275,7 @@ def _server(
             if (
                 is_key
                 and value
+                and not is_sops_ciphertext(value)
                 and not _BRACED.search(value)
                 and not (bare and _BARE.search(value))
             ):

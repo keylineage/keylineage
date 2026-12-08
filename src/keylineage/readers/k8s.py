@@ -47,6 +47,7 @@ from ..model import (
     avp,
     bounded,
     file_node,
+    is_sops_ciphertext,
     k8s_secret,
     literal_shape,
     vault_mount,
@@ -627,6 +628,7 @@ def _workload(c: _Context, obj: yaml.Node, kind: str, namespace: str, name: str)
                         and isinstance(value_node, yaml.ScalarNode)
                         and _ENV.fullmatch(env_name)
                         and "{{" not in value_node.value
+                        and not is_sops_ciphertext(value_node.value)
                     ):
                         raw = value_node.value
                         how = "handed-in" if "$(" in raw else ("literal" if raw else "empty")
@@ -806,6 +808,15 @@ def _secret(c: _Context, obj: yaml.Node, namespace: str, name: str) -> None:
                 )
             elif "{{" in value and "}}" in value:
                 c.unresolved(value_node, READER_SECRET, "value is templated", f"{section}.{key}")
+            elif is_sops_ciphertext(value):
+                c.edge(
+                    target,
+                    file_node(c.rel),
+                    "sealed-in-file",
+                    "",
+                    attrs(form="sops"),
+                    c.evidence(key_node, READER_SECRET, f"{section}.{key}"),
+                )
             else:
                 # The value itself is in the repository. Only its key name is recorded.
                 c.edge(
@@ -1113,7 +1124,7 @@ def _configmap(c: _Context, obj: yaml.Node) -> None:
         if not (isinstance(value_node, yaml.ScalarNode) and value_node.tag in _YAML_SCALAR_TAGS):
             continue
         raw = value_node.value
-        if "{{" in raw or "}}" in raw:
+        if "{{" in raw or "}}" in raw or is_sops_ciphertext(raw):
             continue
         if AVP_PLACEHOLDER.search(raw):
             continue

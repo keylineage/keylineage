@@ -65,6 +65,7 @@ SECRET_STORES = frozenset(
         "github-actions-secret",
         "gcp-secretmanager",
         "k8s-secret",
+        "sops",
     }
 )
 

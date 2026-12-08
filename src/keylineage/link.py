@@ -60,7 +60,16 @@ from .readers.actions import organisation_secret
 from .readers.actions import secret as github_secret
 from .readers.python import _ENV_NAME, KEY_HEADERS
 from .readers.python import env as env_node
-from .readers.written import GCP_LOCATION, GCP_PROJECT, GCP_SECRET, KV_NAME, KV_VAULT_URL
+from .readers.written import (
+    GCP_LOCATION,
+    GCP_PROJECT,
+    GCP_SECRET,
+    KV_NAME,
+    KV_VAULT_URL,
+)
+from .readers.written import (
+    READERS as WRITTEN_READERS,
+)
 from .walk import (
     YAML_EXTS,
     is_c_family,
@@ -73,6 +82,7 @@ from .walk import (
     repository_of,
 )
 
+_WRITTEN_MENTION_READERS = frozenset(reader.id for reader in WRITTEN_READERS)
 CONSUMES = frozenset({"env", "env-from", "mount", "image-pull"})
 BINDS = (
     "env",
@@ -169,6 +179,8 @@ _CONFIG_NOTES = frozenset(
         "dockerfile-not-read",
         "mcp-config-not-read",
         "mcp-config-partly-read",
+        "hcl-partly-parsed",
+        "sops-not-parsed",
     }
 )
 _TF_NOTES = frozenset({"terraform-partly-parsed", "terraform-not-read"})
@@ -308,16 +320,27 @@ def _drop_repeated_mentions(facts: Facts) -> None:
     placed = {
         (evidence.file, evidence.line, dst)
         for edge, found in facts.edges.items()
-        if edge.kind != "mentions" or edge.name
         for evidence in found
+        if edge.kind != "mentions"
+        or edge.name
+        or not edge.src.startswith("file:")
+        or evidence.reader not in _WRITTEN_MENTION_READERS
         for dst in (
             (edge.dst, edge.dst.split("#", 1)[0])
             if edge.dst.startswith("vault:") and "#" in edge.dst
             else (edge.dst,)
         )
     }
-    for edge in [edge for edge in facts.edges if edge.kind == "mentions" and not edge.name]:
-        kept = {e for e in facts.edges[edge] if (e.file, e.line, edge.dst) not in placed}
+    for edge in [
+        edge
+        for edge in facts.edges
+        if edge.kind == "mentions" and not edge.name and edge.src.startswith("file:")
+    ]:
+        kept = {
+            e
+            for e in facts.edges[edge]
+            if (e.file, e.line, edge.dst) not in placed or e.reader not in _WRITTEN_MENTION_READERS
+        }
         if kept:
             facts.edges[edge] = kept
         else:
@@ -443,13 +466,16 @@ def in_parts(name: str, words: set[str]) -> bool:
 
 
 def _binding_where(edge: Edge, evidence: Evidence) -> str:
-    """Describe where a single binding applies: its workload, workflow job, or file."""
-    if edge.src.startswith("workload:"):
+    """Describe where a single binding applies: its workload, Nomad task, workflow job, or file."""
+    if edge.src.startswith(("workload:", "nomad-task:")):
         return edge.src
     if edge.kind == "sets":
         job = dict(edge.attrs).get("job", "")
         if job:
             return f"{evidence.file} (job {job})"
+    env_sec = dict(edge.attrs).get("environment", "")
+    if env_sec:
+        return f"{evidence.file} ({env_sec})"
     return evidence.file
 
 
@@ -458,7 +484,7 @@ def _leads_to(
 ) -> frozenset[str]:
     """The store entries a binding's target holds: itself, when it is one; what fills a Kubernetes Secret, or its whole."""
     node = facts.nodes.get(target)
-    if node is not None and node.kind in _ALL_STORES:
+    if node is not None and node.kind in (_ALL_STORES | {"external", "avp", "sops"}):
         return frozenset({target})
     whole = part_of.get(target, target)
     return frozenset(fills.get(target, set()) | fills.get(whole, set()))
@@ -1056,7 +1082,9 @@ def _apply_vault(
     # only other namespaces than the probe's is not this probe's to join (L7).
     asked_in: dict[str, set[str]] = defaultdict(set)
     for edge in facts.edges:
-        if edge.kind in ("synced-from", "csi-object") and dict(edge.attrs).get("namespace"):
+        if edge.kind in ("synced-from", "csi-object", "mentions", "reads") and dict(edge.attrs).get(
+            "namespace"
+        ):
             asked_in[edge.dst].add(dict(edge.attrs)["namespace"])
     probed_in = probe["namespace"].strip("/") if isinstance(probe.get("namespace"), str) else None
     listed: dict[tuple[str, str], str] = {}
@@ -1498,7 +1526,10 @@ def _apply_aws(
     # secret of its name only there (the second audit, L8).
     asked_in: dict[str, set[str]] = defaultdict(set)
     for edge in facts.edges:
-        if edge.kind in ("synced-from", "csi-object") and dict(edge.attrs).get("region"):
+        if (
+            edge.kind in ("synced-from", "csi-object")
+            or (edge.kind == "mentions" and not edge.dst.startswith("aws-sm:arn:"))
+        ) and dict(edge.attrs).get("region"):
             asked_in[edge.dst].add(dict(edge.attrs)["region"])
     for node in references:
         found = dict(node.attrs)
@@ -2584,6 +2615,8 @@ def _store_own_name(kind: str, na: Mapping[str, object], node_id: str = "") -> s
         return (
             str(na["property"]) if na.get("property") else str(na.get("key", "")).rsplit("/", 1)[-1]
         )
+    if kind == "sops":
+        return str(na.get("key", "")).rsplit(".", 1)[-1]
     return ""
 
 
@@ -2622,6 +2655,8 @@ def _non_secret_store_name(node: Node, parents: set[str]) -> tuple[str, bool]:
         if na.get("property"):
             return na["property"], True
         return na.get("key", "").rsplit("/", 1)[-1], False
+    if kind == "sops":
+        return na.get("key", "").rsplit(".", 1)[-1], True
     return "", False
 
 

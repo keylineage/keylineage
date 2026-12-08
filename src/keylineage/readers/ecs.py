@@ -41,6 +41,7 @@ from ..model import (
     aws_secret,
     bounded,
     file_node,
+    is_sops_ciphertext,
     literal_shape,
 )
 from .k8s import child, compose, items, scalar
@@ -181,7 +182,7 @@ def _containers(
             ):
                 continue
             raw = value_node.value
-            if "{{" in raw or "}}" in raw:
+            if "{{" in raw or "}}" in raw or is_sops_ciphertext(raw):
                 continue
             how = "handed-in" if "${" in raw or "$(" in raw else ("literal" if raw else "empty")
             facts.places.add(

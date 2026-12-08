@@ -61,6 +61,8 @@ _FIELD_READERS = (
     "eso.external-secret",
     "csi.secret-provider-class",
     "vault.template-binding",
+    "vault.agent-template",
+    "nomad.template",
 )
 _SECRET_READERS = ("python.store-read", "vault.template-secret")
 # A word on a shell line: what stands before and after it.
@@ -618,7 +620,7 @@ def _line_edit(rel: str, raw: bytes, site: Site, old: Entry, new: Entry) -> list
         return [
             _span(rel, text, site.line, c, old.name, new.name, "config") for c in columns
         ] or "no <path:...#field> placeholder names it on that line"
-    if reader == "vault.template-binding":
+    if reader in ("vault.template-binding", "vault.agent-template", "nomad.template"):
         prefix = ".Data.data." if site.reference.kv2 else ".Data."
         pattern = re.compile(rf"{re.escape(prefix)}(?P<field>{re.escape(old.name)})(?![.\w-])")
         columns = [m.start("field") for m in pattern.finditer(line)]

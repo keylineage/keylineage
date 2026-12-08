@@ -22,7 +22,17 @@ import re
 import yaml
 
 from ..lines import LineIndex
-from ..model import Edge, Evidence, Facts, Place, Unresolved, bounded, file_node, literal_shape
+from ..model import (
+    Edge,
+    Evidence,
+    Facts,
+    Place,
+    Unresolved,
+    bounded,
+    file_node,
+    is_sops_ciphertext,
+    literal_shape,
+)
 from .k8s import compose
 from .written import key_vault_reference
 
@@ -457,7 +467,7 @@ def _record_place(
     stripped = value.strip()
     if _KV_PREFIX.match(stripped):
         return  # Key Vault reference: handled as a secret binding, never a plain config place
-    if "{{" in value or "}}" in value:
+    if "{{" in value or "}}" in value or is_sops_ciphertext(value):
         return
     if (
         _APP_CONFIG_PREFIX.match(stripped)

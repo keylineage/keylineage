@@ -36,6 +36,7 @@ from .walk import repository_of
 
 MAX_NAMED = 10  # the entries listed when what was asked for fits more than one
 NAMES = ("env", "shell-env")
+QUERYABLE_KINDS = ENTRY_KINDS | {"kms-key"}
 NOT_SEEN = ("not-visible", "not-probed")  # a GitHub secret stored nowhere that was listed
 NO_USE = "nothing that was read"
 POSSIBLY = "may hold the same key; not joined to this entry, and counted nowhere"
@@ -54,7 +55,8 @@ def entries(document: dict) -> list[str]:
     return sorted(
         str(node.get("id", ""))
         for node in document.get("nodes", [])
-        if node.get("kind") in ENTRY_KINDS and (node.get("attrs") or {}).get("automatic") != "yes"
+        if node.get("kind") in QUERYABLE_KINDS
+        and (node.get("attrs") or {}).get("automatic") != "yes"
     )
 
 
@@ -212,10 +214,27 @@ class _Walk:
                 elif self.kind(src) in NAMES and kind == "bound-to":
                     names[src].append(edge)
                 elif self.kind(src) == "k8s-secret":
-                    by_repository[self.repository("", (edge,))].append(
-                        _row(0, "fills", src, "", (edge,))
+                    if kind == "encrypted-with":
+                        by_repository[self.repository("", (edge,))].append(
+                            _row(0, "encrypts", src, "", (edge,))
+                        )
+                        sops_names: dict[str, list[dict]] = defaultdict(list)
+                        self.through(src, by_repository, sops_names)
+                        for env_id, bindings in sorted(sops_names.items()):
+                            by_repository[self.repository(env_id)] += self.name(env_id, bindings)
+                    else:
+                        by_repository[self.repository("", (edge,))].append(
+                            _row(0, "fills", src, "", (edge,))
+                        )
+                        self.through(src, by_repository, names)
+                elif self.kind(src) == "sops" and kind == "encrypted-with":
+                    by_repository[self.repository(src, (edge,))].append(
+                        _row(0, "encrypts", src, "", (edge,))
                     )
-                    self.through(src, by_repository, names)
+                    for b_edge in self.index.into.get(src, []):
+                        b_src = str(b_edge.get("src", ""))
+                        if b_edge.get("kind") == "bound-to" and self.kind(b_src) in NAMES:
+                            by_repository[self.repository(b_src)] += self.name(b_src, [b_edge])
                 else:
                     by_repository[self.repository(src, (edge,))].append(
                         _row(0, label, src, "", (edge,))
