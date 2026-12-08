@@ -4302,6 +4302,18 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('gcp-sm: verify lets gcloud log http', VERIFY, '    if read.command[0] == "gcloud":\n        plain["CLOUDSDK_CORE_LOG_HTTP"] = "false"\n', ''),
     ('gcp-sm: argv allows extra flags on gcloud access', 'src/keylineage/rotate/argv.py', '            ("secrets", "versions", "access", "latest"): _command("--secret --project --location"),\n', '            ("secrets", "versions", "access", "latest"): _command("--secret --project --location --flags-file"),\n'),
     ('gcp-sm: fanout gives the generic refusal', 'src/keylineage/rotate/fanout.py', '        if kind == "gcp-sm":\n            return _gcp_why_not(entry)\n', ''),
+    ('crossfile-sessions: cross-file sessions are not resolved', 'src/keylineage/crossfile.py', '    _resolve_sessions(facts, tree)\n', ''),
+    ('crossfile-sessions: sent-to drops made_in', 'src/keylineage/crossfile.py', '                    attrs(through=through, made_in=session.file),', '                    attrs(through=through),'),
+    ('crossfile-sessions: call-site header does not override session header', 'src/keylineage/crossfile.py', '        *((k, session.file) for k in session.keys if k.label.lower() not in own_labels),', '        *((k, session.file) for k in session.keys),'),
+    ('crossfile-sessions: per-call base_override is ignored', 'src/keylineage/crossfile.py', '    base = form.base_override if form.base_override is not None else session.base', '    base = session.base'),
+    ('crossfile-sessions: session-level literal attributes to use.file', 'src/keylineage/crossfile.py', '            src = file_node(origin_file)', '            src = file_node(use.file)'),
+    ('crossfile-sessions: header helper on imported session is not resolved', 'src/keylineage/crossfile.py', '    helper_resolved = _resolve_session_header_helper(facts, use, tree)', '    helper_resolved = None'),
+    ('crossfile-sessions: deep attribute chain on session is not skipped', 'src/keylineage/crossfile.py', '            if not isinstance(session, SessionMade) or len(rest) > 1:', '            if not isinstance(session, SessionMade):'),
+    ('crossfile-sessions: route calls edge is not emitted for imported session', 'src/keylineage/crossfile.py', '        for served, via in use.routes:\n            facts.edge(\n                Edge(facts.node(served), target.id, "calls", "", attrs(how=via, key=key_id)),', '        for served, via in ():\n            facts.edge(\n                Edge(facts.node(served), target.id, "calls", "", attrs(how=via, key=key_id)),'),
+    ('crossfile-sessions: python session mutations are not exported', PY, '        for _, _, mut_keys, mut_op_h, mut_op_a in session.mutations:\n            all_keys.extend(mut_keys)\n            op_h = op_h or mut_op_h\n            op_a = op_a or mut_op_a\n', ''),
+    ('crossfile-sessions: python send() on imported session is not recorded', PY, '    if verb == "send":\n        req = _prepared_request(f, _argument(node, "request", 0), scope)', '    if False:\n        req = _prepared_request(f, _argument(node, "request", 0), scope)'),
+    ('crossfile-sessions: js sessions are not exported', JS, '    _export_sessions(f)\n', ''),
+    ('crossfile-sessions: js direct session call forms are not generated', JS, '    if not call or (not has_member_tail and len(call) == 1):', '    if False:'),
 ]
 
 

@@ -834,6 +834,8 @@ def _merge_facts(target: Facts, source: Facts) -> None:
         target.kustomize_takes.setdefault(folder, set()).update(taken)
     target.clients_made.extend(source.clients_made)
     target.client_uses.extend(source.client_uses)
+    target.sessions_made.extend(source.sessions_made)
+    target.session_uses.extend(source.session_uses)
     target.header_helpers_made.extend(source.header_helpers_made)
     target.header_helper_uses.extend(source.header_helper_uses)
     target.handed_on.update(source.handed_on)

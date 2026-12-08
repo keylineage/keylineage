@@ -53,12 +53,17 @@ from .model import (
     Evidence,
     Facts,
     HeaderHelperMade,
+    SessionCallForm,
+    SessionKey,
+    SessionMade,
+    SessionUse,
     Unresolved,
     attrs,
     bounded,
+    file_node,
 )
 from .readers import javascript, python
-from .readers.python import endpoint, host, operation, provider
+from .readers.python import _place, endpoint, host, operation, provider
 
 MAX_HOPS = 4  # how many files a client may be handed on through
 # What a TypeScript or JavaScript source file ends with, in the order an import with no extension is tried.
@@ -77,9 +82,10 @@ SEVERAL = "a client is imported from a module that may be more than one file of 
 TOO_FAR = "a client is handed on through more files than are followed"
 NO_FILE = "a client is imported by a name that no tsconfig.json or jsconfig.json read here resolves to a file"
 
+Made = ClientMade | SessionMade
 Found = tuple[
-    ClientMade, tuple[str, ...]
-]  # the client a call is made on, and the names of the call after it
+    Made, tuple[str, ...]
+]  # the client or session a call is made on, and the names of the call after it
 
 
 class _Tree:
@@ -102,13 +108,16 @@ class _Tree:
                 self.folders[repository].add(folder)
                 self.modules_named[(repository, posixpath.basename(folder))].add(folder)
                 folder = posixpath.dirname(folder)
-        self.made: dict[tuple[str, str], dict[str, ClientMade]] = defaultdict(dict)
+        self.made: dict[tuple[str, str], dict[str, Made]] = defaultdict(dict)
         self.named: set[tuple[str, str]] = (
             set()
         )  # each name some file of a repository makes a client under
         for client in sorted(facts.clients_made):
             self.made[(client.repository, client.file)][client.name] = client
             self.named.add((client.repository, client.name))
+        for session in sorted(facts.sessions_made, key=lambda s: (s.repository, s.file, s.name)):
+            self.made[(session.repository, session.file)][session.name] = session
+            self.named.add((session.repository, session.name))
         self.helpers: dict[tuple[str, str], dict[str, HeaderHelperMade]] = defaultdict(dict)
         for helper in sorted(facts.header_helpers_made):
             self.helpers[(helper.repository, helper.file)][helper.name] = helper
@@ -317,8 +326,186 @@ def resolve(facts: Facts) -> None:
                 )
             )
         elif found is not None and found[1]:
-            _join(facts, use, *found)
+            client, call = found
+            if isinstance(client, ClientMade):
+                _join(facts, use, client, call)
+    _resolve_sessions(facts, tree)
     _resolve_header_helpers(facts, tree)
+
+
+def _session_use_key(use: SessionUse) -> tuple[object, ...]:
+    """Deterministic sort key for `SessionUse` without comparing `None` against `str`."""
+    return (
+        use.repository,
+        use.file,
+        use.line,
+        use.language,
+        use.module,
+        use.name,
+        use.call,
+        tuple((f.library, f.tail, f.method, f.url or "", f.base_override or "") for f in use.forms),
+    )
+
+
+def _resolve_session_header_helper(
+    facts: Facts, use: SessionUse, tree: _Tree
+) -> tuple[str, list[SessionKey]] | None:
+    """Resolve an optional Python imported header helper/dict passed to a cross-file session call."""
+    if use.header_helper is None:
+        return None
+    mod, sym_name, attr = use.header_helper
+    candidates = tree.modules(use.repository, use.file, mod)
+    if len(candidates) != 1:
+        return None
+    target_mod = candidates[0]
+    target_file = (
+        f"{target_mod}.py"
+        if f"{target_mod}.py" in tree.files[use.repository]
+        else f"{target_mod}/__init__.py"
+    )
+    sym = sym_name or attr
+    helper = tree.helpers.get((use.repository, target_file), {}).get(sym)
+    if helper is None:
+        return None
+    keys = [
+        SessionKey(f"headers[{hdr_name}]", "read", facts.nodes[key_id], written)
+        for key_id, hdr_name, written in helper.keys
+    ]
+    return helper.file, keys
+
+
+def _join_session(
+    facts: Facts,
+    use: SessionUse,
+    session: SessionMade,
+    tail: str,
+    form: SessionCallForm,
+    tree: _Tree,
+) -> None:
+    """Emit endpoint, sent-to, value-in-code, calls, and unresolved facts for one cross-file HTTP session call."""
+    reader_key, reader_route = READERS[use.language]
+    how = f"{session.maker}.{tail}" if tail else session.maker
+    base = form.base_override if form.base_override is not None else session.base
+    place = _place(form.url, base)
+    helper_resolved = _resolve_session_header_helper(facts, use, tree)
+    helper_file, helper_keys = helper_resolved if helper_resolved is not None else ("", [])
+    own_labels = {k.label.lower() for k in (*form.keys, *helper_keys)}
+    carried: list[tuple[SessionKey, str]] = [
+        *((k, session.file) for k in session.keys if k.label.lower() not in own_labels),
+        *((k, use.file) for k in form.keys),
+        *((k, helper_file) for k in helper_keys),
+    ]
+    opaque_auth = session.opaque_auth or form.opaque_auth
+    opaque_headers = session.opaque_headers or (form.opaque_headers and helper_resolved is None)
+    if opaque_auth:
+        facts.unresolved.add(
+            Unresolved(
+                use.file,
+                use.line,
+                reader_key,
+                "an HTTP call passes auth that cannot be read statically",
+                bounded(f"{how}(auth)"),
+            )
+        )
+    if (
+        opaque_headers
+        and place is not None
+        and not any(k.label.startswith("headers[") for k, _ in carried)
+    ):
+        facts.unresolved.add(
+            Unresolved(
+                use.file,
+                use.line,
+                reader_key,
+                "an HTTP call passes headers that cannot be read statically",
+                bounded(f"{how}(headers)"),
+            )
+        )
+    for key, origin_file in carried:
+        if place is None:
+            facts.unresolved.add(
+                Unresolved(
+                    use.file,
+                    use.line,
+                    reader_key,
+                    "a key is sent to a URL that is not written out",
+                    bounded(f"{how}({key.label})"),
+                )
+            )
+            continue
+        target = endpoint(form.method, *place)
+        shown = bounded(f"{form.method} {place[0]}{place[1]}")
+        if key.kind == "literal":
+            src = file_node(origin_file)
+            facts.node(src)
+            facts.edge(
+                Edge(src.id, facts.node(target), "value-in-code"),
+                Evidence(
+                    use.file, use.line, reader_key, bounded(f"{how}({key.label}=<a literal>)")
+                ),
+            )
+            key_id = ""
+        elif key.node is not None:
+            key_id = facts.node(key.node)
+            through = f"{how}({key.label}"
+            facts.edge(
+                Edge(
+                    key_id,
+                    facts.node(target),
+                    "sent-to",
+                    "",
+                    attrs(through=through, made_in=session.file),
+                ),
+                Evidence(use.file, use.line, reader_key, bounded(f"{through}=<{key.written}>)")),
+            )
+        else:
+            facts.unresolved.add(
+                Unresolved(
+                    use.file,
+                    use.line,
+                    reader_key,
+                    "the key passed here is computed or comes from further away",
+                    bounded(f"{how}({key.label}=...)"),
+                )
+            )
+            continue
+        facts.edge(
+            Edge(target.id, facts.node(host(place[0])), "on"),
+            Evidence(use.file, use.line, reader_key, shown),
+        )
+        for served, via in use.routes:
+            facts.edge(
+                Edge(facts.node(served), target.id, "calls", "", attrs(how=via, key=key_id)),
+                Evidence(use.file, use.line, reader_route, shown),
+            )
+
+
+def _resolve_sessions(facts: Facts, tree: _Tree) -> None:
+    """Join each call on an imported HTTP session to the session another file of its repository makes."""
+    for use in sorted(set(facts.session_uses), key=_session_use_key):
+        found = tree.find(use.repository, use.file, use.language, use.module, use.name, use.call)
+        if isinstance(found, str):
+            label = ".".join([part for part in (use.name, *use.call) if part])
+            facts.unresolved.add(
+                Unresolved(
+                    use.file,
+                    use.line,
+                    READERS[use.language][0],
+                    found,
+                    bounded(f"{use.module}: {label}"),
+                )
+            )
+        elif found is not None:
+            session, rest = found
+            if not isinstance(session, SessionMade) or len(rest) > 1:
+                continue
+            tail = rest[0] if rest else ""
+            form = next(
+                (f for f in use.forms if f.library == session.library and f.tail == tail),
+                None,
+            )
+            if form is not None:
+                _join_session(facts, use, session, tail, form, tree)
 
 
 def _resolve_header_helpers(facts: Facts, tree: _Tree) -> None:
