@@ -151,6 +151,7 @@ h1 { font-size: 17px; margin: 0; font-weight: 650; }
 .controls { margin-left: auto; display: flex; gap: 8px; align-items: center; }
 .toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: var(--muted); cursor: pointer; }
 .toggle[hidden] { display: none; }
+.toggle:has(input:disabled) { opacity: .65; cursor: default; }
 select { max-width: 260px; }
 select, input[type=search] { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit; }
 input[type=search] { min-width: 220px; }
@@ -178,6 +179,7 @@ button.copy { font: 12px system-ui, sans-serif; padding: 2px 8px; border: 1px so
 .tag { display: inline-block; font-size: 11.5px; padding: 0 6px; border-radius: 9px; background: var(--warn-soft); color: var(--warn); margin-right: 6px; }
 .tag.ok { background: var(--ok-soft); color: var(--ok); }
 .tag.bad { background: var(--bad-soft); color: var(--bad); }
+.tag.muted { background: var(--bg); color: var(--muted); border: 1px solid var(--line); }
 .group { border-radius: 8px; padding: 8px 10px; margin: 8px 0; border: 1px solid var(--line); }
 .group > summary { cursor: pointer; font-weight: 650; }
 .group.dead > summary { color: var(--warn); }
@@ -194,6 +196,8 @@ svg { display: block; }
 .repository-title { font-size: 11.5px; fill: var(--muted); font-weight: 600; }
 .node { cursor: pointer; }
 .node:focus-visible rect { stroke: var(--accent); stroke-width: 2; }
+.node.non-secret rect { stroke-dasharray: 2 2; }
+.node.config-in-secret rect { stroke: var(--warn); stroke-dasharray: 4 2; fill: var(--warn-soft); }
 .node.naming-ok rect { stroke: var(--ok); fill: var(--ok-soft); }
 .node.naming-bad rect { stroke: var(--bad); fill: var(--bad-soft); }
 .node.gap rect { stroke: var(--warn); fill: var(--warn-soft); }
@@ -217,6 +221,7 @@ svg.searching .node:not(.hit) { opacity: .22; }
   <h1>__TITLE__</h1>
   <span id="counts"></span>
   <div class="controls">
+    <label class="toggle" id="config-in-secrets-wrap" hidden><input id="show-config-in-secrets" type="checkbox"><span id="config-in-secrets-label"></span></label>
     <label class="toggle" id="non-secret-wrap" hidden><input id="show-non-secrets" type="checkbox"><span id="non-secret-label"></span></label>
     <details id="repositories" class="picker" hidden><summary id="chosen"></summary><div class="choices"><button id="compare-all" class="link" type="button">Compare all</button> &middot; <button id="clear-repos" class="link" type="button">Clear</button><fieldset id="repository-list"><legend>Tick one to see it alone, or more to see what they share</legend></fieldset></div></details>
     <select id="naming" aria-label="Key naming" hidden></select>
@@ -363,21 +368,60 @@ function shown(chosen) {
 const canvas = document.getElementById("canvas"), side = document.getElementById("side");
 const picker = document.getElementById("repositories"), chosenSummary = document.getElementById("chosen"), repositoryList = document.getElementById("repository-list"), namingFilter = document.getElementById("naming");
 const nonSecretWrap = document.getElementById("non-secret-wrap"), showNonSecretsBox = document.getElementById("show-non-secrets"), nonSecretLabel = document.getElementById("non-secret-label");
-let svg, nodeShapes = new Map(), edgeShapes = [], outOf = new Map(), into = new Map(), carrying = new Map(), current = "", namingMode = "", showNonSecrets = false, goneWithNonSecrets = new Set();
+const configInSecretsWrap = document.getElementById("config-in-secrets-wrap"), showConfigInSecretsBox = document.getElementById("show-config-in-secrets"), configInSecretsLabel = document.getElementById("config-in-secrets-label");
+let svg, nodeShapes = new Map(), edgeShapes = [], outOf = new Map(), into = new Map(), carrying = new Map(), current = "", namingMode = "", showNonSecrets = false, showConfigInSecrets = false, goneWithNonSecrets = new Set();
 // The repositories ticked: none is all of them, one is that one alone (`current`), more is a comparison.
 let chosen = [], onlyShared = false;
 const comparing = () => chosen.length >= 2;
 const ownName = (repository) => repository === "." ? "the tree's top (.)" : last(repository);
 
+const STORE_NON_SECRET_KINDS = new Set([
+  "vault", "aws-secretsmanager", "aws-ssm", "azure-keyvault", "databricks",
+  "avp", "external", "github-actions-secret", "gcp-secretmanager", "k8s-secret",
+]);
 const nonSecretIds = new Set([
   ...allNodes.filter((n) => (n.attrs || {}).non_secret === "yes").map((n) => n.id),
   ...(DATA.non_secrets || []),
 ]);
-if (nonSecretIds.size) {
-  nonSecretWrap.hidden = false;
-  nonSecretLabel.textContent = "Show non-secrets (" + nonSecretIds.size + ")";
-  showNonSecretsBox.addEventListener("change", () => { showNonSecrets = showNonSecretsBox.checked; draw(); overview(); });
+const NOT_HELD_GAPS = new Set(["not-in-store", "scope-not-listed"]);
+const notHeldIds = new Set(gaps.filter((g) => NOT_HELD_GAPS.has(g.kind)).map((g) => g.node));
+const configInSecretStoreIds = new Set(
+  allNodes.filter((n) => STORE_NON_SECRET_KINDS.has(n.kind) && (n.attrs || {}).non_secret === "yes" && !notHeldIds.has(n.id)).map((n) => n.id)
+);
+const configInSecretVisibleIds = new Set(configInSecretStoreIds);
+for (const edge of allEdges) {
+  if (edge.kind === "bound-to" && configInSecretStoreIds.has(edge.dst) && nonSecretIds.has(edge.src)) {
+    configInSecretVisibleIds.add(edge.src);
+  }
 }
+function configInSecretFor(baseKeep) {
+  const stores = new Set();
+  for (const id of configInSecretStoreIds) if (baseKeep.has(id)) stores.add(id);
+  const visible = new Set(stores);
+  if (stores.size) {
+    for (const edge of allEdges) {
+      if (edge.kind === "bound-to" && stores.has(edge.dst) && baseKeep.has(edge.src) && nonSecretIds.has(edge.src)) {
+        visible.add(edge.src);
+      }
+    }
+  }
+  return { stores, visible };
+}
+function updateNonSecretControls(baseKeep) {
+  let scopedNonSecrets = 0;
+  for (const id of nonSecretIds) if (baseKeep.has(id)) scopedNonSecrets += 1;
+  const scopedConfig = configInSecretFor(baseKeep);
+  nonSecretWrap.hidden = scopedNonSecrets === 0;
+  nonSecretLabel.textContent = "Show non-secrets (" + scopedNonSecrets + ")";
+  showNonSecretsBox.checked = showNonSecrets;
+  configInSecretsWrap.hidden = scopedConfig.stores.size === 0;
+  configInSecretsLabel.textContent = "Show config in secrets (" + scopedConfig.stores.size + ")";
+  showConfigInSecretsBox.checked = showNonSecrets || showConfigInSecrets;
+  showConfigInSecretsBox.disabled = showNonSecrets;
+  return scopedConfig;
+}
+showNonSecretsBox.addEventListener("change", () => { showNonSecrets = showNonSecretsBox.checked; draw(); overview(); });
+showConfigInSecretsBox.addEventListener("change", () => { showConfigInSecrets = showConfigInSecretsBox.checked; draw(); overview(); });
 
 const NAMING_LABELS = {
   rename: "Ready to rename",
@@ -516,8 +560,11 @@ function draw() {
   const found = sharedNow(), marked = sharedIds(found);
   let baseKeep = shown(chosen);
   if (onlyShared) baseKeep = onlyWhatTheyShare(baseKeep, found);
+  const scopedConfig = updateNonSecretControls(baseKeep);
+  goneWithNonSecrets = new Set();
   if (!showNonSecrets && nonSecretIds.size) {
-    const hidden = new Set([...nonSecretIds].filter((id) => baseKeep.has(id)));
+    const keepConfig = typeof showConfigInSecrets !== "undefined" && showConfigInSecrets ? scopedConfig.visible : null;
+    const hidden = new Set([...nonSecretIds].filter((id) => baseKeep.has(id) && (!keepConfig || !keepConfig.has(id))));
     for (const id of hidden) baseKeep.delete(id);
     // A link of any kind to what is still shown keeps a file, a route or a workload: a file a Secret is sealed in stays, though every name set in it is hidden.
     const linked = new Set(), bare = new Set();
@@ -608,7 +655,8 @@ function draw() {
     const at = position.get(node.id);
     const nInfo = namingNodes[node.id];
     const namingClass = nInfo ? (nInfo.compliant ? " naming-ok" : " naming-bad") : "";
-    const group = make("g", { class: "node" + namingClass + (gapsOf.has(node.id) ? " gap" : "") + (marked.has(node.id) ? " shared" : ""), tabindex: 0, role: "button", transform: "translate(" + at.x + "," + at.y + ")" });
+    const nonSecretClass = configInSecretStoreIds.has(node.id) ? " config-in-secret" : nonSecretIds.has(node.id) ? " non-secret" : "";
+    const group = make("g", { class: "node" + nonSecretClass + namingClass + (gapsOf.has(node.id) ? " gap" : "") + (marked.has(node.id) ? " shared" : ""), tabindex: 0, role: "button", transform: "translate(" + at.x + "," + at.y + ")" });
     group.append(make("rect", { width: WIDTH, height: BOX, rx: 6 }), make("text", { x: 8, y: 15 }, short(label(node), LETTERS)), make("title", {}, node.id));
     group.addEventListener("click", () => pick(node.id));
     group.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(node.id); } });
@@ -1066,9 +1114,16 @@ function pick(id) {
   const node = byId.get(id);
   if (!node) return;
   if (!nodeShapes.has(id)) {
-    if ((nonSecretIds.has(id) || goneWithNonSecrets.has(id)) && !showNonSecrets) { showNonSecrets = true; showNonSecretsBox.checked = true; }
-    if (naming) namingMode = "";
-    if (chosen.length || onlyShared) { onlyShared = false; choose([]); } else { if (naming) populateNamingFilter(); draw(); }
+    if (!showNonSecrets) {
+      if (configInSecretVisibleIds.has(id)) {
+        if (!showConfigInSecrets) { showConfigInSecrets = true; showConfigInSecretsBox.checked = true; draw(); }
+      } else if (nonSecretIds.has(id) || goneWithNonSecrets.has(id)) {
+        showNonSecrets = true; showNonSecretsBox.checked = true; draw();
+      }
+    }
+    if (!nodeShapes.has(id) && naming && namingMode) { namingMode = ""; populateNamingFilter(); draw(); }
+    if (!nodeShapes.has(id) && (chosen.length || onlyShared)) { onlyShared = false; choose([]); }
+    if (!nodeShapes.has(id) && (nonSecretIds.has(id) || goneWithNonSecrets.has(id)) && !showNonSecrets) { showNonSecrets = true; showNonSecretsBox.checked = true; draw(); }
   }
   const [after, afterEdges] = reach(id, outOf, "dst"), [before, beforeEdges] = reach(id, into, "src");
   for (const [nodeId, shape] of nodeShapes) shape.classList.toggle("on", after.has(nodeId) || before.has(nodeId));
@@ -1078,6 +1133,15 @@ function pick(id) {
   const back = make("button", { class: "link", type: "button" }, "\\u2190 the audit");
   back.addEventListener("click", clear);
   side.append(back, make("h2", {}, "Selected"), make("div", { id: "picked" }, id), make("p", { class: "kind" }, node.kind + (repositoryOf(node) ? " \\u00b7 " + repositoryOf(node) : "")));
+  if (configInSecretStoreIds.has(id)) {
+    const line = make("p");
+    line.append(make("span", { class: "tag" }, "config in secrets"), document.createTextNode("Stored in a secret store, looks like non-secret configuration."));
+    side.append(line);
+  } else if (nonSecretIds.has(id)) {
+    const line = make("p");
+    line.append(make("span", { class: "tag muted" }, "non-secret config"), document.createTextNode(configInSecretVisibleIds.has(id) ? "Environment name bound to non-secret config stored in a secret store." : "Plain non-secret configuration, hidden from the default view."));
+    side.append(line);
+  }
   for (const gap of gapsOf.get(id) || []) {
     const line = make("p");
     line.append(make("span", { class: "tag" }, gap.kind), document.createTextNode(gap.detail || ""));
@@ -1095,7 +1159,8 @@ function pick(id) {
     for (const [key, value] of attributes) list.append(make("li", { class: "mono" }, key + " = " + value));
     side.append(list);
   }
-  nodeShapes.get(id).scrollIntoView({ block: "nearest", inline: "nearest" });
+  const pickedShape = nodeShapes.get(id);
+  if (pickedShape && pickedShape.scrollIntoView) pickedShape.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 function clear() {

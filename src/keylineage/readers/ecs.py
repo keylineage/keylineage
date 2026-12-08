@@ -34,19 +34,30 @@ from ..model import (
     Evidence,
     Facts,
     Node,
+    Place,
     Unresolved,
     attrs,
     aws_parameter,
     aws_secret,
     bounded,
     file_node,
+    literal_shape,
 )
 from .k8s import child, compose, items, scalar
 from .written import AWS_ID, SSM_NAME
 
 READER = "ecs.task-definition"
+READER_ENV = "ecs.environment"
 TRIGGER = re.compile(r"[\"']?[Cc]ontainerDefinitions[\"']?[ \t]*:")
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,255}")
+_YAML_SCALAR_TAGS = frozenset(
+    {
+        "tag:yaml.org,2002:str",
+        "tag:yaml.org,2002:int",
+        "tag:yaml.org,2002:float",
+        "tag:yaml.org,2002:bool",
+    }
+)
 _SM = re.compile(
     r"arn:(?:aws|aws-cn|aws-us-gov):secretsmanager:(?P<region>[a-z]{2}(?:-[a-z]{1,12}){1,3}-\d):"
     r"\d{12}:secret:(?P<name>[A-Za-z0-9/_+=.@-]{1,512})"
@@ -70,21 +81,24 @@ def is_candidate(rel: str, text: str) -> bool:
     )
 
 
-def read(rel: str, text: str, facts: Facts, index: LineIndex) -> None:
-    """Bind each container's secret names, in every task definition in the file.
+def read(rel: str, text: str, facts: Facts, index: LineIndex, repository: str = ".") -> None:
+    """Bind each container's secret names and record plain environment shapes in every task definition.
 
     Args:
         rel: The file's repository-relative POSIX path.
         text: The file's text.
         facts: The facts to record what is read in.
         index: The line index of the text, to give each fact its line.
+        repository: The repository the file belongs to.
     """
     documents, _ = compose(text)
     for document in documents:
-        _document(rel, document, facts, index)
+        _document(rel, document, facts, index, repository)
 
 
-def _document(rel: str, document: yaml.Node, facts: Facts, index: LineIndex) -> None:
+def _document(
+    rel: str, document: yaml.Node, facts: Facts, index: LineIndex, repository: str
+) -> None:
     definitions = child(document, "containerDefinitions")
     whole = child(document, "taskDefinition")
     if definitions is None and whole is not None:
@@ -92,7 +106,13 @@ def _document(rel: str, document: yaml.Node, facts: Facts, index: LineIndex) -> 
     if definitions is not None:
         family = scalar(child(document, "family"))
         _containers(
-            rel, family, definitions, ("name", "secrets", "name", "valueFrom"), facts, index
+            rel,
+            family,
+            definitions,
+            ("name", "secrets", "environment", "name", "valueFrom", "value"),
+            facts,
+            index,
+            repository,
         )
     resources = child(document, "Resources")
     if isinstance(resources, yaml.MappingNode):
@@ -104,9 +124,10 @@ def _document(rel: str, document: yaml.Node, facts: Facts, index: LineIndex) -> 
                     rel,
                     family,
                     child(properties, "ContainerDefinitions"),
-                    ("Name", "Secrets", "Name", "ValueFrom"),
+                    ("Name", "Secrets", "Environment", "Name", "ValueFrom", "Value"),
                     facts,
                     index,
+                    repository,
                 )
 
 
@@ -114,15 +135,16 @@ def _containers(
     rel: str,
     family: str,
     definitions: yaml.Node | None,
-    keys: tuple[str, str, str, str],
+    keys: tuple[str, str, str, str, str, str],
     facts: Facts,
     index: LineIndex,
+    repository: str,
 ) -> None:
-    container_key, secrets_key, name_key, value_key = keys
+    container_key, secrets_key, env_key, name_key, value_from_key, value_key = keys
     for container in items(definitions):
         container_name = scalar(child(container, container_key))
         for secret in items(child(container, secrets_key)):
-            name_node, value_node = child(secret, name_key), child(secret, value_key)
+            name_node, value_node = child(secret, name_key), child(secret, value_from_key)
             name, value = scalar(name_node), scalar(value_node)
             at = value_node or secret
             line = index.line_of(at.start_mark.index)
@@ -147,6 +169,34 @@ def _containers(
                     tuple(sorted((*edge_attrs, ("container", container_name), ("family", family)))),
                 ),
                 Evidence(rel, line, READER, bounded(f"{name} <- {value}")),
+            )
+        for env_item in items(child(container, env_key)):
+            name_node, value_node = child(env_item, name_key), child(env_item, value_key)
+            if not (
+                isinstance(name_node, yaml.ScalarNode)
+                and name_node.tag in _YAML_SCALAR_TAGS
+                and _ENV.fullmatch(name_node.value)
+                and isinstance(value_node, yaml.ScalarNode)
+                and value_node.tag in _YAML_SCALAR_TAGS
+            ):
+                continue
+            raw = value_node.value
+            if "{{" in raw or "}}" in raw:
+                continue
+            how = "handed-in" if "${" in raw or "$(" in raw else ("literal" if raw else "empty")
+            facts.places.add(
+                Place(
+                    repository,
+                    name_node.value,
+                    how,
+                    Evidence(
+                        rel,
+                        index.line_of(value_node.start_mark.index),
+                        READER_ENV,
+                        bounded(f"{name_node.value}=<{how}>"),
+                    ),
+                    literal_shape(raw) if how == "literal" else "",
+                )
             )
 
 

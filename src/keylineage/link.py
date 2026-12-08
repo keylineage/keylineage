@@ -11,6 +11,7 @@ import posixpath
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -22,6 +23,7 @@ from .model import (
     MARKER_KEY,
     PROBE_NAME,
     SCHEMA,
+    VALUE_SHAPE_LABELS,
     VAULT_MAX_DEPTH,
     Attrs,
     Edge,
@@ -2527,6 +2529,65 @@ def _copies(facts: Facts, probes: Sequence[dict], stated: dict | None) -> list[d
     return gaps
 
 
+def _store_own_name(kind: str, na: Mapping[str, object], node_id: str = "") -> str:
+    """The leaf entry or field name of a store node, ignoring parent status."""
+    if kind == "github-actions-secret":
+        if na.get("automatic") == "yes":
+            return ""
+        return str(na.get("name", "")) or (node_id.rsplit(":", 1)[-1] if ":" in node_id else "")
+    if kind == "k8s-secret":
+        return str(na.get("key", ""))
+    if kind == "vault":
+        if na.get("field"):
+            return str(na["field"])
+        found = str(na.get("key") or na.get("path", "")).rsplit("/", 1)[-1]
+        if found:
+            return found
+        if "#" in node_id:
+            return node_id.split("#", 1)[1]
+        return node_id.split("]", 1)[-1].rsplit("/", 1)[-1] if ":" in node_id else ""
+    if kind == "aws-secretsmanager":
+        if na.get("json_key"):
+            return str(na["json_key"])
+        found = str(na.get("secret_id", "")).rsplit("/", 1)[-1]
+        if found:
+            return found
+        if "#" in node_id:
+            return node_id.split("#", 1)[1]
+        return (
+            node_id.split(":", 1)[-1].split("]", 1)[-1].rsplit("/", 1)[-1] if ":" in node_id else ""
+        )
+    if kind == "aws-ssm":
+        found = str(na.get("name", "")).rsplit("/", 1)[-1]
+        if found:
+            return found
+        return (
+            node_id.split(":", 1)[-1].split("]", 1)[-1].rsplit("/", 1)[-1] if ":" in node_id else ""
+        )
+    if kind == "azure-keyvault":
+        if na.get("object_type", "secret") != "secret":
+            return ""
+        if "/certificate:" in node_id or "/key:" in node_id:
+            return ""
+        return str(na.get("name", "")) or (node_id.rsplit("/", 1)[-1] if "/" in node_id else "")
+    if kind == "gcp-secretmanager":
+        return str(na.get("name", "")) or (
+            node_id.split(":", 1)[-1].rsplit("/", 1)[-1] if ":" in node_id else ""
+        )
+    if kind in ("databricks", "avp"):
+        found = str(na.get("key", ""))
+        if found:
+            return found
+        if "#" in node_id:
+            return node_id.split("#", 1)[1]
+        return node_id.rsplit("/", 1)[-1] if "/" in node_id else ""
+    if kind == "external":
+        return (
+            str(na["property"]) if na.get("property") else str(na.get("key", "")).rsplit("/", 1)[-1]
+        )
+    return ""
+
+
 def _non_secret_store_name(node: Node, parents: set[str]) -> tuple[str, bool]:
     """The plain entry or field name of a store node eligible for non-secret tagging, and whether its name alone may decide.
 
@@ -2580,6 +2641,248 @@ def _non_secret_store_name(node: Node, parents: set[str]) -> tuple[str, bool]:
             return prop, True
         return whole, False
     return "", False
+
+
+def credential_sinks(document: Mapping[str, object]) -> set[str]:
+    """Graph node ids proven to reach a credential sink or carry a known credential shape.
+
+    Mirrors `_mark_non_secrets` on a serialized graph document, including propagation across
+    `bound-to`, `synced-from`, and `in-secret` edges (plus downstream propagation from any node
+    already annotated with a `credential:*` `value_shape`).
+
+    Args:
+        document: A graph document.
+
+    Returns:
+        The set of node ids that must never be demoted to `non_secret`.
+    """
+    raw_nodes = document.get("nodes", [])
+    nodes_by_id = (
+        {str(n.get("id", "")): n for n in raw_nodes if isinstance(n, dict)}
+        if isinstance(raw_nodes, list)
+        else {}
+    )
+    sinks: set[str] = set()
+    cred_links: dict[str, set[str]] = defaultdict(set)
+    downstream_links: dict[str, set[str]] = defaultdict(set)
+    fields: dict[str, set[str]] = defaultdict(set)
+    copies: set[str] = set()
+    raw_edges = document.get("edges", [])
+    for edge in raw_edges if isinstance(raw_edges, list) else ():
+        if not isinstance(edge, dict):
+            continue
+        kind = str(edge.get("kind", ""))
+        src, dst = str(edge.get("src", "")), str(edge.get("dst", ""))
+        raw_ea = edge.get("attrs")
+        ea: dict[str, object] = raw_ea if isinstance(raw_ea, dict) else {}
+        if (
+            kind == "reads"
+            and str(ea.get("how", "")).startswith("with ")
+            and says_key(str(ea["how"])[5:])
+        ):
+            sinks.add(dst)
+        elif kind == "sent-to":
+            through = str(ea.get("through", ""))
+            dst_node = nodes_by_id.get(dst)
+            dst_kind = str(dst_node.get("kind", "")) if dst_node is not None else ""
+            if (
+                (through.startswith("with ") and says_key(through[5:]))
+                or dst_kind in ("provider", "endpoint", "operation", "pinecone-index")
+                or (dst_kind == "host" and any(h in through.lower() for h in KEY_HEADERS))
+            ):
+                sinks.add(src)
+        elif kind in ("bound-to", "synced-from", "in-secret"):
+            cred_links[src].add(dst)
+            if kind == "in-secret":
+                fields[dst].add(src)
+                downstream_links[src].add(dst)
+            else:
+                cred_links[dst].add(src)
+                downstream_links[dst].add(src)
+        elif kind == "copy-of":
+            copies.add(src)
+    for nid in nodes_by_id:
+        if "#" in nid:
+            fields[nid.rsplit("#", 1)[0]].add(nid)
+    for copied in copies:
+        sinks |= {copied} | fields.get(copied, set())
+    queue = list(sinks)
+    while queue:
+        for nxt in cred_links.get(queue.pop(), ()):
+            if nxt not in sinks:
+                sinks.add(nxt)
+                queue.append(nxt)
+    cred_shaped = {
+        nid
+        for nid, node in nodes_by_id.items()
+        if isinstance(node.get("attrs"), dict)
+        and str(node["attrs"].get("value_shape", "")).startswith("credential:")
+    }
+    queue = list(cred_shaped)
+    seen = set(cred_shaped)
+    while queue:
+        cur = queue.pop()
+        sinks.add(cur)
+        for nxt in downstream_links.get(cur, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                queue.append(nxt)
+    return sinks
+
+
+def apply_value_shapes(document: dict, shapes: Mapping[str, str]) -> dict:
+    """Return a copy of `document` annotated with remote `value_shape` classifications and updated `non_secret` tags.
+
+    Never stores raw secret values, prefixes, digests, or lengths. Never demotes entries whose shape
+    is `credential:*`, `unknown`, or `mixed`, entries in credential sinks, entries whose name
+    `says_key` or matches a reviewed `vendor_key`, or multi-key parents with non-config children.
+    When an entry is classified `credential:*`, strips any pre-existing `non_secret` tag on it and
+    propagates stripping across `in-secret` (`field -> parent`), reverse `synced-from`
+    (`store -> k8s-secret`), and reverse `bound-to` (`store/k8s-secret -> env`).
+
+    Args:
+        document: A graph document (not mutated).
+        shapes: Mapping of graph node ids to validated labels in `VALUE_SHAPE_LABELS`.
+
+    Returns:
+        A new graph document with `value_shape` annotations and updated `non_secret` flags.
+    """
+    for nid, label_value in shapes.items():
+        if not isinstance(nid, str) or label_value not in VALUE_SHAPE_LABELS:
+            raise ValueError(f"unknown value shape {bounded(str(label_value))!r}")
+    out = deepcopy(document)
+    nodes_by_id: dict[str, dict] = {
+        str(node["id"]): node
+        for node in out.get("nodes", [])
+        if isinstance(node, dict) and "id" in node
+    }
+    parents: set[str] = set()
+    children_of: dict[str, set[str]] = defaultdict(set)
+    fills_of: dict[str, set[str]] = defaultdict(set)
+    synced_from_rev: dict[str, set[str]] = defaultdict(set)
+    bound_targets: dict[str, set[str]] = defaultdict(set)
+    bound_rev: dict[str, set[str]] = defaultdict(set)
+    in_secret_parent: dict[str, set[str]] = defaultdict(set)
+    for edge in out.get("edges", []):
+        if not isinstance(edge, dict):
+            continue
+        kind, src, dst = (
+            str(edge.get("kind", "")),
+            str(edge.get("src", "")),
+            str(edge.get("dst", "")),
+        )
+        if kind == "in-secret":
+            parents.add(dst)
+            children_of[dst].add(src)
+            in_secret_parent[src].add(dst)
+        elif kind in FILLS:
+            fills_of[src].add(dst)
+            if kind == "synced-from":
+                synced_from_rev[dst].add(src)
+        elif kind == "bound-to":
+            bound_targets[src].add(dst)
+            bound_rev[dst].add(src)
+
+    sinks = credential_sinks(out)
+    cred_seeds = {
+        nid
+        for nid, label_value in shapes.items()
+        if nid in nodes_by_id and label_value.startswith("credential:")
+    }
+    cred_seeds |= {
+        nid
+        for nid, node in nodes_by_id.items()
+        if str((node.get("attrs") or {}).get("value_shape", "")).startswith("credential:")
+    }
+    cred_proven = set(cred_seeds)
+    queue = list(cred_seeds)
+    while queue:
+        cur = queue.pop()
+        for nxt in (
+            in_secret_parent.get(cur, set())
+            | synced_from_rev.get(cur, set())
+            | bound_rev.get(cur, set())
+        ):
+            if nxt not in cred_proven:
+                cred_proven.add(nxt)
+                queue.append(nxt)
+    sinks |= cred_proven
+
+    for nid in cred_proven:
+        node = nodes_by_id.get(nid)
+        if node is not None and isinstance(node.get("attrs"), dict):
+            node["attrs"].pop("non_secret", None)
+
+    def _safe_config_name(node: dict) -> bool:
+        own = _store_own_name(
+            str(node.get("kind", "")), node.get("attrs") or {}, str(node.get("id", ""))
+        )
+        return bool(own) and not says_key(own) and not vendor_key(own)
+
+    # Annotate matched nodes; process non-parents before parents so child classifications are in place.
+    matched = [(nid, shapes[nid]) for nid in sorted(shapes) if nid in nodes_by_id]
+    for is_parent_pass in (False, True):
+        for nid, label_value in matched:
+            if (nid in parents) != is_parent_pass:
+                continue
+            node = nodes_by_id[nid]
+            node_attrs = dict(node.get("attrs") or {})
+            node_attrs["value_shape"] = label_value
+            if label_value.startswith("credential:") or nid in cred_proven:
+                node_attrs.pop("non_secret", None)
+            elif label_value.startswith("config:") and nid not in sinks:
+                if is_parent_pass:
+                    children = children_of.get(nid, set())
+                    children_ok = all(
+                        child not in sinks
+                        and child in nodes_by_id
+                        and _safe_config_name(nodes_by_id[child])
+                        and (
+                            str(
+                                (nodes_by_id[child].get("attrs") or {}).get("value_shape", "")
+                            ).startswith("config:")
+                            or (nodes_by_id[child].get("attrs") or {}).get("non_secret") == "yes"
+                        )
+                        for child in children
+                    )
+                    if children_ok and _safe_config_name(node):
+                        node_attrs.update({"non_secret": "yes"})
+                elif _safe_config_name(node):
+                    node_attrs.update({"non_secret": "yes"})
+            node["attrs"] = dict(sorted(node_attrs.items()))
+
+    non_secret_nodes = {
+        nid
+        for nid, node in nodes_by_id.items()
+        if (node.get("attrs") or {}).get("non_secret") == "yes"
+    }
+    for nid, node in sorted(nodes_by_id.items()):
+        if node.get("kind") != "k8s-secret" or nid in sinks or nid in non_secret_nodes:
+            continue
+        node_attrs = dict(node.get("attrs") or {})
+        key_name = str(node_attrs.get("key", ""))
+        if not key_name or says_key(key_name) or vendor_key(key_name):
+            continue
+        sources = fills_of.get(nid, set())
+        if sources and sources <= non_secret_nodes:
+            node_attrs.update({"non_secret": "yes"})
+            node["attrs"] = dict(sorted(node_attrs.items()))
+            non_secret_nodes.add(nid)
+
+    for nid, node in sorted(nodes_by_id.items()):
+        if node.get("kind") != "env" or nid in sinks or nid in non_secret_nodes:
+            continue
+        node_attrs = dict(node.get("attrs") or {})
+        env_name = str(node_attrs.get("name", ""))
+        if not env_name or says_key(env_name) or vendor_key(env_name):
+            continue
+        targets = bound_targets.get(nid, set())
+        if targets and targets <= non_secret_nodes:
+            node_attrs.update({"non_secret": "yes"})
+            node["attrs"] = dict(sorted(node_attrs.items()))
+            non_secret_nodes.add(nid)
+
+    return out
 
 
 def _mark_non_secrets(facts: Facts, non_secrets: Sequence[str] = ()) -> None:

@@ -57,6 +57,7 @@ from ..model import (
     Facts,
     Node,
     Note,
+    Place,
     Unresolved,
     attrs,
     aws_parameter,
@@ -66,6 +67,7 @@ from ..model import (
     databricks_secret,
     file_node,
     gcp_secret,
+    literal_shape,
     open_regular,
     vault_mount,
     vault_path,
@@ -81,6 +83,28 @@ READER_DATA = "terraform.data"
 READER_RESOURCE = "terraform.resource"
 READER_COPY = "terraform.copy"
 READER_ECS = "terraform.ecs-task-definition"
+READER_ECS_ENV = "terraform.ecs-environment"
+READER_ENV = "terraform.env"
+_KV_PREFIX = re.compile(r"@Microsoft\.KeyVault\(", re.IGNORECASE)
+_APP_CONFIG_PREFIX = re.compile(r"@Microsoft\.AppConfiguration\(", re.IGNORECASE)
+_FLOAT_LIT = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+_TF_ENV_MAP_ATTRS = frozenset({"app_settings", "environment_variables", "env_vars", "environment"})
+_TF_CONFIGMAP_RESOURCES = frozenset({"kubernetes_config_map", "kubernetes_config_map_v1"})
+_TF_NESTED_ENV_BLOCKS: dict[str, frozenset[str]] = {
+    "environment": frozenset({"variables"}),
+    "service_config": frozenset({"environment_variables"}),
+    "build_config": frozenset({"environment_variables"}),
+    "image_configuration": frozenset({"runtime_environment_variables"}),
+    "template": frozenset({"environment_variables"}),
+    "container": frozenset({"environment_variables"}),
+    "containers": frozenset({"environment_variables"}),
+    "runtime_environment": frozenset({"variables"}),
+}
+_TF_SECRET_ENV_SUBKEYS = frozenset({"value_from", "value_source", "secret_name", "valueFrom"})
+_TF_SKIP_SUBBLOCKS = frozenset(
+    {"dynamic", "secret", "secrets", "value_from", "value_source", "valueFrom"}
+)
+MAX_NESTED_BLOCK_DEPTH = 16
 _ORGANISATION = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
 )  # an organisation's login, as GitHub takes one
@@ -235,6 +259,9 @@ class _Module:
         default_factory=dict
     )  # (data or resource, type, name) -> its block
     sets: set[str] = field(default_factory=set)  # var.NAME of each variable whose type is a set
+    sensitive: set[str] = field(
+        default_factory=set
+    )  # var.NAME of each variable marked sensitive = true
     tfvars: dict[str, tuple[_Block, Syntax]] = field(
         default_factory=dict
     )  # var.NAME -> its value in an auto-loaded `.tfvars`: the root module's alone
@@ -320,6 +347,8 @@ class _Values:
         self.instance: dict[str, object] = {}
         # What a call gives the module's variables (None for a root module), and the root's `.tfvars`.
         self.given = given
+        # Strict literal-only module inputs for environment shape extraction (no NAMING or sensitive leakage).
+        self.env_given: dict[str, object] | None = None
         self.tfvars = tfvars or {}
         # The organisation the root module's GitHub provider manages, how that is known, its host, and
         # hints of whose it may be where it is not known (`_github_owner`).
@@ -906,6 +935,9 @@ def parse(files: Iterable[tuple[str, str]], facts: Facts) -> _Module:
                     module.values.setdefault(f"var.{one}", (block, block.attributes["default"]))
                 if _text(block, block.attributes.get("type", block.node)).startswith("set("):
                     module.sets.add(f"var.{one}")
+                sens = block.attributes.get("sensitive")
+                if sens is not None and _text(block, _unwrapped(sens)).strip() == "true":
+                    module.sensitive.add(f"var.{one}")
             elif block.kind == "output" and one is not None and "value" in block.attributes:
                 module.outputs[one] = (block, block.attributes["value"])
             elif block.kind == "module" and one is not None:
@@ -1001,9 +1033,14 @@ def read_modules(
             break
         relevant |= more
 
-    def values_of(directory: str, given: dict[str, object] | None) -> _Values:
+    def values_of(
+        directory: str,
+        given: dict[str, object] | None,
+        env_given: dict[str, object] | None = None,
+    ) -> _Values:
         module = parsed[directory]
         values = _Values(module, given, module.tfvars if given is None else {})
+        values.env_given = env_given
         # Each call this module makes, worked out once, and each of its outputs once: an output an input
         # refers to is not worked out again for each place that refers to it. A loop finds its own entry
         # still being worked out, and is computed.
@@ -1028,7 +1065,9 @@ def read_modules(
                 return None
             if name not in children:
                 children[name] = None
-                children[name] = values_of(child, _inputs(values, call, depth))
+                children[name] = values_of(
+                    child, _inputs(values, call, depth), _env_inputs(values, call, depth)
+                )
             inner = children[name]
             if inner is None:
                 return None
@@ -1041,9 +1080,13 @@ def read_modules(
     owners = _github_owners(parsed, called, github_owners, facts)
 
     def visit(
-        directory: str, given: dict[str, object] | None, where: str, stack: tuple[str, ...]
+        directory: str,
+        given: dict[str, object] | None,
+        where: str,
+        stack: tuple[str, ...],
+        env_given: dict[str, object] | None = None,
     ) -> None:
-        values = values_of(directory, given)
+        values = values_of(directory, given, env_given)
         values.github = owners.get(stack[0], Owner())  # a provider is the root module's
         values.root_dir, values.read = stack[0], read
         values.paths = {
@@ -1075,7 +1118,14 @@ def read_modules(
             for key, instance in instances:
                 values.instance = instance
                 inputs = _inputs(values, call, 0)
-                visit(child, inputs, f"{where}.module.{name}{key}".lstrip("."), (*stack, child))
+                env_in = _env_inputs(values, call, 0)
+                visit(
+                    child,
+                    inputs,
+                    f"{where}.module.{name}{key}".lstrip("."),
+                    (*stack, child),
+                    env_in,
+                )
 
     for directory in sorted(parsed):
         if directory not in called:
@@ -1182,6 +1232,15 @@ def _inputs(values: _Values, call: _Block, depth: int) -> dict[str, object]:
     }
 
 
+def _env_inputs(values: _Values, call: _Block, depth: int) -> dict[str, object]:
+    """Strict literal-only module call inputs for environment literal shape extraction."""
+    return {
+        f"var.{name}": _env_value(values, call, expression, depth + 1)
+        for name, expression in call.attributes.items()
+        if name not in MODULE_META
+    }
+
+
 def _read(
     module: _Module,
     values: _Values,
@@ -1241,7 +1300,7 @@ def _read(
                 )
             if block.kind == "data" and not key:
                 found[(kind, block.labels[1])] = node
-    # An ECS task definition: the names its containers are given for secrets.
+    # An ECS task definition: the names its containers are given for secrets and plain environment shapes.
     for block in module.blocks:
         if (
             block.kind == "resource"
@@ -1251,7 +1310,17 @@ def _read(
         ):
             for key, instance in _instances(values, block)[0]:
                 values.instance = instance
-                _containers(values, block, facts, where, key)
+                _containers(values, block, repository, facts, where, key)
+    # Non-secret resources: plain environment variable maps and blocks (never secret stores or K8s Secrets).
+    for block in module.blocks:
+        if block.kind != "resource" or len(block.labels) != 2:
+            continue
+        kind = block.labels[0]
+        if kind in MANAGES or kind.startswith("kubernetes_secret"):
+            continue
+        for _, instance in _instances(values, block)[0]:
+            values.instance = instance
+            _env_places(values, block, repository, facts)
     # A value written from a data source's value is a copy of that entry.
     for block in module.blocks:
         if block.kind != "resource" or len(block.labels) != 2 or block.labels[0] not in WRITES:
@@ -1287,7 +1356,11 @@ def _unwrapped(node: Syntax) -> Syntax:
 
 
 def _written(
-    values: _Values, block: _Block, expression: Syntax, depth: int = 0
+    values: _Values,
+    block: _Block,
+    expression: Syntax,
+    depth: int = 0,
+    allow_sensitive: bool = True,
 ) -> tuple[_Block, Syntax] | None:
     """Where a value is written, followed through `local.x` and `var.x` as they are written; None past that.
 
@@ -1305,10 +1378,16 @@ def _written(
         if depth >= MAX_DEPTH:
             return None
         name = f"{_text(block, children[0])}.{_text(block, children[1]).lstrip('.').strip()}"
+        if not allow_sensitive and name in values.module.sensitive:
+            return None
         if values.given is not None and name in values.given:
             return None  # a call's value, worked out already: its structure is not at hand
         written = values.tfvars.get(name) or values.module.values.get(name)
-        return _written(values, written[0], written[1], depth + 1) if written else None
+        return (
+            _written(values, written[0], written[1], depth + 1, allow_sensitive=allow_sensitive)
+            if written
+            else None
+        )
     return block, node
 
 
@@ -1384,8 +1463,15 @@ def _value_from(
     return ecs_entry(text) if text is not None else "computed"
 
 
-def _containers(values: _Values, block: _Block, facts: Facts, where: str, key: str) -> None:
-    """The secrets each container of an `aws_ecs_task_definition` is given: each name bound to its entry, as the ECS reader binds one.
+def _containers(
+    values: _Values,
+    block: _Block,
+    repository: str,
+    facts: Facts,
+    where: str,
+    key: str,
+) -> None:
+    """The secrets and plain environment shapes of an `aws_ecs_task_definition`'s containers.
 
     `container_definitions` is read as the provider takes it (`aws_ecs_task_definition`,
     terraform-provider-aws v6.74.0, read 2026-12-01): `jsonencode` of a list written out, or a
@@ -1437,10 +1523,13 @@ def _containers(values: _Values, block: _Block, facts: Facts, where: str, key: s
             Evidence(rel, line, READER_ECS, bounded(f"{name} <- {text} ({shown})")),
         )
 
+    def place(name: str, raw: str | None, line: int, rel: str = "") -> None:
+        _record_env_place(rel or block.rel, repository, name, raw, line, READER_ECS_ENV, facts)
+
     if (
-        _jsonencoded(values, block, bind)
-        or _heredoc(values, block, bind)
-        or _from_file(values, block, bind)
+        _jsonencoded(values, block, bind, place)
+        or _heredoc(values, block, bind, place)
+        or _from_file(values, block, bind, place)
     ):
         return
     facts.unresolved.add(
@@ -1454,8 +1543,13 @@ def _containers(values: _Values, block: _Block, facts: Facts, where: str, key: s
     )
 
 
-def _jsonencoded(values: _Values, block: _Block, bind: Callable[..., None]) -> bool:
-    """`container_definitions = jsonencode([...])`, the list written out: each secret bound. False if it is not that."""
+def _jsonencoded(
+    values: _Values,
+    block: _Block,
+    bind: Callable[..., None],
+    place: Callable[..., None],
+) -> bool:
+    """`container_definitions = jsonencode([...])`, the list written out: each secret bound and environment shape recorded. False if it is not that."""
     written = _written(values, block, block.attributes["container_definitions"])
     if written is None or written[1].type != "function_call":
         return False
@@ -1486,41 +1580,80 @@ def _jsonencoded(values: _Values, block: _Block, bind: Callable[..., None]) -> b
         here, node = written_container
         fields = _fields(here, node)
         container_name = values.string(here, fields["name"]) if "name" in fields else None
-        if "secrets" not in fields:
-            continue
-        written_secrets = _written(values, here, fields["secrets"])
-        secrets = _list(written_secrets[1]) if written_secrets else []
-        if written_secrets is None or (
-            not secrets and _text(*written_secrets).replace(" ", "") != "[]"
-        ):
-            bind(
-                "",
-                "the container's secrets are computed",
-                here.line(fields["secrets"]),
-                _text(here, fields["secrets"]),
-                container_name or "",
-            )
-            continue
-        listed_at = written_secrets[0]
-        for secret in secrets:
-            written_secret = _written(values, listed_at, secret)
-            pair_at, pair = written_secret if written_secret else (listed_at, secret)
-            fields_of = _fields(pair_at, pair)
-            name = values.string(pair_at, fields_of["name"]) if "name" in fields_of else None
-            value = fields_of.get("valueFrom")
-            place = value if value is not None else pair
-            bind(
-                name or "",
-                _value_from(values, pair_at, value) if value is not None else None,
-                pair_at.line(place),
-                _text(pair_at, place),
-                container_name or "",
-            )
+        if "secrets" in fields:
+            written_secrets = _written(values, here, fields["secrets"])
+            secrets = _list(written_secrets[1]) if written_secrets else []
+            if written_secrets is None or (
+                not secrets and _text(*written_secrets).replace(" ", "") != "[]"
+            ):
+                bind(
+                    "",
+                    "the container's secrets are computed",
+                    here.line(fields["secrets"]),
+                    _text(here, fields["secrets"]),
+                    container_name or "",
+                )
+            else:
+                listed_at = written_secrets[0]
+                for secret in secrets:
+                    written_secret = _written(values, listed_at, secret)
+                    pair_at, pair = written_secret if written_secret else (listed_at, secret)
+                    fields_of = _fields(pair_at, pair)
+                    name = (
+                        values.string(pair_at, fields_of["name"]) if "name" in fields_of else None
+                    )
+                    value = fields_of.get("valueFrom")
+                    at_node = value if value is not None else pair
+                    bind(
+                        name or "",
+                        _value_from(values, pair_at, value) if value is not None else None,
+                        pair_at.line(at_node),
+                        _text(pair_at, at_node),
+                        container_name or "",
+                    )
+        if "environment" in fields:
+            written_env = _written(values, here, fields["environment"], allow_sensitive=False)
+            if written_env is not None:
+                env_at, env_node = written_env
+                for env_item in _list(env_node):
+                    written_item = _written(values, env_at, env_item, allow_sensitive=False)
+                    if written_item is None:
+                        continue
+                    item_at, item_node = written_item
+                    item_fields = _fields(item_at, item_node)
+                    if "name" not in item_fields or "value" not in item_fields:
+                        continue
+                    env_name = _env_string(values, item_at, item_fields["name"])
+                    if not env_name:
+                        continue
+                    val_node = item_fields["value"]
+                    place(
+                        env_name,
+                        _env_string(values, item_at, val_node),
+                        item_at.line(val_node),
+                        item_at.rel,
+                    )
+            else:
+                resolved_env = _env_value(values, here, fields["environment"])
+                if isinstance(resolved_env, list):
+                    for item in resolved_env:
+                        if isinstance(item, dict) and isinstance(item.get("name"), str):
+                            place(
+                                item["name"],
+                                _as_text(item.get("value")),
+                                here.line(fields["environment"]),
+                                here.rel,
+                            )
     return True
 
 
-def _heredoc(values: _Values, block: _Block, bind: Callable[..., None]) -> bool:
-    """`container_definitions = <<EOT ... EOT`, JSON with nothing interpolated: each secret bound. False if it is not that."""
+def _heredoc(
+    values: _Values,
+    block: _Block,
+    bind: Callable[..., None],
+    place: Callable[..., None],
+) -> bool:
+    """`container_definitions = <<EOT ... EOT`, JSON with nothing interpolated: each secret bound and environment shape recorded. False if it is not that."""
     written = _written(values, block, block.attributes["container_definitions"])
     if written is None or written[1].type != "heredoc_template":
         return False
@@ -1533,11 +1666,18 @@ def _heredoc(values: _Values, block: _Block, bind: Callable[..., None]) -> bool:
     if not parts or not all(part.type == "template_literal" for part in parts):
         return False
     text = "".join(_text(at, part) for part in parts)
-    return _json_containers(text, parts[0].start_point[0] + 1, at.line(heredoc), bind, at.rel)
+    return _json_containers(
+        text, parts[0].start_point[0] + 1, at.line(heredoc), bind, at.rel, place
+    )
 
 
-def _from_file(values: _Values, block: _Block, bind: Callable[..., None]) -> bool:
-    """`container_definitions = file("task.json")`, a JSON file of the tree: each secret bound there. False if it is not that.
+def _from_file(
+    values: _Values,
+    block: _Block,
+    bind: Callable[..., None],
+    place: Callable[..., None],
+) -> bool:
+    """`container_definitions = file("task.json")`, a JSON file of the tree: each secret bound and environment shape recorded. False if it is not that.
 
     The path is from the directory Terraform is run in, the root module's, as `file()` takes it;
     `path.module` and `path.root` are what Terraform makes them. A path that is computed, or names
@@ -1564,13 +1704,18 @@ def _from_file(values: _Values, block: _Block, bind: Callable[..., None]) -> boo
     # Only a file the walk took is read: a path above the tree, or absolute, names none.
     rel = posixpath.normpath(posixpath.join(values.root_dir or ".", path))
     text = values.read(rel)
-    return text is not None and _json_containers(text, 1, 1, bind, rel)
+    return text is not None and _json_containers(text, 1, 1, bind, rel, place)
 
 
 def _json_containers(
-    text: str, first: int, fallback: int, bind: Callable[..., None], rel: str
+    text: str,
+    first: int,
+    fallback: int,
+    bind: Callable[..., None],
+    rel: str,
+    place: Callable[..., None],
 ) -> bool:
-    """A list of container definitions in JSON: each secret bound, at the line its value is written on. False if it is not one."""
+    """A list of container definitions in JSON: each secret bound and plain environment shape recorded. False if it is not one."""
     try:
         loaded = json.loads(text)
     except ValueError:
@@ -1578,8 +1723,11 @@ def _json_containers(
     if not isinstance(loaded, list):
         return False
     seen = 0
+    env_seen = 0
     for container in loaded:
-        secrets = container.get("secrets") if isinstance(container, dict) else None
+        if not isinstance(container, dict):
+            continue
+        secrets = container.get("secrets")
         for secret in secrets if isinstance(secrets, list) else []:
             if not isinstance(secret, dict):
                 continue
@@ -1595,7 +1743,369 @@ def _json_containers(
                 str(container.get("name") or ""),
                 rel,
             )
+        env_list = container.get("environment")
+        for item in env_list if isinstance(env_list, list) else []:
+            if not isinstance(item, dict):
+                continue
+            name, value = item.get("name"), item.get("value")
+            if not isinstance(name, str) or not _ENV_NAME.fullmatch(name):
+                continue
+            if value is None or isinstance(value, (dict, list)):
+                continue
+            raw = "true" if value is True else "false" if value is False else str(value)
+            found = text.find(json.dumps(name), env_seen)
+            env_seen = found + 1 if found >= 0 else env_seen
+            place(name, raw, first + text.count("\n", 0, found) if found >= 0 else fallback, rel)
     return True
+
+
+def _record_env_place(
+    rel: str,
+    repository: str,
+    name: str,
+    raw: str | None,
+    line: int,
+    reader: str,
+    facts: Facts,
+) -> None:
+    if not _ENV_NAME.fullmatch(name):
+        return
+    if raw is None:
+        how = "handed-in"
+        shape = ""
+    else:
+        stripped = raw.strip()
+        if _KV_PREFIX.match(stripped):
+            return
+        if "{{" in raw or "}}" in raw:
+            return
+        if _APP_CONFIG_PREFIX.match(stripped) or "${" in raw or "$(" in raw:
+            how = "handed-in"
+            shape = ""
+        elif raw:
+            how = "literal"
+            shape = literal_shape(raw)
+        else:
+            how = "empty"
+            shape = ""
+    facts.places.add(
+        Place(
+            repository,
+            name,
+            how,
+            Evidence(rel, line, reader, bounded(f"{name}=<{how}>")),
+            shape,
+        )
+    )
+
+
+def _env_value(values: _Values, block: _Block, expression: Syntax, depth: int = 0) -> object | None:
+    """Strict literal-only evaluator for environment values: never follows `data.*`, `resource.*`, or sensitive variables."""
+    if depth > MAX_DEPTH:
+        return None
+    node = _unwrapped(expression)
+    if node.type in ("string_lit", "quoted_template", "template_expr"):
+        return _env_string(values, block, node, depth)
+    if node.type == "numeric_lit":
+        text = _text(block, node)
+        if text.isdigit() and len(text) <= 9:
+            return int(text)
+        return text if _FLOAT_LIT.fullmatch(text) and len(text) <= 32 else None
+    if node.type == "bool_lit":
+        return _text(block, node) == "true"
+    if node.type == "conditional" and len(node.named_children) == 3:
+        condition = _env_value(values, block, node.named_children[0], depth + 1)
+        if not isinstance(condition, bool):
+            return None
+        return _env_value(values, block, node.named_children[1 if condition else 2], depth + 1)
+    if node.type == "collection_value" and node.named_children:
+        inner = node.named_children[0]
+        elems = [
+            child for child in inner.named_children if child.type in ("expression", "object_elem")
+        ]
+        if len(elems) > MAX_ITEMS:
+            return None
+        if inner.type == "tuple":
+            resolved = [_env_value(values, block, elem, depth + 1) for elem in elems]
+            return None if any(item is None for item in resolved) else resolved
+        if inner.type == "object":
+            mapped: dict[str, object] = {}
+            for elem in elems:
+                key_node, val_node = elem.named_children[0], elem.named_children[-1]
+                bare = key_node.named_children
+                key = (
+                    _text(block, bare[0])
+                    if len(bare) == 1 and bare[0].type == "variable_expr"
+                    else _env_string(values, block, key_node, depth + 1)
+                )
+                element = _env_value(values, block, val_node, depth + 1)
+                if key is None or element is None:
+                    return None
+                mapped[key] = element
+            return mapped
+        return None
+    if (
+        node.type == "expression"
+        and node.named_children
+        and node.named_children[0].type == "variable_expr"
+    ):
+        children = node.named_children
+        root = _text(block, children[0])
+        rest = list(children[1:])
+        found: object | None
+        if root in ("each", "count"):
+            if not rest or rest[0].type != "get_attr":
+                return None
+            key = f"{root}.{_text(block, rest[0]).lstrip('.').strip()}"
+            if key not in values.instance:
+                return None
+            found, rest = values.instance[key], rest[1:]
+        elif root in ("local", "var") and rest and rest[0].type == "get_attr":
+            name = f"{root}.{_text(block, rest[0]).lstrip('.').strip()}"
+            if name in values.module.sensitive:
+                return None
+            env_given = values.env_given if values.env_given is not None else values.given
+            if env_given is not None and name in env_given:
+                found = env_given[name]
+            else:
+                written = values.tfvars.get(name) or values.module.values.get(name)
+                if written is None:
+                    return None
+                found = _env_value(values, written[0], written[1], depth + 1)
+            rest = rest[1:]
+        else:
+            return None
+        for step in rest:
+            if found is None:
+                return None
+            if step.type == "get_attr":
+                field_name = _text(block, step).lstrip(".").strip()
+                found = found.get(field_name) if isinstance(found, dict) else None
+            elif step.type == "index" and step.named_children:
+                inner_idx = step.named_children[0].named_children
+                at = _env_value(values, block, inner_idx[0], depth + 1) if inner_idx else None
+                if isinstance(found, list) and isinstance(at, int) and not isinstance(at, bool):
+                    found = found[at] if 0 <= at < len(found) else None
+                elif isinstance(found, dict) and isinstance(at, str):
+                    found = found.get(at)
+                else:
+                    return None
+            else:
+                return None
+        return found
+    return None
+
+
+def _env_string(values: _Values, block: _Block, expression: Syntax, depth: int = 0) -> str | None:
+    """Resolve an environment variable expression to a plain string, or None when computed or sensitive."""
+    if depth > MAX_DEPTH:
+        return None
+    node = _unwrapped(expression)
+    if node.type in ("string_lit", "quoted_template"):
+        out: list[str] = []
+        for part in node.named_children:
+            if part.type in ("quoted_template_start", "quoted_template_end"):
+                continue
+            if part.type == "template_literal":
+                text = _text(block, part)
+                if "\\" in text or "$${" in text or "%%{" in text:
+                    return None
+                out.append(text)
+            elif (
+                part.type == "template_interpolation"
+                and len(part.named_children) == 3
+                and part.named_children[1].type == "expression"
+            ):
+                inner = _as_text(_env_value(values, block, part.named_children[1], depth + 1))
+                if inner is None:
+                    return None
+                out.append(inner)
+            else:
+                return None
+            if sum(map(len, out)) > MAX_RESOLVED:
+                return None
+        return "".join(out)
+    return _as_text(_env_value(values, block, node, depth + 1))
+
+
+def _collect_env_map(
+    values: _Values,
+    block: _Block,
+    expression: Syntax,
+    out: dict[str, tuple[str, int, str | None]],
+    depth: int = 0,
+) -> None:
+    """Collect plain/handed-in environment map entries structurally without failing on computed siblings."""
+    if depth > MAX_DEPTH:
+        return
+    node = _unwrapped(expression)
+    if (
+        node.type == "collection_value"
+        and node.named_children
+        and node.named_children[0].type == "object"
+    ):
+        elems = [
+            child for child in node.named_children[0].named_children if child.type == "object_elem"
+        ]
+        if len(elems) > MAX_ITEMS:
+            return
+        for elem in elems:
+            key_node, val_node = elem.named_children[0], elem.named_children[-1]
+            unwrapped_key = _unwrapped(key_node)
+            key = (
+                _text(block, unwrapped_key)
+                if unwrapped_key.type == "variable_expr"
+                else _env_string(values, block, key_node, depth + 1)
+            )
+            if not key or not _ENV_NAME.fullmatch(key):
+                continue
+            out[key] = (
+                block.rel,
+                block.line(val_node),
+                _env_string(values, block, val_node, depth + 1),
+            )
+        return
+    if node.type == "function_call":
+        fn = _text(block, node.named_children[0])
+        arguments = next(
+            (child for child in node.named_children if child.type == "function_arguments"), None
+        )
+        given = [
+            child
+            for child in (arguments.named_children if arguments else [])
+            if child.type == "expression"
+        ]
+        if fn == "tomap" and len(given) == 1:
+            _collect_env_map(values, block, given[0], out, depth + 1)
+        elif fn == "merge" and given:
+            for arg in given:
+                _collect_env_map(values, block, arg, out, depth + 1)
+        return
+    if node.type == "conditional" and len(node.named_children) == 3:
+        condition = _env_value(values, block, node.named_children[0], depth + 1)
+        if isinstance(condition, bool):
+            _collect_env_map(
+                values, block, node.named_children[1 if condition else 2], out, depth + 1
+            )
+        return
+    children = node.named_children if node.type == "expression" else []
+    if (
+        len(children) == 2
+        and children[0].type == "variable_expr"
+        and children[1].type == "get_attr"
+        and _text(block, children[0]) in ("local", "var")
+    ):
+        name = f"{_text(block, children[0])}.{_text(block, children[1]).lstrip('.').strip()}"
+        if name in values.module.sensitive:
+            return
+        env_given = values.env_given if values.env_given is not None else values.given
+        if env_given is not None and name in env_given:
+            val = env_given[name]
+            if isinstance(val, dict):
+                for k, v in val.items():
+                    if isinstance(k, str) and _ENV_NAME.fullmatch(k):
+                        out[k] = (block.rel, block.line(expression), _as_text(v))
+            return
+        written = values.tfvars.get(name) or values.module.values.get(name)
+        if written is not None:
+            _collect_env_map(values, written[0], written[1], out, depth + 1)
+
+
+def _emit_env_map(
+    values: _Values, block: _Block, expression: Syntax, repository: str, facts: Facts
+) -> None:
+    collected: dict[str, tuple[str, int, str | None]] = {}
+    _collect_env_map(values, block, expression, collected)
+    for name, (rel, line, raw) in collected.items():
+        _record_env_place(rel, repository, name, raw, line, READER_ENV, facts)
+
+
+def _env_places(values: _Values, block: _Block, repository: str, facts: Facts) -> None:
+    """Record plain environment variable shapes on a non-secret Terraform resource block."""
+    kind = block.labels[0]
+    allowed_attrs = (
+        _TF_ENV_MAP_ATTRS | {"data"} if kind in _TF_CONFIGMAP_RESOURCES else _TF_ENV_MAP_ATTRS
+    )
+    for attr_name in allowed_attrs:
+        expression = block.attributes.get(attr_name)
+        if expression is not None:
+            _emit_env_map(values, block, expression, repository, facts)
+    inner = next((child for child in block.node.named_children if child.type == "body"), None)
+    if inner is not None:
+        _walk_nested_env_blocks(values, block, inner, repository, facts, 0)
+
+
+def _walk_nested_env_blocks(
+    values: _Values,
+    block: _Block,
+    body: Syntax,
+    repository: str,
+    facts: Facts,
+    depth: int,
+) -> None:
+    if depth > MAX_NESTED_BLOCK_DEPTH:
+        return
+    for child in body.named_children:
+        if child.type != "block" or not child.named_children:
+            continue
+        sub_kind = _text(block, child.named_children[0])
+        if sub_kind in _TF_SKIP_SUBBLOCKS:
+            continue
+        sub_body = next((c for c in child.named_children if c.type == "body"), None)
+        if sub_body is None:
+            continue
+        sub_attrs: dict[str, Syntax] = {}
+        sub_block_kinds: set[str] = set()
+        for item in sub_body.named_children:
+            if item.type == "attribute":
+                sub_attrs[_text(block, item.named_children[0])] = item.named_children[-1]
+            elif item.type == "block" and item.named_children:
+                sub_block_kinds.add(_text(block, item.named_children[0]))
+        if sub_kind in _TF_NESTED_ENV_BLOCKS:
+            for attr_name in _TF_NESTED_ENV_BLOCKS[sub_kind]:
+                expression = sub_attrs.get(attr_name)
+                if expression is not None:
+                    _emit_env_map(values, block, expression, repository, facts)
+        if sub_kind == "env":
+            if (
+                not (_TF_SECRET_ENV_SUBKEYS & set(sub_attrs))
+                and not (_TF_SECRET_ENV_SUBKEYS & sub_block_kinds)
+                and "name" in sub_attrs
+                and "value" in sub_attrs
+            ):
+                env_name = _env_string(values, block, sub_attrs["name"])
+                if env_name:
+                    val_node = sub_attrs["value"]
+                    _record_env_place(
+                        block.rel,
+                        repository,
+                        env_name,
+                        _env_string(values, block, val_node),
+                        block.line(val_node),
+                        READER_ENV,
+                        facts,
+                    )
+            continue
+        if sub_kind == "environment_variable":
+            if "type" in sub_attrs:
+                ev_type = _env_string(values, block, sub_attrs["type"])
+                if ev_type != "PLAINTEXT":
+                    continue
+            if "name" in sub_attrs and "value" in sub_attrs:
+                env_name = _env_string(values, block, sub_attrs["name"])
+                if env_name:
+                    val_node = sub_attrs["value"]
+                    _record_env_place(
+                        block.rel,
+                        repository,
+                        env_name,
+                        _env_string(values, block, val_node),
+                        block.line(val_node),
+                        READER_ENV,
+                        facts,
+                    )
+            continue
+        _walk_nested_env_blocks(values, block, sub_body, repository, facts, depth + 1)
 
 
 def _instances(values: _Values, block: _Block) -> tuple[list[tuple[str, dict[str, object]]], str]:

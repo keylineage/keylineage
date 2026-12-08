@@ -43,7 +43,7 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
-from .model import bounded, scrubbed
+from .model import _CREDENTIAL_SHAPES, _SHAPES, bounded, scrubbed
 from .readers.written import _SSM_NAME, GCP_PROJECT, GCP_SECRET
 from .rotate import stores
 from .rotate.http import asked_environment, aws_environment, aws_place_refusal, unset, unshared
@@ -85,11 +85,19 @@ _VAULT = re.compile(
     r"(?:#(?P<field>[A-Za-z0-9_.-]{1,128}))?"
 )
 
-# The program at the far end of each pipe: it reads the value, and prints its HMAC under the key in its environment.
-HASHER = r"""
+_CONFIG_PATTERNS = repr([(word, pattern.pattern) for word, pattern in _SHAPES])
+_CREDENTIAL_PATTERNS = repr([(word, pattern.pattern) for word, pattern in _CREDENTIAL_SHAPES])
+
+# The program at the far end of each pipe: it reads the value, and prints its HMAC under the key in its environment,
+# or (when asked with `classify`) only its shape label from a closed vocabulary.
+HASHER = (
+    r"""
 import base64, hashlib, hmac, json, os, re, sys
 mode, field, asked = sys.argv[1], sys.argv[2], sys.argv[3:]
 key = bytes.fromhex(os.environ.pop("KEYLINEAGE_HMAC_KEY"))
+classify_mode = "classify" in asked
+CONFIG_PATTERNS = __CONFIG_PATTERNS__
+CRED_PATTERNS = __CREDENTIAL_PATTERNS__
 def shape(data):
     try:
         text = data.decode("ascii")
@@ -101,6 +109,71 @@ def shape(data):
     if len(text) >= SHOWN_FROM and re.fullmatch(r"[A-Za-z0-9_-]{4}", text[-4:]):
         return "-", text[-4:]
     return "-", "-"
+def cred_shape(text):
+    if "-----BEGIN " in text and "PRIVATE KEY-----" in text:
+        return "private-key"
+    for word, pattern in CRED_PATTERNS:
+        if re.fullmatch(pattern, text):
+            return word
+    return ""
+def nested_cred(obj, depth=0):
+    if depth > 8:
+        return ""
+    if isinstance(obj, str):
+        return cred_shape(obj.strip())
+    if isinstance(obj, dict):
+        for val in obj.values():
+            found = nested_cred(val, depth + 1)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for val in obj:
+            found = nested_cred(val, depth + 1)
+            if found:
+                return found
+    return ""
+def classify_text(text):
+    text = text.strip()
+    if not text:
+        return "unknown:-"
+    cred = cred_shape(text)
+    if cred:
+        return "credential:" + cred
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            inner = json.loads(text)
+        except (ValueError, RecursionError):
+            inner = None
+        if isinstance(inner, dict):
+            found = nested_cred(inner)
+            if found:
+                return "credential:" + found
+        return "unknown:-"
+    for word, pattern in CONFIG_PATTERNS:
+        if re.fullmatch(pattern, text):
+            return "config:" + word
+    return "unknown:-"
+def classify_json_value(value):
+    if isinstance(value, bool):
+        return "config:boolean"
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+            return "unknown:-"
+        return "config:number"
+    if isinstance(value, str):
+        return classify_text(value)
+    found = nested_cred(value)
+    return ("credential:" + found) if found else "unknown:-"
+def emit_fields(mapping):
+    for name, val in sorted(mapping.items()):
+        safe = (
+            name
+            if isinstance(name, str)
+            and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name)
+            and not cred_shape(name)
+            else "-"
+        )
+        print("field", safe, classify_json_value(val))
 def said(data):
     told = [hmac.new(key, data, hashlib.sha256).hexdigest(), hmac.new(key, data.strip(), hashlib.sha256).hexdigest()]
     if "shape" in asked:
@@ -125,9 +198,12 @@ try:
             sys.exit(8)
         if isinstance(found.get("data"), dict) and "metadata" in found:
             found = found["data"]
-        if not found:
+        if not isinstance(found, dict) or not found:
             sys.exit(5)
         if mode == "vault-each":
+            if classify_mode:
+                emit_fields(found)
+                sys.exit(0)
             each = [
                 (name, value.encode("utf-8")) for name, value in sorted(found.items())
                 if isinstance(value, str) and value and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name)
@@ -143,17 +219,43 @@ try:
             (value,) = found.values()
         else:
             sys.exit(4)
+        if classify_mode:
+            print("value", classify_json_value(value))
+            sys.exit(0)
         if not isinstance(value, str):
             sys.exit(6)
         data = value.encode("utf-8")
-except (ValueError, KeyError, TypeError, AttributeError):
+except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
     sys.exit(6)
 if mode == "raw":
     data = data[:-2] if data.endswith(b"\r\n") else data[:-1] if data.endswith(b"\n") else data
 if not data:
     sys.exit(5)
+if classify_mode:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        print("value unknown:-")
+        sys.exit(0)
+    stripped = text.strip()
+    if not stripped:
+        sys.exit(5)
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict) and parsed:
+            emit_fields(parsed)
+            sys.exit(0)
+    print("value", classify_text(stripped))
+    sys.exit(0)
 print(said(data))
-""".replace("LIMIT", str(MAX_VALUE_BYTES)).replace("SHOWN_FROM", str(SHOWN_FROM))
+""".replace("LIMIT", str(MAX_VALUE_BYTES))
+    .replace("SHOWN_FROM", str(SHOWN_FROM))
+    .replace("__CONFIG_PATTERNS__", _CONFIG_PATTERNS)
+    .replace("__CREDENTIAL_PATTERNS__", _CREDENTIAL_PATTERNS)
+)
 
 # What the program's exit code says, when it is not 0.
 HASHER_SAYS = {
