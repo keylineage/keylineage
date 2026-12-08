@@ -50,6 +50,27 @@ KINDS = {
 }
 MAX_BYTES = 1024 * 1024
 MAX_ENTRY = 512
+# API host suffix -> provider name, for HTTP endpoints whose `on` edge targets a `host:` node.
+_HOST_PROVIDERS = (
+    ("api.openai.com", "openai"),
+    ("smith.langchain.com", "langsmith"),
+    ("datadoghq.com", "datadog"),
+    ("datadoghq.eu", "datadog"),
+    ("ddog-gov.com", "datadog"),
+    ("pinecone.io", "pinecone"),
+    ("openai.azure.com", "azure-openai"),
+    ("cloud.databricks.com", "databricks"),
+    ("azuredatabricks.net", "databricks"),
+    ("gcp.databricks.com", "databricks"),
+)
+
+
+def _provider_of_host(host: str) -> str:
+    lower = host.lower().rstrip(".")
+    for suffix, provider in _HOST_PROVIDERS:
+        if lower == suffix or lower.endswith(f".{suffix}"):
+            return provider
+    return ""
 
 
 class Sent:
@@ -66,31 +87,66 @@ class Sent:
             document: A graph document.
         """
         edges = document.get("edges", [])
-        on_provider = {
-            str(edge.get("src", "")): str(edge["dst"]).removeprefix("provider:")
-            for edge in edges
-            if edge.get("kind") == "on" and str(edge.get("dst", "")).startswith("provider:")
-        }
+        on_provider: dict[str, str] = {}
+        for edge in edges:
+            if edge.get("kind") != "on":
+                continue
+            dst = str(edge.get("dst", ""))
+            if dst.startswith("provider:"):
+                on_provider[str(edge.get("src", ""))] = dst.removeprefix("provider:")
+            elif dst.startswith("host:") and (
+                provider := _provider_of_host(dst.removeprefix("host:"))
+            ):
+                on_provider[str(edge.get("src", ""))] = provider
         self._sent: dict[str, set[str]] = {}
         self._fields: dict[str, set[str]] = {}  # by entry, what is `in-secret` of it
+        self._synced: dict[str, set[str]] = {}  # by entry, what is `synced-from` it
+        self._parts: dict[str, set[str]] = {}  # by k8s-secret, what is `part-of` it
         self._bound: dict[str, set[str]] = {}  # by entry without its field, the names bound to it
+        self._bound_exact: dict[str, set[str]] = {}  # by exact target id, the names bound to it
         for edge in edges:
             kind, src, dst = edge.get("kind"), str(edge.get("src", "")), str(edge.get("dst", ""))
             if kind == "sent-to":
-                provider = (
-                    dst.removeprefix("provider:")
-                    if dst.startswith("provider:")
-                    else on_provider.get(dst, "")
-                )
+                if dst.startswith("provider:"):
+                    provider = dst.removeprefix("provider:")
+                elif dst.startswith("host:"):
+                    provider = _provider_of_host(dst.removeprefix("host:"))
+                else:
+                    provider = on_provider.get(dst, "")
                 if provider:
                     self._sent.setdefault(src, set()).add(provider)
             elif kind == "in-secret":
                 self._fields.setdefault(dst, set()).add(src)
+            elif kind == "synced-from":
+                self._synced.setdefault(dst, set()).add(src)
+            elif kind == "part-of":
+                self._parts.setdefault(dst, set()).add(src)
             elif kind == "bound-to":
-                self._bound.setdefault(dst.split("#", 1)[0], set()).add(src)
+                self._bound_exact.setdefault(dst, set()).add(src)
+                if not dst.startswith("k8s-secret:"):
+                    self._bound.setdefault(dst.split("#", 1)[0], set()).add(src)
+
+    def _expand(self, entries: Iterable[str]) -> set[str]:
+        related = set(entries)
+        queue = list(related)
+        while queue:
+            cur = queue.pop()
+            for nxt in (
+                *self._fields.get(cur, ()),
+                *self._synced.get(cur, ()),
+                *(
+                    self._parts.get(cur, ())
+                    if cur.startswith("k8s-secret:") and "#" not in cur
+                    else ()
+                ),
+            ):
+                if nxt not in related:
+                    related.add(nxt)
+                    queue.append(nxt)
+        return related
 
     def names(self, entries: Iterable[str]) -> set[str]:
-        """The names bound to any of these entries, or to a field of one.
+        """The names bound to any of these entries, a field of one, or a Kubernetes Secret synced from one.
 
         Args:
             entries: Store entries' ids.
@@ -98,13 +154,14 @@ class Sent:
         Returns:
             The ids of the names bound to them.
         """
-        related = set(entries)
-        related |= {field for entry in tuple(related) for field in self._fields.get(entry, ())}
-        return {
-            name
-            for base in {entry.split("#", 1)[0] for entry in related}
-            for name in self._bound.get(base, ())
-        }
+        related = self._expand(entries)
+        found: set[str] = set()
+        for item in related:
+            if item.startswith("k8s-secret:"):
+                found |= self._bound_exact.get(item, set())
+            else:
+                found |= self._bound.get(item.split("#", 1)[0], set())
+        return found
 
     def providers(self, entries: Iterable[str]) -> list[str]:
         """The providers these entries are sent to: themselves, a field of one, or through a name bound to one.
@@ -115,9 +172,7 @@ class Sent:
         Returns:
             The providers' names, sorted.
         """
-        related = set(entries)
-        related |= {field for entry in tuple(related) for field in self._fields.get(entry, ())}
-        readers = related | self.names(entries)
+        readers = self._expand(entries) | self.names(entries)
         return sorted({provider for reader in readers for provider in self._sent.get(reader, ())})
 
 

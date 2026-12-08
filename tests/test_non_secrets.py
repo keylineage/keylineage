@@ -65,6 +65,14 @@ REPO = "github.com/acme/api"
         "SNOWFLAKE_WAREHOUSE",
         "SQS_QUEUE",
         "KAFKA_TOPIC",
+        "ENTERPRISE_URL",
+        "API_URL",
+        "BASE_URL",
+        "REDIRECT_URI",
+        "DATABRICKS_HOST",
+        "REDIS_HOST",
+        "API_HOSTNAME",
+        "API_ENDPOINT",
     ],
 )
 def test_is_non_secret_name_matches_plain_config_names(name: str):
@@ -80,8 +88,6 @@ def test_is_non_secret_name_matches_plain_config_names(name: str):
         "SLACK_WEBHOOK_URL",
         "SLACK_WEBHOOK",
         "DB_CONNECTION_STRING",
-        "API_ENDPOINT",
-        "DATABRICKS_HOST",
         "DOCKER_PASSWORD",
         "API_KEY",
         "TOKEN_USER",
@@ -635,10 +641,14 @@ def test_parent_multi_field_vault_and_aws_secrets_are_never_marked_non_secret(tm
         ("AUTH_DOMAIN", False, False),
         ("TOKEN_TTL", False, False),
         ("DATABASE_URL", False, True),
+        ("databaseUrl", False, True),
         ("SENTRY_DSN", False, True),
         ("SLACK_WEBHOOK", False, True),
-        ("REDIS_HOST", False, True),
-        ("API_ENDPOINT", False, True),
+        ("SLACK_WEBHOOK_URL", False, True),
+        ("REDIS_HOST", False, False),
+        ("DATABRICKS_HOST", False, False),
+        ("ENTERPRISE_URL", False, False),
+        ("API_ENDPOINT", False, False),
         ("MONGO_URI", False, True),
         ("DB_CONNECTION_STRING", False, True),
         ("dbConnectionString", False, True),
@@ -667,6 +677,7 @@ def test_a_name_that_may_hold_a_key_is_never_cleared_or_hidden_for_its_spelling_
         "SENTRY_DSN",
         "SLACK_WEBHOOK_URL",
         "REDIS_HOST",
+        "ENTERPRISE_URL",
         "DB_CONNECTION_STRING",
         "BASE_URL",
         "FEATURE_FLAG",
@@ -697,12 +708,20 @@ def test_a_name_that_may_hold_a_key_is_never_cleared_or_hidden_for_its_spelling_
     }
 
     # A name that ends as a key is a key though its value is a number or a yes: `123456` is a password too.
-    # One that only says key on the way (`TOKEN_TTL`, `AUTH_DOMAIN`) is cleared by a plain value, as is a bare origin.
-    assert tagged == {"TOKEN_TTL", "AUTH_DOMAIN", "BASE_URL"}
+    # One that only says key on the way (`TOKEN_TTL`, `AUTH_DOMAIN`) is cleared by a plain value, as are pure URLs/hosts.
+    assert tagged == {"TOKEN_TTL", "AUTH_DOMAIN", "BASE_URL", "REDIS_HOST", "ENTERPRISE_URL"}
 
     hidden = {node.rsplit(":", 1)[-1] for node in ui_data(document)["non_secrets"]}
     # Hidden: what is tagged, and a plain name nothing binds. Shown: a password, and what often carries a key inside it.
-    assert hidden == {"TOKEN_TTL", "AUTH_DOMAIN", "BASE_URL", "FEATURE_FLAG", "LISTED_FLAG"}
+    assert hidden == {
+        "TOKEN_TTL",
+        "AUTH_DOMAIN",
+        "BASE_URL",
+        "REDIS_HOST",
+        "ENTERPRISE_URL",
+        "FEATURE_FLAG",
+        "LISTED_FLAG",
+    }
 
     # A name the policy lists as a key (`[naming.keys]`) is shown, whatever it is called.
     policy = load_policy_bytes(

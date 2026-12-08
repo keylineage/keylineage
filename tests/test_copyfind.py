@@ -72,8 +72,12 @@ def test_the_candidates_are_what_is_sent_to_the_provider_or_named_for_it_each_wi
             "databricks:ml-scope/pinecone-api-key",
             ("sent to pinecone", "its name says pinecone", "env:.:PINECONE_API_KEY is bound to it"),
         ),
-        # A Vault secret is one candidate, read once: the graph names it by a field, `#api_key`.
-        ("vault:[secret]ml/pinecone", ("its name says pinecone",)),
+        # A Vault secret is one candidate, read once: the graph names it by a field, `#api_key`,
+        # synced through a Kubernetes Secret to `env:.:PINECONE_API_KEY` and sent to pinecone.
+        (
+            "vault:[secret]ml/pinecone",
+            ("sent to pinecone", "its name says pinecone", "env:.:PINECONE_API_KEY is bound to it"),
+        ),
     ]
 
 

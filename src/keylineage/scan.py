@@ -9,7 +9,18 @@ from collections.abc import Sequence
 from . import deadcode, rendered, serving
 from .lines import LineIndex
 from .link import SEVERAL, link, vault_scope
-from .model import MARKER_KEY, MARKER_PREFIX, Facts, Note, Unresolved, bounded
+from .model import (
+    MARKER_KEY,
+    MARKER_PREFIX,
+    Edge,
+    Evidence,
+    Facts,
+    Note,
+    Unresolved,
+    attrs,
+    bounded,
+    file_node,
+)
 from .progress import QUIET, Progress
 from .readers import (
     actions,
@@ -47,6 +58,7 @@ from .walk import (
     is_python,
     is_rust,
     is_shell,
+    is_skill_md,
     is_spring_config,
     is_yaml,
     kustomization_files,
@@ -372,6 +384,7 @@ def scan(
     cpp.resolve(
         facts
     )  # a C or C++ read whose name is another file's constant, once every file is read
+    files_read += _read_skill_markdown(files, where, repositories, facts)
     graph = link(
         facts,
         files_read,
@@ -416,6 +429,56 @@ def _tree_text(rel: str, where: dict[str, tuple[str, str]]) -> str | None:
     base, inner = where[rel]
     text = read_text(base, rel, inner)
     return text if isinstance(text, str) else None
+
+
+def _read_skill_markdown(
+    files: Sequence[str],
+    where: dict[str, tuple[str, str]],
+    repositories: frozenset[str],
+    facts: Facts,
+) -> int:
+    """Search agent skill Markdown files (e.g. `.github/skills/*/SKILL.md`) for matches of already-ingested env vars."""
+    skill_files = [rel for rel in files if is_skill_md(rel)]
+    if not skill_files:
+        return 0
+    env_by_repo: dict[str, set[str]] = {}
+    for node in facts.nodes.values():
+        if node.kind == "env":
+            na = dict(node.attrs)
+            name = na.get("name", "")
+            if name:
+                env_by_repo.setdefault(na.get("repository", "."), set()).add(name)
+    for edge, evidences in facts.edges.items():
+        if edge.kind in ("env", "mentions", "sets") and edge.name:
+            for ev in evidences:
+                env_by_repo.setdefault(repository_of(ev.file, repositories), set()).add(edge.name)
+    read_count = 0
+    for rel in skill_files:
+        text = _tree_text(rel, where)
+        if text is None:
+            continue
+        read_count += 1
+        repo = repository_of(rel, repositories)
+        known = env_by_repo.get(repo)
+        if not known:
+            continue
+        source = file_node(rel)
+        for line_no, line in enumerate(text.splitlines(), 1):
+            seen_on_line: set[str] = set()
+            for word in _WORD.findall(line):
+                if word in known and word not in seen_on_line:
+                    seen_on_line.add(word)
+                    facts.edge(
+                        Edge(
+                            facts.node(source),
+                            facts.node(python.env(repo, word)),
+                            "reads",
+                            "",
+                            attrs(how="skill-markdown"),
+                        ),
+                        Evidence(rel, line_no, line, "skill.markdown"),
+                    )
+    return read_count
 
 
 def _plan_renders(

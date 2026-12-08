@@ -91,10 +91,89 @@ def test_a_place_a_key_is_sent_lights_no_call_to_anywhere_else(graph):
     assert {dst for _, kind, dst in links if kind == "calls"} == {picked}
 
 
-def test_environment_names_stand_first_and_a_file_that_only_sets_one_says_so():
+def test_stores_stand_first_and_sent_to_precedes_endpoints():
     titles = re.findall(r'^  \["([^"]+)", \[', piece("const COLUMNS = [", "const DERIVED"), re.M)
-    assert titles[:2] == ["Environment names", "Reads or sets a name"]
+    assert titles[:4] == [
+        "Stores",
+        "Kubernetes Secrets",
+        "Environment names",
+        "Reads or sets a name",
+    ]
+    assert titles.index("Sent to") < titles.index("Endpoints")
     assert '(setters.has(node.id) ? "set in " : "")' in _TEMPLATE
+
+
+def test_clicking_a_secret_does_not_fan_out_through_shared_files(graph):
+    # `file:.github/workflows/deploy.yml` both sets `env:.:RELEASE` and reads/sets `gh-secret:.:RESEND_API_KEY`.
+    # Clicking either secret must stop at the file and never bleed into the other secret.
+    resend_nodes, _ = lit(graph, "gh-secret:.:RESEND_API_KEY")
+    assert "file:.github/workflows/deploy.yml" in resend_nodes
+    assert "env:.:RELEASE" not in resend_nodes
+
+    release_nodes, _ = lit(graph, "env:.:RELEASE")
+    assert "file:.github/workflows/deploy.yml" in release_nodes
+    assert "gh-secret:.:RESEND_API_KEY" not in release_nodes
+
+
+def test_clicking_a_secret_skips_dead_end_containers_and_reaches_sent_to(graph):
+    # `k8s-secret:chart:_/rag-api-providers` has no outgoing `synced-from`, so clicking its `#pinecone` key
+    # or `env:.:PINECONE_API_KEY` must not light that dead-end parent box.
+    pinecone_env_nodes, _ = lit(graph, "env:.:PINECONE_API_KEY")
+    assert "k8s-secret:chart:_/rag-api-providers#pinecone" in pinecone_env_nodes
+    assert "k8s-secret:chart:_/rag-api-providers" not in pinecone_env_nodes
+
+    # Conversely, `k8s-secret:chart:_/rag-api-nist` carries `synced-from -> vault:[secret]ml/nist`, so it stays lit.
+    nist_nodes, _ = lit(graph, "env:.:NIST_API_KEY")
+    assert {"k8s-secret:chart:_/rag-api-nist", "vault:[secret]ml/nist"} <= nist_nodes
+
+    # Clicking a store entry or K8s secret key lights the full path to `Sent to` (`provider`/`host`)
+    # without fanning out to sibling stores bound to the same env name.
+    azure_nodes, azure_links = lit(graph, "azure-kv:example-kv/azure-openai-key")
+    assert "provider:azure-openai" in azure_nodes
+    assert (
+        "operation:azure-openai:chat.completions.create",
+        "on",
+        "provider:azure-openai",
+    ) in azure_links
+
+    ssm_nodes, _ = lit(graph, "aws-ssm:/prod/nist/api-key")
+    assert "host:services.nvd.nist.gov" in ssm_nodes
+    assert "vault:[secret]ml/nist" not in ssm_nodes
+
+    k8s_nodes, _ = lit(graph, "k8s-secret:chart:_/rag-api-providers#pinecone")
+    assert "provider:pinecone" in k8s_nodes
+    assert "k8s-secret:chart:_/rag-api-providers" not in k8s_nodes
+    assert "databricks:ml-scope/pinecone-api-key" not in k8s_nodes
+
+
+def test_clicking_a_store_entry_does_not_fan_out_to_container_scope_or_mount():
+    doc = {
+        "nodes": [
+            {"id": "databricks:ml/a", "kind": "databricks"},
+            {"id": "databricks:ml/b", "kind": "databricks"},
+            {"id": "databricks-scope:ml", "kind": "databricks-scope"},
+            {"id": "env:.:A_KEY", "kind": "env"},
+        ],
+        "edges": [
+            {
+                "src": "databricks:ml/a",
+                "kind": "in-scope",
+                "dst": "databricks-scope:ml",
+                "attrs": {},
+            },
+            {
+                "src": "databricks:ml/b",
+                "kind": "in-scope",
+                "dst": "databricks-scope:ml",
+                "attrs": {},
+            },
+            {"src": "env:.:A_KEY", "kind": "bound-to", "dst": "databricks:ml/a", "attrs": {}},
+        ],
+    }
+    nodes, _ = lit(doc, "env:.:A_KEY")
+    assert nodes == {"env:.:A_KEY", "databricks:ml/a"}
+    store_nodes, _ = lit(doc, "databricks:ml/a")
+    assert store_nodes == {"env:.:A_KEY", "databricks:ml/a"}
 
 
 def hand_built() -> dict:

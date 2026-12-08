@@ -48,6 +48,7 @@ from .model import (
     in_scope,
     is_non_secret_name,
     k8s_secret,
+    may_embed_key,
     says_key,
     vault_kv_mount,
     vault_mount,
@@ -2539,16 +2540,26 @@ def _non_secret_store_name(node: Node, parents: set[str]) -> tuple[str, bool]:
     if kind == "github-actions-secret":
         return ("" if na.get("automatic") == "yes" else na.get("name", "")), True
     if kind == "k8s-secret":
-        return na.get("key", ""), True
+        key = na.get("key", "")
+        if key and may_embed_key(f"{na.get('name', '')}_{key}"):
+            return "", False
+        return key, True
     if kind == "vault":
-        if na.get("field"):
-            return na["field"], True
         whole = (na.get("key") or na.get("path", "")).rsplit("/", 1)[-1]
+        if na.get("field"):
+            field = na["field"]
+            if whole and may_embed_key(f"{whole}_{field}"):
+                return "", False
+            return field, True
         return ("" if node.id in parents else whole), False
     if kind == "aws-secretsmanager":
+        whole = na.get("secret_id", "").rsplit("/", 1)[-1]
         if na.get("json_key"):
-            return na["json_key"], True
-        return ("" if node.id in parents else na.get("secret_id", "").rsplit("/", 1)[-1]), False
+            field = na["json_key"]
+            if whole and may_embed_key(f"{whole}_{field}"):
+                return "", False
+            return field, True
+        return ("" if node.id in parents else whole), False
     if kind == "aws-ssm":
         return na.get("name", "").rsplit("/", 1)[-1], True
     if kind == "azure-keyvault":
@@ -2556,11 +2567,18 @@ def _non_secret_store_name(node: Node, parents: set[str]) -> tuple[str, bool]:
     if kind == "gcp-secretmanager":
         return na.get("name", ""), True
     if kind in ("databricks", "avp"):
-        return na.get("key", ""), True
+        key = na.get("key", "")
+        if key and may_embed_key(f"{na.get('scope', '')}_{key}"):
+            return "", False
+        return key, True
     if kind == "external":
+        whole = na.get("key", "").rsplit("/", 1)[-1]
         if na.get("property"):
-            return na["property"], True
-        return na.get("key", "").rsplit("/", 1)[-1], False
+            prop = na["property"]
+            if whole and may_embed_key(f"{whole}_{prop}"):
+                return "", False
+            return prop, True
+        return whole, False
     return "", False
 
 
@@ -2645,7 +2663,12 @@ def _mark_non_secrets(facts: Facts, non_secrets: Sequence[str] = ()) -> None:
         if (
             name.upper() in explicit
             or is_non_secret_name(name)
-            or (bool(targets) and targets <= non_secret_stores and not says_key(name))
+            or (
+                bool(targets)
+                and targets <= non_secret_stores
+                and not says_key(name)
+                and not may_embed_key(name)
+            )
             or (
                 bool(shapes)
                 and shapes <= CONFIG_SHAPES
