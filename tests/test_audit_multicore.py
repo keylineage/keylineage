@@ -592,6 +592,10 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         handed_on={("repo1", "a.py"): {"x": [("./m", "x")]}},
         module_paths={"dir1": ("dir1", (("@/*", ("src/*",)),))},
         terraform_runs=[TerraformRun("infra1", "org1", "explicit", "wf1.yml", 1)],
+        k8s_configmaps={
+            ("u1", "ns1", "cm-shared"): {"K_SHARED": {("repo1", "literal", "domain", ev1)}},
+        },
+        k8s_configmap_refs=[("repo1", "u1", "ns1", "cm1", "key", "k1", "ENV1", ev1)],
     )
 
     source = Facts(
@@ -637,6 +641,14 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         handed_on={("repo1", "b.py"): {"y": [("./n", "y")]}},
         module_paths={"dir2": (None, ())},
         terraform_runs=[TerraformRun("infra2", "org2", "explicit", "wf2.yml", 2)],
+        k8s_configmaps={
+            ("u1", "ns1", "cm-shared"): {
+                "K_SHARED": {("repo1", "literal", "origin", ev2)},
+                "K_SRC": {("repo1", "literal", "region", ev2)},
+            },
+            ("u2", "ns2", "cm2"): {"K2": {("repo2", "empty", "", ev2)}},
+        },
+        k8s_configmap_refs=[("repo2", "u2", "ns2", "cm2", "from", "", "PRE_", ev2)],
     )
 
     # Every field of Facts must be populated in BOTH target and source so new fields cannot slip by.
@@ -662,6 +674,16 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         "repo2": {"C2": {None}},
     }
     assert target.kustomize_takes == {"folder1": {"base1", "base2"}, "folder2": {"base3"}}
+    assert target.k8s_configmaps == {
+        ("u1", "ns1", "cm-shared"): {
+            "K_SHARED": {
+                ("repo1", "literal", "domain", ev1),
+                ("repo1", "literal", "origin", ev2),
+            },
+            "K_SRC": {("repo1", "literal", "region", ev2)},
+        },
+        ("u2", "ns2", "cm2"): {"K2": {("repo2", "empty", "", ev2)}},
+    }
 
     # List fields preserve target-before-source order
     assert [s.name for s in target.stores] == ["s1", "s2"]
@@ -675,6 +697,7 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
     assert [h.name for h in target.header_helpers_made] == ["h1", "h2"]
     assert [h.name for h in target.header_helper_uses] == ["h1", "h2"]
     assert [r.directory for r in target.terraform_runs] == ["infra1", "infra2"]
+    assert [r[3] for r in target.k8s_configmap_refs] == ["cm1", "cm2"]
 
     # Every field of Facts must contain entries from BOTH target and source after merge
     for fld in dataclasses.fields(Facts):

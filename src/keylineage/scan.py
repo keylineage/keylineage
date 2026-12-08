@@ -435,6 +435,7 @@ def scan(
     cpp.resolve(
         facts
     )  # a C or C++ read whose name is another file's constant, once every file is read
+    k8s.resolve_configmaps(facts)
     graph = link(
         facts,
         files_read,
@@ -727,9 +728,9 @@ def _read_file(
     if is_spring_config(rel):
         java.config(rel, text, repository, facts, index)
     if ecs.is_candidate(rel, text):
-        ecs.read(rel, text, facts, index)
+        ecs.read(rel, text, facts, index, repository)
     if appsettings.is_candidate(rel, text):
-        appsettings.read(rel, text, facts, index)
+        appsettings.read(rel, text, facts, index, repository)
     if mcp.kind_of(rel) is not None:
         mcp.read(rel, text, repository, facts, index)
     if tsconfig.is_config(rel):
@@ -838,6 +839,11 @@ def _merge_facts(target: Facts, source: Facts) -> None:
     target.handed_on.update(source.handed_on)
     target.module_paths.update(source.module_paths)
     target.terraform_runs.extend(source.terraform_runs)
+    for cm_id, entries in source.k8s_configmaps.items():
+        dst_cm = target.k8s_configmaps.setdefault(cm_id, {})
+        for key, cm_values in entries.items():
+            dst_cm.setdefault(key, set()).update(cm_values)
+    target.k8s_configmap_refs.extend(source.k8s_configmap_refs)
 
 
 def to_json(document: dict) -> str:

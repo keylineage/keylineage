@@ -25,16 +25,30 @@ from __future__ import annotations
 import re
 
 import tree_sitter_java
+import yaml
 from tree_sitter import Language, Parser
 from tree_sitter import Node as Syntax
 
 from ..lines import LineIndex
-from ..model import Edge, Evidence, Facts, Note, Unresolved, attrs, bounded, file_node
+from ..model import (
+    Edge,
+    Evidence,
+    Facts,
+    Note,
+    Place,
+    Unresolved,
+    attrs,
+    bounded,
+    file_node,
+    literal_shape,
+)
 from .javascript import MIN_STACK_BYTES, STACK_BYTES_PER_INPUT_BYTE, _on_own_stack
+from .k8s import compose, entries
 from .python import _ENV_NAME, env
 
 READER = "java.env-read"
 READER_SPRING = "spring.placeholder"
+READER_SPRING_PLACE = "spring.property"
 _JAVA = Language(tree_sitter_java.language())
 VALUE = "org.springframework.beans.factory.annotation.Value"
 # Spring's Environment and the interfaces and classes that extend it (spring-core's `org.springframework.core.env`)
@@ -54,7 +68,18 @@ GETTERS = frozenset({"getProperty", "getRequiredProperty"})
 # `${name}` or `${name:default}`: the name, which a placeholder may not hold a brace or a colon in
 _PLACEHOLDER_NAME = re.compile(r"[^{}:\s$]{1,256}")
 _PROPERTY = re.compile(r"[A-Za-z0-9_.\[\]-]{1,256}")
+_YAML_SCALAR_TAGS = frozenset(
+    {
+        "tag:yaml.org,2002:str",
+        "tag:yaml.org,2002:int",
+        "tag:yaml.org,2002:float",
+        "tag:yaml.org,2002:bool",
+    }
+)
+_SECRET_PREFIXES = ("enc(", "{cipher}", "sm://", "vault://", "kv://", "@microsoft.keyvault(")
 MAX_DEPTH = 256
+MAX_YAML_DEPTH = 32
+MAX_YAML_NODES = 10_000
 
 
 def placeholders(text: str, depth: int = 0) -> list[tuple[str, int]]:
@@ -153,6 +178,103 @@ def config(rel: str, text: str, repository: str, facts: Facts, index: LineIndex)
                     Evidence(rel, at, READER_SPRING, bounded(f"${{{name}}}")),
                 )
         offset += len(line) + 1
+    if rel.endswith(".properties"):
+        _read_properties_places(rel, text, repository, facts)
+    elif rel.endswith((".yml", ".yaml")):
+        _read_yaml_places(rel, text, repository, facts, index)
+
+
+def _record_spring_place(
+    rel: str, repository: str, prop_name: str, raw: str, line: int, facts: Facts
+) -> None:
+    named = spring_name(prop_name)
+    if named is None:
+        return
+    env_name = named[0]
+    stripped = raw.strip()
+    if stripped.lower().startswith(_SECRET_PREFIXES):
+        return
+    if "{{" in raw or "}}" in raw:
+        return
+    if "${" in raw or "#{" in raw or "$(" in raw:
+        how = "handed-in"
+    else:
+        how = "literal" if stripped else "empty"
+    facts.places.add(
+        Place(
+            repository,
+            env_name,
+            how,
+            Evidence(rel, line, READER_SPRING_PLACE, bounded(f"{env_name}=<{how}>")),
+            literal_shape(stripped) if how == "literal" else "",
+        )
+    )
+
+
+def _split_property_line(line: str) -> tuple[str, str] | None:
+    """Split a `.properties` assignment on the first unescaped `=` or `:`."""
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch in ("=", ":"):
+            return line[:idx].strip(), line[idx + 1 :]
+    return None
+
+
+def _read_properties_places(rel: str, text: str, repository: str, facts: Facts) -> None:
+    continued = False
+    for line_no, line in enumerate(text.split("\n"), start=1):
+        # Count trailing backslashes; an odd count continues the logical line.
+        no_cr = line.rstrip("\r")
+        trailing = len(no_cr) - len(no_cr.rstrip("\\"))
+        ends_continuation = (trailing % 2) == 1
+        if continued:
+            continued = ends_continuation
+            continue
+        stripped = no_cr.lstrip()
+        if not stripped or stripped.startswith(("#", "!")):
+            continue
+        if ends_continuation:
+            continued = True
+            continue
+        pair = _split_property_line(stripped)
+        if pair is None:
+            continue
+        key, value = pair
+        if key:
+            _record_spring_place(rel, repository, key, value, line_no, facts)
+
+
+def _read_yaml_places(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -> None:
+    documents, _ = compose(text)
+    budget = MAX_YAML_NODES
+    for document in documents:
+        stack: list[tuple[yaml.Node, str, int]] = [(document, "", 0)]
+        while stack and budget > 0:
+            node, prefix, depth = stack.pop()
+            budget -= 1
+            if not isinstance(node, yaml.MappingNode) or depth >= MAX_YAML_DEPTH:
+                continue
+            for key, _, value_node in reversed(entries(node)):
+                full_key = f"{prefix}.{key}" if prefix else key
+                if isinstance(value_node, yaml.MappingNode):
+                    stack.append((value_node, full_key, depth + 1))
+                elif (
+                    isinstance(value_node, yaml.ScalarNode) and value_node.tag in _YAML_SCALAR_TAGS
+                ):
+                    _record_spring_place(
+                        rel,
+                        repository,
+                        full_key,
+                        value_node.value,
+                        index.line_of(value_node.start_mark.index),
+                        facts,
+                    )
 
 
 def _text(node: Syntax | None) -> str:

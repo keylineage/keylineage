@@ -59,6 +59,9 @@ READER_OBJECT = "k8s.object"
 READER_ENV = "k8s.env-secret-key-ref"
 READER_ENV_PLACE = "k8s.env-value"
 READER_ENV_FROM = "k8s.env-from-secret"
+READER_CONFIGMAP = "k8s.configmap"
+READER_ENV_CM_KEY = "k8s.env-configmap-key-ref"
+READER_ENV_CM_FROM = "k8s.env-from-configmap"
 READER_MOUNT = "k8s.secret-volume"
 READER_PULL = "k8s.image-pull-secret"
 READER_SECRET = "k8s.secret-manifest"  # noqa: S105
@@ -78,10 +81,19 @@ TEMPLATED = "(templated)"
 MAX_MERGE_DEPTH = 8
 _MERGE_TAG = "tag:yaml.org,2002:merge"
 _NULL_TAG = "tag:yaml.org,2002:null"
+_YAML_SCALAR_TAGS = frozenset(
+    {
+        "tag:yaml.org,2002:str",
+        "tag:yaml.org,2002:int",
+        "tag:yaml.org,2002:float",
+        "tag:yaml.org,2002:bool",
+    }
+)
 
 _NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?")
 _KEY = re.compile(r"[A-Za-z0-9._-]{1,253}")
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,255}")
+_ENV_STRICT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,255}")
 _REMOTE = re.compile(r"[A-Za-z0-9_./@:+=-]{1,512}")
 _AVP_BARE = re.compile(r"<(?P<key>[A-Za-z0-9_.-]{1,200})(?:[ \t]*\|[^<>\n]{0,200})?>")
 _AVP_PATH = re.compile(r"[A-Za-z0-9_./@:+=-]{1,400}")
@@ -129,6 +141,8 @@ _READ_KIND = re.compile(
     # Or any object that runs containers, whatever its kind: what it reads is recorded, unresolved.
     + r"|\bcontainers[\"']?[ \t]*:"
 )
+# ConfigMap-only files are composed quietly so Helm-templated ConfigMaps do not emit parse notes.
+_CONFIGMAP_KIND = re.compile(r"kind[\"']?[ \t]*:[ \t]*[\"']?ConfigMap\b")
 # Where an object of a kind not read here may hold a pod spec: a Knative Service, a KEDA ScaledJob, and others.
 _UNREAD_POD_SPEC = (
     ("spec", "template", "spec"),
@@ -365,10 +379,14 @@ def read(
         renamed: The renames a kustomization sets on the file's objects in this unit, which are not
             applied: each workload and ExternalSecret is recorded as renamed. Empty for none.
     """
-    if "apiVersion" not in text or _READ_KIND.search(text) is None:
+    if "apiVersion" not in text:
+        return
+    has_secret_kind = _READ_KIND.search(text) is not None
+    has_configmap = _CONFIGMAP_KIND.search(text) is not None
+    if not has_secret_kind and not has_configmap:
         return
     documents, problem = compose(text)
-    if problem:
+    if problem and has_secret_kind:
         kind = "template-not-parsed" if "{{" in text and problem == "yaml-error" else problem
         facts.notes.add(
             Note(rel, kind, "structure not read past the error; line patterns still apply")
@@ -385,6 +403,9 @@ def read(
 def _object(c: _Context, obj: yaml.Node) -> None:
     kind = scalar(child(obj, "kind"))
     api = scalar(child(obj, "apiVersion"))
+    if kind == "ConfigMap" and api == "v1":
+        _configmap(c, obj)
+        return
     is_eso = api.startswith("external-secrets.io/") and kind in (
         "ExternalSecret",
         "SecretStore",
@@ -560,6 +581,46 @@ def _workload(c: _Context, obj: yaml.Node, kind: str, namespace: str, name: str)
                 reference = dig(entry, "valueFrom", "secretKeyRef")
                 if reference is None:
                     env_name = scalar(child(entry, "name"))
+                    cm_ref = dig(entry, "valueFrom", "configMapKeyRef")
+                    if cm_ref is not None:
+                        if _ENV_STRICT.fullmatch(env_name):
+                            cm_name = scalar(child(cm_ref, "name"))
+                            cm_key = scalar(child(cm_ref, "key"))
+                            if _NAME.fullmatch(cm_name) and _KEY.fullmatch(cm_key):
+                                c.facts.k8s_configmap_refs.append(
+                                    (
+                                        c.repository,
+                                        c.unit,
+                                        namespace,
+                                        cm_name,
+                                        "key",
+                                        cm_key,
+                                        env_name,
+                                        c.evidence(
+                                            child(cm_ref, "name") or cm_ref,
+                                            READER_ENV_CM_KEY,
+                                            f"configMapKeyRef {cm_name}#{cm_key}",
+                                        ),
+                                    )
+                                )
+                            else:
+                                c.facts.k8s_configmap_refs.append(
+                                    (
+                                        c.repository,
+                                        c.unit,
+                                        namespace,
+                                        "",
+                                        "key",
+                                        "",
+                                        env_name,
+                                        c.evidence(
+                                            cm_ref,
+                                            READER_ENV_CM_KEY,
+                                            f"{env_name}=<handed-in>",
+                                        ),
+                                    )
+                                )
+                        continue
                     value_node = child(entry, "value")
                     if (
                         child(entry, "valueFrom") is None
@@ -609,6 +670,29 @@ def _workload(c: _Context, obj: yaml.Node, kind: str, namespace: str, name: str)
             for entry in items(child(container, "envFrom")):
                 reference = child(entry, "secretRef")
                 if reference is None:
+                    cm_ref = child(entry, "configMapRef")
+                    if cm_ref is not None:
+                        cm_name = scalar(child(cm_ref, "name"))
+                        prefix = scalar(child(entry, "prefix"))
+                        if _NAME.fullmatch(cm_name) and (
+                            not prefix or _ENV_STRICT.fullmatch(prefix)
+                        ):
+                            c.facts.k8s_configmap_refs.append(
+                                (
+                                    c.repository,
+                                    c.unit,
+                                    namespace,
+                                    cm_name,
+                                    "from",
+                                    "",
+                                    prefix,
+                                    c.evidence(
+                                        child(cm_ref, "name") or cm_ref,
+                                        READER_ENV_CM_FROM,
+                                        f"configMapRef {cm_name}",
+                                    ),
+                                )
+                            )
                     continue
                 prefix = scalar(child(entry, "prefix"))
                 if prefix and not _ENV.fullmatch(prefix):
@@ -1008,3 +1092,120 @@ def _store(c: _Context, obj: yaml.Node, kind: str, namespace: str, name: str) ->
             evidence=c.evidence(key_node, READER_STORE, f"{kind} {name}: {provider}"),
         )
     )
+
+
+def _configmap(c: _Context, obj: yaml.Node) -> None:
+    """Record transient `(how, shape)` metadata for a ConfigMap's `data` keys without storing raw values."""
+    metadata = child(obj, "metadata")
+    name = scalar(child(metadata, "name"))
+    if not _NAME.fullmatch(name):
+        return
+    namespace_node = child(metadata, "namespace")
+    namespace = scalar(namespace_node)
+    if namespace_node is not None and namespace and not _NAME.fullmatch(namespace):
+        return
+    namespace = c.namespace or namespace or NOT_WRITTEN
+    avp_path = scalar(dig(metadata, "annotations", "avp.kubernetes.io/path"))
+    bucket = c.facts.k8s_configmaps.setdefault((c.unit, namespace, name), {})
+    for key, _, value_node in entries(child(obj, "data")):
+        if not _KEY.fullmatch(key):
+            continue
+        if not (isinstance(value_node, yaml.ScalarNode) and value_node.tag in _YAML_SCALAR_TAGS):
+            continue
+        raw = value_node.value
+        if "{{" in raw or "}}" in raw:
+            continue
+        if AVP_PLACEHOLDER.search(raw):
+            continue
+        if avp_path and _AVP_BARE.search(raw):
+            continue
+        how = "handed-in" if ("$(" in raw or "${" in raw) else ("literal" if raw else "empty")
+        shape = literal_shape(raw) if how == "literal" else ""
+        ev = c.evidence(value_node, READER_CONFIGMAP, f"{key}=<{how}>")
+        bucket.setdefault(key, set()).add((c.repository, how, shape, ev))
+
+
+def resolve_configmaps(facts: Facts) -> None:
+    """Join Kubernetes ConfigMap transient literal shapes with workload ConfigMap references.
+
+    Resolves `configMapKeyRef` and `envFrom.configMapRef` references against ConfigMaps in the
+    same `(unit, namespace, name)` after all manifests have been read, emitting all matching
+    `(how, shape)` pairs so conflicting shapes fail safe. Standalone ConfigMap `data` keys are
+    emitted as direct places only when no `configMapKeyRef` in that repository targets the same
+    env variable and no workload reference in that repository targets that ConfigMap name in
+    another `(unit, namespace)`.
+
+    Args:
+        facts: The shared `Facts` accumulator populated by all `k8s.read` calls.
+    """
+    key_ref_envs: set[tuple[str, str]] = set()
+    cm_ref_targets: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for ref_repo, unit, namespace, cm_name, kind, _, env_or_prefix, _ in facts.k8s_configmap_refs:
+        if kind == "key":
+            key_ref_envs.add((ref_repo, env_or_prefix))
+        if cm_name:
+            cm_ref_targets.setdefault((ref_repo, cm_name), set()).add((unit, namespace))
+
+    for (
+        ref_repo,
+        unit,
+        namespace,
+        cm_name,
+        kind,
+        cm_key,
+        env_or_prefix,
+        ev,
+    ) in facts.k8s_configmap_refs:
+        cm_data = facts.k8s_configmaps.get((unit, namespace, cm_name)) if cm_name else None
+        if kind == "key":
+            env_name = env_or_prefix
+            matched = cm_data.get(cm_key) if cm_data else None
+            if matched:
+                for _, how, shape, _ in matched:
+                    facts.places.add(
+                        Place(
+                            ref_repo,
+                            env_name,
+                            how,
+                            ev,
+                            shape if how == "literal" else "",
+                        )
+                    )
+            else:
+                facts.places.add(Place(ref_repo, env_name, "handed-in", ev, ""))
+        elif kind == "from" and cm_data:
+            prefix = env_or_prefix
+            for key, matched in cm_data.items():
+                env_name = f"{prefix}{key}"
+                if not _ENV_STRICT.fullmatch(env_name):
+                    continue
+                for _, how, shape, _ in matched:
+                    facts.places.add(
+                        Place(
+                            ref_repo,
+                            env_name,
+                            how,
+                            ev,
+                            shape if how == "literal" else "",
+                        )
+                    )
+
+    for (unit, namespace, cm_name), data_map in facts.k8s_configmaps.items():
+        for key, matched in data_map.items():
+            if not _ENV_STRICT.fullmatch(key):
+                continue
+            for cm_repo, how, shape, ev in matched:
+                if (cm_repo, key) in key_ref_envs:
+                    continue
+                targeted_locs = cm_ref_targets.get((cm_repo, cm_name))
+                if targeted_locs and any(loc != (unit, namespace) for loc in targeted_locs):
+                    continue
+                facts.places.add(
+                    Place(
+                        cm_repo,
+                        key,
+                        how,
+                        ev,
+                        shape if how == "literal" else "",
+                    )
+                )

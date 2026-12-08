@@ -877,6 +877,16 @@ class Facts:
     # GitHub Actions steps that run Terraform: the directory each runs it in, in the tree's paths, and the
     # `GITHUB_OWNER` it is given (`readers/actions.py`), for the owner of an organisation's secret it manages.
     terraform_runs: list[TerraformRun] = field(default_factory=list)
+    # Kubernetes ConfigMaps: transient (repository, how, shape, evidence) metadata by (unit, namespace, name)
+    # and key (never raw values); joined with workload ConfigMap references once every manifest is read.
+    k8s_configmaps: dict[tuple[str, str, str], dict[str, set[tuple[str, str, str, Evidence]]]] = (
+        field(default_factory=dict)
+    )
+    # Kubernetes workload ConfigMap references: (repository, unit, namespace, cm_name, kind, cm_key,
+    # env_or_prefix, evidence), where kind is "key" (configMapKeyRef) or "from" (envFrom.configMapRef).
+    k8s_configmap_refs: list[tuple[str, str, str, str, str, str, str, Evidence]] = field(
+        default_factory=list
+    )
 
     def node(self, node: Node) -> str:
         """Register `node` if absent and return its canonical identifier.
