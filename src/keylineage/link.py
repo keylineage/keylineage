@@ -50,6 +50,7 @@ from .model import (
     in_scope,
     is_non_secret_name,
     k8s_secret,
+    may_embed_key,
     says_key,
     vault_kv_mount,
     vault_mount,
@@ -2600,16 +2601,17 @@ def _non_secret_store_name(node: Node, parents: set[str]) -> tuple[str, bool]:
     if kind == "github-actions-secret":
         return ("" if na.get("automatic") == "yes" else na.get("name", "")), True
     if kind == "k8s-secret":
-        return na.get("key", ""), True
+        return _field_non_secret_name(na.get("name", ""), na.get("key", ""))
     if kind == "vault":
-        if na.get("field"):
-            return na["field"], True
         whole = (na.get("key") or na.get("path", "")).rsplit("/", 1)[-1]
+        if na.get("field"):
+            return _field_non_secret_name(whole, na["field"])
         return ("" if node.id in parents else whole), False
     if kind == "aws-secretsmanager":
+        whole = na.get("secret_id", "").rsplit("/", 1)[-1]
         if na.get("json_key"):
-            return na["json_key"], True
-        return ("" if node.id in parents else na.get("secret_id", "").rsplit("/", 1)[-1]), False
+            return _field_non_secret_name(whole, na["json_key"])
+        return ("" if node.id in parents else whole), False
     if kind == "aws-ssm":
         return na.get("name", "").rsplit("/", 1)[-1], True
     if kind == "azure-keyvault":
@@ -2617,12 +2619,20 @@ def _non_secret_store_name(node: Node, parents: set[str]) -> tuple[str, bool]:
     if kind == "gcp-secretmanager":
         return na.get("name", ""), True
     if kind in ("databricks", "avp"):
-        return na.get("key", ""), True
+        return _field_non_secret_name(na.get("scope", ""), na.get("key", ""))
     if kind == "external":
+        whole = na.get("key", "").rsplit("/", 1)[-1]
         if na.get("property"):
-            return na["property"], True
-        return na.get("key", "").rsplit("/", 1)[-1], False
+            return _field_non_secret_name(whole, na["property"])
+        return whole, False
     return "", False
+
+
+def _field_non_secret_name(parent: str, field: str) -> tuple[str, bool]:
+    """Return `(field, True)` unless `parent_field` may embed a key (e.g. `database` + `url` -> `database_url`)."""
+    if field and parent and may_embed_key(f"{parent}_{field}"):
+        return "", False
+    return field, True
 
 
 def credential_sinks(document: Mapping[str, object]) -> set[str]:
@@ -2948,7 +2958,12 @@ def _mark_non_secrets(facts: Facts, non_secrets: Sequence[str] = ()) -> None:
         if (
             name.upper() in explicit
             or is_non_secret_name(name)
-            or (bool(targets) and targets <= non_secret_stores and not says_key(name))
+            or (
+                bool(targets)
+                and targets <= non_secret_stores
+                and not says_key(name)
+                and not may_embed_key(name)
+            )
             or (
                 bool(shapes)
                 and shapes <= CONFIG_SHAPES

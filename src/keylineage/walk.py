@@ -42,6 +42,14 @@ SKIP_DIRS = frozenset(
         ".worktrees",
     }
 )
+_SKILL_DIRS = (
+    ".github/skills",
+    ".claude/skills",
+    ".cursor/skills",
+    ".agents/skills",
+    ".codex/skills",
+    ".gemini/skills",
+)
 
 # Routing is by extension only; content is never sniffed.
 WRITTEN_EXTS = frozenset(
@@ -300,6 +308,32 @@ def _agent_worktrees(rel: str) -> bool:
     return rel == ".claude/worktrees" or rel.endswith("/.claude/worktrees")
 
 
+def _in_agent_skills(rel: str) -> bool:
+    """Whether a path is an agent skills directory or sits inside one (e.g. `.github/skills/...`).
+
+    Skill directories hold prompt documentation (`SKILL.md`) and are often symlinked across agent
+    folders; ignoring symlinks inside them prevents a symlinked skill from failing closed and
+    downgrading every unused secret in the workspace to `file-not-read`, while regular `.md` files
+    under them can still be scanned for mentions of already-ingested environment variables.
+    """
+    return any(
+        rel == d or rel.startswith(f"{d}/") or f"/{d}/" in rel or rel.endswith(f"/{d}")
+        for d in _SKILL_DIRS
+    )
+
+
+def is_skill_md(rel: str) -> bool:
+    """Return whether `rel` is a Markdown file inside an agent skills directory (e.g. `.github/skills/*/SKILL.md`).
+
+    Args:
+        rel: The file's repository-relative path.
+
+    Returns:
+        True when the file is a `.md` file under an agent skills directory.
+    """
+    return _in_agent_skills(rel) and posixpath.splitext(rel)[1].lower() == ".md"
+
+
 def walk(
     root: str, exclude: Sequence[str] = (), prefix: str = "", own: Sequence[str] = ()
 ) -> tuple[list[str], list[Note], frozenset[str]]:
@@ -346,7 +380,8 @@ def walk(
                 notes.append(Note(bounded(rel), "name-has-control-characters"))
                 continue
             if entry.is_symlink():
-                notes.append(Note(rel, "symlink-not-followed"))
+                if not _in_agent_skills(rel):
+                    notes.append(Note(rel, "symlink-not-followed"))
                 continue
             if entry.is_dir(follow_symlinks=False):
                 if entry.name in SKIP_DIRS or _agent_worktrees(rel) or excluded(rel, True):

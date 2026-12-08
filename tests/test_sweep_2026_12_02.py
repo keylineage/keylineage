@@ -355,15 +355,20 @@ def test_the_page_rotates_an_entry_named_by_its_account_one_account_to_a_plan(tm
         probes=[aws(PROD, "prod/db", "other"), aws(DEV, "prod/db")],
         copies=copies,
     )
+    document["edges"].append({"src": here, "dst": "provider:azure-openai", "kind": "sent-to"})
     found = rotations(document)
     assert {here, other, there, "azure-kv:kv-prod/db"} <= set(found)
     assert found[here]["store"] == here
-    assert stores_of(found[here]["commands"]["aws-iam-key"]) == [here, other, "azure-kv:kv-prod/db"]
+    assert stores_of(found[here]["commands"]["azure-ai-key"]) == [
+        here,
+        other,
+        "azure-kv:kv-prod/db",
+    ]
     assert found[here]["by_hand"] == [there]
-    assert stores_of(found[there]["commands"]["aws-iam-key"]) == [there, "azure-kv:kv-prod/db"]
+    assert stores_of(found[there]["commands"]["azure-ai-key"]) == [there, "azure-kv:kv-prod/db"]
     assert found[there]["by_hand"] == [other, here]
     # From a copy that names no account, the plan takes the first account a copy names.
-    assert stores_of(found["azure-kv:kv-prod/db"]["commands"]["aws-iam-key"]) == [
+    assert stores_of(found["azure-kv:kv-prod/db"]["commands"]["azure-ai-key"]) == [
         "azure-kv:kv-prod/db",
         other,
         here,
@@ -371,8 +376,8 @@ def test_the_page_rotates_an_entry_named_by_its_account_one_account_to_a_plan(tm
     assert found["azure-kv:kv-prod/db"]["by_hand"] == [there]
     # Every command the page composes is one `rotate plan` takes: one AWS account to a plan.
     for entry in found.values():
-        options = {"user": "u", "old_key": "AKIAIOSFODNN7EXAMPLE"}
-        build("aws-iam-key", "introduce", {**options, "store": stores_of(entry["commands"]["aws-iam-key"])})  # fmt: skip
+        options = {"resource_group": "rg", "account": "acct", "in_use": "key1"}
+        build("azure-ai-key", "introduce", {**options, "store": stores_of(entry["commands"]["azure-ai-key"])})  # fmt: skip
 
 
 # --- keylineage tools --for -----------------------------------------------------------------------------------------
@@ -424,12 +429,17 @@ def test_the_page_offers_no_rotation_a_plan_given_the_graph_refuses(tmp_path):
         write_tree(tmp_path, {"app.py": READ.format("prod/db")}),
         probes=[aws(PROD, "prod/db"), aws(DEV, "prod/db")],
     )
+    for node in document["nodes"]:
+        if node["kind"] == "aws-secretsmanager":
+            document["edges"].append(
+                {"src": node["id"], "dst": "provider:azure-openai", "kind": "sent-to"}
+            )
     found = rotations(document)
     assert found  # the entries each account lists are rotated by their own ids
     refused = {
         entry: said
         for entry, offered in found.items()
-        if (said := guard.refusals(document, stores_of(offered["commands"]["aws-iam-key"])))
+        if (said := guard.refusals(document, stores_of(offered["commands"]["azure-ai-key"])))
     }
     assert refused == {}
     # A copy Terraform writes is listed by hand on its sibling's card, and gets no card of its own.
