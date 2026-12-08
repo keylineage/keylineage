@@ -71,6 +71,10 @@ from ..model import (
     Facts,
     Node,
     Note,
+    SessionCallForm,
+    SessionKey,
+    SessionMade,
+    SessionUse,
     Unresolved,
     attrs,
     aws_parameter,
@@ -2155,6 +2159,165 @@ def _find_carriers(f: _File) -> None:
             target_session.keys.append((f"headers[{header}]", right, scope))
 
 
+def _session_keys(f: _File, raw_keys: list[tuple[str, Syntax, _Scope]]) -> tuple[SessionKey, ...]:
+    """Convert raw `(label, expr, scope)` pairs into AST-free `SessionKey` records without mutating `f.facts`."""
+    out: list[SessionKey] = []
+    for label, value, value_scope in raw_keys:
+        traced = _trace(f, value, value_scope, in_header=True)
+        if traced == "empty":
+            continue
+        if traced == "literal":
+            out.append(SessionKey(label, "literal"))
+        elif isinstance(traced, tuple):
+            out.append(SessionKey(label, "read", traced[0], traced[1]))
+        else:
+            out.append(SessionKey(label, "unresolved"))
+    return tuple(out)
+
+
+def _build_session_form(
+    f: _File,
+    library: str,
+    tail: str,
+    method: str,
+    url: tuple[Syntax | None, _Scope],
+    options: tuple[Syntax, _Scope] | None,
+    sent_apart: list[tuple[str, Syntax, _Scope]] | None = None,
+) -> SessionCallForm:
+    """Extract one `SessionCallForm` for a candidate cross-file HTTP session call."""
+    _, bases, query, _, _, bodies = HTTP_LIBS[library]
+    text, in_query = _url(*url)
+    own = [*_keys_in(f, options, query, bodies), *(sent_apart or []), *in_query]
+    _, opaque_auth = _auth_in(f, options)
+    opaque_headers = _opaque_headers(f, options)
+    base_override: str | None = None
+    if options is not None:
+        given = _pairs(f, options[0])
+        for name in bases:
+            if name in given:
+                base_override = _url(given[name], options[1])[0] or ""
+    return SessionCallForm(
+        library,
+        tail,
+        method,
+        text,
+        base_override,
+        _session_keys(f, own),
+        opaque_headers,
+        opaque_auth,
+    )
+
+
+def _session_call_forms(
+    f: _File,
+    node: Syntax,
+    scope: _Scope,
+    call: tuple[str, ...],
+    has_member_tail: bool,
+) -> tuple[SessionCallForm, ...]:
+    """Extract library-specific `SessionCallForm` entries for a candidate imported HTTP session call."""
+    forms: list[SessionCallForm] = []
+    args = _arguments(node)
+    first = _at(args, 0)
+    if call and call[-1] in VERBS:
+        tail = call[-1]
+        for lib, (body_first, _, _, _, _, _) in HTTP_LIBS.items():
+            options = _object(f, _at(args, 2 if tail in body_first else 1), scope)
+            sent_apart = _sent_body(f, _at(args, 1), scope) if tail in body_first else []
+            forms.append(
+                _build_session_form(f, lib, tail, tail.upper(), (first, scope), options, sent_apart)
+            )
+    elif call and call[-1] == "request":
+        for lib, (_, _, _, _, whole, _) in HTTP_LIBS.items():
+            if whole:
+                config = _object(f, first, scope)
+                if config is not None:
+                    forms.append(
+                        _build_session_form(
+                            f,
+                            lib,
+                            "request",
+                            _method_in(f, config, first),
+                            (_pairs(f, config[0]).get("url"), config[1]),
+                            config,
+                        )
+                    )
+    if not call or (not has_member_tail and len(call) == 1):
+        for lib, (_, _, _, _, whole, _) in HTTP_LIBS.items():
+            config = _object(f, first, scope) if whole else None
+            if config is not None:
+                forms.append(
+                    _build_session_form(
+                        f,
+                        lib,
+                        "",
+                        _method_in(f, config, first),
+                        (_pairs(f, config[0]).get("url"), config[1]),
+                        config,
+                    )
+                )
+            else:
+                written = _at(args, 1)
+                options = _object(f, written, scope)
+                forms.append(
+                    _build_session_form(
+                        f,
+                        lib,
+                        "",
+                        _method_in(f, options, written),
+                        (first, scope),
+                        options,
+                    )
+                )
+    return tuple(forms)
+
+
+def _export_sessions(f: _File) -> None:
+    """Record exported HTTP sessions and candidate calls on imported sessions for `crossfile.py`."""
+    for node_id, session in f.sessions.items():
+        exported_names = sorted(f.made.get(node_id, ()))
+        if not exported_names:
+            continue
+        keys = _session_keys(f, session.keys)
+        for exported in exported_names:
+            f.facts.sessions_made.append(
+                SessionMade(
+                    f.repository,
+                    f.rel,
+                    exported,
+                    f"{session.library}.{session.maker}()",
+                    session.library,
+                    session.base,
+                    keys,
+                    session.opaque_headers,
+                    session.opaque_auth,
+                )
+            )
+    for node, scope in f.calls:
+        if node.type != "call_expression":
+            continue
+        root, names = _chain(_called(node))
+        ref = _ref(f, root, scope) if root is not None else None
+        if ref is None or ref[0] is None:
+            continue
+        call = (*ref[1][1:], *names)
+        forms = _session_call_forms(f, node, scope, call, has_member_tail=bool(ref[1]))
+        if forms:
+            f.facts.session_uses.append(
+                SessionUse(
+                    f.repository,
+                    f.rel,
+                    node.start_point[0] + 1,
+                    "javascript",
+                    ref[0],
+                    ref[1][0] if ref[1] else "",
+                    call,
+                    tuple(_routes_at(f, scope)),
+                    forms,
+                )
+            )
+
+
 # --- The walk -----------------------------------------------------------------------------------------------
 
 
@@ -2523,6 +2686,7 @@ def _read_tree(f: _File, grammar: Language, data: bytes) -> None:
     _find_carriers(f)
     for node, scope in f.calls:
         _schema(f, node, scope)
+    _export_sessions(f)
     for node, scope in f.calls:
         _call(f, node, scope)
     for node, scope in f.members:

@@ -189,9 +189,10 @@ VALUE_SHAPE_LABELS = frozenset(
     | {"unknown", "mixed"}
 )
 # Pure non-secret identity/location/configuration suffixes commonly read in code or stored alongside secrets
-# (e.g., `DOCKER_USERNAME`, `AWS_REGION`, `OKTA_DOMAIN`, `DB_NAME`).
-# NEVER includes URL, URI, DSN, WEBHOOK, CONNECTION_STRING, ENDPOINT, or HOST because those frequently carry embedded keys,
-# and never a bare `ENV`: `PROD_ENV` is as often a whole dotenv file of credentials as the name of an environment.
+# (e.g., `DOCKER_USERNAME`, `AWS_REGION`, `OKTA_DOMAIN`, `DB_NAME`, `ENTERPRISE_URL`, `DATABRICKS_HOST`).
+# Credential-bearing URLs/DSNs/webhooks/connection strings (`DATABASE_URL`, `SENTRY_DSN`, `SLACK_WEBHOOK_URL`,
+# `DB_CONNECTION_STRING`) are excluded via `may_embed_key`, and a bare `ENV` is never included because
+# `PROD_ENV` is as often a whole dotenv file of credentials as the name of an environment.
 _NON_SECRET_SUFFIXES = frozenset(
     {
         "USERNAME",
@@ -211,6 +212,11 @@ _NON_SECRET_SUFFIXES = frozenset(
         "NAMESPACE",
         "CLUSTER",
         "DOMAIN",
+        "URL",
+        "URI",
+        "HOST",
+        "HOSTNAME",
+        "ENDPOINT",
         "TIMEZONE",
         "TZ",
         "LOCALE",
@@ -305,16 +311,33 @@ _NON_SECRET_SUFFIXES = frozenset(
         "POOL_MAX",
     }
 )
-# How a name ends when what it holds often carries a key inside it: `DATABASE_URL` (`postgres://user:pass@host/db`), `SENTRY_DSN`, `SLACK_WEBHOOK`.
+# How a name ends when what it holds often carries a key inside it: `SENTRY_DSN`, `SLACK_WEBHOOK`, `DB_CONNECTION_STRING`.
 _EMBEDS_KEY = (
-    "URL",
-    "URI",
     "DSN",
     "WEBHOOK",
-    "ENDPOINT",
-    "HOST",
+    "WEBHOOK_URL",
+    "WEBHOOK_URI",
     "CONNECTION_STRING",
     "CONNECTIONSTRING",
+)
+# Words before `_URL` / `_URI` whose value commonly embeds credentials (`DATABASE_URL`, `REDIS_URI`, `MONGO_URI`, `SLACK_WEBHOOK_URL`).
+_CREDENTIAL_URL_WORDS = frozenset(
+    {
+        "DATABASE",
+        "DB",
+        "POSTGRES",
+        "POSTGRESQL",
+        "PG",
+        "MYSQL",
+        "MARIADB",
+        "MONGO",
+        "MONGODB",
+        "REDIS",
+        "AMQP",
+        "RABBITMQ",
+        "BROKER",
+        "WEBHOOK",
+    }
 )
 NOT_WRITTEN = "_"  # a namespace the manifest does not state; never a valid namespace name
 _SOPS_CIPHERTEXT = re.compile(r"ENC\[[A-Za-z0-9_]+,.+\]", re.DOTALL)
@@ -464,19 +487,31 @@ def ends_as_key(name: str) -> bool:
 
 
 def may_embed_key(name: str) -> bool:
-    """Whether a name ends as one whose value often carries a key inside it: a URL, a DSN, a webhook, a connection string.
+    """Whether a name ends as one whose value often carries a key inside it: a DSN, a webhook, a connection string, or a database/broker URL/URI.
 
     Args:
         name: A variable or field name.
 
     Returns:
-        True when the name ends in `URL`, `URI`, `DSN`, `WEBHOOK`, `ENDPOINT`, `HOST` or `CONNECTION_STRING`, however it is cased.
+        True when the name ends in `DSN`, `WEBHOOK`, `WEBHOOK_URL`, `WEBHOOK_URI`, `CONNECTION_STRING`,
+        or a database/broker `URL`/`URI` (e.g. `DATABASE_URL`, `REDIS_URI`, `MONGO_URI`), however it is cased.
     """
-    return re.sub(r"[^A-Z0-9]+", "_", name.upper()).strip("_").endswith(_EMBEDS_KEY)
+    split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    normalized = re.sub(r"[^A-Z0-9]+", "_", split.upper()).strip("_")
+    if not normalized:
+        return False
+    if normalized.endswith(_EMBEDS_KEY):
+        return True
+    parts = normalized.split("_")
+    return (
+        len(parts) >= 2
+        and parts[-1] in ("URL", "URI")
+        and any(part in _CREDENTIAL_URL_WORDS for part in parts[:-1])
+    )
 
 
 def is_non_secret_name(name: str) -> bool:
-    """Whether a name is plainly non-secret identity/location metadata (never URL/URI/DSN/WEBHOOK/HOST, never says_key).
+    """Whether a name is plainly non-secret identity/location metadata (never says_key, never may_embed_key).
 
     Args:
         name: A name, such as a GitHub Actions secret's.
@@ -484,7 +519,7 @@ def is_non_secret_name(name: str) -> bool:
     Returns:
         True when the name plainly holds identity or location metadata, not a credential.
     """
-    if not name or says_key(name):
+    if not name or says_key(name) or may_embed_key(name):
         return False
     parts = [part for part in re.split(r"[^A-Z0-9]+", name.upper()) if part]
     if not parts:
@@ -843,6 +878,61 @@ class HeaderHelperUse:
 
 
 @dataclass(frozen=True)
+class SessionKey:
+    """One key carried by an HTTP session or call, traced to a read, literal, or unresolved."""
+
+    label: str
+    kind: str  # "read", "literal", or "unresolved"
+    node: Node | None = None
+    written: str = ""
+
+
+@dataclass(frozen=True)
+class SessionMade:
+    """An HTTP session a file makes at its top level under a name another file may import."""
+
+    repository: str
+    file: str
+    name: str
+    maker: str
+    library: str
+    base: str | None = None
+    keys: tuple[SessionKey, ...] = ()
+    opaque_headers: bool = False
+    opaque_auth: bool = False
+
+
+@dataclass(frozen=True)
+class SessionCallForm:
+    """One library-specific interpretation of a call site on a potentially imported HTTP session."""
+
+    library: str
+    tail: str
+    method: str
+    url: str | None
+    base_override: str | None = None
+    keys: tuple[SessionKey, ...] = ()
+    opaque_headers: bool = False
+    opaque_auth: bool = False
+
+
+@dataclass(frozen=True)
+class SessionUse:
+    """A candidate call on an imported HTTP session: joined across files in `crossfile.py`."""
+
+    repository: str
+    file: str
+    line: int
+    language: str
+    module: str
+    name: str
+    call: tuple[str, ...]
+    routes: tuple[tuple[Node, str], ...] = ()
+    forms: tuple[SessionCallForm, ...] = ()
+    header_helper: tuple[str, str, str] | None = None
+
+
+@dataclass(frozen=True)
 class TerraformRun:
     """A workflow step that runs Terraform: where, and the organisation `GITHUB_OWNER` names there.
 
@@ -942,6 +1032,8 @@ class Facts:
     # and the name there (`*` for all of them). Joined in `crossfile.py` once every file is read.
     clients_made: list[ClientMade] = field(default_factory=list)
     client_uses: list[ClientUse] = field(default_factory=list)
+    sessions_made: list[SessionMade] = field(default_factory=list)
+    session_uses: list[SessionUse] = field(default_factory=list)
     header_helpers_made: list[HeaderHelperMade] = field(default_factory=list)
     header_helper_uses: list[HeaderHelperUse] = field(default_factory=list)
     handed_on: dict[tuple[str, str], dict[str, list[tuple[str, str]]]] = field(default_factory=dict)

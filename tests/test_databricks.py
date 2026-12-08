@@ -1520,7 +1520,12 @@ def test_a_workspace_store_without_its_profile_or_two_workspaces_in_one_plan_are
 def test_the_page_composes_the_rotation_of_a_listed_key_with_its_workspace_and_profile(tmp_path):
     named = workspace(DEV, [readable("ml", "k")]) | {"profile": "dev-profile"}
     unnamed = workspace(PROD, [readable("ml", "k")])
-    found = rotations(scan(write_tree(tmp_path, {"job.yaml": "a: 1\n"}), probes=[named, unnamed]))
+    document = scan(write_tree(tmp_path, {"job.yaml": "a: 1\n"}), probes=[named, unnamed])
+    document["edges"] += [
+        {"src": f"databricks:[{DEV}]ml/k", "dst": "provider:databricks", "kind": "sent-to"},
+        {"src": f"databricks:[{PROD}]ml/k", "dst": "provider:databricks", "kind": "sent-to"},
+    ]
+    found = rotations(document)
     assert found[f"databricks:[{DEV}]ml/k"]["commands"]["databricks-token"].startswith(
         f"keylineage rotate plan databricks-token --store 'databricks:[{DEV}]ml/k' --databricks-profile dev-profile "
     )
@@ -1552,13 +1557,15 @@ def test_a_stated_copy_in_a_workspace_no_probe_listed_it_in_is_asked_by_that_wor
     statement.write_text(
         f'[copies]\nopenai = ["databricks:[{DEV}]ml/k", "databricks:[{DEV}]etl/k"]\n'
     )
-    found = rotations(
-        scan(
-            write_tree(tmp_path / "tree", {"job.yaml": "a: 1\n"}),
-            probes=[probe],
-            copies=copies.load(str(statement)),
-        )
+    document = scan(
+        write_tree(tmp_path / "tree", {"job.yaml": "a: 1\n"}),
+        probes=[probe],
+        copies=copies.load(str(statement)),
     )
+    document["edges"].append(
+        {"src": f"databricks:[{DEV}]ml/k", "dst": "provider:databricks", "kind": "sent-to"}
+    )
+    found = rotations(document)
     command = found[f"databricks:[{DEV}]etl/k"]["commands"]["databricks-token"]
     assert (
         f"--store 'databricks:[{DEV}]etl/k'" in command

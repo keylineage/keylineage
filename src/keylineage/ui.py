@@ -42,22 +42,26 @@ from .whouses import every as who_uses_every
 # store node kind -> how `keylineage rotate plan --store` names such an entry
 STORE_KINDS = {
     "aws-secretsmanager": "aws-sm",
+    "aws-ssm": "aws-ssm",
     "azure-keyvault": "azure-kv",
     "databricks": "databricks",
     "gcp-secretmanager": "gcp-sm",
+    "github-actions-secret": "gh-secret",
     "vault": "vault",
 }
 _STORE_SPEC = re.compile(
     r"aws-sm:[A-Za-z0-9/_+=.@:][A-Za-z0-9/_+=.@:-]{0,2047}"
     # one of several AWS probes listed it: named by its account and region, as `rotate plan --store` takes it
     r"|aws-sm:\[[0-9]{12}/[a-z]{2}(?:-[a-z]{1,12}){1,3}-[0-9]\][A-Za-z0-9/_+=.@-]{1,512}"
+    r"|aws-ssm:(?:\[[0-9]{12}/[a-z]{2}(?:-[a-z]{1,12}){1,3}-[0-9]\])?[A-Za-z0-9_./-]{1,1011}"
     r"|azure-kv:[A-Za-z0-9][A-Za-z0-9-]{0,23}/[0-9A-Za-z][0-9A-Za-z-]{0,126}"
     r"|databricks:(?:\[[a-z0-9.-]{1,253}\])?[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127}/[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127}"
     r"|gcp-sm:[a-z][a-z0-9-]{4,28}[a-z0-9](?:@[a-z][a-z0-9-]{0,62})?/[A-Za-z0-9_][A-Za-z0-9_-]{0,254}"
+    r"|gh-secret:[A-Za-z0-9.-]{1,253}/[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}:[A-Za-z_][A-Za-z0-9_]{0,99}"
     # a field of a Vault secret: a plan writes one field, so one named without its field is replaced by hand
     r"|vault:\[[A-Za-z0-9_.][A-Za-z0-9_./-]{0,200}\][A-Za-z0-9_.@/-]{1,512}#[A-Za-z0-9_.][A-Za-z0-9_.-]{0,127}"
 )
-_AWS_ACCOUNT = re.compile(r"aws-sm:\[([0-9]{12})/")
+_AWS_ACCOUNT = re.compile(r"aws-(?:sm|ssm):\[([0-9]{12})/")
 _PLACEHOLDERS = re.compile(r"__TITLE__|__DATA__")
 # recipe -> the options it needs that a graph does not hold, with what to put there
 RECIPE_OPTIONS = {
@@ -74,6 +78,29 @@ RECIPE_OPTIONS = {
     ),
     "azure-app-secret": ("--app-id <APPLICATION_ID>", "--old-key <SECRET_KEY_ID>"),
     "databricks-token": ("--old-key <TOKEN_ID>",),
+    "datadog-api-key": (
+        "--old-key <API_KEY_ID>",
+        "--name <KEY_NAME>",
+        "--dd-remote-config <true|false>",
+    ),
+    "gcp-service-account-key": (
+        "--project <PROJECT_ID>",
+        "--service-account <SERVICE_ACCOUNT_EMAIL>",
+        "--old-key <KEY_ID>",
+    ),
+    "langsmith-api-key": (
+        "--organization <ORG_ID>",
+        "--old-key <API_KEY_ID>",
+        "--name <KEY_NAME>",
+        "--langsmith-role-id <ROLE_ID>",
+        "--langsmith-org-role-id <ORG_ROLE_ID>",
+    ),
+    "openai-api-key": (
+        "--project <PROJECT_ID>",
+        "--service-account <SERVICE_ACCOUNT_ID>",
+        "--old-key <API_KEY_ID>",
+        "--name <KEY_NAME>",
+    ),
     "pinecone-api-key": (
         "--organization=<ORG_ID>",
         "--project <PROJECT_ID>",
@@ -85,6 +112,9 @@ RECIPE_OPTIONS = {
 BY_PROVIDER = {
     "azure-openai": "azure-ai-key",
     "databricks": "databricks-token",
+    "datadog": "datadog-api-key",
+    "langsmith": "langsmith-api-key",
+    "openai": "openai-api-key",
     "pinecone": "pinecone-api-key",
 }
 
@@ -212,15 +242,15 @@ const allNodes = graph.nodes || [], allEdges = graph.edges || [], gaps = graph.g
 const unresolved = graph.unresolved || [], notes = graph.notes || [];
 const repositories = (graph.repositories || []).slice().sort((a, b) => b.length - a.length);
 const COLUMNS = [
+  ["Stores", ["vault", "aws-secretsmanager", "aws-ssm", "azure-keyvault", "databricks", "databricks-scope", "vault-mount", "avp", "external", "github-actions-secret", "github-store", "aws-store", "azure-vault", "gcp-secretmanager", "gcp-store", "sops", "kms-key"]],
+  ["Kubernetes Secrets", ["k8s-secret"]],
   ["Environment names", ["env"]],
   ["Reads or sets a name", ["workload", "nomad-task", "file", "route"]],
   ["Read at runtime", ["runtime-reader"]],
   ["The developer's shell", ["shell-env"]],
-  ["Kubernetes Secrets", ["k8s-secret"]],
-  ["Stores", ["vault", "aws-secretsmanager", "aws-ssm", "azure-keyvault", "databricks", "databricks-scope", "vault-mount", "avp", "external", "github-actions-secret", "github-store", "aws-store", "azure-vault", "gcp-secretmanager", "gcp-store", "sops", "kms-key"]],
   ["Credentials", ["credential"]],
-  ["Endpoints", ["endpoint", "operation", "pinecone-index"]],
   ["Sent to", ["provider", "host", "action", "mcp-server"]],
+  ["Endpoints", ["endpoint", "operation", "pinecone-index"]],
 ];
 // Files a name is set in that read, name and call nothing: they stand among the readers, and are not one.
 const doers = new Set(allEdges.filter((edge) => edge.kind !== "set-in").map((edge) => edge.src));
@@ -643,24 +673,58 @@ function draw() {
 // Everything a node leads to, and everything that leads to it. A call says which key it carries, and
 // that key's link to where it is sent goes from the key, not from the route that calls: so the walk
 // takes it along. From a route, a key is sent only where the route's own calls carry it: the key that
-// guards a route is read by it, and sent elsewhere by others.
+// guards a route is read by it, and sent elsewhere by others. Files, routes and workloads are leaf
+// boundaries when reached from another node so one secret never fans out into unrelated secrets in
+// the same file or route. Container edges (in-scope, in-mount, in-store) and dead-end parent edges
+// (part-of, in-secret with no outgoing link) are not followed forward.
+const LEAF_KINDS = new Set(["file", "route", "workload"]);
+const CONTAINER_EDGES = new Set(["in-scope", "in-mount", "in-store"]);
+const PARENT_EDGES = new Set(["part-of", "in-secret"]);
+const SINK_KINDS = new Set(["endpoint", "operation", "pinecone-index", "provider", "host", "action", "mcp-server"]);
 function reach(start, table, end) {
   const seen = new Set([start]), found = new Set(), queue = [start];
-  const forward = end === "dst", fromRoute = forward && (byId.get(start) || {}).kind === "route";
-  const visit = (id) => { if (!seen.has(id)) { seen.add(id); queue.push(id); } };
+  const forward = end === "dst";
+  const startKind = (byId.get(start) || {}).kind;
+  const fromRoute = forward && startKind === "route";
+  const fromSink = !forward && SINK_KINDS.has(startKind);
+  const visit = (id) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    if (!LEAF_KINDS.has((byId.get(id) || {}).kind)) queue.push(id);
+  };
   const sends = (key, to) => (outOf.get(key) || []).filter((edge) => edge.kind === "sent-to" && edge.dst === to);
+  const onTargets = (dst) => {
+    for (const on of outOf.get(dst) || []) {
+      if (on.kind !== "on") continue;
+      found.add(on);
+      seen.add(on.dst);
+    }
+  };
+  // Forward from a secret/name reached during a backward walk: where it is sent (`sent-to`) and its provider/host (`on`).
+  const destinations = (key) => {
+    for (const edge of outOf.get(key) || []) {
+      if (edge.kind !== "sent-to") continue;
+      found.add(edge);
+      seen.add(edge.dst);
+      onTargets(edge.dst);
+    }
+  };
   // Backward to a key: the routes that call with it, and where, without walking to what else calls there.
   const callers = (key) => {
     for (const call of carrying.get(key) || []) {
       for (const edge of [call, ...sends(key, call.dst)]) found.add(edge);
       seen.add(call.dst);
+      onTargets(call.dst);
       visit(call.src);
     }
   };
-  if (!forward) callers(start);
+  const hasRealOut = (id) => (outOf.get(id) || []).some((edge) => !CONTAINER_EDGES.has(edge.kind) && !PARENT_EDGES.has(edge.kind));
+  if (!forward && !fromSink) callers(start);
   while (queue.length) {
     for (const edge of table.get(queue.pop()) || []) {
       if (fromRoute && edge.kind === "sent-to") continue;
+      if (forward && CONTAINER_EDGES.has(edge.kind)) continue;
+      if (forward && PARENT_EDGES.has(edge.kind) && !hasRealOut(edge.dst)) continue;
       found.add(edge);
       visit(edge[end]);
       const key = edge.kind === "calls" && (edge.attrs || {}).key;
@@ -668,7 +732,10 @@ function reach(start, table, end) {
         for (const sent of sends(key, edge.dst)) found.add(sent);
         visit(key);
       }
-      if (!forward && edge.kind !== "sent-to") callers(edge.src);
+      if (!forward && !fromSink && edge.kind !== "sent-to" && edge.kind !== "on") {
+        callers(edge.src);
+        destinations(edge.src);
+      }
     }
   }
   return [seen, found];
@@ -918,6 +985,16 @@ function rotation(id) {
     side.append(make("p", { class: "where" }, "No rotation is offered here. " + against.join(". ") + "."));
     return;
   }
+  const commands = found.commands || {};
+  const recipes = (found.suggested || []).filter((recipe) => Object.prototype.hasOwnProperty.call(commands, recipe));
+  const available = Object.keys(commands);
+  if (!recipes.length && !available.length) {
+    const why = found.providers.length
+      ? "It is sent to " + found.providers.join(", ") + ". No rotation recipe is available for this credential type."
+      : "Which credential this is, the files do not say, so no rotation recipe is offered.";
+    side.append(make("p", { class: "where" }, why));
+    return;
+  }
   const told = found.providers.length ? "It is sent to " + found.providers.join(", ") + ". " : "Which credential this is, the files do not say. ";
   side.append(make("p", { class: "where" }, told + "Fill in what is in <ANGLE BRACKETS>, run it in a terminal, read the plan, then approve its hash with `keylineage rotate apply`. This page runs nothing."));
   if (found.copies.length) {
@@ -928,17 +1005,25 @@ function rotation(id) {
       (plain.length ? "Replace " + plain.join(", ") + " by hand, or with a plan of its own: no recipe writes there with this one." : "")));
     for (const copy of Object.keys(found.refused || {})) side.append(make("p", { class: "where" }, "The plan leaves out " + copy + ". " + found.refused[copy].join(". ") + "."));
   }
-  const recipes = found.suggested.length ? found.suggested : Object.keys(found.commands);
-  for (const recipe of recipes) {
-    side.append(make("h3", {}, recipe + (found.suggested.includes(recipe) ? " (what it is sent to points here)" : "")));
-    side.append(copyable(found.commands[recipe]));
+  if (recipes.length) {
+    for (const recipe of recipes) {
+      side.append(make("h3", {}, recipe));
+      side.append(copyable(commands[recipe]));
+    }
+    return;
   }
-  if (found.suggested.length) {
-    const others = make("details", { class: "more" });
-    others.append(make("summary", {}, "Other recipes"));
-    for (const recipe of Object.keys(found.commands).filter((name) => !found.suggested.includes(name))) others.append(make("h3", {}, recipe), copyable(found.commands[recipe]));
-    side.append(others);
-  }
+  // Unknown credential type: let the user pick a recipe from a drop-down instead of dumping all of them.
+  const picker = make("select", { "aria-label": "Rotation recipe" });
+  picker.append(make("option", { value: "" }, "Choose a recipe\u2026"));
+  for (const recipe of available) picker.append(make("option", { value: recipe }, recipe));
+  const slot = make("div");
+  picker.addEventListener("change", () => {
+    slot.replaceChildren();
+    if (picker.value && Object.prototype.hasOwnProperty.call(commands, picker.value)) {
+      slot.append(copyable(commands[picker.value]));
+    }
+  });
+  side.append(picker, slot);
 }
 
 // Who uses a store entry, as `keylineage who-uses` says it: its consumers by repository, its copies', and, apart, what may hold the same key.
@@ -958,13 +1043,6 @@ function whoGroups(groups) {
     whoRows(group.rows, list);
     side.append(list);
   }
-}
-// Every node `who-uses` names for an entry: what a pick of it lights too, since what a name is sent to lies the other way from the entry.
-function whoNodes(id) {
-  const found = who[id], nodes = new Set();
-  if (!found) return nodes;
-  for (const group of [...(found.uses || []), ...(found.copies || []).flatMap((copy) => copy.uses || [])]) for (const row of group.rows || []) nodes.add(row.node);
-  return nodes;
 }
 function whoUses(id) {
   const found = who[id];
@@ -1050,9 +1128,8 @@ function pick(id) {
     if (!nodeShapes.has(id) && (nonSecretIds.has(id) || goneWithNonSecrets.has(id)) && !showNonSecrets) { showNonSecrets = true; showNonSecretsBox.checked = true; draw(); }
   }
   const [after, afterEdges] = reach(id, outOf, "dst"), [before, beforeEdges] = reach(id, into, "src");
-  const using = whoNodes(id);
-  for (const [nodeId, shape] of nodeShapes) shape.classList.toggle("on", after.has(nodeId) || before.has(nodeId) || using.has(nodeId));
-  for (const [edge, shape] of edgeShapes) shape.classList.toggle("on", afterEdges.has(edge) || beforeEdges.has(edge) || (using.has(edge.src) && using.has(edge.dst)));
+  for (const [nodeId, shape] of nodeShapes) shape.classList.toggle("on", after.has(nodeId) || before.has(nodeId));
+  for (const [edge, shape] of edgeShapes) shape.classList.toggle("on", afterEdges.has(edge) || beforeEdges.has(edge));
   svg.classList.add("picking");
   side.replaceChildren();
   const back = make("button", { class: "link", type: "button" }, "\\u2190 the audit");
@@ -1115,8 +1192,10 @@ overview();
 def _writes(node: dict, profiles: dict[str, str]) -> tuple[str, tuple[str, ...], str] | None:
     """How `rotate plan` names a store entry a recipe can write to, the options it needs, and its Databricks workspace; None for any other."""
     kind, attrs = node.get("kind"), node.get("attrs") or {}
-    if kind not in STORE_KINDS or (
-        kind == "azure-keyvault" and attrs.get("object_type", "secret") != "secret"
+    if (
+        kind not in STORE_KINDS
+        or (kind == "azure-keyvault" and attrs.get("object_type", "secret") != "secret")
+        or (kind == "github-actions-secret" and attrs.get("automatic") == "yes")
     ):
         return None
     named = _IN_WORKSPACE.match(str(node.get("id", ""))) if kind == "databricks" else None
@@ -1130,7 +1209,7 @@ def _writes(node: dict, profiles: dict[str, str]) -> tuple[str, tuple[str, ...],
         # A Vault secret is written one field at a time, so its field stays in its name; any other's is rotated with it.
         node_id = str(node.get("id", ""))
         found = (node_id if kind == "vault" else node_id.split("#", 1)[0], (), "")
-    if kind == "vault":
+    if kind in ("vault", "aws-ssm", "github-actions-secret"):
         try:
             store_module.parse(found[0])
         except PlanError:
@@ -1217,7 +1296,11 @@ def rotations(document: dict) -> dict[str, dict]:
                 refused[other] = why
             else:
                 writable.append((other, theirs))
-        elsewhere = [(entry, w) for entry, w in writable if not w[0].startswith("databricks:")]
+        elsewhere = [
+            (entry, w)
+            for entry, w in writable
+            if not w[0].startswith(("databricks:", "gh-secret:"))
+        ]
         # A plan writes to one AWS account (`recipes.build`): the entry's own, else the first a copy names. A copy
         # named by another account is replaced by hand, or by a plan of its own.
         accounts = [_AWS_ACCOUNT.match(w[0]) for _, w in elsewhere]
@@ -1229,11 +1312,23 @@ def rotations(document: dict) -> dict[str, dict]:
         ]
         by_hand += apart
         elsewhere = [(entry, w) for entry, w in elsewhere if entry not in apart]
+        # Write-only stores (`gh-secret:` and `databricks:`) cannot be copied from, so they follow readable stores;
+        # without a readable store, only the first write-only store can be written in one plan.
+        gh_only = [(entry, w) for entry, w in writable if w[0].startswith("gh-secret:")]
         scopes = [(entry, w) for entry, w in writable if w[0].startswith("databricks:")]
         workspace = scopes[0][1][2] if scopes else ""
-        kept = [(entry, w) for entry, w in scopes if w[2] == workspace][: None if elsewhere else 1]
+        if elsewhere:
+            kept_gh = gh_only
+            kept = [(entry, w) for entry, w in scopes if w[2] == workspace]
+        elif gh_only and writable[0][1][0].startswith("gh-secret:"):
+            kept_gh = gh_only[:1]
+            kept = []
+        else:
+            kept_gh = []
+            kept = [(entry, w) for entry, w in scopes if w[2] == workspace][:1]
+        by_hand += [entry for entry, _ in gh_only if (entry, _) not in kept_gh]
         by_hand += [entry for entry, _ in scopes if (entry, _) not in kept]
-        ordered = list(dict.fromkeys(w[0] for _, w in (*elsewhere, *kept)))
+        ordered = list(dict.fromkeys(w[0] for _, w in (*elsewhere, *kept_gh, *kept)))
         extra = kept[0][1][1] if kept else ()
         # Each copy, a field of it, or a reference joined to it, sent to a provider itself or through the environment name it
         # is bound to: the provider says which credential it is.
@@ -1241,6 +1336,10 @@ def rotations(document: dict) -> dict[str, dict]:
         suggested = sorted(
             {BY_PROVIDER[provider] for provider in providers if provider in BY_PROVIDER}
         )
+        # Known provider with a matching recipe -> only those recipe(s).
+        # Known provider with no recipe (e.g. anthropic, twilio) -> no commands.
+        # Unknown credential type (no provider) -> all recipes for the UI drop-down picker.
+        offered = suggested if suggested else ([] if providers else sorted(RECIPE_OPTIONS))
         # Quoted for the shell it is pasted into: `[HOST]` is a pattern to zsh, which then runs nothing.
         stores = " ".join(f"--store {shlex.quote(store)}" for store in ordered)
         found[node_id] = {
@@ -1252,9 +1351,17 @@ def rotations(document: dict) -> dict[str, dict]:
             "suggested": suggested,
             "commands": {
                 recipe: " ".join(
-                    ["keylineage rotate plan", recipe, stores, *extra, *options, "--out plan.json"]
+                    [
+                        "keylineage rotate plan",
+                        recipe,
+                        stores,
+                        *extra,
+                        *RECIPE_OPTIONS[recipe],
+                        "--out plan.json",
+                    ]
                 )
-                for recipe, options in sorted(RECIPE_OPTIONS.items())
+                for recipe in offered
+                if recipe in RECIPE_OPTIONS
             },
         }
     return found
