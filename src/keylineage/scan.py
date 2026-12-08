@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import importlib
 import json
+import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import TypeVar
 
 from . import deadcode, rendered, serving
 from .lines import LineIndex
@@ -33,6 +37,7 @@ from .readers import (
     written,
 )
 from .walk import (
+    MAX_FILE_BYTES,
     Root,
     is_buildkite_hook,
     is_c_family,
@@ -60,6 +65,23 @@ from .walk import (
 
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _EXPANSION = re.compile(r"\$\(([A-Za-z_][A-Za-z0-9_]{0,255})\)")
+
+DEFAULT_MAX_JOBS = 16
+MAX_JOBS = 64
+PARALLEL_MIN_FILES = 32
+PARALLEL_MIN_K8S = 32
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+_FileItem = tuple[str, str, str]
+_ChunkOutput = tuple[
+    Facts,
+    int,
+    list[tuple[str, str]],
+    list[tuple[str, str, str]],
+    list[tuple[str, str, str]],
+]
+_K8sTask = tuple[str, str, str, tuple[tuple[str, str, str], ...], bool]
 
 
 AVP_BACKENDS = ("", "vault")
@@ -89,6 +111,7 @@ def scan(
     renders: Sequence[rendered.Render] = (),
     var_files: Sequence[terraform.VarFile] = (),
     github_owners: Sequence[tuple[str, str]] = (),
+    jobs: int | None = None,
 ) -> dict:
     """The graph of a directory. Reads files only; opens no connection and changes nothing.
 
@@ -155,10 +178,13 @@ def scan(
         renders: The rendered charts, already loaded.
         var_files: The Terraform variables files stated for root modules.
         github_owners: The (directory, organisation) pairs stating the organisation a root module's GitHub provider manages.
+        jobs: Worker process count for file parsing (`1` to `MAX_JOBS`), or `None` for automatic sizing.
 
     Returns:
         The graph, as a plain document.
     """
+    workers = _effective_workers(jobs)
+    explicit_parallel = jobs is not None and workers > 1
     kinds = [str(probe.get("kind", "")) for probe in probes]
     kinds = [
         f"{kind} {probe.get('host') or probe.get('workspace')}" if kind == DATABRICKS_KIND else kind
@@ -239,124 +265,161 @@ def scan(
     # Which files kustomize finds under another name: each folder asked once, here.
     kustomized = kustomization_files(files, where)
     units = unit_roots(files, kustomized)
+    routed_files = [rel for rel in files if routed(rel, kustomized)]
     facts = Facts()
     facts.notes.update(walk_notes)
     files_read = 0
     hcl: list[tuple[str, str]] = []  # Terraform's files, read by module once all are in
     yaml_files: dict[str, tuple[str, str, LineIndex]] = {}
     kustomize_files: list[tuple[str, str, str, LineIndex]] = []
-    for rel in progress.track("reading files", [rel for rel in files if routed(rel, kustomized)]):
-        base, inner = where[rel]
-        text = read_text(base, rel, inner)
-        if isinstance(text, Note):
-            facts.notes.add(text)
-            continue
-        if _written_by_keylineage(text):
-            facts.notes.add(
-                Note(rel, "keylineage-output", "a document keylineage wrote; not read as input")
+    pool: concurrent.futures.Executor | None = None
+    pool_unavailable = False
+    try:
+        use_parallel_files = workers > 1 and (
+            (explicit_parallel and len(routed_files) >= 2)
+            or len(routed_files) >= PARALLEL_MIN_FILES
+        )
+        ran_parallel_files = False
+        if use_parallel_files:
+            file_items = [(rel, *where[rel]) for rel in routed_files]
+            file_chunks = _partition_chunks(
+                file_items, [_file_weight(item) for item in file_items], workers
             )
-            continue
-        files_read += 1
-        index = LineIndex(text)
-        repository = repository_of(rel, repositories)
-        if is_yaml(rel):
-            yaml_files[rel] = (text, repository, index)
-        if is_kustomization(rel, kustomized):
-            kustomize_files.append((rel, text, repository, index))
-        if actions.is_workflow(rel, repository):
-            actions.read(rel, text, repository, facts, index)
-        if actions.is_action(rel):
-            actions.read_action(rel, text, repository, facts, index)
-        if buildkite.is_pipeline(rel, repository):
-            buildkite.read(rel, text, repository, facts, index)
-        if is_python(rel):
-            python.read(rel, text, repository, facts, index)
-        if is_javascript(rel):
-            javascript.read(rel, text, repository, facts)
-        if is_rust(rel):
-            rust.read(rel, text, repository, facts)
-        if is_go(rel):
-            go.read(rel, text, repository, facts)
-        if is_java(rel):
-            java.read(rel, text, repository, facts)
-        if is_c_family(rel):
-            cpp.read(rel, text, repository, facts)
-        if is_shell(rel) or is_envrc(rel) or buildkite.is_hook(rel, repository):
-            shell.read(rel, text, repository, facts)
-        if is_compose(rel):
-            places.read_compose(rel, text, repository, facts, index)
-        if is_dockerfile(rel):
-            places.read_dockerfile(rel, text, repository, facts)
-        if is_dotenv(rel):
-            places.read_dotenv(rel, text, repository, facts)
-        if is_spring_config(rel):
-            java.config(rel, text, repository, facts, index)
-        if ecs.is_candidate(rel, text):
-            ecs.read(rel, text, facts, index)
-        if appsettings.is_candidate(rel, text):
-            appsettings.read(rel, text, facts, index)
-        if mcp.kind_of(rel) is not None:
-            mcp.read(rel, text, repository, facts, index)
-        if tsconfig.is_config(rel):
-            tsconfig.read(rel, text, facts)
-        if terraform.is_terraform(rel) or terraform.is_tfvars(rel):
-            hcl.append((rel, text))
-        if rel.rsplit("/", 1)[-1] == "Cargo.toml":
-            rust.cargo(rel, text, facts)
-        if (
-            is_python(rel)
-            or is_javascript(rel)
-            or is_rust(rel)
-            or is_go(rel)
-            or is_java(rel)
-            or is_c_family(rel)
-            or is_shell(rel)
-            or is_buildkite_hook(rel)
-        ):
-            # From the text, not the syntax tree: a file the parser refuses still names what it names.
-            file_words = {word.casefold() for word in _WORD.findall(text)}
-            facts.words.setdefault(repository, set()).update(file_words)
-            facts.file_words[(repository, rel)] = file_words
-            deadcode.analyze_file(rel, text, repository, facts)
-        else:
-            facts.config_words.setdefault(repository, set()).update(
-                word.casefold() for word in _WORD.findall(text)
+            order = sorted(
+                range(len(file_chunks)), key=lambda idx: file_chunks[idx][1], reverse=True
             )
-        expanded = set(_EXPANSION.findall(text))
-        if expanded:
-            facts.expansions[rel] = expanded
-        written.read(rel, text, index, facts)
-        vault_template.read(rel, text, index, facts)
-    units_by_file = kustomize.plan_units(
-        kustomize_files, yaml_files, units, frozenset(repositories), facts
-    )
-    planned = _plan_renders(renders, yaml_files, facts)
-    through_render = {document.template for _, document in planned}
-    for rel, (text, repository, index) in sorted(yaml_files.items()):
-        if rel in through_render:
-            continue
-        for unit in units_by_file[rel]:
-            given = facts.kustomize_namespaces.get((unit, rel), "")
-            renamed = facts.kustomize_renamed.get((unit, rel), "")
-            k8s.read(rel, text, unit, repository, facts, index, given, renamed)
-    for render, document in planned:
-        rel = f"{document.template}{render.tag}"
-        index = LineIndex(document.text)
-        for unit in units_by_file[document.template]:
-            given = facts.kustomize_namespaces.get((unit, document.template), "")
-            renamed = facts.kustomize_renamed.get((unit, document.template), "")
-            k8s.read(
-                rel,
-                document.text,
-                unit,
-                yaml_files[document.template][1],
-                facts,
-                index,
-                given,
-                renamed,
+            chunk_args: list[tuple[object, ...]] = [
+                (chunk, repositories, kustomized) for chunk, _ in file_chunks
+            ]
+            pool_workers = min(workers, len(file_chunks))
+            max_in_flight = pool_workers * 2
+            started = _open_and_submit(
+                pool, pool_workers, _read_files_chunk, chunk_args, order, max_in_flight
             )
-        written.read(rel, document.text, index, facts)
-        vault_template.read(rel, document.text, index, facts)
+            if started is None:
+                pool_unavailable = True
+            else:
+                pool, pending, cursor = started
+                progress.stage("reading files", len(routed_files))
+
+                def _advance_chunk(idx: int) -> None:
+                    for _ in file_chunks[idx][0]:
+                        progress.advance()
+
+                def _merge_file_chunk(_idx: int, output: _ChunkOutput) -> None:
+                    nonlocal files_read
+                    chunk_facts, chunk_read, chunk_hcl, chunk_yaml, chunk_kustomize = output
+                    _merge_facts(facts, chunk_facts)
+                    files_read += chunk_read
+                    hcl.extend(chunk_hcl)
+                    for rel, text, repository in chunk_yaml:
+                        yaml_files[rel] = (text, repository, LineIndex(text))
+                    for rel, text, repository in chunk_kustomize:
+                        index = yaml_files[rel][2] if rel in yaml_files else LineIndex(text)
+                        kustomize_files.append((rel, text, repository, index))
+
+                _drain_pending(
+                    pool,
+                    _read_files_chunk,
+                    chunk_args,
+                    order,
+                    pending,
+                    cursor,
+                    max_in_flight,
+                    _advance_chunk,
+                    _merge_file_chunk,
+                )
+                ran_parallel_files = True
+        if not ran_parallel_files:
+            yaml_raw: list[tuple[str, str, str]] = []
+            kustomize_raw: list[tuple[str, str, str]] = []
+            for rel in progress.track("reading files", routed_files):
+                base, inner = where[rel]
+                files_read += _read_file(
+                    rel,
+                    base,
+                    inner,
+                    repositories,
+                    kustomized,
+                    facts,
+                    hcl,
+                    yaml_raw,
+                    kustomize_raw,
+                )
+            for rel, text, repository in yaml_raw:
+                yaml_files[rel] = (text, repository, LineIndex(text))
+            for rel, text, repository in kustomize_raw:
+                index = yaml_files[rel][2] if rel in yaml_files else LineIndex(text)
+                kustomize_files.append((rel, text, repository, index))
+        units_by_file = kustomize.plan_units(
+            kustomize_files, yaml_files, units, frozenset(repositories), facts
+        )
+        planned = _plan_renders(renders, yaml_files, facts)
+        through_render = {document.template for _, document in planned}
+        k8s_tasks: list[_K8sTask] = []
+        for rel, (text, repository, _index) in sorted(yaml_files.items()):
+            if rel in through_render:
+                continue
+            unit_specs = tuple(
+                (
+                    unit,
+                    facts.kustomize_namespaces.get((unit, rel), ""),
+                    facts.kustomize_renamed.get((unit, rel), ""),
+                )
+                for unit in units_by_file[rel]
+            )
+            k8s_tasks.append((rel, text, repository, unit_specs, False))
+        for render, document in planned:
+            rel = f"{document.template}{render.tag}"
+            unit_specs = tuple(
+                (
+                    unit,
+                    facts.kustomize_namespaces.get((unit, document.template), ""),
+                    facts.kustomize_renamed.get((unit, document.template), ""),
+                )
+                for unit in units_by_file[document.template]
+            )
+            k8s_tasks.append(
+                (rel, document.text, yaml_files[document.template][1], unit_specs, True)
+            )
+        use_parallel_k8s = (
+            workers > 1
+            and not pool_unavailable
+            and len(k8s_tasks) >= 2
+            and (pool is not None or explicit_parallel or len(k8s_tasks) >= PARALLEL_MIN_K8S)
+        )
+        ran_parallel_k8s = False
+        if use_parallel_k8s:
+            k8s_weights = [max(1, len(task[1])) * max(1, len(task[3])) for task in k8s_tasks]
+            k8s_chunks = _partition_chunks(k8s_tasks, k8s_weights, workers)
+            k8s_order = sorted(
+                range(len(k8s_chunks)), key=lambda idx: k8s_chunks[idx][1], reverse=True
+            )
+            k8s_args: list[tuple[object, ...]] = [(chunk,) for chunk, _ in k8s_chunks]
+            k8s_workers = min(workers, len(k8s_chunks))
+            k8s_in_flight = k8s_workers * 2
+            k8s_started = _open_and_submit(
+                pool, k8s_workers, _read_k8s_chunk, k8s_args, k8s_order, k8s_in_flight
+            )
+            if k8s_started is not None:
+                pool, k8s_pending, k8s_cursor = k8s_started
+                _drain_pending(
+                    pool,
+                    _read_k8s_chunk,
+                    k8s_args,
+                    k8s_order,
+                    k8s_pending,
+                    k8s_cursor,
+                    k8s_in_flight,
+                    lambda _idx: None,
+                    lambda _idx, chunk_facts: _merge_facts(facts, chunk_facts),
+                )
+                ran_parallel_k8s = True
+        if not ran_parallel_k8s and k8s_tasks:
+            _merge_facts(facts, _read_k8s_chunk(k8s_tasks))
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
     by_directory = terraform.modules(hcl)
     terraform.read_modules(
         by_directory,
@@ -477,6 +540,304 @@ def _written_by_keylineage(text: str) -> bool:
     # A marker that is not text (a list, an object) is no kind keylineage writes, and cannot be looked for in a set.
     marker = document.get(MARKER_KEY) if isinstance(document, dict) else None
     return isinstance(marker, str) and marker in WRITTEN
+
+
+def validate_jobs(jobs: int | None) -> int | None:
+    """Validate a requested worker count for parallel scanning.
+
+    Args:
+        jobs: Requested worker count (`1` to `MAX_JOBS`), or `None` for automatic sizing.
+
+    Returns:
+        The validated worker count, or `None` when automatic sizing was requested.
+    """
+    if jobs is None:
+        return None
+    if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1 or jobs > MAX_JOBS:
+        raise ValueError(f"--jobs must be a whole number from 1 to {MAX_JOBS}")
+    return jobs
+
+
+def _effective_workers(jobs: int | None) -> int:
+    """Return the bounded worker count for `jobs` (`None` picks up to `DEFAULT_MAX_JOBS`)."""
+    validated = validate_jobs(jobs)
+    if validated is not None:
+        return validated
+    return max(1, min(os.cpu_count() or 1, DEFAULT_MAX_JOBS))
+
+
+def _file_weight(item: _FileItem) -> int:
+    """Bounded byte weight for a routed file without following symlinks."""
+    rel, base, inner = item
+    path = os.path.join(base, *(inner or rel).split("/"))
+    try:
+        size = os.lstat(path).st_size
+    except OSError:
+        return 1
+    return max(1, min(size, MAX_FILE_BYTES))
+
+
+def _partition_chunks(
+    items: Sequence[_T],
+    weights: Sequence[int],
+    workers: int,
+) -> list[tuple[list[_T], int]]:
+    """Partition non-empty `items` into contiguous slices balanced by weight and item count."""
+    target_chunks = min(len(items), max(workers * 4, workers))
+    max_items = (len(items) + target_chunks - 1) // target_chunks
+    target_weight = max(1, sum(weights) // target_chunks)
+    chunks: list[tuple[list[_T], int]] = []
+    current: list[_T] = []
+    current_weight = 0
+    for item, weight in zip(items, weights, strict=True):
+        if current and (len(current) >= max_items or current_weight + weight > target_weight):
+            chunks.append((current, current_weight))
+            current = []
+            current_weight = 0
+        current.append(item)
+        current_weight += weight
+    chunks.append((current, current_weight))
+    return chunks
+
+
+def _create_pool(max_workers: int) -> concurrent.futures.Executor:
+    """Create a spawn-based `ProcessPoolExecutor` lazily so importing `scan` stays clean."""
+    mp_context = importlib.import_module("multiprocessing").get_context("spawn")
+    return concurrent.futures.ProcessPoolExecutor(max_workers=max_workers, mp_context=mp_context)
+
+
+def _open_and_submit(
+    pool: concurrent.futures.Executor | None,
+    pool_workers: int,
+    fn: Callable[..., _R],
+    chunk_args: Sequence[tuple[object, ...]],
+    order: Sequence[int],
+    max_in_flight: int,
+) -> tuple[concurrent.futures.Executor, dict[concurrent.futures.Future[_R], int], int] | None:
+    """Ensure a worker pool exists and submit the initial batch; return None if OS blocks spawning."""
+    created = False
+    pending: dict[concurrent.futures.Future[_R], int] = {}
+    cursor = 0
+    try:
+        if pool is None:
+            pool = _create_pool(pool_workers)
+            created = True
+        while cursor < len(order) and len(pending) < max_in_flight:
+            idx = order[cursor]
+            pending[pool.submit(fn, *chunk_args[idx])] = idx
+            cursor += 1
+        return pool, pending, cursor
+    except (PermissionError, OSError):
+        for future in pending:
+            future.cancel()
+        if created and pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+        return None
+
+
+def _drain_pending(
+    pool: concurrent.futures.Executor,
+    fn: Callable[..., _R],
+    chunk_args: Sequence[tuple[object, ...]],
+    order: Sequence[int],
+    pending: dict[concurrent.futures.Future[_R], int],
+    cursor: int,
+    max_in_flight: int,
+    on_done: Callable[[int], None],
+    on_merge: Callable[[int, _R], None],
+) -> None:
+    """Wait for submitted chunks, submit remaining ones with bounded concurrency, and merge in order."""
+    completed: dict[int, _R] = {}
+    next_merge = 0
+    try:
+        while pending:
+            done, _ = concurrent.futures.wait(
+                pending, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            for future in done:
+                idx = pending.pop(future)
+                completed[idx] = future.result()
+                on_done(idx)
+                while cursor < len(order) and len(pending) < max_in_flight:
+                    next_idx = order[cursor]
+                    pending[pool.submit(fn, *chunk_args[next_idx])] = next_idx
+                    cursor += 1
+                while next_merge in completed:
+                    on_merge(next_merge, completed.pop(next_merge))
+                    next_merge += 1
+    except BaseException:
+        for future in pending:
+            future.cancel()
+        raise
+
+
+def _read_file(
+    rel: str,
+    base: str,
+    inner: str,
+    repositories: frozenset[str],
+    kustomized: frozenset[str],
+    facts: Facts,
+    hcl: list[tuple[str, str]],
+    yaml_raw: list[tuple[str, str, str]],
+    kustomize_raw: list[tuple[str, str, str]],
+) -> int:
+    """Read one routed file into `facts` and collector lists; return 1 if read, else 0."""
+    text = read_text(base, rel, inner)
+    if isinstance(text, Note):
+        facts.notes.add(text)
+        return 0
+    if _written_by_keylineage(text):
+        facts.notes.add(
+            Note(rel, "keylineage-output", "a document keylineage wrote; not read as input")
+        )
+        return 0
+    index = LineIndex(text)
+    repository = repository_of(rel, repositories)
+    if is_yaml(rel):
+        yaml_raw.append((rel, text, repository))
+    if is_kustomization(rel, kustomized):
+        kustomize_raw.append((rel, text, repository))
+    if actions.is_workflow(rel, repository):
+        actions.read(rel, text, repository, facts, index)
+    if actions.is_action(rel):
+        actions.read_action(rel, text, repository, facts, index)
+    if buildkite.is_pipeline(rel, repository):
+        buildkite.read(rel, text, repository, facts, index)
+    if is_python(rel):
+        python.read(rel, text, repository, facts, index)
+    if is_javascript(rel):
+        javascript.read(rel, text, repository, facts)
+    if is_rust(rel):
+        rust.read(rel, text, repository, facts)
+    if is_go(rel):
+        go.read(rel, text, repository, facts)
+    if is_java(rel):
+        java.read(rel, text, repository, facts)
+    if is_c_family(rel):
+        cpp.read(rel, text, repository, facts)
+    if is_shell(rel) or is_envrc(rel) or buildkite.is_hook(rel, repository):
+        shell.read(rel, text, repository, facts)
+    if is_compose(rel):
+        places.read_compose(rel, text, repository, facts, index)
+    if is_dockerfile(rel):
+        places.read_dockerfile(rel, text, repository, facts)
+    if is_dotenv(rel):
+        places.read_dotenv(rel, text, repository, facts)
+    if is_spring_config(rel):
+        java.config(rel, text, repository, facts, index)
+    if ecs.is_candidate(rel, text):
+        ecs.read(rel, text, facts, index)
+    if appsettings.is_candidate(rel, text):
+        appsettings.read(rel, text, facts, index)
+    if mcp.kind_of(rel) is not None:
+        mcp.read(rel, text, repository, facts, index)
+    if tsconfig.is_config(rel):
+        tsconfig.read(rel, text, facts)
+    if terraform.is_terraform(rel) or terraform.is_tfvars(rel):
+        hcl.append((rel, text))
+    if rel.rsplit("/", 1)[-1] == "Cargo.toml":
+        rust.cargo(rel, text, facts)
+    if (
+        is_python(rel)
+        or is_javascript(rel)
+        or is_rust(rel)
+        or is_go(rel)
+        or is_java(rel)
+        or is_c_family(rel)
+        or is_shell(rel)
+        or is_buildkite_hook(rel)
+    ):
+        # From the text, not the syntax tree: a file the parser refuses still names what it names.
+        file_words = {word.casefold() for word in _WORD.findall(text)}
+        facts.words.setdefault(repository, set()).update(file_words)
+        facts.file_words[(repository, rel)] = file_words
+        deadcode.analyze_file(rel, text, repository, facts)
+    else:
+        facts.config_words.setdefault(repository, set()).update(
+            word.casefold() for word in _WORD.findall(text)
+        )
+    expanded = set(_EXPANSION.findall(text))
+    if expanded:
+        facts.expansions[rel] = expanded
+    written.read(rel, text, index, facts)
+    vault_template.read(rel, text, index, facts)
+    return 1
+
+
+def _read_files_chunk(
+    items: Sequence[_FileItem],
+    repositories: frozenset[str],
+    kustomized: frozenset[str],
+) -> _ChunkOutput:
+    """Read a contiguous slice of routed files into a fresh `Facts` container."""
+    chunk_facts = Facts()
+    files_read = 0
+    hcl: list[tuple[str, str]] = []
+    yaml_raw: list[tuple[str, str, str]] = []
+    kustomize_raw: list[tuple[str, str, str]] = []
+    for rel, base, inner in items:
+        files_read += _read_file(
+            rel, base, inner, repositories, kustomized, chunk_facts, hcl, yaml_raw, kustomize_raw
+        )
+    return chunk_facts, files_read, hcl, yaml_raw, kustomize_raw
+
+
+def _read_k8s_chunk(tasks: Sequence[_K8sTask]) -> Facts:
+    """Parse a contiguous slice of Kubernetes YAML tasks into a fresh `Facts` container."""
+    chunk_facts = Facts()
+    for rel, text, repository, unit_specs, run_written in tasks:
+        index = LineIndex(text)
+        for unit, given, renamed in unit_specs:
+            k8s.read(rel, text, unit, repository, chunk_facts, index, given, renamed)
+        if run_written:
+            written.read(rel, text, index, chunk_facts)
+            vault_template.read(rel, text, index, chunk_facts)
+    return chunk_facts
+
+
+def _merge_facts(target: Facts, source: Facts) -> None:
+    """Merge a worker's `Facts` into `target`, preserving sequential first-writer and list order."""
+    for node_id, node in source.nodes.items():
+        target.nodes.setdefault(node_id, node)
+    for edge, evidence in source.edges.items():
+        target.edges.setdefault(edge, set()).update(evidence)
+    target.unresolved.update(source.unresolved)
+    target.notes.update(source.notes)
+    target.stores.extend(source.stores)
+    target.remote_refs.extend(source.remote_refs)
+    for repository, words in source.words.items():
+        target.words.setdefault(repository, set()).update(words)
+    target.file_words.update(source.file_words)
+    for repository, words in source.config_words.items():
+        target.config_words.setdefault(repository, set()).update(words)
+    target.expansions.update(source.expansions)
+    target.inherits.update(source.inherits)
+    target.places.update(source.places)
+    target.workflow_envs.extend(source.workflow_envs)
+    target.workflow_usage.update(source.workflow_usage)
+    target.dead_reads.extend(source.dead_reads)
+    target.dynamic_settings_repos.update(source.dynamic_settings_repos)
+    target.crates.update(source.crates)
+    target.rust_wrappers.update(source.rust_wrappers)
+    target.rust_calls.extend(source.rust_calls)
+    for repository, constants in source.cpp_constants.items():
+        dst_repo = target.cpp_constants.setdefault(repository, {})
+        for name, values in constants.items():
+            dst_repo.setdefault(name, set()).update(values)
+    target.cpp_reads.extend(source.cpp_reads)
+    target.kustomize_uncertain.update(source.kustomize_uncertain)
+    target.kustomize_namespaces.update(source.kustomize_namespaces)
+    target.kustomize_renamed.update(source.kustomize_renamed)
+    for folder, taken in source.kustomize_takes.items():
+        target.kustomize_takes.setdefault(folder, set()).update(taken)
+    target.clients_made.extend(source.clients_made)
+    target.client_uses.extend(source.client_uses)
+    target.header_helpers_made.extend(source.header_helpers_made)
+    target.header_helper_uses.extend(source.header_helper_uses)
+    target.handed_on.update(source.handed_on)
+    target.module_paths.update(source.module_paths)
+    target.terraform_runs.extend(source.terraform_runs)
 
 
 def to_json(document: dict) -> str:

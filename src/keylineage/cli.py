@@ -67,7 +67,7 @@ from .report import explain, summary
 from .rotate import datadog, fanout, guard, http, kubernetes, recipes
 from .rotate import plan as rotate_plan
 from .rotate import run as rotate_run
-from .scan import AVP_BACKENDS, scan, to_json
+from .scan import AVP_BACKENDS, scan, to_json, validate_jobs
 from .ui import page as ui_page
 from .walk import Root
 
@@ -106,6 +106,9 @@ HELP_COPIES = (
 )
 HELP_SAME_KEY = "a statement of which reads hold an entry's key, or another: what was said of what `who-uses` lists as possible (TOML)"
 HELP_TITLE = "the heading of the page written (default: %(default)s)"
+HELP_JOBS = (
+    "worker processes to scan files with (default: automatic, up to 16; 1 for single-process)"
+)
 
 # What the progress line says while a command that has its graph makes what it prints.
 MAKING = {
@@ -712,6 +715,7 @@ def _scan(
         probe_for=_probe_for(given["probe_for"], given["probe"]),
         var_files=[terraform_reader.load_var_file(stated) for stated in given["var_file"]],
         github_owners=[_github_owner(stated) for stated in given["github_owner"]],
+        jobs=getattr(args, "jobs", None),
     ), renders
 
 
@@ -1850,6 +1854,22 @@ def build_parser() -> argparse.ArgumentParser:
     ui_parser.add_argument(
         "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
     )
+    for with_jobs in (
+        scan_parser,
+        audit_parser,
+        who_parser,
+        explain_parser,
+        diagram_parser,
+        ui_parser,
+    ):
+        with_jobs.add_argument(
+            "-j",
+            "--jobs",
+            type=int,
+            default=None,
+            metavar="N",
+            help=HELP_JOBS,
+        )
 
     naming_parser = commands.add_parser(
         "naming", help="check secret env-var naming compliance and plan/apply AST-safe renames"
@@ -2514,6 +2534,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     args = build_parser().parse_args(argv)
     try:
+        validate_jobs(getattr(args, "jobs", None))
         if args.command == "rotate":
             return _rotate(args)
         if args.command == "clean":
