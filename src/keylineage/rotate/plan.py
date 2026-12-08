@@ -1027,6 +1027,11 @@ def _destination(store: store_module.Store, inputs: dict[str, str]) -> str:
     if store.kind == "gh-secret":
         host, owner, repository, name = store.github
         return f"{store.spec}: the secret {name} of the repository {host}/{owner}/{repository}"
+    if store.kind == "gcp-sm":
+        project, location, _ = store.gcp
+        return f"{store.spec}, in Google Cloud project {project}" + (
+            f" (location {location})" if location else ""
+        )
     return store.spec
 
 

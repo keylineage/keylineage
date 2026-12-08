@@ -76,11 +76,25 @@ _NAMES_A_KEY = re.compile(rf"(?i){_SAYS_KEY}")
 # A quoted value, read with its backslash escapes; where no quote closes it that way (it ends in a backslash), without.
 _QUOTED = r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\"[^\"]*\"|'[^']*'"
 # An unquoted value may be several words. They stop at the next `name=` or `name:` (a word that only ends in `=`, as
-# base64 does, is no name) and at an operator on its own, where code goes on. After a reference (`$(`, `${`, `{{`) or a
+# base64 does, is no name) and at an operator on its own, where code goes on. Standalone `|` only stops a type union
+# before `=`, so passphrases with standalone `+`, `|` or `?` stay hidden. After a reference (`$(`, `${`, `{{`) or a
 # comparison, the first word alone is taken.
 _WORD = r"[^\s;,&\"')}\]\\]+"
 _OPENS_CODE = r"\$[({]|\{\{|[=>]"
-_OPERATOR = r"(?:[=!]=?=?|=>|\|\|?|\?\??|\+|->)(?=\s|$)"
+_ENV_DOT = (
+    r"(?:String\()?(?:process|import\.meta|Bun)\.env\.[A-Za-z_][A-Za-z0-9_]*"
+    r"(?:!|\.[A-Za-z_][A-Za-z0-9_]*\()?"
+)
+_ENV_CALL = (
+    r"(?:(?:process|import\.meta|Bun)\.env\[|Deno\.env\.get\("
+    r"|(?:os\.)?environ(?:\[|\.(?:get|pop)\()"
+    r"|(?:os\.|std::|System\.)?(?:getenv|Getenv|LookupEnv|secure_getenv)\("
+    r"|(?:std::)?env::var(?:_os)?\(|(?:option_)?env!\(|env\.get(?:Required)?Property\()"
+)
+_ENV_READ = re.compile(rf"\(?(?:{_ENV_DOT}|{_ENV_CALL})")
+_TYPE_PART = r"[A-Za-z_][A-Za-z0-9_.\[\]]*"
+_PIPE_TYPE = rf"\|(?=[ \t]+{_TYPE_PART}(?:[ \t]+\|[ \t]+{_TYPE_PART}){{0,4}}[ \t]+=(?!=))"
+_OPERATOR = rf"(?:[=!]=?=?|=>|\|\||\?\?|->|{_PIPE_TYPE})(?=\s|$)"
 _NEXT_NAME = r"[\"']?[A-Za-z0-9_.-]+[\"']?(?:\s+=|=(?!=*(?:\s|$|[;,&)}\]]|[\"'](?=\s|$|[;,&)}\]])))|(?<=[\"'])\s*:|:\s+)"
 _BARE = rf"(?={_OPENS_CODE}){_WORD}|{_WORD}(?:[ \t]+(?!{_OPERATOR})(?!{_NEXT_NAME}){_WORD})*"
 _SECRET_PAIR = re.compile(
@@ -118,14 +132,34 @@ _KEY_WORDS = frozenset(
         "PAT",
     }
 )
+_DOMAIN_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_TLD = (
+    r"com|org|net|io|dev|app|ai|co|gov|edu|mil|int|cloud|tech|info|biz|me"
+    r"|us|uk|de|fr|ca|au|jp|nl|eu|ch|se|in|sg|br|kr|nz"
+    r"|internal|local|corp|lan|home|arpa|localhost"
+)
+_DOMAIN = rf"{_DOMAIN_LABEL}(?:\.{_DOMAIN_LABEL}){{0,10}}\.(?:{_TLD})"
 _SHAPES = (
     ("number", re.compile(r"[-+]?[0-9]+(?:\.[0-9]+)?")),
     ("boolean", re.compile(r"(?i)true|false|yes|no|on|off")),
     ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")),
     ("duration", re.compile(r"[0-9]+(?:ms|s|m|h|d)")),
+    ("log-level", re.compile(r"(?i)trace|debug|info|warn|warning|error|fatal|critical")),
+    (
+        "region",
+        re.compile(
+            r"(?:us|eu|ap|sa|ca|me|af|il|cn|us-gov)-(?:north|south|east|west|central|northeast|northwest|southeast|southwest)-[0-9]"
+            r"|(?:us|europe|asia|australia|southamerica|northamerica|me|africa)-(?:north|south|east|west|central|northeast|northwest|southeast|southwest)[0-9]"
+        ),
+    ),
+    ("domain", re.compile(_DOMAIN)),
+    ("origin", re.compile(rf"https?://(?:localhost|{_DOMAIN})(?::[0-9]{{1,5}})?/?")),
 )
-# Pure non-secret identity/location suffixes commonly stored in GitHub Actions Secrets (`DOCKER_USERNAME`, `AWS_REGION`).
-# NEVER includes URL, URI, DSN, WEBHOOK, CONNECTION_STRING, ENDPOINT, or HOST because those frequently carry embedded keys.
+CONFIG_SHAPES = frozenset(word for word, _ in _SHAPES)
+# Pure non-secret identity/location/configuration suffixes commonly read in code or stored alongside secrets
+# (e.g., `DOCKER_USERNAME`, `AWS_REGION`, `OKTA_DOMAIN`, `DB_NAME`).
+# NEVER includes URL, URI, DSN, WEBHOOK, CONNECTION_STRING, ENDPOINT, or HOST because those frequently carry embedded keys,
+# and never a bare `ENV`: `PROD_ENV` is as often a whole dotenv file of credentials as the name of an environment.
 _NON_SECRET_SUFFIXES = frozenset(
     {
         "USERNAME",
@@ -144,7 +178,111 @@ _NON_SECRET_SUFFIXES = frozenset(
         "REPOSITORY",
         "NAMESPACE",
         "CLUSTER",
+        "DOMAIN",
+        "TIMEZONE",
+        "TZ",
+        "LOCALE",
+        "LANGUAGE",
+        "LANG",
+        "CURRENCY",
+        "ENVIRONMENT",
+        "STAGE",
+        "NODE_ENV",
+        "APP_ENV",
+        "RAILS_ENV",
+        "RACK_ENV",
+        "FLASK_ENV",
+        "DJANGO_ENV",
+        "DEPLOY_ENV",
+        "TABLE",
+        "SCHEMA",
+        "QUEUE",
+        "TOPIC",
+        "WAREHOUSE",
+        "COLLECTION",
+        "TIMEOUT",
+        "TTL",
+        "RETRIES",
+        "WORKERS",
+        "THREADS",
+        "CONCURRENCY",
+        "PGDATABASE",
+        "PGUSER",
+        "PGPORT",
+        "DB_NAME",
+        "DATABASE_NAME",
+        "POSTGRES_DB",
+        "MYSQL_DB",
+        "MONGO_DB",
+        "REDIS_DB",
+        "APP_NAME",
+        "SERVICE_NAME",
+        "PROJECT_NAME",
+        "BUCKET_NAME",
+        "CLUSTER_NAME",
+        "TABLE_NAME",
+        "QUEUE_NAME",
+        "TOPIC_NAME",
+        "INDEX_NAME",
+        "ROLE_NAME",
+        "USER_NAME",
+        "CONTAINER_NAME",
+        "STACK_NAME",
+        "STAGE_NAME",
+        "ENV_NAME",
+        "WORKSPACE_NAME",
+        "ORG_NAME",
+        "ORGANIZATION_NAME",
+        "TENANT_NAME",
+        "ACCOUNT_NAME",
+        "SCHEMA_NAME",
+        "WAREHOUSE_NAME",
+        "COLLECTION_NAME",
+        "DEPLOYMENT_NAME",
+        "FUNCTION_NAME",
+        "MODEL_NAME",
+        "REGION_NAME",
+        "DOMAIN_NAME",
+        "IMAGE_NAME",
+        "RELEASE_NAME",
+        "BRANCH_NAME",
+        "REPO_NAME",
+        "REPOSITORY_NAME",
+        "NAMESPACE_NAME",
+        "TENANT_ID",
+        "ORG_ID",
+        "ORGANIZATION_ID",
+        "WORKSPACE_ID",
+        "SUBSCRIPTION_ID",
+        "USER_ID",
+        "TEAM_ID",
+        "ZONE_ID",
+        "CLUSTER_ID",
+        "VPC_ID",
+        "SUBNET_ID",
+        "BUILD_ID",
+        "RUN_ID",
+        "ENVIRONMENT_ID",
+        "LOG_LEVEL",
+        "LOG_FORMAT",
+        "PAGE_SIZE",
+        "BATCH_SIZE",
+        "POOL_SIZE",
+        "MAX_CONNECTIONS",
+        "POOL_MIN",
+        "POOL_MAX",
     }
+)
+# How a name ends when what it holds often carries a key inside it: `DATABASE_URL` (`postgres://user:pass@host/db`), `SENTRY_DSN`, `SLACK_WEBHOOK`.
+_EMBEDS_KEY = (
+    "URL",
+    "URI",
+    "DSN",
+    "WEBHOOK",
+    "ENDPOINT",
+    "HOST",
+    "CONNECTION_STRING",
+    "CONNECTIONSTRING",
 )
 NOT_WRITTEN = "_"  # a namespace the manifest does not state; never a valid namespace name
 
@@ -242,7 +380,8 @@ def literal_shape(value: str) -> str:
         value: Raw literal text read from a configuration file.
 
     Returns:
-        `'number'`, `'boolean'`, `'email'`, `'duration'`, or `''` otherwise.
+        A shape name in `CONFIG_SHAPES` (`'number'`, `'boolean'`, `'email'`, `'duration'`,
+        `'log-level'`, `'region'`, `'domain'`, `'origin'`), or `''` otherwise.
     """
     text = value.strip().strip("'\"")
     return next((word for word, pattern in _SHAPES if pattern.fullmatch(text)), "")
@@ -261,6 +400,34 @@ def says_key(name: str) -> bool:
     return any(word in _KEY_WORDS for word in re.split(r"[^A-Z0-9]+", upper)) or upper.endswith(
         ("TOKEN", "KEY", "SECRET", "PASSWORD")
     )
+
+
+def ends_as_key(name: str) -> bool:
+    """Whether a name ends by saying it holds a key (`DB_PASSWORD`, `apiKey`), not only says so on the way (`AUTH_DOMAIN`, `TOKEN_TTL`).
+
+    Args:
+        name: A variable, field or header name.
+
+    Returns:
+        True when the last word of the name is a key word, or the name ends in one.
+    """
+    upper = name.upper()
+    words = [word for word in re.split(r"[^A-Z0-9]+", upper) if word]
+    return bool(words) and (
+        words[-1] in _KEY_WORDS or upper.endswith(("TOKEN", "KEY", "SECRET", "PASSWORD"))
+    )
+
+
+def may_embed_key(name: str) -> bool:
+    """Whether a name ends as one whose value often carries a key inside it: a URL, a DSN, a webhook, a connection string.
+
+    Args:
+        name: A variable or field name.
+
+    Returns:
+        True when the name ends in `URL`, `URI`, `DSN`, `WEBHOOK`, `ENDPOINT`, `HOST` or `CONNECTION_STRING`, however it is cased.
+    """
+    return re.sub(r"[^A-Z0-9]+", "_", name.upper()).strip("_").endswith(_EMBEDS_KEY)
 
 
 def is_non_secret_name(name: str) -> bool:
@@ -311,9 +478,11 @@ def _hidden(text: str, pattern: re.Pattern[str], hides: Callable[[re.Match[str]]
 
 
 def _is_value(found: re.Match[str]) -> bool:
-    """Whether what a pair's name is given may be a value: not where the secret is, nor a `value` that only refers."""
+    """Whether what a pair's name is given may be a value: not a place, an environment read, or a `value` reference."""
     name = found["name"].strip("\"'")
     if _NAMES_A_PLACE.search(name):
+        return False
+    if _ENV_READ.fullmatch(found["value"]):
         return False
     return bool(_NAMES_A_KEY.search(name)) or not _REFERENCE.match(
         found.string, found.start("value")

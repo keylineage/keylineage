@@ -1,16 +1,16 @@
 r"""Where a rotation writes a new secret: one command that reads the value from its input, per kind of store.
 
 A store is named as the graph names it: `aws-sm:SECRET_ID`, `aws-ssm:NAME`, `azure-kv:VAULT/NAME`,
-`databricks:SCOPE/KEY` or `vault:[MOUNT]KEY#FIELD`; a key a probe listed is
-`databricks:[HOST]SCOPE/KEY`, of the workspace at that host, and the plan then names the profile
-that asks it (`recipes.build`). An AWS secret or parameter one of several probes listed is
-`aws-sm:[ACCOUNT/REGION]NAME` or `aws-ssm:[ACCOUNT/REGION]NAME`, and is written in that region. A
-repository's GitHub Actions secret is `gh-secret:HOST/OWNER/REPO:NAME`, as the graph names one in
-a repository cloned as `HOST/OWNER/REPO`. A Vault secret is written one field at a time, so its
-field is named,
-and the plan pins every `vault` command to the server and namespace this shell asks (`recipes.build`).
-Every writer takes the value on standard input, so it is never an argument. Between the program
-that makes a value and the one that stores it sit two filters:
+`databricks:SCOPE/KEY`, `gcp-sm:PROJECT/NAME` (or `gcp-sm:PROJECT@LOCATION/NAME` for a regional
+secret), or `vault:[MOUNT]KEY#FIELD`; a key a probe listed is `databricks:[HOST]SCOPE/KEY`, of the
+workspace at that host, and the plan then names the profile that asks it (`recipes.build`). An AWS
+secret or parameter one of several probes listed is `aws-sm:[ACCOUNT/REGION]NAME` or
+`aws-ssm:[ACCOUNT/REGION]NAME`, and is written in that region. A repository's GitHub Actions
+secret is `gh-secret:HOST/OWNER/REPO:NAME`, as the graph names one in a repository cloned as
+`HOST/OWNER/REPO`. A Vault secret is written one field at a time, so its field is named, and the
+plan pins every `vault` command to the server and namespace this shell asks (`recipes.build`). Every
+writer takes the value on standard input, so it is never an argument. Between the program that
+makes a value and the one that stores it sit two filters:
 
 - `grep .` stops the step when nothing came through, so an empty value is never stored;
 - `tr -d '\n'` removes the newline the tools end their output with. `az keyvault secret set
@@ -66,6 +66,15 @@ versions push it out; with 100 there and a label on the oldest, the write fails
 an advanced one 8 KB. A parameter is never named by its ARN, and a shared one is written in the
 account that owns it. A reader of a label or a version keeps the old value: a write moves neither
 (`guard.pinned` lists such readers).
+
+A Google Cloud Secret Manager secret is written with `gcloud secrets versions add NAME --data-file=-`
+(Cloud SDK 594.0.1), naming `--project=PROJECT` (and `--location=LOCATION` for a regional secret).
+`--data-file=-` reads the value from standard input, never from a file or command line; it adds a
+new version to an existing secret, keeping its replication policy, encryption key, labels, IAM
+bindings and earlier versions (`latest` moves to the new version, while readers of a numbered
+version keep the old one; `guard.pinned` lists those). It is named by its project id (never its
+project number, which gcloud's project check refuses), and can be copied from with
+`gcloud secrets versions access latest`.
 """
 
 from __future__ import annotations
@@ -77,6 +86,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from .. import settings
+from ..gcp_probe import PROJECT_ID as _GCP_PROJECT
+from ..readers.written import GCP_LOCATION as _GCP_LOCATION
 from ..vault_probe import MOUNT
 from .base import NOT_EMPTY, STRIP_NEWLINES, PlanError
 from .http import ENTERPRISE_TOKENS as ENTERPRISE_TOKENS
@@ -117,9 +128,18 @@ _GH_SECRET = re.compile(
     r"(?P<repo>(?P<host>[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)/(?P<owner>[A-Za-z0-9][A-Za-z0-9-]{0,38})"
     r"/(?P<name>(?!\.\.?:)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99})):(?P<secret>(?!GITHUB_)[A-Z_][A-Z0-9_]{0,254})"
 )
+# A Google Secret Manager secret, global (`gcp-sm:PROJECT/NAME`) or regional (`gcp-sm:PROJECT@LOCATION/NAME`).
+# `NAME` cannot start with `-` so it is never taken for an option by `gcloud`.
+_GCP = re.compile(
+    r"(?P<project>"
+    + _GCP_PROJECT.pattern
+    + r")(?:@(?P<location>"
+    + _GCP_LOCATION.pattern
+    + r"))?/(?P<name>[A-Za-z0-9_][A-Za-z0-9_-]{0,254})"
+)
 # The most of a store's spec or name a step's text gives: two in one line, and the rest of the line, fit `MAX_TEXT`.
 SHOWN = 60
-KINDS = ("aws-sm", "aws-ssm", "azure-kv", "databricks", "gh-secret", "vault")
+KINDS = ("aws-sm", "aws-ssm", "azure-kv", "databricks", "gcp-sm", "gh-secret", "vault")
 # What a read of a GitHub secret prints: its name, or when it was last written (`updated_at`), never more.
 GITHUB_FIELDS = (".name", ".updated_at")
 # When a GitHub secret was last written, as GitHub's REST API gives it.
@@ -143,7 +163,7 @@ SM_NAME_FILTER = re.compile(r"Key=name,Values=(?P<name>" + _SM_TWIN.pattern + ")
 
 @dataclass(frozen=True)
 class Store:
-    """Validated target secret store descriptor (`aws-sm`, `aws-ssm`, `azure-kv`, `databricks`, `gh-secret` or `vault`).
+    """Validated target secret store descriptor (`aws-sm`, `aws-ssm`, `azure-kv`, `databricks`, `gcp-sm`, `gh-secret` or `vault`).
 
     Attributes:
         kind: Store kind identifier.
@@ -199,6 +219,16 @@ class Store:
             if found
             else ("", "", "", "")
         )
+
+    @property
+    def gcp(self) -> tuple[str, str, str]:
+        """A Google Secret Manager secret's project, location (empty when global) and name; empty for any other store.
+
+        Returns:
+            The project id, the location (empty for a global secret) and the secret's name, or three empty strings.
+        """
+        found = _GCP.fullmatch(self.address) if self.kind == "gcp-sm" else None
+        return (found["project"], found["location"] or "", found["name"]) if found else ("", "", "")
 
     @property
     def parameter(self) -> tuple[str, str]:
@@ -363,6 +393,18 @@ class Store:
         if self.kind == "databricks":
             scope, key = self.address.split("]")[-1].split("/")
             return ("databricks", "secrets", "put-secret", scope, key)
+        if self.kind == "gcp-sm":
+            project, location, name = self.gcp
+            return (
+                "gcloud",
+                "secrets",
+                "versions",
+                "add",
+                name,
+                f"--project={project}",
+                *((f"--location={location}",) if location else ()),
+                "--data-file=-",
+            )
         if self.kind == "gh-secret":
             host, owner, repository, name = self.github
             return (
@@ -424,6 +466,18 @@ class Store:
             )  # fmt: skip
         if self.kind == "databricks":
             raise PlanError("a Databricks scope cannot be copied from: name another store first")
+        if self.kind == "gcp-sm":
+            project, location, name = self.gcp
+            return (
+                "gcloud",
+                "secrets",
+                "versions",
+                "access",
+                "latest",
+                f"--secret={name}",
+                f"--project={project}",
+                *((f"--location={location}",) if location else ()),
+            )
         if self.kind == "gh-secret":
             raise PlanError(
                 "GitHub never gives a secret's value back, so it cannot be copied from: name another store first"
@@ -524,6 +578,8 @@ def parse(spec: str, default_kind: str = "") -> Store:
         return Store(kind, address)
     if kind == "databricks" and _DATABRICKS.fullmatch(address):
         return Store(kind, address)
+    if kind == "gcp-sm" and _GCP.fullmatch(address):
+        return Store(kind, address)
     if kind == "vault" and _VAULT.fullmatch(address):
         return Store(kind, address)
     if kind == "gh-secret" and (found := _GH_SECRET.fullmatch(address)):
@@ -535,12 +591,14 @@ def parse(spec: str, default_kind: str = "") -> Store:
             )
         return Store(kind, address)
     raise PlanError(
-        "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD, written plainly; an AWS secret may name its account and region, aws-sm:[ACCOUNT/REGION]NAME, and a Databricks key its workspace's host, databricks:[HOST]SCOPE/KEY"
+        "a store is aws-sm:SECRET_ID, aws-ssm:NAME, azure-kv:VAULT/NAME, databricks:SCOPE/KEY, gcp-sm:PROJECT/NAME, gh-secret:HOST/OWNER/REPO:NAME or vault:[MOUNT]KEY#FIELD, written plainly; an AWS secret may name its account and region, aws-sm:[ACCOUNT/REGION]NAME, a Google secret its location, gcp-sm:PROJECT@LOCATION/NAME, and a Databricks key its workspace's host, databricks:[HOST]SCOPE/KEY"
         + (
             "; a Vault secret is written one field at a time, vault:[MOUNT]KEY#FIELD"
             if kind == "vault"
             else "; a GitHub Actions secret is a repository's, named as GitHub stores it (A-Z, 0-9 and _, not starting with a digit or GITHUB_)"
             if kind == "gh-secret"
+            else "; a Google Secret Manager secret is gcp-sm:PROJECT/NAME, or gcp-sm:PROJECT@LOCATION/NAME for a regional secret (PROJECT is a project id, never a number; NAME does not start with -)"
+            if kind == "gcp-sm"
             else ""
         )
         if kind != "aws-ssm"
@@ -703,6 +761,7 @@ def standardized(store: Store, name: str) -> Store | None:
       `prod/ml/pinecone`), in the same account and region. A secret named by its ARN has none: the ARN of a secret
       not yet made is not known.
     - GitHub: the secret `name` of the same repository.
+    - Google Secret Manager: none.
 
     A name the store would not take gives no twin: a Key Vault name of 128 characters, a parameter's leading `aws` or
     `ssm`, a GitHub name starting with `GITHUB_`.
@@ -735,6 +794,9 @@ def standardized(store: Store, name: str) -> Store | None:
         if twin.lstrip("/").lower().startswith(("aws", "ssm")):
             return None
         return _twin(f"aws-ssm:{scope}{twin}", store.address)
+    if store.kind == "gcp-sm":
+        # Google Secret Manager has no twin here: `--link-names` leaves its secrets under the names they have.
+        return None
     _, held = store.aws_name
     scope = store.address[: len(store.address) - len(held)]
     path, separator, _ = held.rpartition("/")

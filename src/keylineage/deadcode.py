@@ -25,7 +25,7 @@ import tree_sitter_typescript
 from tree_sitter import Language, Parser
 from tree_sitter import Node as Syntax
 
-from .model import DeadRead, Facts, bounded, says_key
+from .model import CONFIG_SHAPES, DeadRead, Facts, bounded, says_key
 from .readers.javascript import (
     DECLARATIONS,
     MAX_LINE,
@@ -56,7 +56,7 @@ _TEST_DIRS = frozenset({"test", "tests", "__tests__"})
 _STORE_READ_CALLS = frozenset(
     {"get_secret_value", "get_secret", "read_secret_version", "access_secret_version"}
 )
-_CONFIG_SHAPES = frozenset({"number", "boolean", "email", "duration"})
+_CONFIG_SHAPES = CONFIG_SHAPES
 _SECRET_STORES = frozenset(
     {
         "vault",
@@ -1019,9 +1019,12 @@ def resolve(facts: Facts) -> list[tuple[str, str, str, str, int, str]]:
     literal_shapes: dict[str, set[str]] = {}
     for edge in facts.edges:
         if edge.kind == "bound-to":
+            src_node = facts.nodes.get(edge.src)
             dst_node = facts.nodes.get(edge.dst)
             if (
-                dst_node is not None
+                src_node is not None
+                and dict(src_node.attrs).get("non_secret") != "yes"
+                and dst_node is not None
                 and dst_node.kind in _SECRET_STORES
                 and dict(dst_node.attrs).get("non_secret") != "yes"
             ):

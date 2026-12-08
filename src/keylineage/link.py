@@ -18,6 +18,7 @@ from . import crossfile, deadcode, serving
 from .copies import READER as COPIES_READER
 from .copies import TAG, kind_of, label
 from .model import (
+    CONFIG_SHAPES,
     MARKER_KEY,
     PROBE_NAME,
     SCHEMA,
@@ -40,6 +41,7 @@ from .model import (
     credential,
     databricks_scope,
     databricks_stored,
+    ends_as_key,
     external,
     file_node,
     gcp_secret,
@@ -50,6 +52,7 @@ from .model import (
     vault_kv_mount,
     vault_mount,
 )
+from .providers import vendor_key
 from .readers import actions, buildkite, kustomize, terraform
 from .readers.actions import organisation_secret
 from .readers.actions import secret as github_secret
@@ -2523,10 +2526,59 @@ def _copies(facts: Facts, probes: Sequence[dict], stated: dict | None) -> list[d
     return gaps
 
 
-def _mark_non_secret_actions(facts: Facts, non_secrets: Sequence[str] = ()) -> None:
-    """Tag `github-actions-secret` nodes that are plainly non-secret config (e.g., `DOCKER_USERNAME`, never URLs) unless sent to a credential sink."""
+def _non_secret_store_name(node: Node, parents: set[str]) -> tuple[str, bool]:
+    """The plain entry or field name of a store node eligible for non-secret tagging, and whether its name alone may decide.
+
+    A whole Vault secret, a whole Secrets Manager secret and an entry of a store not read are named by
+    a path, whose last part says what the secret is for (`prod/rds/app-user`), not what it holds: only
+    the operator's statement (`--non-secret`) makes one configuration. The name is `""` for what is
+    never tagged.
+    """
+    kind = node.kind
+    na = dict(node.attrs)
+    if kind == "github-actions-secret":
+        return ("" if na.get("automatic") == "yes" else na.get("name", "")), True
+    if kind == "k8s-secret":
+        return na.get("key", ""), True
+    if kind == "vault":
+        if na.get("field"):
+            return na["field"], True
+        whole = (na.get("key") or na.get("path", "")).rsplit("/", 1)[-1]
+        return ("" if node.id in parents else whole), False
+    if kind == "aws-secretsmanager":
+        if na.get("json_key"):
+            return na["json_key"], True
+        return ("" if node.id in parents else na.get("secret_id", "").rsplit("/", 1)[-1]), False
+    if kind == "aws-ssm":
+        return na.get("name", "").rsplit("/", 1)[-1], True
+    if kind == "azure-keyvault":
+        return (na.get("name", "") if na.get("object_type", "secret") == "secret" else ""), True
+    if kind == "gcp-secretmanager":
+        return na.get("name", ""), True
+    if kind in ("databricks", "avp"):
+        return na.get("key", ""), True
+    if kind == "external":
+        if na.get("property"):
+            return na["property"], True
+        return na.get("key", "").rsplit("/", 1)[-1], False
+    return "", False
+
+
+def _mark_non_secrets(facts: Facts, non_secrets: Sequence[str] = ()) -> None:
+    """Tag plainly non-secret store entries and env names (e.g., `OKTA_DOMAIN`, `DB_NAME`, `DOCKER_USERNAME`) unless sent to a credential sink.
+
+    What holds a credential is never tagged, whatever it is called: what is sent as a key, an entry a
+    tag or the statement calls a copy of a credential (and its fields), and whatever is bound to or
+    synced from one of those, in either direction. Run after `_copies`, which adds the `copy-of` edges.
+    """
     explicit = {name.strip().upper() for name in non_secrets if name.strip()}
-    sent_to_cred: set[str] = set()
+    credential_sinks: set[str] = set()
+    cred_links: dict[str, set[str]] = defaultdict(set)
+    parents: set[str] = set()
+    fields: dict[str, set[str]] = defaultdict(set)
+    copies: set[str] = set()
+    bound_targets: dict[str, set[str]] = defaultdict(set)
+    literal_shapes: dict[str, set[str]] = defaultdict(set)
     for edge in facts.edges:
         ea = dict(edge.attrs)
         if (
@@ -2534,7 +2586,7 @@ def _mark_non_secret_actions(facts: Facts, non_secrets: Sequence[str] = ()) -> N
             and ea.get("how", "").startswith("with ")
             and says_key(ea["how"][5:])
         ):
-            sent_to_cred.add(edge.dst)
+            credential_sinks.add(edge.dst)
         elif edge.kind == "sent-to":
             through = ea.get("through", "")
             dst_node = facts.nodes.get(edge.dst)
@@ -2544,24 +2596,65 @@ def _mark_non_secret_actions(facts: Facts, non_secrets: Sequence[str] = ()) -> N
                 or dst_kind in ("provider", "endpoint", "operation", "pinecone-index")
                 or (dst_kind == "host" and any(h in through.lower() for h in KEY_HEADERS))
             ):
-                sent_to_cred.add(edge.src)
-    bound_to_cred_env = {
-        edge.dst for edge in facts.edges if edge.kind == "bound-to" and edge.src in sent_to_cred
-    }
-    credential_sinks = sent_to_cred | bound_to_cred_env
+                credential_sinks.add(edge.src)
+        elif edge.kind in ("bound-to", "synced-from", "in-secret"):
+            cred_links[edge.src].add(edge.dst)
+            if edge.kind == "in-secret":
+                # A field that is a credential makes its secret one, and says nothing of the fields beside it.
+                parents.add(edge.dst)
+                fields[edge.dst].add(edge.src)
+            else:
+                cred_links[edge.dst].add(edge.src)
+                if edge.kind == "bound-to":
+                    bound_targets[edge.src].add(edge.dst)
+        elif edge.kind == "copy-of":
+            copies.add(edge.src)
+        elif edge.kind == "set-in" and ea.get("how") == "literal":
+            literal_shapes[edge.src].add(ea.get("shape", ""))
+
+    # A copy's fields are the credential too: those a probe linked to it, and those only a reference named (`<entry>#<field>`).
+    for nid in facts.nodes:
+        if "#" in nid:
+            fields[nid.rsplit("#", 1)[0]].add(nid)
+    for copy in copies:
+        credential_sinks |= {copy} | fields.get(copy, set())
+    queue = list(credential_sinks)
+    while queue:
+        for nxt in cred_links.get(queue.pop(), ()):
+            if nxt not in credential_sinks:
+                credential_sinks.add(nxt)
+                queue.append(nxt)
+
+    non_secret_stores: set[str] = set()
+    for nid, node in list(facts.nodes.items()):
+        name, by_name = _non_secret_store_name(node, parents)
+        if not name or nid in credential_sinks:
+            continue
+        if not (name.upper() in explicit or (by_name and is_non_secret_name(name))):
+            continue
+        facts.nodes[nid] = Node(nid, node.kind, attrs(**(dict(node.attrs) | {"non_secret": "yes"})))
+        non_secret_stores.add(nid)
 
     for nid, node in list(facts.nodes.items()):
-        if node.kind != "github-actions-secret":
+        if node.kind != "env" or nid in credential_sinks:
             continue
         na = dict(node.attrs)
-        if na.get("automatic") == "yes":
-            continue
-        name = na.get("name", "")
-        if not (name.upper() in explicit or is_non_secret_name(name)):
-            continue
-        if nid in credential_sinks:
-            continue
-        facts.nodes[nid] = Node(nid, node.kind, attrs(**(na | {"non_secret": "yes"})))
+        name = na["name"]
+        targets = bound_targets.get(nid, set())
+        shapes = literal_shapes.get(nid, set())
+        if (
+            name.upper() in explicit
+            or is_non_secret_name(name)
+            or (bool(targets) and targets <= non_secret_stores and not says_key(name))
+            or (
+                bool(shapes)
+                and shapes <= CONFIG_SHAPES
+                and not targets
+                and not vendor_key(name)
+                and not ends_as_key(name)
+            )
+        ):
+            facts.nodes[nid] = Node(nid, node.kind, attrs(**(na | {"non_secret": "yes"})))
 
 
 def _workflow_env_unused(facts: Facts) -> list[dict]:
@@ -2855,7 +2948,7 @@ def link(
         avp_backend: The store the operator stated argocd-vault-plugin placeholders read from; empty when not stated.
         deploys: The (directory, repository) pairs the operator stated.
         copies: The statement of copies, or None.
-        non_secrets: GitHub Actions secret names the operator stated are configuration.
+        non_secrets: Store entry or environment names the operator stated are configuration.
         addresses: The (directory, repository) pairs the operator stated a directory is.
         same_key: What a person said of reads that may hold an entry's key, or None.
         serves: The (host, base, repository) triples the operator stated serve an API.
@@ -2926,7 +3019,9 @@ def link(
         facts, [probe for probe in probes if probe.get("kind") == "databricks-secret-scopes"]
     )
     gaps += _organisation_unnamed(facts)
-    _mark_non_secret_actions(facts, non_secrets)
+    # Before the tagging, which must know what is a copy of a credential; its gaps keep their place below.
+    copy_gaps = _copies(facts, probes, copies)
+    _mark_non_secrets(facts, non_secrets)
     gaps += _workflow_env_unused(facts)
     gaps += [
         {
@@ -2940,7 +3035,7 @@ def link(
         }
         for nid, ename, repo, rel, lineno, detail in deadcode.resolve(facts)
     ]
-    gaps += _copies(facts, probes, copies)
+    gaps += copy_gaps
     gaps += serving.join(facts, serves)
     gaps = _downgrade_for_kustomize(facts, gaps, repositories)
     gaps = _downgrade_for_unread(facts, gaps, repositories)

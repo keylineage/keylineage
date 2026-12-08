@@ -53,6 +53,7 @@ WRITERS = (
     ("aws", "secretsmanager", "put-secret-value"),
     ("aws", "secretsmanager", "create-secret"),
     ("aws", "ssm", "put-parameter"),
+    ("gcloud", "secrets", "versions", "add"),
     ("gh", "secret", "set"),
 )
 
@@ -161,6 +162,7 @@ RULES: dict[str, Rules] = {
             ("iam", "service-accounts", "keys", "disable"): _command(
                 "--iam-account --project", names=1
             ),
+            ("secrets", "versions", "access", "latest"): _command("--secret --project --location"),
         },
         joined=True,
     ),

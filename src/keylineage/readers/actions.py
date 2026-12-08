@@ -66,6 +66,7 @@ from ..model import (
     attrs,
     bounded,
     file_node,
+    literal_shape,
 )
 from . import shell
 from .k8s import child, compose, items, scalar
@@ -494,6 +495,7 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
                     Evidence(
                         rel, index.line_of(node.start_mark.index), READER_PLACE, bounded(shown)
                     ),
+                    literal_shape(node.value) if how == "literal" else "",
                 )
             )
         if (
@@ -800,6 +802,7 @@ def read_action(rel: str, text: str, repository: str, facts: Facts, index: LineI
                         Evidence(
                             rel, index.line_of(value.start_mark.index), READER_PLACE, bounded(shown)
                         ),
+                        literal_shape(value.value) if how == "literal" else "",
                     )
                 )
         run, shell_name = child(step, "run"), scalar(child(step, "shell"))

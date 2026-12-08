@@ -9,9 +9,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import write_tree
 
 from keylineage.scan import scan
 from keylineage.ui import _TEMPLATE
+from keylineage.ui import data as ui_data
 
 SAMPLE = Path(__file__).resolve().parent.parent / "examples" / "sample"
 
@@ -131,3 +133,105 @@ def test_a_store_lights_the_route_that_calls_with_the_key_it_holds():
     nodes, links = lit(hand_built(), "vault:v")
     assert {"vault:v", "env:key", "route:r", "endpoint:ours"} <= nodes
     assert ("route:r", "calls", "endpoint:ours") in links and "env:guard" not in nodes
+
+
+def canvas(document: dict) -> tuple[int, set[str], set[str]]:
+    """How many non-secrets the page counts, and the nodes its canvas keeps with them hidden and with them shown."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    payload = ui_data(document)
+    setters_code = piece("// Files a name is set in", "const DERIVED")
+    filter_code = piece(
+        "  if (!showNonSecrets && nonSecretIds.size) {", "  const keep = filteredByNaming"
+    )
+    script = (
+        f"const DATA = {json.dumps(payload)};\n"
+        "const allNodes = DATA.graph.nodes || [], allEdges = DATA.graph.edges || [];\n"
+        f"{setters_code}\n"
+        'const nonSecretIds = new Set([...allNodes.filter((n) => (n.attrs || {}).non_secret === "yes").map((n) => n.id), ...(DATA.non_secrets || [])]);\n'
+        "let goneWithNonSecrets = new Set();\n"
+        "function visible(showNonSecrets) {\n"
+        "  let baseKeep = new Set(allNodes.map((n) => n.id));\n"
+        f"{filter_code}\n"
+        "  return [...baseKeep];\n"
+        "}\n"
+        "console.log(JSON.stringify({count: nonSecretIds.size, off: visible(false), on: visible(true)}));\n"
+    )
+    done = subprocess.run([node, "-"], input=script, capture_output=True, text=True, check=True)
+    result = json.loads(done.stdout)
+    return result["count"], set(result["off"]), set(result["on"])
+
+
+def test_non_secret_env_and_orphaned_setters_are_hidden_by_default_and_revealed_by_toggle(graph):
+    count, off, on = canvas(graph)
+
+    assert count == 5
+    for noise in (
+        "env:.:RAG_PAGE_SIZE",
+        "env:.:RAG_TWILIO_SID",
+        "env:.:RELEASE",
+        "env:.:RESEND_FROM",
+        "env:.:SMOKE_TIMEOUT",
+        "file:app/Dockerfile",
+        "file:app/.env.example",
+    ):
+        assert noise not in off
+        assert noise in on
+    # Real secrets and setter files still serving a real secret stay visible by default
+    for real in (
+        "env:.:OPENAI_API_KEY",
+        "env:.:SERVICE_API_KEY",
+        "env:.:PINECONE_API_KEY",
+        "file:web/compose.yaml",
+    ):
+        assert real in off
+
+
+def test_hiding_non_secrets_keeps_what_a_shown_node_links_to_and_drops_what_only_read_them(
+    tmp_path,
+):
+    document = scan(
+        str(
+            write_tree(
+                tmp_path,
+                {
+                    "app.py": (
+                        "import os\n"
+                        "from openai import OpenAI\n"
+                        "def run():\n"
+                        '    OpenAI(api_key=os.environ["OPENAI_API_KEY"])\n'
+                        '    return os.environ["LOG_LEVEL"]\n'
+                    ),
+                    "config.py": (
+                        "import os\n"
+                        'LEVEL = os.environ["LOG_LEVEL"]\n'
+                        'FLAG = os.environ["FEATURE_FLAG"]\n'
+                    ),
+                    ".env.example": "LOG_LEVEL=info\n",
+                    "deploy.yaml": (
+                        "apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\nmetadata:\n  name: db\nspec:\n"
+                        "  encryptedData:\n    password: AgBy3i4OJSWK+PLANTED-CIPHERTEXT\n---\n"
+                        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\nspec:\n"
+                        "  template:\n    spec:\n      containers:\n        - name: api\n          env:\n"
+                        "            - name: LOG_LEVEL\n              value: info\n"
+                    ),
+                },
+            )
+        )
+    )
+    edges = {(e["src"], e["kind"], e["dst"]) for e in document["edges"]}
+    assert ("env:.:LOG_LEVEL", "set-in", "file:deploy.yaml") in edges
+    assert ("k8s-secret:.:_/db#password", "sealed-in-file", "file:deploy.yaml") in edges
+
+    _, off, on = canvas(document)
+
+    assert {"env:.:LOG_LEVEL", "env:.:FEATURE_FLAG"}.isdisjoint(off)
+    # A file a Secret shown is sealed in stays, though the only name set in it is hidden.
+    assert "file:deploy.yaml" in off
+    # A file that reads a key stays; one that only read or set what is hidden goes with it, and comes back.
+    assert "file:app.py" in off
+    for gone in ("file:config.py", "file:.env.example"):
+        assert gone not in off
+        assert gone in on
+    assert off < on
