@@ -48,6 +48,7 @@ from ..model import (
     bounded,
     external,
     file_node,
+    literal_shape,
 )
 from ..walk import BUILDKITE_HOOKS as HOOKS
 from .k8s import compose
@@ -224,6 +225,7 @@ class _Pipeline:
                     Evidence(
                         self.rel, self.line(key_node), READER_PLACE, bounded(f"{variable}=<{how}>")
                     ),
+                    literal_shape(written) if how == "literal" else "",
                 )
             )
 

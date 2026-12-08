@@ -39,6 +39,7 @@ from ..model import (
     Facts,
     Node,
     Note,
+    Place,
     RemoteRef,
     StoreDef,
     Unresolved,
@@ -47,6 +48,7 @@ from ..model import (
     bounded,
     file_node,
     k8s_secret,
+    literal_shape,
     vault_mount,
     workload,
 )
@@ -55,6 +57,7 @@ from .written import AVP_PLACEHOLDER
 
 READER_OBJECT = "k8s.object"
 READER_ENV = "k8s.env-secret-key-ref"
+READER_ENV_PLACE = "k8s.env-value"
 READER_ENV_FROM = "k8s.env-from-secret"
 READER_MOUNT = "k8s.secret-volume"
 READER_PULL = "k8s.image-pull-secret"
@@ -556,6 +559,25 @@ def _workload(c: _Context, obj: yaml.Node, kind: str, namespace: str, name: str)
             for entry in items(child(container, "env")):
                 reference = dig(entry, "valueFrom", "secretKeyRef")
                 if reference is None:
+                    env_name = scalar(child(entry, "name"))
+                    value_node = child(entry, "value")
+                    if (
+                        child(entry, "valueFrom") is None
+                        and isinstance(value_node, yaml.ScalarNode)
+                        and _ENV.fullmatch(env_name)
+                        and "{{" not in value_node.value
+                    ):
+                        raw = value_node.value
+                        how = "handed-in" if "$(" in raw else ("literal" if raw else "empty")
+                        c.facts.places.add(
+                            Place(
+                                c.repository,
+                                env_name,
+                                how,
+                                c.evidence(value_node, READER_ENV_PLACE, f"{env_name}=<{how}>"),
+                                literal_shape(raw) if how == "literal" else "",
+                            )
+                        )
                     continue
                 env_name = scalar(child(entry, "name"))
                 secret_node = child(reference, "name")

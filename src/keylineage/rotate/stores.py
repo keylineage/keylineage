@@ -761,6 +761,7 @@ def standardized(store: Store, name: str) -> Store | None:
       `prod/ml/pinecone`), in the same account and region. A secret named by its ARN has none: the ARN of a secret
       not yet made is not known.
     - GitHub: the secret `name` of the same repository.
+    - Google Secret Manager: none.
 
     A name the store would not take gives no twin: a Key Vault name of 128 characters, a parameter's leading `aws` or
     `ssm`, a GitHub name starting with `GITHUB_`.
@@ -793,6 +794,9 @@ def standardized(store: Store, name: str) -> Store | None:
         if twin.lstrip("/").lower().startswith(("aws", "ssm")):
             return None
         return _twin(f"aws-ssm:{scope}{twin}", store.address)
+    if store.kind == "gcp-sm":
+        # Google Secret Manager has no twin here: `--link-names` leaves its secrets under the names they have.
+        return None
     _, held = store.aws_name
     scope = store.address[: len(store.address) - len(held)]
     path, separator, _ = held.rpartition("/")

@@ -2110,6 +2110,7 @@
     {
       "attrs": {
         "name": "RAG_PAGE_SIZE",
+        "non_secret": "yes",
         "repository": "."
       },
       "id": "env:.:RAG_PAGE_SIZE",
@@ -2150,6 +2151,7 @@
     {
       "attrs": {
         "name": "RESEND_FROM",
+        "non_secret": "yes",
         "repository": "."
       },
       "id": "env:.:RESEND_FROM",
@@ -2166,6 +2168,7 @@
     {
       "attrs": {
         "name": "SMOKE_TIMEOUT",
+        "non_secret": "yes",
         "repository": "."
       },
       "id": "env:.:SMOKE_TIMEOUT",

@@ -27,11 +27,13 @@ from collections.abc import Iterable
 
 from .audit import findings
 from .copies import Sent
-from .model import bounded
+from .model import bounded, ends_as_key, may_embed_key, says_key
 from .naming.check import evaluate as naming_evaluate
+from .naming.check import secret_proof
 from .naming.policy import Policy
 from .overlap import shared as overlap_shared
 from .probe import PROFILE as _DBX_PROFILE
+from .providers import vendor_key, vendor_not_key
 from .rotate import guard
 from .rotate import stores as store_module
 from .rotate.plan import PlanError
@@ -218,6 +220,8 @@ const COLUMNS = [
 // Files a name is set in that read, name and call nothing: they stand among the readers, and are not one.
 const doers = new Set(allEdges.filter((edge) => edge.kind !== "set-in").map((edge) => edge.src));
 const setters = new Set(allEdges.filter((edge) => edge.kind === "set-in" && !doers.has(edge.dst)).map((edge) => edge.dst));
+// What reads or sets a name: with the non-secrets hidden, one left with no link to anything shown is hidden with them.
+const readers = new Set(allNodes.filter((node) => ["workload", "file", "route"].includes(node.kind)).map((node) => node.id));
 const DERIVED = new Set(["part-of", "in-scope", "in-mount", "in-secret", "in-store"]);
 const GAP = 48, ROW = 30, TOP = 44, BOX = 22, LEFT = 12;
 const SVG = "http://www.w3.org/2000/svg";
@@ -329,16 +333,19 @@ function shown(chosen) {
 const canvas = document.getElementById("canvas"), side = document.getElementById("side");
 const picker = document.getElementById("repositories"), chosenSummary = document.getElementById("chosen"), repositoryList = document.getElementById("repository-list"), namingFilter = document.getElementById("naming");
 const nonSecretWrap = document.getElementById("non-secret-wrap"), showNonSecretsBox = document.getElementById("show-non-secrets"), nonSecretLabel = document.getElementById("non-secret-label");
-let svg, nodeShapes = new Map(), edgeShapes = [], outOf = new Map(), into = new Map(), carrying = new Map(), current = "", namingMode = "", showNonSecrets = false;
+let svg, nodeShapes = new Map(), edgeShapes = [], outOf = new Map(), into = new Map(), carrying = new Map(), current = "", namingMode = "", showNonSecrets = false, goneWithNonSecrets = new Set();
 // The repositories ticked: none is all of them, one is that one alone (`current`), more is a comparison.
 let chosen = [], onlyShared = false;
 const comparing = () => chosen.length >= 2;
 const ownName = (repository) => repository === "." ? "the tree's top (.)" : last(repository);
 
-const nonSecretIds = new Set(allNodes.filter((n) => (n.attrs || {}).non_secret === "yes").map((n) => n.id));
+const nonSecretIds = new Set([
+  ...allNodes.filter((n) => (n.attrs || {}).non_secret === "yes").map((n) => n.id),
+  ...(DATA.non_secrets || []),
+]);
 if (nonSecretIds.size) {
   nonSecretWrap.hidden = false;
-  nonSecretLabel.textContent = "Show config in secrets (" + nonSecretIds.size + ")";
+  nonSecretLabel.textContent = "Show non-secrets (" + nonSecretIds.size + ")";
   showNonSecretsBox.addEventListener("change", () => { showNonSecrets = showNonSecretsBox.checked; draw(); overview(); });
 }
 
@@ -480,7 +487,17 @@ function draw() {
   let baseKeep = shown(chosen);
   if (onlyShared) baseKeep = onlyWhatTheyShare(baseKeep, found);
   if (!showNonSecrets && nonSecretIds.size) {
-    for (const id of nonSecretIds) baseKeep.delete(id);
+    const hidden = new Set([...nonSecretIds].filter((id) => baseKeep.has(id)));
+    for (const id of hidden) baseKeep.delete(id);
+    // A link of any kind to what is still shown keeps a file, a route or a workload: a file a Secret is sealed in stays, though every name set in it is hidden.
+    const linked = new Set(), bare = new Set();
+    for (const edge of allEdges) {
+      if (baseKeep.has(edge.src) && baseKeep.has(edge.dst)) { linked.add(edge.src); linked.add(edge.dst); }
+      else if (hidden.has(edge.dst) && readers.has(edge.src)) bare.add(edge.src);
+      else if (hidden.has(edge.src) && readers.has(edge.dst)) bare.add(edge.dst);
+    }
+    goneWithNonSecrets = new Set([...bare].filter((id) => !linked.has(id)));
+    for (const id of goneWithNonSecrets) baseKeep.delete(id);
   }
   const keep = filteredByNaming(baseKeep);
   const nodes = allNodes.filter((node) => keep.has(node.id));
@@ -810,7 +827,7 @@ function overview() {
   if ((found.config_in_secrets || []).length) {
     const box = make("details", { class: "group" });
     box.append(make("summary", {}, "Config in secrets (" + found.config_in_secrets.length + ")"));
-    box.append(make("p", { class: "caveat" }, "Stored in GitHub Actions Secrets, looks like non-secret configuration; consider moving to Actions vars.*"));
+    box.append(make("p", { class: "caveat" }, "Stored in secret stores, looks like non-secret configuration; consider moving to plain config or Actions vars.*"));
     const list = make("ul");
     for (const item of found.config_in_secrets) list.append(finding(item));
     box.append(list);
@@ -971,7 +988,7 @@ function pick(id) {
   const node = byId.get(id);
   if (!node) return;
   if (!nodeShapes.has(id)) {
-    if (nonSecretIds.has(id) && !showNonSecrets) { showNonSecrets = true; showNonSecretsBox.checked = true; }
+    if ((nonSecretIds.has(id) || goneWithNonSecrets.has(id)) && !showNonSecrets) { showNonSecrets = true; showNonSecretsBox.checked = true; }
     if (naming) namingMode = "";
     if (chosen.length || onlyShared) { onlyShared = false; choose([]); } else { if (naming) populateNamingFilter(); draw(); }
   }
@@ -1225,6 +1242,39 @@ def naming_view(document: dict, policy: Policy, policy_path: str = "naming.toml"
     return {"policy_sha256": policy.policy_sha256, "by_repo": by_repo, "by_node": by_node}
 
 
+def _non_secrets(document: dict, policy: Policy | None = None) -> list[str]:
+    """Node ids hidden on the canvas by default: non-secret config in stores and plain non-secret env reads.
+
+    A name is never hidden for its spelling alone when it may hold a key: one bound to a store entry
+    or sent as a credential, one a vendor's package reads as a key, one the policy lists
+    (`[naming.keys]`), one that ends as a key (`DB_PASSWORD`), or one whose value often carries a key
+    inside it (`DATABASE_URL`, `SENTRY_DSN`, `SLACK_WEBHOOK_URL`). Of those, only a name written
+    nowhere but as plain configuration (`BASE_URL=https://acme.example.com`) is hidden, and never one
+    that ends as a key.
+    """
+    proof, configuration = secret_proof(document)
+    hidden: set[str] = set()
+    for node in document.get("nodes", []):
+        node_id = str(node.get("id", ""))
+        node_attrs = node.get("attrs") or {}
+        if node_attrs.get("non_secret") == "yes":
+            hidden.add(node_id)
+            continue
+        if node.get("kind") != "env":
+            continue
+        name = str(node_attrs.get("name", ""))
+        listed = policy is not None and policy.key_rule(str(node_attrs.get("repository", "")), name)
+        if node_id in proof or vendor_key(name) or listed:
+            continue
+        if (
+            vendor_not_key(name)
+            or (node_id in configuration and not ends_as_key(name))
+            or not (says_key(name) or may_embed_key(name))
+        ):
+            hidden.add(node_id)
+    return sorted(hidden)
+
+
 def data(document: dict, policy: Policy | None = None, policy_path: str = "naming.toml") -> dict:
     """What the page holds: the graph, the audit of all of it and of each repository, the rotation commands, and optional naming compliance.
 
@@ -1247,6 +1297,7 @@ def data(document: dict, policy: Policy | None = None, policy_path: str = "namin
         "rotations": rotations(document),
         "not_offered": not_offered(document),
         "who": who,
+        "non_secrets": _non_secrets(document, policy),
     }
     if len(repositories) > 1:
         payload["shared"] = overlap_shared(document, who)

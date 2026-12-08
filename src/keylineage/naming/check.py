@@ -12,7 +12,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 
-from ..model import MARKER_KEY, bounded, says_key
+from ..model import CONFIG_SHAPES, MARKER_KEY, bounded, says_key
 from ..readers.python import KEY_HEADERS
 from ..readers.shell import SHELL_OWN
 from ..walk import (
@@ -67,8 +67,6 @@ SECRET_STORES = frozenset(
         "k8s-secret",
     }
 )
-# What a literal written in a file can be shaped as and hold no key: a number, a yes or no, an email address, a duration.
-CONFIG_SHAPES = frozenset({"number", "boolean", "email", "duration"})
 
 
 def collect_repo_words(root: str, exclude: Sequence[str] = ()) -> dict[str, set[str]]:
@@ -300,7 +298,7 @@ def secret_proof(document: dict) -> tuple[dict[str, str], set[str]]:
         if not isinstance(edge, dict):
             continue
         kind, src, dst = edge.get("kind"), str(edge.get("src", "")), str(edge.get("dst", ""))
-        if kind == "bound-to" and kinds.get(dst) in SECRET_STORES:
+        if kind == "bound-to" and src in kinds and kinds.get(dst) in SECRET_STORES:
             proof[src] = "bound"
         elif kind == "sent-to" and _credential(edge) and proof.get(src) != "bound":
             proof[src] = "sent"
@@ -466,7 +464,7 @@ def evaluate(
                 continue
             else:
                 why = (
-                    "every value written for it is configuration (a number, a yes or no, an email address, a duration)"
+                    "every value written for it is configuration (a number, a yes or no, an email address, a duration, a log level, a region, a domain, an origin)"
                     if node_id in configuration
                     else "no store binds it, it is sent where no credential goes, and its name does not say it holds a key"
                 )

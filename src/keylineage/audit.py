@@ -43,6 +43,25 @@ ENTRY_KINDS = frozenset(
         "gcp-secretmanager",
     }
 )
+_STORE_NON_SECRET_KINDS = ENTRY_KINDS | {"k8s-secret"}
+_CONFIG_STORE_LABEL = {
+    "github-actions-secret": "GitHub Actions Secrets",
+    "k8s-secret": "Kubernetes Secrets",
+}
+# A reference that will not resolve breaks what reads it, whether what it names is a key or configuration:
+# these are kept for an entry that looks like configuration too.
+_BROKEN_REFERENCE = frozenset(
+    {
+        "not-in-store",
+        "scope-not-listed",
+        "version-gone",
+        "scheduled-deletion",
+        "not-usable",
+        "no-source-read",
+    }
+)
+# What says the store holds no such entry: one is not "stored in a secret store".
+_NOT_HELD = frozenset({"not-in-store", "scope-not-listed"})
 PROBED = {
     "vault-kv": ("vault",),
     "databricks-secret-scopes": ("databricks",),
@@ -586,7 +605,7 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
     Args:
         document: A graph document, as `scan` writes it.
         repository: Only the findings about this repository, as the graph names it; empty for all.
-        include_non_secrets: Whether non-secret configuration in GitHub Actions secrets is listed in the usual groups.
+        include_non_secrets: Whether non-secret configuration in secret stores is listed in the usual groups.
 
     Returns:
         The audit as a plain document: the summary, what it rests on, its groups, and what is in use.
@@ -605,27 +624,31 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
         else {
             str(n["id"])
             for n in document.get("nodes", [])
-            if n.get("kind") == "github-actions-secret"
+            if n.get("kind") in _STORE_NON_SECRET_KINDS
             and (n.get("attrs") or {}).get("non_secret") == "yes"
         }
     )
+    not_held = {
+        str(gap.get("node", "")) for gap in document.get("gaps", []) if gap.get("kind") in _NOT_HELD
+    }
     config_in_secrets: list[dict[str, str]] = []
     for n in sorted(document.get("nodes", []), key=lambda x: str(x.get("id", ""))):
-        if str(n.get("id", "")) not in non_secret_ids:
+        nid = str(n.get("id", ""))
+        if nid not in non_secret_ids or nid in not_held:
             continue
-        repo = str((n.get("attrs") or {}).get("repository", ""))
-        if repository and repo != repository:
+        if repository and repository not in _about(index, {"node": nid}, repositories):
             continue
+        where = _CONFIG_STORE_LABEL.get(str(n.get("kind", "")), "a secret store")
         config_in_secrets.append(
             {
-                "node": str(n["id"]),
-                "line": f"  {_show(n['id'])}   stored in GitHub Actions Secrets, looks like non-secret config",
+                "node": nid,
+                "line": f"  {_show(nid)}   stored in {where}, looks like non-secret config",
             }
         )
     gaps = [
         gap
         for gap in document.get("gaps", [])
-        if str(gap.get("node", "")) not in non_secret_ids
+        if (str(gap.get("node", "")) not in non_secret_ids or gap.get("kind") in _BROKEN_REFERENCE)
         and (not repository or repository in _about(index, gap, repositories))
     ]
 
@@ -978,7 +1001,7 @@ def audit(document: dict, repository: str = "", include_non_secrets: bool = Fals
     Args:
         document: A graph document, as `scan` writes it.
         repository: Only what is about this repository, as the graph names it; empty for all.
-        include_non_secrets: Whether non-secret configuration in GitHub Actions secrets is listed in the usual groups.
+        include_non_secrets: Whether non-secret configuration in secret stores is listed in the usual groups.
 
     Returns:
         The audit as text, as `keylineage audit` prints it.
@@ -1009,7 +1032,7 @@ def audit(document: dict, repository: str = "", include_non_secrets: bool = Fals
     if found["config_in_secrets"]:
         lines += [
             "",
-            f"Config in secrets ({len(found['config_in_secrets'])}): stored in GitHub Actions Secrets, looks like non-secret configuration; consider moving to Actions vars.*",
+            f"Config in secrets ({len(found['config_in_secrets'])}): stored in secret stores, looks like non-secret configuration; consider moving to plain config or Actions vars.*",
             *(item["line"] for item in found["config_in_secrets"]),
         ]
     return "\n".join(lines) + "\n"
