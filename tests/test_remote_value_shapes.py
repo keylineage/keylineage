@@ -1096,3 +1096,240 @@ def test_error_missing_tool_scrubbed_stderr_timeout_oversize_and_empty(tools, mo
     missing_read = verify.Read("aws-ssm:/app/missing", ("definitely-no-such-tool-xyz",), "raw")
     res, why = classify.run_classify(missing_read, KEY)
     assert res is None and "definitely-no-such-tool-xyz" in why
+
+
+# --- 9. Remaining branch & edge-case coverage for classify, cli, and link -------------------------
+
+
+def test_classify_edge_branches_and_plan_variants(monkeypatch):
+    # _summarize_bundle fallback to "unknown" and _describe_shape non-prefixed fallback
+    assert classify._summarize_bundle([("k", "unknown")]) == "unknown"
+    assert classify._describe_shape("unknown") == "unknown"
+
+    # _node_is_ambiguous branches: non_secret, sink, azure non-secret object_type, empty own fallback
+    assert not classify._node_is_ambiguous(
+        _node("aws-ssm:/a/b", "aws-ssm", name="/a/b", non_secret="yes"), set()
+    )
+    assert not classify._node_is_ambiguous(
+        _node("aws-ssm:/a/b", "aws-ssm", name="/a/b"), {"aws-ssm:/a/b"}
+    )
+    assert not classify._node_is_ambiguous(
+        _node("azure-kv:v/c", "azure-keyvault", name="c", object_type="certificate"), set()
+    )
+    assert classify._node_is_ambiguous(
+        _node("gh:org/repo/plain_name", "github-actions-secret", automatic="yes"), set()
+    )
+    assert not classify._node_is_ambiguous(
+        _node("no_colon_id", "github-actions-secret", automatic="yes"), set()
+    )
+
+    # candidates: invalid field after #, non-dict node, named not in graph, named + every, non-ambiguous readable
+    with pytest.raises(ValueError, match="plain field"):
+        classify.candidates(_graph([]), named=["vault:kv/a#bad field"])
+
+    doc = _graph(
+        [
+            "not-a-dict",  # type: ignore[list-item]
+            _node("aws-ssm:/app/api_key", "aws-ssm", name="/app/api_key"),
+            _node("aws-ssm:/app/domain", "aws-ssm", name="/app/domain"),
+        ]
+    )
+    default_found = classify.candidates(doc)
+    assert [c.entry for c in default_found] == ["aws-ssm:/app/domain"]
+
+    named_every = classify.candidates(
+        doc, named=["aws-ssm:/app/domain", "aws-ssm:/missing"], every=True
+    )
+    by_entry = {c.entry: c for c in named_every}
+    assert "not in the graph" in by_entry["aws-ssm:/missing"].why
+    assert by_entry["aws-ssm:/app/domain"].why == ("named",)
+    assert "every entry was asked for" in by_entry["aws-ssm:/app/api_key"].why
+
+    # plan() field formatting branches: vault-each with fields, vault single field (how.field), aws-sm with field
+    plan_candidates = classify.candidates(
+        _graph([]),
+        named=[
+            "vault:[kv]app#A",
+            "vault:[kv]app#B",
+            "vault:[kv]one#ONLY",
+            "aws-sm:my/secret#FIELD",
+        ],
+    )
+    plan_text = classify.plan(plan_candidates, OPTIONS)
+    assert "every field, fields A, B" in plan_text
+    assert "vault, field ONLY" in plan_text
+    assert "json-string, field FIELD" in plan_text
+
+    # run_classify malformed output modes for vault-each and vault
+    monkeypatch.setattr(verify, "piped", lambda read, key, mode: ("value config:domain\n", 0, ""))
+    res, why = classify.run_classify(verify.Read("vault:[kv]app", ("vault",), "vault-each"), KEY)
+    assert res is None and why == classify.NOT_CLASSIFIED
+
+    monkeypatch.setattr(
+        verify,
+        "piped",
+        lambda read, key, mode: ("value config:domain\nvalue config:domain\n", 0, ""),
+    )
+    res, why = classify.run_classify(
+        verify.Read("vault:[kv]app#A", ("vault",), "vault", field="A"), KEY
+    )
+    assert res is None and why == classify.NOT_CLASSIFIED
+
+    # classify() empty found, runner failure (both single-field and whole), single-field vault hit,
+    # mixed & unknown report sections, and "-" field skipped
+    shapes, report, code = classify.classify([], OPTIONS)
+    assert shapes == {} and code == 0 and "No remote store entries were classified." in report
+
+    cands = classify.candidates(
+        _graph([]),
+        named=[
+            "aws-ssm:/fail_whole",
+            "aws-sm:fail_field#F1",
+            "vault:[kv]one#ONLY",
+            "aws-sm:mixed_bundle",
+            "aws-ssm:/opaque",
+        ],
+    )
+
+    def fake_run(read: verify.Read, _key: bytes):
+        if "fail_whole" in read.entry or "fail_field" in read.entry:
+            return None, "denied"
+        if read.entry == "vault:[kv]one#ONLY":
+            return classify.Classified("vault:[kv]one#ONLY", "config:domain"), ""
+        if read.entry == "aws-sm:mixed_bundle":
+            return (
+                classify.Classified(
+                    "aws-sm:mixed_bundle",
+                    "mixed",
+                    (("CFG", "config:domain"), ("-", "unknown")),
+                ),
+                "",
+            )
+        return classify.Classified("aws-ssm:/opaque", "unknown"), ""
+
+    shapes, report, code = classify.classify(cands, OPTIONS, run=fake_run, key=KEY, kept=no_history)
+    assert code == 3
+    assert shapes["vault:[kv]one#ONLY"] == "config:domain"
+    assert "aws-sm:mixed_bundle#-" not in shapes
+    assert "Mixed bundles (1):" in report
+    assert "Opaque / unknown (1):" in report
+    assert "Not classified: aws-ssm:/fail_whole: denied" in report
+    assert "Not classified: aws-sm:fail_field#F1: denied" in report
+
+
+def test_cli_classify_dir_and_empty_candidates_json(tmp_path: Path, capsys):
+    # Directory source (hits _scan branch in _classify_values)
+    (tmp_path / "app.py").write_text("import os\nx = os.environ['PLAIN_PORT']\n")
+    assert main(["classify", str(tmp_path)]) == 0
+    assert (
+        "No remote store entry in the graph is an ambiguous candidate." in capsys.readouterr().out
+    )
+
+    # Empty candidates with --read-values --json - and --json <file>
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text(to_json(_graph([])))
+    assert main(["classify", str(graph_path), "--read-values", "--json", "-"]) == 0
+    stdout_doc = json.loads(capsys.readouterr().out)
+    assert stdout_doc["nodes"] == []
+
+    out_path = tmp_path / "out.json"
+    assert main(["classify", str(graph_path), "--read-values", "--json", str(out_path)]) == 0
+    assert (
+        "No remote store entry in the graph is an ambiguous candidate." in capsys.readouterr().out
+    )
+    assert json.loads(out_path.read_text())["nodes"] == []
+
+
+def test_link_store_own_name_sinks_and_apply_value_shapes_branches():
+    # _store_own_name across all store kinds and fallbacks
+    assert link._store_own_name("github-actions-secret", {"automatic": "yes"}, "gh:x") == ""
+    assert (
+        link._store_own_name("github-actions-secret", {"name": "MY_SECRET"}, "gh:x") == "MY_SECRET"
+    )
+    assert link._store_own_name("github-actions-secret", {}, "gh:MY_SECRET") == "MY_SECRET"
+    assert link._store_own_name("k8s-secret", {"key": "K"}) == "K"
+    assert link._store_own_name("vault", {"field": "F"}) == "F"
+    assert link._store_own_name("vault", {}, "vault:[kv]a/b#F") == "F"
+    assert link._store_own_name("vault", {}, "vault:[kv]a/b") == "b"
+    assert link._store_own_name("aws-secretsmanager", {}, "aws-sm:a/b#F") == "F"
+    assert link._store_own_name("aws-secretsmanager", {}, "aws-sm:a/b") == "b"
+    assert link._store_own_name("aws-ssm", {}, "aws-ssm:/a/b") == "b"
+    assert link._store_own_name("azure-keyvault", {"object_type": "key"}, "azure-kv:v/k") == ""
+    assert link._store_own_name("azure-keyvault", {}, "azure-kv:v/certificate:c") == ""
+    assert link._store_own_name("azure-keyvault", {}, "azure-kv:v/s") == "s"
+    assert link._store_own_name("databricks", {}, "databricks:s/k#F") == "F"
+    assert link._store_own_name("databricks", {}, "databricks:s/k") == "k"
+    assert link._store_own_name("external", {"property": "P"}) == "P"
+    assert link._store_own_name("external", {"key": "a/b"}) == "b"
+    assert link._store_own_name("other-kind", {}) == ""
+
+    # credential_sinks: non-dict edge, reads with says_key, non-sink sent-to host, downstream propagation
+    sink_doc = _graph(
+        [
+            _node("env:.:A", "env", name="A"),
+            _node("env:.:B", "env", name="B"),
+            _node("host:api.example.com", "host"),
+            _node("aws-ssm:/cred", "aws-ssm", name="/cred", value_shape="credential:openai"),
+            _node("k8s-secret:ns/s#k", "k8s-secret", key="k"),
+            _node("env:.:C", "env", name="C"),
+        ],
+        [
+            "not-a-dict",  # type: ignore[list-item]
+            _edge("file:app.py", "env:.:A", "reads", how="with api_key"),
+            _edge("env:.:B", "host:api.example.com", "sent-to", through="header X-Custom"),
+            _edge("k8s-secret:ns/s#k", "aws-ssm:/cred", "synced-from"),
+            _edge("env:.:C", "k8s-secret:ns/s#k", "bound-to"),
+            _edge("env:.:C", "aws-ssm:/cred", "bound-to"),
+        ],
+    )
+    sinks = link.credential_sinks(sink_doc)
+    assert "env:.:A" in sinks
+    assert "env:.:B" not in sinks
+    assert {"aws-ssm:/cred", "k8s-secret:ns/s#k", "env:.:C"} <= sinks
+
+    # apply_value_shapes: non-dict edge, missing cred_proven node, parent config ok vs not ok,
+    # k8s-secret without full config sources, env with says_key name, env with unverified target
+    parent_doc = _graph(
+        [
+            _node("aws-sm:ok_parent", "aws-secretsmanager", secret_id="ok_parent"),
+            _node(
+                "aws-sm:ok_parent#CFG", "aws-secretsmanager", secret_id="ok_parent", json_key="CFG"
+            ),
+            _node("aws-sm:bad_parent", "aws-secretsmanager", secret_id="bad_parent"),
+            _node(
+                "aws-sm:bad_parent#UNK",
+                "aws-secretsmanager",
+                secret_id="bad_parent",
+                json_key="UNK",
+            ),
+            _node("aws-ssm:/missing_src", "aws-ssm", name="/missing_src"),
+            _node("k8s-secret:ns/unsynced#k", "k8s-secret", key="k"),
+            _node("env:.:OPENAI_API_KEY", "env", name="OPENAI_API_KEY"),
+            _node("env:.:UNBOUND_CFG", "env", name="UNBOUND_CFG"),
+            _node("aws-ssm:/cred2", "aws-ssm", name="/cred2"),
+        ],
+        [
+            "not-a-dict",  # type: ignore[list-item]
+            _edge("aws-sm:ok_parent#CFG", "aws-sm:ok_parent", "in-secret"),
+            _edge("aws-sm:bad_parent#UNK", "aws-sm:bad_parent", "in-secret"),
+            _edge("k8s-secret:ns/unsynced#k", "aws-ssm:/missing_src", "synced-from"),
+            _edge("env:.:UNBOUND_CFG", "k8s-secret:ns/unsynced#k", "bound-to"),
+            _edge("missing:node", "aws-ssm:/cred2", "bound-to"),
+        ],
+    )
+    updated = link.apply_value_shapes(
+        parent_doc,
+        {
+            "aws-sm:ok_parent#CFG": "config:domain",
+            "aws-sm:ok_parent": "config:domain",
+            "aws-sm:bad_parent#UNK": "unknown",
+            "aws-sm:bad_parent": "config:domain",
+            "aws-ssm:/cred2": "credential:openai",
+        },
+    )
+    by_id = {n["id"]: n for n in updated["nodes"]}
+    assert by_id["aws-sm:ok_parent"]["attrs"].get("non_secret") == "yes"
+    assert by_id["aws-sm:bad_parent"]["attrs"].get("non_secret") is None
+    assert by_id["k8s-secret:ns/unsynced#k"]["attrs"].get("non_secret") is None
+    assert by_id["env:.:OPENAI_API_KEY"]["attrs"].get("non_secret") is None
+    assert by_id["env:.:UNBOUND_CFG"]["attrs"].get("non_secret") is None
