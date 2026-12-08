@@ -34,6 +34,7 @@ import sys
 import urllib.parse
 import warnings
 
+from .. import sinks
 from ..lines import LineIndex
 from ..model import (
     PINECONE_HOST,
@@ -84,60 +85,7 @@ _LONE_CR = re.compile(r"\r(?!\n)")
 _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 
 # import path of the callable -> (provider, the parameters that carry the key, its position if it may be positional)
-CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = {
-    "pinecone.Pinecone": ("pinecone", ("api_key",), 0),
-    "pinecone.grpc.PineconeGRPC": ("pinecone", ("api_key",), 0),
-    "openai.OpenAI": ("openai", ("api_key",), None),
-    "openai.AsyncOpenAI": ("openai", ("api_key",), None),
-    "openai.AzureOpenAI": ("azure-openai", ("api_key",), None),
-    "openai.AsyncAzureOpenAI": ("azure-openai", ("api_key",), None),
-    "anthropic.Anthropic": ("anthropic", ("api_key", "auth_token"), None),
-    "anthropic.AsyncAnthropic": ("anthropic", ("api_key", "auth_token"), None),
-    "langsmith.Client": ("langsmith", ("api_key",), None),
-    "slack_sdk.WebClient": ("slack", ("token",), 0),
-    "slack_sdk.web.async_client.AsyncWebClient": ("slack", ("token",), 0),
-    "twilio.rest.Client": ("twilio", ("password",), 1),
-    "sendgrid.SendGridAPIClient": ("sendgrid", ("api_key",), 0),
-    "huggingface_hub.InferenceClient": ("huggingface", ("token", "api_key"), None),
-    "huggingface_hub.AsyncInferenceClient": ("huggingface", ("token", "api_key"), None),
-    "huggingface_hub.HfApi": ("huggingface", ("token",), None),
-    "huggingface_hub.login": ("huggingface", ("token",), 0),
-    "databricks.sdk.WorkspaceClient": ("databricks", ("token",), None),
-    "snowflake.connector.connect": ("snowflake", ("password",), None),
-    "stripe.StripeClient": ("stripe", ("api_key",), 0),
-    "langchain_openai.ChatOpenAI": ("openai", ("api_key", "openai_api_key"), None),
-    "langchain_openai.OpenAI": ("openai", ("api_key", "openai_api_key"), None),
-    "langchain_openai.OpenAIEmbeddings": ("openai", ("api_key", "openai_api_key"), None),
-    "langchain_openai.AzureChatOpenAI": ("azure-openai", ("api_key", "openai_api_key"), None),
-    "langchain_openai.AzureOpenAI": ("azure-openai", ("api_key", "openai_api_key"), None),
-    "langchain_openai.AzureOpenAIEmbeddings": (
-        "azure-openai",
-        ("api_key", "openai_api_key"),
-        None,
-    ),
-    "langchain_anthropic.ChatAnthropic": ("anthropic", ("api_key", "anthropic_api_key"), None),
-    "langchain_anthropic.AnthropicLLM": ("anthropic", ("api_key", "anthropic_api_key"), None),
-    "langchain_pinecone.PineconeVectorStore": ("pinecone", ("pinecone_api_key",), None),
-    "langchain_google_genai.ChatGoogleGenerativeAI": (
-        "google-genai",
-        ("google_api_key", "api_key"),
-        None,
-    ),
-    "langchain_google_genai.GoogleGenerativeAI": (
-        "google-genai",
-        ("google_api_key", "api_key"),
-        None,
-    ),
-    "langchain_google_genai.GoogleGenerativeAIEmbeddings": (
-        "google-genai",
-        ("google_api_key", "api_key"),
-        None,
-    ),
-    "langchain_groq.ChatGroq": ("groq", ("api_key", "groq_api_key"), None),
-    "langchain_mistralai.ChatMistralAI": ("mistral", ("api_key", "mistral_api_key"), None),
-    "langchain_cohere.ChatCohere": ("cohere", ("cohere_api_key",), None),
-    "langchain_cohere.CohereEmbeddings": ("cohere", ("cohere_api_key",), None),
-}
+CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = sinks.clients_for("python")
 # a module attribute that a library reads its key from, when code assigns to it
 KEY_ATTRIBUTES = {"stripe.api_key": "stripe", "openai.api_key": "openai"}
 # The calls on a Pinecone client that open an index: `Index` and `IndexAsyncio`, and `index` in newer SDKs; the
@@ -146,55 +94,7 @@ PINECONE_OPENS = frozenset({"Index", "index", "IndexAsyncio"})
 
 # What a client reads from the environment when it is made with no key: each name, with the arguments that keep it
 # from being read. The first name is the one the library documents; the others are read as well, or instead.
-_OPENAI = (("OPENAI_API_KEY", ("workload_identity", "provider")),)
-_AZURE_OPENAI = tuple(
-    (name, ("azure_ad_token", "azure_ad_token_provider"))
-    for name in ("AZURE_OPENAI_API_KEY", "AZURE_OPENAI_AD_TOKEN")
-)
-_ANTHROPIC = tuple(
-    (name, ("credentials", "config", "profile"))
-    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
-)
-_HUGGING_FACE = (("HF_TOKEN", ()), ("HUGGING_FACE_HUB_TOKEN", ()))
-DEFAULTS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
-    "openai.OpenAI": _OPENAI,
-    "openai.AsyncOpenAI": _OPENAI,
-    "openai.AzureOpenAI": _AZURE_OPENAI,
-    "openai.AsyncAzureOpenAI": _AZURE_OPENAI,
-    "anthropic.Anthropic": _ANTHROPIC,
-    "anthropic.AsyncAnthropic": _ANTHROPIC,
-    "pinecone.Pinecone": (("PINECONE_API_KEY", ()),),
-    "pinecone.grpc.PineconeGRPC": (("PINECONE_API_KEY", ()),),
-    "langsmith.Client": (("LANGSMITH_API_KEY", ()), ("LANGCHAIN_API_KEY", ())),
-    "twilio.rest.Client": (("TWILIO_AUTH_TOKEN", ("credential_provider", "environment")),),
-    "sendgrid.SendGridAPIClient": (("SENDGRID_API_KEY", ()),),
-    "huggingface_hub.InferenceClient": _HUGGING_FACE,
-    "huggingface_hub.AsyncInferenceClient": _HUGGING_FACE,
-    "huggingface_hub.HfApi": _HUGGING_FACE,
-    "databricks.sdk.WorkspaceClient": (
-        ("DATABRICKS_TOKEN", ("config",)),
-        ("DATABRICKS_CLIENT_SECRET", ("config", "client_secret")),
-        ("DATABRICKS_PASSWORD", ("config", "password")),
-        ("ARM_CLIENT_SECRET", ("config", "azure_client_secret")),
-        ("GOOGLE_CREDENTIALS", ("config", "google_credentials")),
-    ),
-    "langchain_openai.ChatOpenAI": _OPENAI,
-    "langchain_openai.OpenAI": _OPENAI,
-    "langchain_openai.OpenAIEmbeddings": _OPENAI,
-    "langchain_openai.AzureChatOpenAI": _AZURE_OPENAI,
-    "langchain_openai.AzureOpenAI": _AZURE_OPENAI,
-    "langchain_openai.AzureOpenAIEmbeddings": _AZURE_OPENAI,
-    "langchain_anthropic.ChatAnthropic": _ANTHROPIC,
-    "langchain_anthropic.AnthropicLLM": _ANTHROPIC,
-    "langchain_pinecone.PineconeVectorStore": (("PINECONE_API_KEY", ()),),
-    "langchain_google_genai.ChatGoogleGenerativeAI": (("GOOGLE_API_KEY", ()),),
-    "langchain_google_genai.GoogleGenerativeAI": (("GOOGLE_API_KEY", ()),),
-    "langchain_google_genai.GoogleGenerativeAIEmbeddings": (("GOOGLE_API_KEY", ()),),
-    "langchain_groq.ChatGroq": (("GROQ_API_KEY", ()),),
-    "langchain_mistralai.ChatMistralAI": (("MISTRAL_API_KEY", ()),),
-    "langchain_cohere.ChatCohere": (("COHERE_API_KEY", ()), ("CO_API_KEY", ())),
-    "langchain_cohere.CohereEmbeddings": (("COHERE_API_KEY", ()), ("CO_API_KEY", ())),
-}
+DEFAULTS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = sinks.defaults_for("python")
 
 # What a class inherits from to read its fields from the environment -> the pydantic whose rule it reads them by.
 # `pydantic.BaseSettings` exists in pydantic 1 only: in pydantic 2 the class is pydantic-settings' own.

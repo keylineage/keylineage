@@ -4314,6 +4314,23 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('crossfile-sessions: python send() on imported session is not recorded', PY, '    if verb == "send":\n        req = _prepared_request(f, _argument(node, "request", 0), scope)', '    if False:\n        req = _prepared_request(f, _argument(node, "request", 0), scope)'),
     ('crossfile-sessions: js sessions are not exported', JS, '    _export_sessions(f)\n', ''),
     ('crossfile-sessions: js direct session call forms are not generated', JS, '    if not call or (not has_member_tail and len(call) == 1):', '    if False:'),
+    # Issue #65 (Phase 2): language-agnostic sink registry (sinks.toml)
+    ("sinks: duplicate (language, symbol) is silently accepted", "src/keylineage/sinks.py", '        if key in seen:\n            raise ValueError(f"duplicate sink entry for {language}:{symbol}")\n', ""),
+    ("sinks: unknown sink fields are silently accepted", "src/keylineage/sinks.py", '        if extra:\n            raise ValueError(f"unknown sink fields: {\', \'.join(sorted(extra))}")\n', ""),
+    ("sinks: unknown sink language is accepted", "src/keylineage/sinks.py", '    if language not in LANGUAGES:\n        raise ValueError(f"unknown sink language {language!r}")\n', "    pass\n"),
+    ("sinks: invalid provider slug is accepted", "src/keylineage/sinks.py", '        if not _PROVIDER_NAME.fullmatch(provider):\n            raise ValueError(f"invalid sink provider slug {provider!r}")\n', ""),
+    ("sinks: direct_client silently truncates multiple positional indices", "src/keylineage/sinks.py", '        if direct_client and len(positions) > 1:\n            raise ValueError(\n                f"direct_client sink {language}:{symbol} supports at most one positional index"\n            )\n', ""),
+    ("sinks: duplicate default env is accepted", "src/keylineage/sinks.py", '        if env_name in seen_env:\n            raise ValueError(f"duplicate sink default env {env_name!r}")\n', ""),
+    ("sinks: unknown sink kind is accepted", "src/keylineage/sinks.py", '        if kind not in KINDS:\n            raise ValueError(f"unknown sink kind {kind!r}")\n', ""),
+    ("sinks: unknown sink layer is accepted", "src/keylineage/sinks.py", '        if layer not in LAYERS:\n            raise ValueError(f"unknown sink layer {layer!r}")\n', ""),
+    ("sinks: unknown operation_style is accepted", "src/keylineage/sinks.py", '        if not isinstance(operation_style, str) or operation_style not in OPERATION_STYLES:\n            raise ValueError(f"unknown sink operation_style {operation_style!r}")\n', ""),
+    ("sinks: bool is accepted as credential_positions index", "src/keylineage/sinks.py", "        isinstance(item, int) and not isinstance(item, bool) and item >= 0 for item in value", "        isinstance(item, int) and item >= 0 for item in value"),
+    ("sinks: catalog ordering is not deterministic", "src/keylineage/sinks.py", "    return tuple(sorted(sinks, key=lambda s: (s.language, s.symbol)))", "    return tuple(sinks)"),
+    ("sinks: clients_for includes non-direct_client sinks", "src/keylineage/sinks.py", "        if sink.language == language and sink.direct_client\n    }", "        if sink.language == language\n    }"),
+    ("sinks: clients_for drops positional credential index", "src/keylineage/sinks.py", "            sink.credential_positions[0] if sink.credential_positions else None,", "            None,"),
+    ("sinks: defaults_for drops unless clauses", "src/keylineage/sinks.py", "        sink.symbol: tuple((item.env, item.unless) for item in sink.defaults)", "        sink.symbol: tuple((item.env, ()) for item in sink.defaults)"),
+    ("sinks: python reader drops catalog CLIENTS", PY, 'CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = sinks.clients_for("python")', "CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = {}"),
+    ("sinks: javascript reader drops catalog CLIENTS", JS, 'CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = sinks.clients_for("javascript")', "CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = {}"),
 ]
 
 

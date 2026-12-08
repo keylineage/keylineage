@@ -1,0 +1,1844 @@
+# Language-agnostic credential sink catalog (`sinks.toml`).
+#
+# Four sink layers per language:
+#   - database-cache : MongoDB, Postgres/MySQL, Redis, Elasticsearch/OpenSearch, vector DBs, Neo4j, ClickHouse, Snowflake
+#   - broker-rpc     : Kafka, RabbitMQ, Celery/BullMQ, gRPC, NATS
+#   - cloud-saas     : AWS, Azure, GCP, AI/SaaS SDKs, Sentry/Datadog
+#   - stdlib-net     : stdlib HTTP, SMTP, and raw socket/TCP catch-alls
+#
+# Kinds: client-ctor | connect-call | http-client | stdlib-net
+# Operation styles: dotted (default) | subscript-chain | direct-verb | none
+# direct_client = true marks entries currently consumed by the direct CLIENTS/DEFAULTS readers.
+
+# ============================================================================
+# Python — Cloud & SaaS SDKs (migrated CLIENTS + DEFAULTS + cloud SDKs)
+# ============================================================================
+
+[[sink]]
+language = "python"
+symbol = "pinecone.Pinecone"
+provider = "pinecone"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["api_key"]
+credential_positions = [0]
+defaults = [{ env = "PINECONE_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "pinecone.grpc.PineconeGRPC"
+provider = "pinecone"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["api_key"]
+credential_positions = [0]
+defaults = [{ env = "PINECONE_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "openai.OpenAI"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key"]
+defaults = [{ env = "OPENAI_API_KEY", unless = ["workload_identity", "provider"] }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "openai.AsyncOpenAI"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key"]
+defaults = [{ env = "OPENAI_API_KEY", unless = ["workload_identity", "provider"] }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "openai.AzureOpenAI"
+provider = "azure-openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key"]
+defaults = [
+  { env = "AZURE_OPENAI_API_KEY", unless = ["azure_ad_token", "azure_ad_token_provider"] },
+  { env = "AZURE_OPENAI_AD_TOKEN", unless = ["azure_ad_token", "azure_ad_token_provider"] },
+]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "openai.AsyncAzureOpenAI"
+provider = "azure-openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key"]
+defaults = [
+  { env = "AZURE_OPENAI_API_KEY", unless = ["azure_ad_token", "azure_ad_token_provider"] },
+  { env = "AZURE_OPENAI_AD_TOKEN", unless = ["azure_ad_token", "azure_ad_token_provider"] },
+]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "anthropic.Anthropic"
+provider = "anthropic"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key", "auth_token"]
+defaults = [
+  { env = "ANTHROPIC_API_KEY", unless = ["credentials", "config", "profile"] },
+  { env = "ANTHROPIC_AUTH_TOKEN", unless = ["credentials", "config", "profile"] },
+]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "anthropic.AsyncAnthropic"
+provider = "anthropic"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key", "auth_token"]
+defaults = [
+  { env = "ANTHROPIC_API_KEY", unless = ["credentials", "config", "profile"] },
+  { env = "ANTHROPIC_AUTH_TOKEN", unless = ["credentials", "config", "profile"] },
+]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langsmith.Client"
+provider = "langsmith"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key"]
+defaults = [{ env = "LANGSMITH_API_KEY" }, { env = "LANGCHAIN_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "slack_sdk.WebClient"
+provider = "slack"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["token"]
+credential_positions = [0]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "slack_sdk.web.async_client.AsyncWebClient"
+provider = "slack"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["token"]
+credential_positions = [0]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "twilio.rest.Client"
+provider = "twilio"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["password"]
+credential_positions = [1]
+defaults = [{ env = "TWILIO_AUTH_TOKEN", unless = ["credential_provider", "environment"] }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "sendgrid.SendGridAPIClient"
+provider = "sendgrid"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key"]
+credential_positions = [0]
+defaults = [{ env = "SENDGRID_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "huggingface_hub.InferenceClient"
+provider = "huggingface"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["token", "api_key"]
+defaults = [{ env = "HF_TOKEN" }, { env = "HUGGING_FACE_HUB_TOKEN" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "huggingface_hub.AsyncInferenceClient"
+provider = "huggingface"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["token", "api_key"]
+defaults = [{ env = "HF_TOKEN" }, { env = "HUGGING_FACE_HUB_TOKEN" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "huggingface_hub.HfApi"
+provider = "huggingface"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["token"]
+defaults = [{ env = "HF_TOKEN" }, { env = "HUGGING_FACE_HUB_TOKEN" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "huggingface_hub.login"
+provider = "huggingface"
+kind = "connect-call"
+layer = "cloud-saas"
+credential_params = ["token"]
+credential_positions = [0]
+operation_style = "none"
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "databricks.sdk.WorkspaceClient"
+provider = "databricks"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["token"]
+defaults = [
+  { env = "DATABRICKS_TOKEN", unless = ["config"] },
+  { env = "DATABRICKS_CLIENT_SECRET", unless = ["config", "client_secret"] },
+  { env = "DATABRICKS_PASSWORD", unless = ["config", "password"] },
+  { env = "ARM_CLIENT_SECRET", unless = ["config", "azure_client_secret"] },
+  { env = "GOOGLE_CREDENTIALS", unless = ["config", "google_credentials"] },
+]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "snowflake.connector.connect"
+provider = "snowflake"
+kind = "connect-call"
+layer = "database-cache"
+credential_params = ["password"]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "stripe.StripeClient"
+provider = "stripe"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key"]
+credential_positions = [0]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_openai.ChatOpenAI"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key", "openai_api_key"]
+defaults = [{ env = "OPENAI_API_KEY", unless = ["workload_identity", "provider"] }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_openai.OpenAI"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key", "openai_api_key"]
+defaults = [{ env = "OPENAI_API_KEY", unless = ["workload_identity", "provider"] }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_openai.OpenAIEmbeddings"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key", "openai_api_key"]
+defaults = [{ env = "OPENAI_API_KEY", unless = ["workload_identity", "provider"] }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_openai.AzureChatOpenAI"
+provider = "azure-openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key", "openai_api_key"]
+defaults = [
+  { env = "AZURE_OPENAI_API_KEY", unless = ["azure_ad_token", "azure_ad_token_provider"] },
+  { env = "AZURE_OPENAI_AD_TOKEN", unless = ["azure_ad_token", "azure_ad_token_provider"] },
+]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_openai.AzureOpenAI"
+provider = "azure-openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key", "openai_api_key"]
+defaults = [
+  { env = "AZURE_OPENAI_API_KEY", unless = ["azure_ad_token", "azure_ad_token_provider"] },
+  { env = "AZURE_OPENAI_AD_TOKEN", unless = ["azure_ad_token", "azure_ad_token_provider"] },
+]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_openai.AzureOpenAIEmbeddings"
+provider = "azure-openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key", "openai_api_key"]
+defaults = [
+  { env = "AZURE_OPENAI_API_KEY", unless = ["azure_ad_token", "azure_ad_token_provider"] },
+  { env = "AZURE_OPENAI_AD_TOKEN", unless = ["azure_ad_token", "azure_ad_token_provider"] },
+]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_anthropic.ChatAnthropic"
+provider = "anthropic"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key", "anthropic_api_key"]
+defaults = [
+  { env = "ANTHROPIC_API_KEY", unless = ["credentials", "config", "profile"] },
+  { env = "ANTHROPIC_AUTH_TOKEN", unless = ["credentials", "config", "profile"] },
+]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_anthropic.AnthropicLLM"
+provider = "anthropic"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key", "anthropic_api_key"]
+defaults = [
+  { env = "ANTHROPIC_API_KEY", unless = ["credentials", "config", "profile"] },
+  { env = "ANTHROPIC_AUTH_TOKEN", unless = ["credentials", "config", "profile"] },
+]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_pinecone.PineconeVectorStore"
+provider = "pinecone"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["pinecone_api_key"]
+defaults = [{ env = "PINECONE_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_google_genai.ChatGoogleGenerativeAI"
+provider = "google-genai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["google_api_key", "api_key"]
+defaults = [{ env = "GOOGLE_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_google_genai.GoogleGenerativeAI"
+provider = "google-genai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["google_api_key", "api_key"]
+defaults = [{ env = "GOOGLE_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_google_genai.GoogleGenerativeAIEmbeddings"
+provider = "google-genai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["google_api_key", "api_key"]
+defaults = [{ env = "GOOGLE_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_groq.ChatGroq"
+provider = "groq"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key", "groq_api_key"]
+defaults = [{ env = "GROQ_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_mistralai.ChatMistralAI"
+provider = "mistral"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["api_key", "mistral_api_key"]
+defaults = [{ env = "MISTRAL_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_cohere.ChatCohere"
+provider = "cohere"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["cohere_api_key"]
+defaults = [{ env = "COHERE_API_KEY" }, { env = "CO_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "langchain_cohere.CohereEmbeddings"
+provider = "cohere"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["cohere_api_key"]
+defaults = [{ env = "COHERE_API_KEY" }, { env = "CO_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "boto3.client"
+provider = "aws"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["aws_secret_access_key", "aws_session_token", "aws_access_key_id"]
+
+[[sink]]
+language = "python"
+symbol = "boto3.Session"
+provider = "aws"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["aws_secret_access_key", "aws_session_token", "aws_access_key_id"]
+
+[[sink]]
+language = "python"
+symbol = "azure.storage.blob.BlobServiceClient.from_connection_string"
+provider = "azure-storage"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["conn_str"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "azure.servicebus.ServiceBusClient.from_connection_string"
+provider = "azure-servicebus"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_params = ["conn_str"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "google.cloud.storage.Client"
+provider = "gcp"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["credentials"]
+
+[[sink]]
+language = "python"
+symbol = "sentry_sdk.init"
+provider = "sentry"
+kind = "connect-call"
+layer = "cloud-saas"
+credential_params = ["dsn"]
+credential_positions = [0]
+operation_style = "none"
+
+[[sink]]
+language = "python"
+symbol = "datadog.initialize"
+provider = "datadog"
+kind = "connect-call"
+layer = "cloud-saas"
+credential_params = ["api_key", "app_key"]
+operation_style = "none"
+
+# ============================================================================
+# Python — Databases & Caches
+# ============================================================================
+
+[[sink]]
+language = "python"
+symbol = "pymongo.MongoClient"
+provider = "mongodb"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["host", "password"]
+credential_positions = [0]
+operation_style = "subscript-chain"
+
+[[sink]]
+language = "python"
+symbol = "motor.motor_asyncio.AsyncIOMotorClient"
+provider = "mongodb"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["host", "password"]
+credential_positions = [0]
+operation_style = "subscript-chain"
+
+[[sink]]
+language = "python"
+symbol = "psycopg2.connect"
+provider = "postgres"
+kind = "connect-call"
+layer = "database-cache"
+credential_params = ["dsn", "password"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "psycopg.connect"
+provider = "postgres"
+kind = "connect-call"
+layer = "database-cache"
+credential_params = ["conninfo", "password"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "psycopg.AsyncConnection.connect"
+provider = "postgres"
+kind = "connect-call"
+layer = "database-cache"
+credential_params = ["conninfo", "password"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "asyncpg.connect"
+provider = "postgres"
+kind = "connect-call"
+layer = "database-cache"
+credential_params = ["dsn", "password"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "asyncpg.create_pool"
+provider = "postgres"
+kind = "connect-call"
+layer = "database-cache"
+credential_params = ["dsn", "password"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "sqlalchemy.create_engine"
+provider = "sql"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["url"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "sqlalchemy.ext.asyncio.create_async_engine"
+provider = "sql"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["url"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "redis.Redis"
+provider = "redis"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["password"]
+
+[[sink]]
+language = "python"
+symbol = "redis.StrictRedis"
+provider = "redis"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["password"]
+
+[[sink]]
+language = "python"
+symbol = "redis.from_url"
+provider = "redis"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["url", "password"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "redis.asyncio.Redis"
+provider = "redis"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["password"]
+
+[[sink]]
+language = "python"
+symbol = "redis.asyncio.from_url"
+provider = "redis"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["url", "password"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "elasticsearch.Elasticsearch"
+provider = "elasticsearch"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["api_key", "basic_auth", "bearer_auth", "http_auth"]
+
+[[sink]]
+language = "python"
+symbol = "opensearchpy.OpenSearch"
+provider = "opensearch"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["http_auth", "api_key"]
+
+[[sink]]
+language = "python"
+symbol = "qdrant_client.QdrantClient"
+provider = "qdrant"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["api_key"]
+
+[[sink]]
+language = "python"
+symbol = "weaviate.connect_to_weaviate_cloud"
+provider = "weaviate"
+kind = "connect-call"
+layer = "database-cache"
+credential_params = ["auth_credentials"]
+
+[[sink]]
+language = "python"
+symbol = "neo4j.GraphDatabase.driver"
+provider = "neo4j"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["auth"]
+credential_positions = [1]
+
+[[sink]]
+language = "python"
+symbol = "clickhouse_connect.get_client"
+provider = "clickhouse"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["password", "access_token"]
+
+# ============================================================================
+# Python — Brokers / Queues / RPC
+# ============================================================================
+
+[[sink]]
+language = "python"
+symbol = "kafka.KafkaProducer"
+provider = "kafka"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_params = ["sasl_plain_password"]
+
+[[sink]]
+language = "python"
+symbol = "kafka.KafkaConsumer"
+provider = "kafka"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_params = ["sasl_plain_password"]
+
+[[sink]]
+language = "python"
+symbol = "confluent_kafka.Producer"
+provider = "kafka"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_params = ["sasl.password"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "confluent_kafka.Consumer"
+provider = "kafka"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_params = ["sasl.password"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "pika.URLParameters"
+provider = "rabbitmq"
+kind = "connect-call"
+layer = "broker-rpc"
+credential_params = ["url"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "pika.BlockingConnection"
+provider = "rabbitmq"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_params = ["parameters"]
+credential_positions = [0]
+
+[[sink]]
+language = "python"
+symbol = "celery.Celery"
+provider = "celery"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_params = ["broker", "backend"]
+
+[[sink]]
+language = "python"
+symbol = "grpc.secure_channel"
+provider = "grpc"
+kind = "connect-call"
+layer = "broker-rpc"
+credential_params = ["credentials"]
+credential_positions = [1]
+
+[[sink]]
+language = "python"
+symbol = "nats.connect"
+provider = "nats"
+kind = "connect-call"
+layer = "broker-rpc"
+credential_params = ["servers", "token", "password"]
+credential_positions = [0]
+
+# ============================================================================
+# Python — Stdlib Network Catch-Alls
+# ============================================================================
+
+[[sink]]
+language = "python"
+symbol = "urllib.request.urlopen"
+provider = "http"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_params = ["url"]
+credential_positions = [0]
+operation_style = "direct-verb"
+
+[[sink]]
+language = "python"
+symbol = "http.client.HTTPSConnection"
+provider = "http"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_params = ["host"]
+credential_positions = [0]
+operation_style = "direct-verb"
+
+[[sink]]
+language = "python"
+symbol = "http.client.HTTPConnection"
+provider = "http"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_params = ["host"]
+credential_positions = [0]
+operation_style = "direct-verb"
+
+[[sink]]
+language = "python"
+symbol = "smtplib.SMTP"
+provider = "smtp"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_params = ["password"]
+
+[[sink]]
+language = "python"
+symbol = "smtplib.SMTP_SSL"
+provider = "smtp"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_params = ["password"]
+
+[[sink]]
+language = "python"
+symbol = "socket.create_connection"
+provider = "socket"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_params = ["address"]
+credential_positions = [0]
+operation_style = "none"
+
+# ============================================================================
+# JavaScript / TypeScript — Cloud & SaaS SDKs (migrated CLIENTS + DEFAULTS)
+# ============================================================================
+
+[[sink]]
+language = "javascript"
+symbol = "openai"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "OPENAI_API_KEY", unless = ["provider", "workloadIdentity"] }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "openai:OpenAI"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "OPENAI_API_KEY", unless = ["provider", "workloadIdentity"] }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "openai:AzureOpenAI"
+provider = "azure-openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "AZURE_OPENAI_API_KEY", unless = ["azureADTokenProvider"] }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@anthropic-ai/sdk"
+provider = "anthropic"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey", "authToken"]
+defaults = [
+  { env = "ANTHROPIC_API_KEY", unless = ["credentials", "config", "profile"] },
+  { env = "ANTHROPIC_AUTH_TOKEN", unless = ["credentials", "config", "profile"] },
+]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@anthropic-ai/sdk:Anthropic"
+provider = "anthropic"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey", "authToken"]
+defaults = [
+  { env = "ANTHROPIC_API_KEY", unless = ["credentials", "config", "profile"] },
+  { env = "ANTHROPIC_AUTH_TOKEN", unless = ["credentials", "config", "profile"] },
+]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@pinecone-database/pinecone:Pinecone"
+provider = "pinecone"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["apiKey"]
+defaults = [{ env = "PINECONE_API_KEY", unless = ["*"] }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "stripe"
+provider = "stripe"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_positions = [0]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "stripe:Stripe"
+provider = "stripe"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_positions = [0]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "twilio"
+provider = "twilio"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_positions = [1]
+defaults = [{ env = "TWILIO_AUTH_TOKEN" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "twilio:Twilio"
+provider = "twilio"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_positions = [1]
+defaults = [{ env = "TWILIO_AUTH_TOKEN" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@sendgrid/mail:setApiKey"
+provider = "sendgrid"
+kind = "connect-call"
+layer = "cloud-saas"
+credential_positions = [0]
+operation_style = "none"
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@sendgrid/client:setApiKey"
+provider = "sendgrid"
+kind = "connect-call"
+layer = "cloud-saas"
+credential_positions = [0]
+operation_style = "none"
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@slack/web-api:WebClient"
+provider = "slack"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_positions = [0]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@slack/bolt"
+provider = "slack"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["token", "signingSecret", "appToken", "clientSecret"]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@slack/bolt:App"
+provider = "slack"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["token", "signingSecret", "appToken", "clientSecret"]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@huggingface/inference:InferenceClient"
+provider = "huggingface"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_positions = [0]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@huggingface/inference:HfInference"
+provider = "huggingface"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_positions = [0]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "langsmith:Client"
+provider = "langsmith"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "LANGSMITH_API_KEY" }, { env = "LANGCHAIN_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "langsmith/client:Client"
+provider = "langsmith"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "LANGSMITH_API_KEY" }, { env = "LANGCHAIN_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "snowflake-sdk:createConnection"
+provider = "snowflake"
+kind = "connect-call"
+layer = "database-cache"
+credential_params = ["password", "token", "privateKey", "privateKeyPass"]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "snowflake-sdk:createPool"
+provider = "snowflake"
+kind = "connect-call"
+layer = "database-cache"
+credential_params = ["password", "token", "privateKey", "privateKeyPass"]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@google/generative-ai:GoogleGenerativeAI"
+provider = "google-genai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_positions = [0]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@google/genai:GoogleGenAI"
+provider = "google-genai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "GOOGLE_API_KEY" }, { env = "GEMINI_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "resend:Resend"
+provider = "resend"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_positions = [0]
+defaults = [{ env = "RESEND_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@supabase/supabase-js:createClient"
+provider = "supabase"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_positions = [1]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "octokit:Octokit"
+provider = "github"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["auth"]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@octokit/rest:Octokit"
+provider = "github"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["auth"]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "cohere-ai:CohereClient"
+provider = "cohere"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["token"]
+defaults = [{ env = "CO_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "cohere-ai:CohereClientV2"
+provider = "cohere"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["token"]
+defaults = [{ env = "CO_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@mistralai/mistralai:Mistral"
+provider = "mistral"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "MISTRAL_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "groq-sdk"
+provider = "groq"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "GROQ_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "groq-sdk:Groq"
+provider = "groq"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "GROQ_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@ai-sdk/openai:createOpenAI"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "OPENAI_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@ai-sdk/anthropic:createAnthropic"
+provider = "anthropic"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey", "authToken"]
+defaults = [{ env = "ANTHROPIC_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@langchain/openai:ChatOpenAI"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey", "openAIApiKey"]
+defaults = [{ env = "OPENAI_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@langchain/openai:OpenAI"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey", "openAIApiKey"]
+defaults = [{ env = "OPENAI_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@langchain/openai:OpenAIEmbeddings"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey", "openAIApiKey"]
+defaults = [{ env = "OPENAI_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@langchain/openai:AzureChatOpenAI"
+provider = "azure-openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["azureOpenAIApiKey", "apiKey"]
+defaults = [{ env = "AZURE_OPENAI_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@langchain/openai:AzureOpenAI"
+provider = "azure-openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["azureOpenAIApiKey", "apiKey"]
+defaults = [{ env = "AZURE_OPENAI_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@langchain/openai:AzureOpenAIEmbeddings"
+provider = "azure-openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["azureOpenAIApiKey", "apiKey"]
+defaults = [{ env = "AZURE_OPENAI_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@langchain/anthropic:ChatAnthropic"
+provider = "anthropic"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey", "anthropicApiKey"]
+defaults = [{ env = "ANTHROPIC_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@langchain/google-genai:ChatGoogleGenerativeAI"
+provider = "google-genai"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "GOOGLE_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@langchain/groq:ChatGroq"
+provider = "groq"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "GROQ_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@langchain/mistralai:ChatMistralAI"
+provider = "mistral"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "MISTRAL_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@langchain/cohere:ChatCohere"
+provider = "cohere"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["apiKey"]
+defaults = [{ env = "COHERE_API_KEY" }]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@aws-sdk/client-s3:S3Client"
+provider = "aws"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["credentials"]
+
+[[sink]]
+language = "javascript"
+symbol = "@azure/storage-blob:BlobServiceClient.fromConnectionString"
+provider = "azure-storage"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_positions = [0]
+
+[[sink]]
+language = "javascript"
+symbol = "@azure/service-bus:ServiceBusClient"
+provider = "azure-servicebus"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_positions = [0]
+
+[[sink]]
+language = "javascript"
+symbol = "@google-cloud/storage:Storage"
+provider = "gcp"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["credentials", "keyFilename"]
+
+[[sink]]
+language = "javascript"
+symbol = "@sentry/node:init"
+provider = "sentry"
+kind = "connect-call"
+layer = "cloud-saas"
+credential_params = ["dsn"]
+operation_style = "none"
+
+# ============================================================================
+# JavaScript / TypeScript — Databases, Caches, Brokers, RPC & Stdlib Net
+# ============================================================================
+
+[[sink]]
+language = "javascript"
+symbol = "mongodb:MongoClient"
+provider = "mongodb"
+kind = "client-ctor"
+layer = "database-cache"
+credential_positions = [0]
+operation_style = "subscript-chain"
+
+[[sink]]
+language = "javascript"
+symbol = "mongoose:connect"
+provider = "mongodb"
+kind = "connect-call"
+layer = "database-cache"
+credential_positions = [0]
+
+[[sink]]
+language = "javascript"
+symbol = "pg:Client"
+provider = "postgres"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["connectionString", "password"]
+credential_positions = [0]
+
+[[sink]]
+language = "javascript"
+symbol = "pg:Pool"
+provider = "postgres"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["connectionString", "password"]
+credential_positions = [0]
+
+[[sink]]
+language = "javascript"
+symbol = "ioredis"
+provider = "redis"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["password"]
+credential_positions = [0]
+
+[[sink]]
+language = "javascript"
+symbol = "ioredis:Redis"
+provider = "redis"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["password"]
+credential_positions = [0]
+
+[[sink]]
+language = "javascript"
+symbol = "redis:createClient"
+provider = "redis"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["url", "password"]
+
+[[sink]]
+language = "javascript"
+symbol = "@elastic/elasticsearch:Client"
+provider = "elasticsearch"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["auth"]
+
+[[sink]]
+language = "javascript"
+symbol = "@opensearch-project/opensearch:Client"
+provider = "opensearch"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["auth", "node"]
+
+[[sink]]
+language = "javascript"
+symbol = "@qdrant/js-client-rest:QdrantClient"
+provider = "qdrant"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["apiKey"]
+
+[[sink]]
+language = "javascript"
+symbol = "neo4j-driver:driver"
+provider = "neo4j"
+kind = "client-ctor"
+layer = "database-cache"
+credential_positions = [1]
+
+[[sink]]
+language = "javascript"
+symbol = "@clickhouse/client:createClient"
+provider = "clickhouse"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["password", "url"]
+
+[[sink]]
+language = "javascript"
+symbol = "kafkajs:Kafka"
+provider = "kafka"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_params = ["sasl"]
+
+[[sink]]
+language = "javascript"
+symbol = "amqplib:connect"
+provider = "rabbitmq"
+kind = "connect-call"
+layer = "broker-rpc"
+credential_positions = [0]
+
+[[sink]]
+language = "javascript"
+symbol = "bullmq:Queue"
+provider = "redis"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_params = ["connection"]
+
+[[sink]]
+language = "javascript"
+symbol = "bullmq:Worker"
+provider = "redis"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_params = ["connection"]
+
+[[sink]]
+language = "javascript"
+symbol = "@grpc/grpc-js:credentials.createSsl"
+provider = "grpc"
+kind = "connect-call"
+layer = "broker-rpc"
+credential_positions = [0]
+
+[[sink]]
+language = "javascript"
+symbol = "nats:connect"
+provider = "nats"
+kind = "connect-call"
+layer = "broker-rpc"
+credential_params = ["token", "pass", "servers"]
+
+[[sink]]
+language = "javascript"
+symbol = "node:http:request"
+provider = "http"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_params = ["headers", "auth"]
+operation_style = "direct-verb"
+
+[[sink]]
+language = "javascript"
+symbol = "node:https:request"
+provider = "http"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_params = ["headers", "auth"]
+operation_style = "direct-verb"
+
+[[sink]]
+language = "javascript"
+symbol = "node:net:connect"
+provider = "socket"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_positions = [0]
+operation_style = "none"
+
+[[sink]]
+language = "javascript"
+symbol = "undici:request"
+provider = "http"
+kind = "http-client"
+layer = "stdlib-net"
+credential_params = ["headers"]
+operation_style = "direct-verb"
+
+# ============================================================================
+# Go — Databases, Brokers, Cloud SDKs & Stdlib Net
+# ============================================================================
+
+[[sink]]
+language = "go"
+symbol = "go.mongodb.org/mongo-driver/mongo.Connect"
+provider = "mongodb"
+kind = "connect-call"
+layer = "database-cache"
+credential_positions = [1]
+
+[[sink]]
+language = "go"
+symbol = "database/sql.Open"
+provider = "sql"
+kind = "connect-call"
+layer = "database-cache"
+credential_positions = [1]
+
+[[sink]]
+language = "go"
+symbol = "github.com/jackc/pgx/v5.Connect"
+provider = "postgres"
+kind = "connect-call"
+layer = "database-cache"
+credential_positions = [1]
+
+[[sink]]
+language = "go"
+symbol = "github.com/jackc/pgx/v5/pgxpool.New"
+provider = "postgres"
+kind = "connect-call"
+layer = "database-cache"
+credential_positions = [1]
+
+[[sink]]
+language = "go"
+symbol = "github.com/redis/go-redis/v9.NewClient"
+provider = "redis"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["Password"]
+
+[[sink]]
+language = "go"
+symbol = "github.com/redis/go-redis/v9.ParseURL"
+provider = "redis"
+kind = "connect-call"
+layer = "database-cache"
+credential_positions = [0]
+
+[[sink]]
+language = "go"
+symbol = "github.com/elastic/go-elasticsearch/v8.NewClient"
+provider = "elasticsearch"
+kind = "client-ctor"
+layer = "database-cache"
+credential_params = ["APIKey", "Password"]
+
+[[sink]]
+language = "go"
+symbol = "github.com/IBM/sarama.NewSyncProducer"
+provider = "kafka"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_positions = [1]
+
+[[sink]]
+language = "go"
+symbol = "github.com/twmb/franz-go/pkg/kgo.NewClient"
+provider = "kafka"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_positions = [0]
+
+[[sink]]
+language = "go"
+symbol = "google.golang.org/grpc.NewClient"
+provider = "grpc"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_positions = [1]
+
+[[sink]]
+language = "go"
+symbol = "github.com/nats-io/nats.go.Connect"
+provider = "nats"
+kind = "connect-call"
+layer = "broker-rpc"
+credential_positions = [0]
+
+[[sink]]
+language = "go"
+symbol = "github.com/aws/aws-sdk-go-v2/config.LoadDefaultConfig"
+provider = "aws"
+kind = "connect-call"
+layer = "cloud-saas"
+credential_positions = [1]
+
+[[sink]]
+language = "go"
+symbol = "github.com/getsentry/sentry-go.Init"
+provider = "sentry"
+kind = "connect-call"
+layer = "cloud-saas"
+credential_params = ["Dsn"]
+operation_style = "none"
+
+[[sink]]
+language = "go"
+symbol = "net/http.NewRequest"
+provider = "http"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_positions = [1]
+operation_style = "direct-verb"
+
+[[sink]]
+language = "go"
+symbol = "net/http.NewRequestWithContext"
+provider = "http"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_positions = [2]
+operation_style = "direct-verb"
+
+[[sink]]
+language = "go"
+symbol = "net.Dial"
+provider = "socket"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_positions = [1]
+operation_style = "none"
+
+# ============================================================================
+# Java — Databases, Brokers, Cloud SDKs & Stdlib Net
+# ============================================================================
+
+[[sink]]
+language = "java"
+symbol = "com.mongodb.client.MongoClients.create"
+provider = "mongodb"
+kind = "client-ctor"
+layer = "database-cache"
+credential_positions = [0]
+
+[[sink]]
+language = "java"
+symbol = "java.sql.DriverManager.getConnection"
+provider = "sql"
+kind = "connect-call"
+layer = "database-cache"
+credential_positions = [0, 2]
+
+[[sink]]
+language = "java"
+symbol = "redis.clients.jedis.Jedis"
+provider = "redis"
+kind = "client-ctor"
+layer = "database-cache"
+credential_positions = [0]
+
+[[sink]]
+language = "java"
+symbol = "io.lettuce.core.RedisClient.create"
+provider = "redis"
+kind = "client-ctor"
+layer = "database-cache"
+credential_positions = [0]
+
+[[sink]]
+language = "java"
+symbol = "org.apache.kafka.clients.producer.KafkaProducer"
+provider = "kafka"
+kind = "client-ctor"
+layer = "broker-rpc"
+credential_positions = [0]
+
+[[sink]]
+language = "java"
+symbol = "com.rabbitmq.client.ConnectionFactory.setUri"
+provider = "rabbitmq"
+kind = "connect-call"
+layer = "broker-rpc"
+credential_positions = [0]
+
+[[sink]]
+language = "java"
+symbol = "software.amazon.awssdk.auth.credentials.AwsBasicCredentials.create"
+provider = "aws"
+kind = "connect-call"
+layer = "cloud-saas"
+credential_positions = [1]
+
+[[sink]]
+language = "java"
+symbol = "java.net.http.HttpRequest.newBuilder"
+provider = "http"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_positions = [0]
+operation_style = "direct-verb"
+
+[[sink]]
+language = "java"
+symbol = "java.net.HttpURLConnection"
+provider = "http"
+kind = "stdlib-net"
+layer = "stdlib-net"
+operation_style = "direct-verb"
+
+[[sink]]
+language = "java"
+symbol = "java.net.Socket"
+provider = "socket"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_positions = [0]
+operation_style = "none"
+
+# ============================================================================
+# Rust — Databases, Brokers, Cloud SDKs & Stdlib Net
+# ============================================================================
+
+[[sink]]
+language = "rust"
+symbol = "mongodb::Client::with_uri_str"
+provider = "mongodb"
+kind = "connect-call"
+layer = "database-cache"
+credential_positions = [0]
+
+[[sink]]
+language = "rust"
+symbol = "sqlx::PgPool::connect"
+provider = "postgres"
+kind = "connect-call"
+layer = "database-cache"
+credential_positions = [0]
+
+[[sink]]
+language = "rust"
+symbol = "sqlx::postgres::PgPoolOptions::connect"
+provider = "postgres"
+kind = "connect-call"
+layer = "database-cache"
+credential_positions = [0]
+
+[[sink]]
+language = "rust"
+symbol = "redis::Client::open"
+provider = "redis"
+kind = "client-ctor"
+layer = "database-cache"
+credential_positions = [0]
+
+[[sink]]
+language = "rust"
+symbol = "rdkafka::config::ClientConfig::new"
+provider = "kafka"
+kind = "client-ctor"
+layer = "broker-rpc"
+
+[[sink]]
+language = "rust"
+symbol = "tonic::transport::Channel::from_shared"
+provider = "grpc"
+kind = "connect-call"
+layer = "broker-rpc"
+credential_positions = [0]
+
+[[sink]]
+language = "rust"
+symbol = "async_openai::Client::new"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+defaults = [{ env = "OPENAI_API_KEY" }]
+
+[[sink]]
+language = "rust"
+symbol = "async_openai::Client::default"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+defaults = [{ env = "OPENAI_API_KEY" }]
+
+[[sink]]
+language = "rust"
+symbol = "async_openai::config::OpenAIConfig::new"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+defaults = [{ env = "OPENAI_API_KEY" }]
+
+[[sink]]
+language = "rust"
+symbol = "async_openai::config::OpenAIConfig::default"
+provider = "openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+defaults = [{ env = "OPENAI_API_KEY" }]
+
+[[sink]]
+language = "rust"
+symbol = "async_openai::config::AzureConfig::new"
+provider = "azure-openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+defaults = [{ env = "OPENAI_API_KEY" }]
+
+[[sink]]
+language = "rust"
+symbol = "async_openai::config::AzureConfig::default"
+provider = "azure-openai"
+kind = "client-ctor"
+layer = "cloud-saas"
+defaults = [{ env = "OPENAI_API_KEY" }]
+
+[[sink]]
+language = "rust"
+symbol = "reqwest::Client::new"
+provider = "http"
+kind = "http-client"
+layer = "stdlib-net"
+operation_style = "direct-verb"
+
+[[sink]]
+language = "rust"
+symbol = "reqwest::Client::builder"
+provider = "http"
+kind = "http-client"
+layer = "stdlib-net"
+operation_style = "direct-verb"
+
+[[sink]]
+language = "rust"
+symbol = "std::net::TcpStream::connect"
+provider = "socket"
+kind = "stdlib-net"
+layer = "stdlib-net"
+credential_positions = [0]
+operation_style = "none"
+
+# ============================================================================
+# C / C++ — Databases & Network Catch-Alls
+# ============================================================================
+
+[[sink]]
+language = "cpp"
+symbol = "PQconnectdb"
+provider = "postgres"
+kind = "connect-call"
+layer = "database-cache"
+credential_positions = [0]
+
+[[sink]]
+language = "cpp"
+symbol = "redisConnect"
+provider = "redis"
+kind = "connect-call"
+layer = "database-cache"
+credential_positions = [0]
+
+[[sink]]
+language = "cpp"
+symbol = "curl_easy_init"
+provider = "http"
+kind = "http-client"
+layer = "stdlib-net"
+operation_style = "direct-verb"

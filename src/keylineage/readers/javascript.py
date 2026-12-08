@@ -60,6 +60,7 @@ import tree_sitter_typescript
 from tree_sitter import Language, Parser
 from tree_sitter import Node as Syntax
 
+from .. import sinks
 from ..model import (
     PINECONE_HOST,
     PINECONE_INDEX,
@@ -179,107 +180,12 @@ ENV_OBJECTS = {
 }
 
 # what is made or called -> (provider, the options that carry a key, the position of a key passed by position)
-CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = {
-    "openai": ("openai", ("apiKey",), None),
-    "openai:OpenAI": ("openai", ("apiKey",), None),
-    "openai:AzureOpenAI": ("azure-openai", ("apiKey",), None),
-    "@anthropic-ai/sdk": ("anthropic", ("apiKey", "authToken"), None),
-    "@anthropic-ai/sdk:Anthropic": ("anthropic", ("apiKey", "authToken"), None),
-    "@pinecone-database/pinecone:Pinecone": ("pinecone", ("apiKey",), None),
-    "stripe": ("stripe", (), 0),
-    "stripe:Stripe": ("stripe", (), 0),
-    "twilio": ("twilio", (), 1),
-    "twilio:Twilio": ("twilio", (), 1),
-    "@sendgrid/mail:setApiKey": ("sendgrid", (), 0),
-    "@sendgrid/client:setApiKey": ("sendgrid", (), 0),
-    "@slack/web-api:WebClient": ("slack", (), 0),
-    "@slack/bolt": ("slack", ("token", "signingSecret", "appToken", "clientSecret"), None),
-    "@slack/bolt:App": ("slack", ("token", "signingSecret", "appToken", "clientSecret"), None),
-    "@huggingface/inference:InferenceClient": ("huggingface", (), 0),
-    "@huggingface/inference:HfInference": ("huggingface", (), 0),
-    "langsmith:Client": ("langsmith", ("apiKey",), None),
-    "langsmith/client:Client": ("langsmith", ("apiKey",), None),
-    "snowflake-sdk:createConnection": (
-        "snowflake",
-        ("password", "token", "privateKey", "privateKeyPass"),
-        None,
-    ),
-    "snowflake-sdk:createPool": (
-        "snowflake",
-        ("password", "token", "privateKey", "privateKeyPass"),
-        None,
-    ),
-    "@google/generative-ai:GoogleGenerativeAI": ("google-genai", (), 0),
-    "@google/genai:GoogleGenAI": ("google-genai", ("apiKey",), None),
-    "resend:Resend": ("resend", (), 0),
-    "@supabase/supabase-js:createClient": ("supabase", (), 1),
-    "octokit:Octokit": ("github", ("auth",), None),
-    "@octokit/rest:Octokit": ("github", ("auth",), None),
-    "cohere-ai:CohereClient": ("cohere", ("token",), None),
-    "cohere-ai:CohereClientV2": ("cohere", ("token",), None),
-    "@mistralai/mistralai:Mistral": ("mistral", ("apiKey",), None),
-    "groq-sdk": ("groq", ("apiKey",), None),
-    "groq-sdk:Groq": ("groq", ("apiKey",), None),
-    "@ai-sdk/openai:createOpenAI": ("openai", ("apiKey",), None),
-    "@ai-sdk/anthropic:createAnthropic": ("anthropic", ("apiKey", "authToken"), None),
-    "@langchain/openai:ChatOpenAI": ("openai", ("apiKey", "openAIApiKey"), None),
-    "@langchain/openai:OpenAI": ("openai", ("apiKey", "openAIApiKey"), None),
-    "@langchain/openai:OpenAIEmbeddings": ("openai", ("apiKey", "openAIApiKey"), None),
-    "@langchain/openai:AzureChatOpenAI": ("azure-openai", ("azureOpenAIApiKey", "apiKey"), None),
-    "@langchain/openai:AzureOpenAI": ("azure-openai", ("azureOpenAIApiKey", "apiKey"), None),
-    "@langchain/openai:AzureOpenAIEmbeddings": (
-        "azure-openai",
-        ("azureOpenAIApiKey", "apiKey"),
-        None,
-    ),
-    "@langchain/anthropic:ChatAnthropic": ("anthropic", ("apiKey", "anthropicApiKey"), None),
-    "@langchain/google-genai:ChatGoogleGenerativeAI": ("google-genai", ("apiKey",), None),
-    "@langchain/groq:ChatGroq": ("groq", ("apiKey",), None),
-    "@langchain/mistralai:ChatMistralAI": ("mistral", ("apiKey",), None),
-    "@langchain/cohere:ChatCohere": ("cohere", ("apiKey",), None),
-}
+CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = sinks.clients_for("javascript")
 
 # What a client reads from the environment when it is made with no key: each name, with the options that keep it from
 # being read. The first name is the one the library documents; the others are read as well, or instead.
 ANY_OPTION = "*"  # a client that reads the environment only when it is given no options at all
-_OPENAI = (("OPENAI_API_KEY", ("provider", "workloadIdentity")),)
-_ANTHROPIC = tuple(
-    (name, ("credentials", "config", "profile"))
-    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
-)
-_LANGSMITH = (("LANGSMITH_API_KEY", ()), ("LANGCHAIN_API_KEY", ()))
-DEFAULTS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
-    "openai": _OPENAI,
-    "openai:OpenAI": _OPENAI,
-    "openai:AzureOpenAI": (("AZURE_OPENAI_API_KEY", ("azureADTokenProvider",)),),
-    "@anthropic-ai/sdk": _ANTHROPIC,
-    "@anthropic-ai/sdk:Anthropic": _ANTHROPIC,
-    "@pinecone-database/pinecone:Pinecone": (("PINECONE_API_KEY", (ANY_OPTION,)),),
-    "twilio": (("TWILIO_AUTH_TOKEN", ()),),
-    "twilio:Twilio": (("TWILIO_AUTH_TOKEN", ()),),
-    "langsmith:Client": _LANGSMITH,
-    "langsmith/client:Client": _LANGSMITH,
-    "@google/genai:GoogleGenAI": (("GOOGLE_API_KEY", ()), ("GEMINI_API_KEY", ())),
-    "resend:Resend": (("RESEND_API_KEY", ()),),
-    "cohere-ai:CohereClient": (("CO_API_KEY", ()),),
-    "cohere-ai:CohereClientV2": (("CO_API_KEY", ()),),
-    "@mistralai/mistralai:Mistral": (("MISTRAL_API_KEY", ()),),
-    "groq-sdk": (("GROQ_API_KEY", ()),),
-    "groq-sdk:Groq": (("GROQ_API_KEY", ()),),
-    "@ai-sdk/openai:createOpenAI": (("OPENAI_API_KEY", ()),),
-    "@ai-sdk/anthropic:createAnthropic": (("ANTHROPIC_API_KEY", ()),),
-    "@langchain/openai:ChatOpenAI": (("OPENAI_API_KEY", ()),),
-    "@langchain/openai:OpenAI": (("OPENAI_API_KEY", ()),),
-    "@langchain/openai:OpenAIEmbeddings": (("OPENAI_API_KEY", ()),),
-    "@langchain/openai:AzureChatOpenAI": (("AZURE_OPENAI_API_KEY", ()),),
-    "@langchain/openai:AzureOpenAI": (("AZURE_OPENAI_API_KEY", ()),),
-    "@langchain/openai:AzureOpenAIEmbeddings": (("AZURE_OPENAI_API_KEY", ()),),
-    "@langchain/anthropic:ChatAnthropic": (("ANTHROPIC_API_KEY", ()),),
-    "@langchain/google-genai:ChatGoogleGenerativeAI": (("GOOGLE_API_KEY", ()),),
-    "@langchain/groq:ChatGroq": (("GROQ_API_KEY", ()),),
-    "@langchain/mistralai:ChatMistralAI": (("MISTRAL_API_KEY", ()),),
-    "@langchain/cohere:ChatCohere": (("COHERE_API_KEY", ()),),
-}
+DEFAULTS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = sinks.defaults_for("javascript")
 
 # A schema parsed over the environment reads each name it writes out.
 ZOD = frozenset({"zod", "zod/v3", "zod/v4", "zod/mini", "zod/v4-mini", "zod/v4/mini"})
