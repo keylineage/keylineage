@@ -606,6 +606,9 @@ def test_a_field_of_a_copy_is_rotated_with_every_copy_of_its_entry(tmp_path):
         probes=[aws_probe(("app/openai", "")), azure_probe(("openai-api-key", ""))],
         copies=stated(tmp_path, statement),
     )
+    document["edges"].append(
+        {"src": "aws-sm:app/openai#key", "dst": "provider:azure-openai", "kind": "sent-to"}
+    )
     found = rotations(document)
     assert found["aws-sm:app/openai#key"]["copies"] == ["azure-kv:kv-prod/openai-api-key"]
     assert (
@@ -648,6 +651,13 @@ spare = ["databricks:[{HOST}]ml/OPENAI_API_KEY_COPY", "databricks:[dbc-2.cloud.d
         ],
         copies=stated(tmp_path, statement),
     )
+    document["edges"].append(
+        {
+            "src": "databricks:[dbc-2.cloud.databricks.com]ml/SPARE",
+            "dst": "provider:databricks",
+            "kind": "sent-to",
+        }
+    )
     found = rotations(document)
 
     aws_entry = found["aws-sm:app/openai"]
@@ -662,15 +672,15 @@ spare = ["databricks:[{HOST}]ml/OPENAI_API_KEY_COPY", "databricks:[dbc-2.cloud.d
         "databricks:[dbc-2.cloud.databricks.com]ml/OPENAI_API_KEY",
         "vault:[secret]app/openai",
     ]
-    assert aws_entry["commands"]["azure-ai-key"].startswith(
-        f"keylineage rotate plan azure-ai-key --store aws-sm:app/openai --store azure-kv:kv-prod/openai-api-key --store 'databricks:[{HOST}]ml/OPENAI_API_KEY' --databricks-profile one "
+    assert aws_entry["commands"]["openai-api-key"].startswith(
+        f"keylineage rotate plan openai-api-key --store aws-sm:app/openai --store azure-kv:kv-prod/openai-api-key --store 'databricks:[{HOST}]ml/OPENAI_API_KEY' --databricks-profile one "
     )
     # What one copy is sent to says which credential all of them are.
     assert aws_entry["providers"] == ["openai"]
     # From a scope, the stores elsewhere still come first: a scope gives no value back.
     dbx = found[f"databricks:[{HOST}]ml/OPENAI_API_KEY"]
-    assert dbx["commands"]["azure-ai-key"].startswith(
-        f"keylineage rotate plan azure-ai-key --store aws-sm:app/openai --store azure-kv:kv-prod/openai-api-key --store 'databricks:[{HOST}]ml/OPENAI_API_KEY' --databricks-profile one "
+    assert dbx["commands"]["openai-api-key"].startswith(
+        f"keylineage rotate plan openai-api-key --store aws-sm:app/openai --store azure-kv:kv-prod/openai-api-key --store 'databricks:[{HOST}]ml/OPENAI_API_KEY' --databricks-profile one "
     )
     # Copies only in scopes: one scope to a plan, the others by hand.
     spare = found["databricks:[dbc-2.cloud.databricks.com]ml/SPARE"]

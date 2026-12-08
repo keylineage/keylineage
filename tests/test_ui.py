@@ -199,7 +199,7 @@ def test_each_store_entry_a_recipe_can_write_gets_a_command_that_rotate_plan_acc
     writable = {
         n["id"]
         for n in document["nodes"]
-        if n["kind"] in ("aws-secretsmanager", "databricks")
+        if n["kind"] in ("aws-secretsmanager", "aws-ssm", "databricks")
         or (
             n["kind"] == "vault" and n["attrs"].get("field")
         )  # a Vault secret is written by its field
@@ -211,6 +211,11 @@ def test_each_store_entry_a_recipe_can_write_gets_a_command_that_rotate_plan_acc
     }
     assert set(found) == writable and found
     assert "azure-kv:langsmith-api-key" not in found
+    # Vault secrets synced through Kubernetes Secrets and HTTP hosts (api.smith.langchain.com) get their exact recipe.
+    assert list(found["vault:[secret]ml/pinecone#api_key"]["commands"]) == ["pinecone-api-key"]
+    assert list(found["vault:[secret]ml/langsmith#api_key"]["commands"]) == ["langsmith-api-key"]
+    assert list(found["databricks:ml-scope/langsmith-api-key"]["commands"]) == ["langsmith-api-key"]
+    assert found["databricks:ml-scope/anthropic-api-key"]["commands"] == {}
 
     # Filled in, every command is one `keylineage rotate plan` takes as it stands.
     filled = {
@@ -227,12 +232,43 @@ def test_each_store_entry_a_recipe_can_write_gets_a_command_that_rotate_plan_acc
         "<ORG_ID>": "-Org_00000000000001",
         "<API_KEY_ID>": "aaaaaaaa-0000-0000-0000-000000000001",
         "<KEY_NAME>": "PINECONE__PROD__PROJECT_EDITOR__V1",
+        "<SERVICE_ACCOUNT_ID>": "svc_acct_000000000000000000000001",
+        "<SERVICE_ACCOUNT_EMAIL>": "svc@my-project.iam.gserviceaccount.com",
+        "<KEY_ID>": "0123456789abcdef0123456789abcdef01234567",
+        "<ROLE_ID>": "11111111-1111-1111-1111-111111111111",
+        "<ORG_ROLE_ID>": "22222222-2222-2222-2222-222222222222",
+        "<true|false>": "false",
     }
     for entry in found.values():
-        assert sorted(entry["commands"]) == sorted(RECIPE_OPTIONS)
+        expected = (
+            sorted(entry["suggested"])
+            if entry["suggested"]
+            else ([] if entry["providers"] else sorted(RECIPE_OPTIONS))
+        )
+        assert sorted(entry["commands"]) == expected
         for recipe, command in entry["commands"].items():
             for placeholder, value in filled.items():
                 command = command.replace(placeholder, value)
+            if recipe == "openai-api-key":
+                command = (
+                    command.replace(
+                        "PINECONE__PROD__PROJECT_EDITOR__V1", "OPENAI__PROD__SEARCH__V1"
+                    )
+                    .replace(
+                        "11111111-2222-3333-4444-555555555555", "proj_000000000000000000000001"
+                    )
+                    .replace("aaaaaaaa-0000-0000-0000-000000000001", "key_000000000000000000000001")
+                )
+            elif recipe == "gcp-service-account-key":
+                command = command.replace("11111111-2222-3333-4444-555555555555", "my-project")
+            elif recipe == "langsmith-api-key":
+                command = command.replace(
+                    "PINECONE__PROD__PROJECT_EDITOR__V1", "LANGSMITH__PROD__TRACING__V1"
+                ).replace("-Org_00000000000001", "33333333-3333-3333-3333-333333333333")
+            elif recipe == "datadog-api-key":
+                command = command.replace(
+                    "PINECONE__PROD__PROJECT_EDITOR__V1", "DATADOG__PROD__AGENT__V1"
+                )
             words = shlex.split(
                 command
             )  # as the shell it is pasted into reads it: `[...]` is quoted
@@ -245,19 +281,35 @@ def test_each_store_entry_a_recipe_can_write_gets_a_command_that_rotate_plan_acc
 
 def test_a_recipe_is_suggested_only_by_what_the_entry_is_sent_to(tmp_path):
     files = {
-        "job.json": '{"env": {\n  "AZURE_OPENAI_KEY": "{{secrets/ml/azure}}",\n  "DATABRICKS_TOKEN": "{{secrets/ml/dbx}}",\n  "OTHER": "{{secrets/ml/other}}"\n}}\n',
-        "app.py": "import os\nfrom openai import AzureOpenAI\nfrom databricks.sdk import WorkspaceClient\nAzureOpenAI(api_key=os.environ['AZURE_OPENAI_KEY'])\nWorkspaceClient(token=os.environ['DATABRICKS_TOKEN'])\nx = os.environ['OTHER']\n",
+        "job.json": '{"env": {\n  "AZURE_OPENAI_KEY": "{{secrets/ml/azure}}",\n  "DATABRICKS_TOKEN": "{{secrets/ml/dbx}}",\n  "ANTHROPIC_API_KEY": "{{secrets/ml/anth}}",\n  "OTHER": "{{secrets/ml/other}}"\n}}\n',
+        "app.py": (
+            "import os\n"
+            "from openai import AzureOpenAI\n"
+            "from databricks.sdk import WorkspaceClient\n"
+            "from anthropic import Anthropic\n"
+            "AzureOpenAI(api_key=os.environ['AZURE_OPENAI_KEY'])\n"
+            "WorkspaceClient(token=os.environ['DATABRICKS_TOKEN'])\n"
+            "Anthropic(api_key=os.environ['ANTHROPIC_API_KEY'])\n"
+            "x = os.environ['OTHER']\n"
+        ),
     }
     found = rotations(scan(write_tree(tmp_path, files)))
 
     assert {store: (entry["providers"], entry["suggested"]) for store, entry in found.items()} == {
         "databricks:ml/azure": (["azure-openai"], ["azure-ai-key"]),
         "databricks:ml/dbx": (["databricks"], ["databricks-token"]),
+        "databricks:ml/anth": (["anthropic"], []),
         "databricks:ml/other": ([], []),
     }
+    assert list(found["databricks:ml/azure"]["commands"]) == ["azure-ai-key"]
+    assert list(found["databricks:ml/dbx"]["commands"]) == ["databricks-token"]
+    assert found["databricks:ml/anth"]["commands"] == {}
+    assert sorted(found["databricks:ml/other"]["commands"]) == sorted(RECIPE_OPTIONS)
     assert found["databricks:ml/azure"]["commands"]["azure-ai-key"].startswith(
         "keylineage rotate plan azure-ai-key --store databricks:ml/azure --resource-group"
     )
+    assert "Other recipes" not in _TEMPLATE
+    assert "Choose a recipe" in _TEMPLATE
 
 
 def test_a_key_vault_key_or_certificate_gets_no_command():
@@ -319,3 +371,40 @@ def test_a_tree_of_one_repository_has_one_audit(tmp_path):
     root = write_tree(tmp_path, {"one/job.json": '{"A_KEY": "{{secrets/s/a}}"}'})
     (tmp_path / "one" / ".git").mkdir()
     assert set(everything_in(page(scan(root)))["audits"]) == {""}
+
+
+def test_github_actions_repo_secret_and_aws_ssm_get_type_only_rotation_commands():
+    gh = "gh-secret:github.com/acme/api:OPENAI_API_KEY"
+    gh_auto = "gh-secret:github.com/acme/api:GITHUB_TOKEN"
+    ssm = "aws-ssm:/prod/datadog/api-key"
+    document = {
+        "nodes": [
+            {"id": gh, "kind": "github-actions-secret", "attrs": {"name": "OPENAI_API_KEY"}},
+            {
+                "id": gh_auto,
+                "kind": "github-actions-secret",
+                "attrs": {"name": "GITHUB_TOKEN", "automatic": "yes"},
+            },
+            {"id": ssm, "kind": "aws-ssm", "attrs": {"name": "/prod/datadog/api-key"}},
+            {"id": "env:.:OPENAI_API_KEY", "kind": "env", "attrs": {"name": "OPENAI_API_KEY"}},
+            {"id": "env:.:DD_API_KEY", "kind": "env", "attrs": {"name": "DD_API_KEY"}},
+            {"id": "provider:openai", "kind": "provider", "attrs": {"name": "openai"}},
+            {
+                "id": "host:api.datadoghq.com",
+                "kind": "host",
+                "attrs": {"host": "api.datadoghq.com"},
+            },
+        ],
+        "edges": [
+            {"src": "env:.:OPENAI_API_KEY", "dst": gh, "kind": "bound-to"},
+            {"src": "env:.:OPENAI_API_KEY", "dst": "provider:openai", "kind": "sent-to"},
+            {"src": "env:.:DD_API_KEY", "dst": ssm, "kind": "bound-to"},
+            {"src": "env:.:DD_API_KEY", "dst": "host:api.datadoghq.com", "kind": "sent-to"},
+        ],
+    }
+    found = rotations(document)
+    assert set(found) == {gh, ssm}
+    assert list(found[gh]["commands"]) == ["openai-api-key"]
+    assert f"--store {gh}" in found[gh]["commands"]["openai-api-key"]
+    assert list(found[ssm]["commands"]) == ["datadog-api-key"]
+    assert f"--store {ssm}" in found[ssm]["commands"]["datadog-api-key"]
