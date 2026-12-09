@@ -294,6 +294,10 @@ def plan(
     Returns:
         The plan that removes the entries, and the bindings to remove by hand.
     """
+    if document.get("projected"):
+        raise PlanError(
+            "this graph is a projection (naming plan --end-state) and names twins that may not exist yet; clean plan requires a graph from `keylineage scan`"
+        )
     if not entries:
         raise PlanError(
             "name each entry to remove with --entry: a cleanup removes only what was chosen"
