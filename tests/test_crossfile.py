@@ -1099,3 +1099,56 @@ def test_a_pattern_with_more_than_one_star_is_not_kept():
     tsconfig.read("p/tsconfig.json", text, facts)
 
     assert facts.module_paths == {}
+
+
+def test_crossfile_entra_credential_propagates_token_scopes_and_handles_api_scopes(tmp_path):
+    files = {
+        "app/creds.py": (
+            "import os\n"
+            "from azure.identity import ClientSecretCredential\n"
+            "cred = ClientSecretCredential('t', 'c', os.environ['AZURE_CLIENT_SECRET'])\n"
+        ),
+        "app/worker.py": (
+            "from .creds import cred\n"
+            "cred.get_token('https://graph.microsoft.com/.default')\n"
+            "cred.get_token('api://11111111-1111-1111-1111-111111111111/.default')\n"
+        ),
+    }
+    document = scan(write_tree(tmp_path, files))
+    dsts = {e["dst"] for e in edges(document, "sent-to") if "made_in" in e["attrs"]}
+    assert "azure-scope:https://graph.microsoft.com/.default" in dsts
+    assert "azure-scope:api://11111111-1111-1111-1111-111111111111/.default" in dsts
+    allow_edges = {(e["src"], e["dst"]) for e in document["edges"] if e["kind"] == "allows"}
+    assert (
+        "azure-scope:https://graph.microsoft.com/.default",
+        "host:graph.microsoft.com",
+    ) in allow_edges
+
+    # Invalid scope string in ClientUse falls back cleanly to generic operation.
+    facts = Facts()
+    use_obj = crossfile.ClientUse(
+        ".",
+        "app/worker.py",
+        2,
+        "python",
+        ".creds",
+        "cred",
+        ("get_token",),
+        scopes=("",),
+    )
+    client_obj = crossfile.ClientMade(
+        ".",
+        "app/creds.py",
+        "cred",
+        "azure-entra",
+        (
+            (
+                "env:.:AZURE_CLIENT_SECRET",
+                "ClientSecretCredential(client_secret",
+                "python.key-sent",
+                "",
+            ),
+        ),
+    )
+    crossfile._join(facts, use_obj, client_obj, ("get_token",))
+    assert any(e.dst == "operation:azure-entra:get_token" for e in facts.edges)

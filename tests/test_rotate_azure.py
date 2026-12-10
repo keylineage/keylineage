@@ -755,11 +755,22 @@ def test_entra_preflight_cloud_tenant_and_permissions_pass_and_fail(
     assert "Application.ReadWrite.All" in out
     (clouds.az / "fail").unlink()
 
+    # Ambient AZURE_AUTHORITY_HOST pointing to a valid Entra authority host is allowed.
+    monkeypatch.setenv("AZURE_AUTHORITY_HOST", "https://login.microsoftonline.com")
+    assert main(["rotate", "check", str(path)]) == 0
+    capfd.readouterr()
+
     # Ambient AZURE_AUTHORITY_HOST pointing outside Entra authority hosts is refused.
     monkeypatch.setenv("AZURE_AUTHORITY_HOST", "https://evil.example.com")
     assert main(["rotate", "check", str(path)]) == 1
     err = capfd.readouterr().err
     assert "Microsoft Entra authority endpoints" in err
+
+    # Invalid cloud name or non-GUID tenant are refused at plan time.
+    with pytest.raises(PlanError, match="azure-cloud must be one of"):
+        azure.app_secret(APP, OLD_SECRET, stores=["azure-kv:kv-prod/s"], cloud="NotACloud")
+    with pytest.raises(PlanError, match="azure-tenant must be the Entra tenant id"):
+        azure.app_secret(APP, OLD_SECRET, stores=["azure-kv:kv-prod/s"], tenant="not-a-guid")
 
 
 def test_entra_preflight_flags_are_refused_on_other_recipes(tmp_path, capsys):

@@ -5,11 +5,16 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
+import pytest
 from conftest import write_tree
 
-from keylineage import probes
+from keylineage import azure_entra_probe, copies, entra, probes
 from keylineage.audit import audit
 from keylineage.azure_entra_probe import KIND, load, probe_azure_entra, summary
+from keylineage.cli import main
+from keylineage.link import _apply_azure_entra
+from keylineage.model import Facts, Node
+from keylineage.report import summary as report_summary
 from keylineage.scan import scan
 
 SUB_ID = "11111111-1111-1111-1111-111111111111"
@@ -213,3 +218,251 @@ def test_azure_entra_probe_joins_graph_and_flags_broad_permissions(tmp_path):
     assert "Application.ReadWrite.All" in broad_gaps[0]["detail"]
     report = audit(document)
     assert "broad or privileged permissions (RBAC or Graph) (1)" in report
+
+
+def test_entra_helpers_and_host_provider_cover_all_branches():
+    assert entra.parse_scope("") is None
+    assert entra.parse_scope("bad scope with spaces") is None
+    assert entra.parse_scope("https:///no-host") is None
+    assert entra.parse_scope("https://graph.microsoft.com/.default") == (
+        "https://graph.microsoft.com/.default",
+        "https://graph.microsoft.com",
+        "graph.microsoft.com",
+    )
+    assert entra.parse_scope("api://11111111-1111-1111-1111-111111111111/.default") == (
+        "api://11111111-1111-1111-1111-111111111111/.default",
+        "api://11111111-1111-1111-1111-111111111111",
+        "",
+    )
+    assert entra.parse_scope(f"{GRAPH_APP}/.default") == (
+        f"{GRAPH_APP}/.default",
+        "Microsoft Graph",
+        "graph.microsoft.com",
+    )
+    assert entra.parse_scope(f"{APP_1}/.default") == (
+        f"{APP_1}/.default",
+        f"api://{APP_1}",
+        "",
+    )
+    assert entra.parse_scope("not-a-guid/scope") is None
+    assert entra.parse_scope("User.Read") == ("User.Read", "Microsoft Graph", "graph.microsoft.com")
+    assert entra.parse_scope("plainword") is None
+
+    assert entra.resolve_graph_role("User.ReadWrite.All") == ("User.ReadWrite.All", True)
+    assert entra.resolve_graph_role("Custom.Scope") == ("Custom.Scope", False)
+    assert entra.resolve_rbac_role("8e3af657-a8ff-443c-a75c-2fe8c4bcb635") == "Owner"
+
+    assert (
+        entra.host_for_arm_scope(
+            f"/subscriptions/{SUB_ID}/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/myacct"
+        )
+        == "myacct.blob.core.windows.net"
+    )
+    assert (
+        entra.host_for_arm_scope(
+            f"/subscriptions/{SUB_ID}/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/myai"
+        )
+        == "cognitiveservices.azure.com"
+    )
+    assert (
+        entra.host_for_arm_scope(
+            f"/subscriptions/{SUB_ID}/resourceGroups/rg/providers/Microsoft.ServiceBus/namespaces/mysb"
+        )
+        == "mysb.servicebus.windows.net"
+    )
+    assert entra.host_for_arm_scope("relative-scope") == ""
+
+    assert entra.is_broad_permission("rbac", "Key Vault Administrator", f"/subscriptions/{SUB_ID}")
+    assert not entra.is_broad_permission(
+        "rbac",
+        "Key Vault Administrator",
+        f"/subscriptions/{SUB_ID}/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/kv",
+    )
+    assert entra.is_broad_permission("keyvault-policy", "all")
+    assert entra.is_broad_permission("keyvault-policy", "get, list, set, delete")
+    assert not entra.is_broad_permission("keyvault-policy", "get, list")
+    assert not entra.is_broad_permission("unknown", "anything")
+
+    assert copies._provider_of_host("login.microsoftonline.com") == "azure-entra"
+
+
+def test_probe_azure_entra_cli_and_display_name_link_and_report_explain(
+    tmp_path, monkeypatch, capsys
+):
+    run, _ = _runner()
+    monkeypatch.setattr("keylineage.probe.run_tool", run)
+    out = tmp_path / "entra-cli.json"
+    assert main(["probe", "azure-entra", "--out", str(out), "--pause", "0"]) == 0
+    assert TENANT_ID in capsys.readouterr().out
+    loaded = load(str(out))
+
+    # Join by display_name fallback (Terraform app with tf.* id and matching display_name)
+    # plus an entra-app node with empty app_id.
+    facts = Facts()
+    facts.node(
+        Node(
+            "entra-app:tf.billing",
+            "entra-app",
+            (("app_id", "tf.billing"), ("display_name", "billing-api")),
+        )
+    )
+    facts.node(Node("entra-app:empty", "entra-app", (("app_id", ""),)))
+    gaps = _apply_azure_entra(facts, loaded)
+    assert any(g["kind"] == "entra-broad-permission" for g in gaps)
+
+    # Report explain with both allows/sent-to and non-allows incoming edge on an entra-app node.
+    doc = {
+        "nodes": [
+            {"id": "entra-app:a", "kind": "entra-app", "attrs": {}},
+            {"id": "azure-permission:rbac:/:Owner", "kind": "azure-permission", "attrs": {}},
+            {"id": "file:main.tf", "kind": "file", "attrs": {}},
+        ],
+        "edges": [
+            {
+                "src": "entra-app:a",
+                "dst": "azure-permission:rbac:/:Owner",
+                "kind": "allows",
+                "evidence": [{"file": "main.tf", "line": 1}],
+            },
+            {
+                "src": "file:main.tf",
+                "dst": "entra-app:a",
+                "kind": "references",
+                "evidence": [{"file": "main.tf", "line": 2}],
+            },
+        ],
+    }
+    explained = report_summary(doc)
+    assert "Entra ID identities and permissions" in explained
+    assert "allows" in explained
+
+
+def test_probe_azure_entra_error_paths_malformed_payloads_and_load_validation(tmp_path):
+    assert azure_entra_probe._json(b"x" * (azure_entra_probe.MAX_OUTPUT_BYTES + 1)) is None
+    assert azure_entra_probe._json(b"{not-json") is None
+
+    with pytest.raises(ValueError, match="pause must be between"):
+        probe_azure_entra(lambda _: (0, b"{}", ""), _now, lambda _: None, pause_seconds=-1)
+
+    # az not found (127)
+    missing = probe_azure_entra(
+        lambda _: (127, b"", "not found"), _now, lambda _: None, pause_seconds=0
+    )
+    assert not missing["complete"] and missing["problems"]
+
+    # az account show fails / returns invalid tenant
+    bad_acct = probe_azure_entra(
+        lambda _: (1, b"", "please login"), _now, lambda _: None, pause_seconds=0
+    )
+    assert any("az login" in p for p in bad_acct["problems"])
+
+    acct_ok = json.dumps(
+        {"id": SUB_ID, "tenantId": TENANT_ID, "user": "u", "cloudName": "AzureCloud"}
+    ).encode()
+
+    # apps listing: non-throttling error + summary not-listed line
+    def run_list_err(cmd):
+        if cmd[:3] == ("az", "account", "show"):
+            return 0, acct_ok, ""
+        return 1, b"", "Forbidden"
+
+    err_doc = probe_azure_entra(run_list_err, _now, lambda _: None, pause_seconds=0)
+    assert err_doc["apps_listing"]["outcome"] == "not-listed"
+    assert "apps not-listed: Forbidden" in summary(err_doc)
+
+    # apps listing: invalid JSON
+    def run_bad_json(cmd):
+        if cmd[:3] == ("az", "account", "show"):
+            return 0, acct_ok, ""
+        return 0, b"{bad", ""
+
+    bad_json_doc = probe_azure_entra(run_bad_json, _now, lambda _: None, pause_seconds=0)
+    assert bad_json_doc["apps_listing"]["said"] == "the tool's reply is not JSON"
+
+    # apps listing: JSON dict instead of list
+    def run_not_list(cmd):
+        if cmd[:3] == ("az", "account", "show"):
+            return 0, acct_ok, ""
+        return 0, b"{}", ""
+
+    not_list_doc = probe_azure_entra(run_not_list, _now, lambda _: None, pause_seconds=0)
+    assert not_list_doc["apps_listing"]["said"] == "the tool's reply is not a list"
+
+    # Malformed nested items in apps, app_roles, and rbac (plus non-list app_roles & rbac)
+    malformed_apps = [
+        {
+            "appId": APP_1,
+            "id": OBJ_1,
+            "displayName": "app-malformed",
+            "passwordCredentials": ["bad", {"keyId": "not-a-guid"}],
+            "requiredResourceAccess": [
+                "bad",
+                {"resourceAppId": "not-a-guid", "resourceAccess": []},
+                {
+                    "resourceAppId": GRAPH_APP,
+                    "resourceAccess": ["bad", {"id": "not-a-guid", "type": "Role"}],
+                },
+            ],
+        },
+        {
+            "appId": APP_2,
+            "id": OBJ_2,
+            "displayName": "app-nonlist-roles",
+        },
+        {
+            "appId": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            "displayName": "app-cmd-error",
+        },
+    ]
+
+    def run_malformed(cmd):
+        if cmd[:3] == ("az", "account", "show"):
+            return 0, acct_ok, ""
+        if cmd[:4] == ("az", "ad", "app", "list"):
+            return 0, json.dumps(malformed_apps).encode(), ""
+        if cmd[:4] == ("az", "ad", "sp", "show"):
+            target = cmd[cmd.index("--id") + 1]
+            sp = (
+                SP_1
+                if target == APP_1
+                else (SP_2 if target == APP_2 else "cccccccc-cccc-cccc-cccc-cccccccccccc")
+            )
+            return 0, json.dumps({"id": sp, "appId": target}).encode(), ""
+        if cmd[:2] == ("az", "rest"):
+            url = cmd[cmd.index("--url") + 1]
+            if SP_1 in url:
+                return 0, json.dumps(["bad", {"appRoleId": "not-a-guid"}]).encode(), ""
+            if SP_2 in url:
+                return 0, b"{}", ""
+            return 1, b"", "Forbidden"
+        if cmd[:4] == ("az", "role", "assignment", "list"):
+            assignee = cmd[cmd.index("--assignee") + 1]
+            if assignee == SP_1:
+                return 0, json.dumps(["bad", {"roleDefinitionName": "", "scope": ""}]).encode(), ""
+            if assignee == SP_2:
+                return 0, b"{}", ""
+            return 1, b"", "Forbidden"
+        raise AssertionError(cmd)
+
+    m_doc = probe_azure_entra(run_malformed, _now, lambda _: None, pause_seconds=0)
+    assert m_doc["apps"][0]["credentials"] == []
+    assert m_doc["apps"][0]["required_resource_access"] == []
+    assert m_doc["apps"][0]["app_roles"]["entries"] == []
+    assert m_doc["apps"][0]["rbac"]["entries"] == []
+    assert m_doc["apps"][1]["app_roles"]["said"] == "the tool's reply is not a list"
+    assert m_doc["apps"][1]["rbac"]["said"] == "the tool's reply is not a list"
+
+    # load() rejects wrong kind and wrong major schema
+    wrong_kind = tmp_path / "wrong.json"
+    wrong_kind.write_text(json.dumps({"$keylineage": "probe", "kind": "other"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="not a keylineage probe of Azure Entra ID"):
+        load(str(wrong_kind))
+
+    wrong_schema = tmp_path / "schema.json"
+    wrong_schema.write_text(
+        json.dumps({"$keylineage": "probe", "kind": KIND, "schema": "99.0"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="the probe has schema"):
+        load(str(wrong_schema))

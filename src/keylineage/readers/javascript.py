@@ -426,8 +426,8 @@ class _File:
             int, list[tuple[str, str, Syntax, _Scope]]
         ] = {}  # synthetic Entra scope targets `(scope, resource, call, scope)` for a credential call
         self.token_providers: dict[
-            int, Syntax
-        ] = {}  # getBearerTokenProvider call id -> underlying Entra credential Syntax node
+            int, tuple[Syntax, str]
+        ] = {}  # getBearerTokenProvider call id -> (underlying Entra credential Syntax node, dotted name)
         self.routes: dict[
             int, list[tuple[Node, str]]
         ] = {}  # by function: the routes it serves, and how
@@ -1582,8 +1582,6 @@ def _entra_call_scopes(
     f: _File, call: str, use: Syntax, use_scope: _Scope
 ) -> tuple[list[tuple[str, str, str]], bool]:
     """Extract parsed `(scope, resource, host)` tuples from a JS/TS Entra token call."""
-    if call not in _ENTRA_TOKEN_CALLS:
-        return [], False
     arguments = _arguments(use)
     raw_exprs: list[Syntax] = []
     first = _at(arguments, 0)
@@ -1756,8 +1754,7 @@ def _emit_client_uses(
         _reaches(f, use, use_scope, target, provider(name), f"{name} {call}", key_id)
     for scope_str, resource, use, use_scope in entra_scopes:
         parsed = entra.parse_scope(scope_str)
-        if parsed is None:
-            continue
+        assert parsed is not None
         norm, res_name, scope_host = parsed
         _emit_entra_scope(
             f,
@@ -2410,10 +2407,10 @@ def _find_carriers(f: _File) -> None:
             cred_made = _made(_at(arguments, 0), scope)
             if (
                 cred_made is not None
-                and _tracked_client(_dotted(_ref(f, _called(cred_made[0]), cred_made[1])))
+                and _tracked_client(cred_d := _dotted(_ref(f, _called(cred_made[0]), cred_made[1])))
                 is not None
             ):
-                f.token_providers[node.id] = cred_made[0]
+                f.token_providers[node.id] = (cred_made[0], cred_d)
                 for arg in arguments[1:]:
                     texts, _ = _js_scope_strings(f, arg, scope)
                     for raw in texts:
@@ -2436,12 +2433,7 @@ def _find_carriers(f: _File) -> None:
             cred_made = _made(cred_expr, scope)
             cred_node: Syntax | None = None
             if cred_made is not None and cred_made[0].id in f.token_providers:
-                cred_node = f.token_providers[cred_made[0].id]
-                cred_dotted = ""
-                for c_node, c_scope in f.calls:
-                    if c_node.id == cred_node.id:
-                        cred_dotted = _dotted(_ref(f, _called(c_node), c_scope))
-                        break
+                cred_node, cred_dotted = f.token_providers[cred_made[0].id]
             else:
                 cred_node = cred_made[0] if cred_made is not None else None
                 cred_dotted = (

@@ -1549,3 +1549,53 @@ def test_azure_entra_computed_scope_is_unresolved_and_msal_scopes_are_extracted(
         u["reader"] == "python.key-sent" and "get_token" in u["text"]
         for u in document["unresolved"]
     )
+
+
+def test_azure_entra_token_provider_default_cred_and_edge_cases(tmp_path):
+    code = (
+        "import os\n"
+        "from azure.identity import ClientSecretCredential, EnvironmentCredential, get_bearer_token_provider\n"
+        "from azure.keyvault.secrets import SecretClient\n"
+        "from openai import AzureOpenAI\n"
+        "AUTH = 'https://login.microsoftonline.us'\n"
+        "CID = '22222222-2222-2222-2222-222222222222'\n"
+        "SCOPE = 'https://graph.microsoft.com/.default'\n"
+        "VAULT = 'https://var-kv.vault.azure.net'\n"
+        "cred = ClientSecretCredential('t', CID, os.environ['AZURE_CLIENT_SECRET'], authority=AUTH)\n"
+        "cred.get_token(SCOPE)\n"
+        "cred.get_token('api://44444444-4444-4444-4444-444444444444/.default')\n"
+        "cred.get_token('not a valid scope')\n"
+        "cred.get_token(123)\n"
+        "cred.get_token()\n"
+        "provider_fn = get_bearer_token_provider(cred, 'https://cognitiveservices.azure.com/.default', 'bad scope')\n"
+        "oa = AzureOpenAI(azure_endpoint='https://my-aoai.openai.azure.com', azure_ad_token_provider=provider_fn)\n"
+        "kv = SecretClient(vault_url=VAULT, credential=cred)\n"
+        "kv_bad = SecretClient(vault_url='not_a_valid_host!', credential=cred)\n"
+        "kv_none = SecretClient(credential=cred)\n"
+        "env_cred = EnvironmentCredential(authority='not-a-url')\n"
+        "env_cred.get_token('https://management.azure.com/.default')\n"
+        "get_bearer_token_provider(not_a_cred, 'https://graph.microsoft.com/.default')\n"
+    )
+    document = scanned(tmp_path, code)
+    sent_pairs = set(sent(document))
+    assert ("env:.:AZURE_CLIENT_SECRET", "host:login.microsoftonline.us") in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://cognitiveservices.azure.com/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://my-aoai.openai.azure.com/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://var-kv.vault.azure.net/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:api://44444444-4444-4444-4444-444444444444/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://management.azure.com/.default",
+    ) in sent_pairs

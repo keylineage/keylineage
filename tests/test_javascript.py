@@ -3599,3 +3599,70 @@ def test_azure_entra_js_scopes_authority_and_downstream_client(tmp_path):
         "env:.:MSAL_CLIENT_SECRET",
         "azure-scope:https://management.azure.com/.default",
     ) in sent_pairs
+
+
+def test_azure_entra_js_token_provider_default_cred_and_crossfile(tmp_path):
+    files = {
+        "creds.ts": """
+        import { ClientSecretCredential, EnvironmentCredential, getBearerTokenProvider } from "@azure/identity";
+        import { SecretClient } from "@azure/keyvault-secrets";
+        import { ConfidentialClientApplication } from "@azure/msal-node";
+        import { AzureOpenAI } from "openai";
+
+        const SCOPE = "https://graph.microsoft.com/.default";
+        export const cred = new ClientSecretCredential(
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+            process.env.AZURE_CLIENT_SECRET,
+            { authorityHost: "not-a-url" }
+        );
+        cred.getToken(SCOPE);
+        cred.getToken("api://44444444-4444-4444-4444-444444444444/.default");
+        cred.getToken("not a valid scope");
+        cred.getToken(123);
+        cred.getToken();
+        cred.getToken({});
+        cred.getToken(unknownScope);
+        const tokenProvider = getBearerTokenProvider(cred, "https://cognitiveservices.azure.com/.default", "bad scope");
+        getBearerTokenProvider(unknownCred, "https://graph.microsoft.com/.default");
+        const oa = new AzureOpenAI({
+            endpoint: "https://my-aoai.openai.azure.com",
+            azureADTokenProvider: tokenProvider,
+        });
+        const oaNoEp = new AzureOpenAI({ azureADTokenProvider: tokenProvider });
+        const kvBad = new SecretClient("not_a_host!", cred);
+        const kvNone = new SecretClient();
+        const kvOther = new SecretClient("https://x.vault.azure.net", unknownCred);
+        const envCred = new EnvironmentCredential({ clientId: "55555555-5555-5555-5555-555555555555" });
+        envCred.getToken("https://management.azure.com/.default");
+        const envBadCid = new EnvironmentCredential({ clientId: "not-a-guid" });
+        const ccaNoAuth = new ConfidentialClientApplication({ auth: unknownAuth });
+        """,
+        "worker.ts": """
+        import { cred } from "./creds";
+        cred.getToken("https://vault.azure.net/.default");
+        cred.otherMethod();
+        """,
+    }
+    document = scan(write_tree(tmp_path, files))
+    sent_pairs = set(sent(document))
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://cognitiveservices.azure.com/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://my-aoai.openai.azure.com/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://vault.azure.net/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:api://44444444-4444-4444-4444-444444444444/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "entra-app:55555555-5555-5555-5555-555555555555",
+    ) in sent_pairs

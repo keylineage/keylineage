@@ -1442,8 +1442,6 @@ def _emit_tf_permission(
     ep_host: str = "",
 ) -> None:
     """Emit `entra-app -> allows -> azure-permission`, `on -> provider:azure-entra`, and `allows -> host`."""
-    if not perm or not resource:
-        return
     perm_node = azure_permission(auth_kind, resource, perm, scope=scope_str, host=ep_host)
     app_id = facts.node(app_node)
     perm_id = facts.node(perm_node)
@@ -1649,28 +1647,31 @@ def _azure_entra(values: _Values, module: _Module, repository: str, facts: Facts
                 continue
             role_name = entra.resolve_rbac_role(raw_role)
             scope_expr = block.attributes.get("scope")
-            scope_str = (values.string(block, scope_expr) if scope_expr is not None else "") or ""
-            ep_host = entra.host_for_arm_scope(scope_str) if scope_str else ""
-            res_label = scope_str
-            if not res_label and scope_expr is not None:
-                scope_target = _tf_ref(values, block, scope_expr)
-                if scope_target is not None:
-                    tb, _ = scope_target
-                    tkind = tb.labels[0]
-                    tname = (
-                        values.string(tb, tb.attributes["name"])
-                        if "name" in tb.attributes
-                        else None
-                    ) or tb.labels[1]
-                    res_label = f"{tkind}:{tname}"
-                    if tkind == "azurerm_key_vault" and AZURE_VAULT.fullmatch(tname):
-                        ep_host = f"{tname.lower()}.vault.azure.net"
-                    elif tkind == "azurerm_storage_account":
-                        ep_host = f"{tname.lower()}.blob.core.windows.net"
-                    elif tkind == "azurerm_cognitive_account":
-                        ep_host = "cognitiveservices.azure.com"
-                    elif tkind == "azurerm_servicebus_namespace":
-                        ep_host = f"{tname.lower()}.servicebus.windows.net"
+            scope_target = _tf_ref(values, block, scope_expr) if scope_expr is not None else None
+            scope_str = ""
+            ep_host = ""
+            res_label = ""
+            if scope_target is not None:
+                tb, _ = scope_target
+                tkind = tb.labels[0]
+                tname = (
+                    values.string(tb, tb.attributes["name"]) if "name" in tb.attributes else None
+                ) or tb.labels[1]
+                res_label = f"{tkind}:{tname}"
+                if tkind == "azurerm_key_vault" and AZURE_VAULT.fullmatch(tname):
+                    ep_host = f"{tname.lower()}.vault.azure.net"
+                elif tkind == "azurerm_storage_account":
+                    ep_host = f"{tname.lower()}.blob.core.windows.net"
+                elif tkind == "azurerm_cognitive_account":
+                    ep_host = "cognitiveservices.azure.com"
+                elif tkind == "azurerm_servicebus_namespace":
+                    ep_host = f"{tname.lower()}.servicebus.windows.net"
+            else:
+                scope_str = (
+                    values.string(block, scope_expr) if scope_expr is not None else ""
+                ) or ""
+                ep_host = entra.host_for_arm_scope(scope_str) if scope_str else ""
+                res_label = scope_str
             _emit_tf_permission(
                 facts,
                 block,

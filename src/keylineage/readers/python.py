@@ -1647,10 +1647,8 @@ def _http(
     )
 
 
-def _scope_strings(f: _File, expr: ast.expr | None, scope: _Scope) -> tuple[list[str], bool]:
+def _scope_strings(f: _File, expr: ast.expr, scope: _Scope) -> tuple[list[str], bool]:
     """Resolve literal Entra OAuth scope strings from a string, sequence, or single-bound variable."""
-    if expr is None:
-        return [], False
     if isinstance(expr, ast.Name):
         found = scope.find_with_scope(expr.id)
         if found is None:
@@ -1674,8 +1672,6 @@ def _entra_call_scopes(
     f: _File, call: str, use: ast.Call, use_scope: _Scope
 ) -> tuple[list[tuple[str, str, str]], bool]:
     """Extract parsed `(scope, resource, host)` tuples from an Entra token acquisition call."""
-    if call not in _ENTRA_TOKEN_CALLS:
-        return [], False
     raw_exprs: list[ast.expr] = []
     if (kw_scopes := _argument(use, "scopes")) is not None:
         raw_exprs.append(kw_scopes)
@@ -1818,8 +1814,7 @@ def _emit_client_uses(
         _reaches(f, use, use_scope, target, provider(name), f"{name} {call}", key_id)
     for scope_str, resource, use, use_scope in entra_scopes:
         parsed = entra.parse_scope(scope_str)
-        if parsed is None:
-            continue
+        assert parsed is not None
         norm, res_name, scope_host = parsed
         _emit_entra_scope(
             f,
@@ -2356,9 +2351,9 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                 and _tracked_client(f.dotted(cred_call.func, scope)) is not None
             ):
                 f.token_providers[id(node)] = cred_call
-                scope_exprs = (
-                    [_argument(node, "scopes")]
-                    if _argument(node, "scopes") is not None
+                scope_exprs: list[ast.expr] = (
+                    [kw_sc]
+                    if (kw_sc := _argument(node, "scopes")) is not None
                     else list(node.args[1:])
                 )
                 for sexpr in scope_exprs:
