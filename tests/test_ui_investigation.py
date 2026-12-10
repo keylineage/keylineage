@@ -1238,3 +1238,428 @@ def test_diff_overlay_edge_mode_isolation_removed_repo_and_unchanged_banner():
     same_html = page(head, base=head)
     same_res = _run_ui(same_html, "console.log(JSON.stringify(canvasState()));")
     assert "Nothing changed between base and head." in same_res["sideText"]
+
+
+def test_clean_plans_full_branch_coverage_across_stores_gaps_and_projected():
+    # 1. Projected end-state graph returns empty clean plans (parity with clean.plan).
+    assert (
+        clean_plans({MARKER_KEY: "graph", "projected": True, "nodes": [], "edges": [], "gaps": []})
+        == {}
+    )
+
+    # 2. Exercise every branch of `_clean_supported` and `clean_plans`:
+    # - AWS SM: bad secret_id, 0 stores, 2 stores, valid 1 store
+    # - Azure KV: valid secret, bad vault/name, 0 stores, non-secret object_type (certificate)
+    # - Vault: KV v1 mount (rejected), non-mount-key form (rejected)
+    # - Dead-code blocked entry (`read-not-used` with both `bound-to` and non-`bound-to` edges)
+    # - Gap referencing a missing node id, and `bound-not-named` with missing name
+    doc = {
+        MARKER_KEY: "graph",
+        "schema": SCHEMA,
+        "files": {"read": 1},
+        "repositories": ["."],
+        "nodes": [
+            {"id": "aws-sm:-bad", "kind": "aws-secretsmanager", "attrs": {"secret_id": "-bad"}},
+            {
+                "id": "aws-sm:no-store",
+                "kind": "aws-secretsmanager",
+                "attrs": {"secret_id": "no-store"},
+            },
+            {
+                "id": "aws-sm:two-stores",
+                "kind": "aws-secretsmanager",
+                "attrs": {"secret_id": "two-stores"},
+            },
+            {
+                "id": "aws-store:s1",
+                "kind": "aws-store",
+                "attrs": {"profile": "p1", "region": "us-east-1", "account": "123456789012"},
+            },
+            {
+                "id": "aws-store:s2",
+                "kind": "aws-store",
+                "attrs": {"profile": "p2", "region": "us-west-2", "account": "123456789012"},
+            },
+            {
+                "id": "azure-kv:myvault/good-sec",
+                "kind": "azure-keyvault",
+                "attrs": {"vault": "myvault", "name": "good-sec", "object_type": "secret"},
+            },
+            {
+                "id": "azure-kv:myvault/-bad",
+                "kind": "azure-keyvault",
+                "attrs": {"vault": "myvault", "name": "-bad", "object_type": "secret"},
+            },
+            {
+                "id": "azure-kv:myvault/no-sub",
+                "kind": "azure-keyvault",
+                "attrs": {"vault": "myvault", "name": "no-sub", "object_type": "secret"},
+            },
+            {
+                "id": "azure-kv:myvault/cert",
+                "kind": "azure-keyvault",
+                "attrs": {"vault": "myvault", "name": "cert", "object_type": "certificate"},
+            },
+            {
+                "id": "azure-vault:myvault",
+                "kind": "azure-vault",
+                "attrs": {"subscription": "00000000-0000-0000-0000-000000000001"},
+            },
+            {
+                "id": "vault:[v1]app/k",
+                "kind": "vault",
+                "attrs": {"mount": "v1", "key": "app/k", "form": "mount-key"},
+            },
+            {
+                "id": "vault-mount:v1",
+                "kind": "vault-mount",
+                "attrs": {
+                    "mount": "v1",
+                    "kv_version": "1",
+                    "address": "https://vault.example.com:8200",
+                    "namespace": "/",
+                },
+            },
+            {"id": "vault:raw/path", "kind": "vault", "attrs": {"form": "raw"}},
+            {"id": "env:.:DEAD_REF", "kind": "env", "attrs": {"name": "DEAD_REF"}},
+            {
+                "id": "aws-sm:blocked-by-dead-code",
+                "kind": "aws-secretsmanager",
+                "attrs": {"secret_id": "blocked-by-dead-code"},
+            },
+            {"id": "provider:openai", "kind": "provider", "attrs": {"name": "openai"}},
+        ],
+        "edges": [
+            {
+                "src": "aws-sm:two-stores",
+                "dst": "aws-store:s1",
+                "kind": "in-store",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "aws-sm:two-stores",
+                "dst": "aws-store:s2",
+                "kind": "in-store",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "azure-kv:myvault/good-sec",
+                "dst": "azure-vault:myvault",
+                "kind": "in-store",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "vault:[v1]app/k",
+                "dst": "vault-mount:v1",
+                "kind": "in-mount",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "env:.:DEAD_REF",
+                "dst": "aws-sm:blocked-by-dead-code",
+                "kind": "bound-to",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "env:.:DEAD_REF",
+                "dst": "provider:openai",
+                "kind": "sent-to",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "aws-sm:blocked-by-dead-code",
+                "dst": "aws-store:s1",
+                "kind": "in-store",
+                "attrs": {},
+                "evidence": [],
+            },
+        ],
+        "gaps": [
+            {"kind": "no-reference-read", "node": "aws-sm:-bad", "detail": "d"},
+            {"kind": "no-reference-read", "node": "aws-sm:no-store", "detail": "d"},
+            {"kind": "no-reference-read", "node": "aws-sm:two-stores", "detail": "d"},
+            {"kind": "no-reference-read", "node": "azure-kv:myvault/good-sec", "detail": "d"},
+            {"kind": "no-reference-read", "node": "azure-kv:myvault/-bad", "detail": "d"},
+            {"kind": "no-reference-read", "node": "azure-kv:myvault/no-sub", "detail": "d"},
+            {"kind": "no-reference-read", "node": "azure-kv:myvault/cert", "detail": "d"},
+            {"kind": "no-reference-read", "node": "vault:[v1]app/k", "detail": "d"},
+            {"kind": "no-reference-read", "node": "vault:raw/path", "detail": "d"},
+            {"kind": "no-reference-read", "node": "aws-sm:blocked-by-dead-code", "detail": "d"},
+            {"kind": "no-reference-read", "node": "aws-sm:missing-node", "detail": "d"},
+            {"kind": "read-not-used", "node": "env:.:DEAD_REF", "detail": "dead code"},
+            {
+                "kind": "bound-not-named",
+                "node": "aws-sm:no-store",
+                "name": "",
+                "detail": "empty name",
+            },
+        ],
+    }
+
+    plans = clean_plans(doc)
+    assert plans["azure-kv:myvault/good-sec"]["status"] == "ready"
+    assert plans["azure-kv:myvault/good-sec"]["command"] == (
+        "keylineage clean plan <SOURCE> --entry azure-kv:myvault/good-sec --out clean-plan.json"
+    )
+    assert plans["aws-sm:blocked-by-dead-code"]["status"] == "blocked"
+    assert "aws-sm:missing-node" not in plans
+    for rejected in (
+        "aws-sm:-bad",
+        "aws-sm:no-store",
+        "aws-sm:two-stores",
+        "azure-kv:myvault/-bad",
+        "azure-kv:myvault/no-sub",
+        "azure-kv:myvault/cert",
+        "vault:[v1]app/k",
+        "vault:raw/path",
+    ):
+        assert plans[rejected]["status"] == "no-undo", rejected
+    assert "bindings" not in plans["aws-sm:no-store"]
+
+
+def test_diff_overlay_schema_mismatch_and_empty_finding_node():
+    old = {
+        MARKER_KEY: "graph",
+        "schema": "1.2",
+        "files": {"read": 1},
+        "nodes": [{"id": "env:.:A", "kind": "env", "attrs": {"name": "A"}}],
+        "edges": [],
+        "gaps": [
+            {"kind": "no-binding-read", "node": "env:.:A", "detail": "resolved"},
+            {"kind": "no-binding-read", "node": "", "detail": "nodeless"},
+        ],
+    }
+    new = {
+        MARKER_KEY: "graph",
+        "schema": "1.9",
+        "files": {"read": 2},
+        "nodes": [{"id": "env:.:A", "kind": "env", "attrs": {"name": "A"}}],
+        "edges": [],
+        "gaps": [],
+    }
+    ov = diff_overlay(old, new)
+    assert (
+        "Base graph schema 1.2 differs from head graph schema 1.9"
+        in ov["summary"]["schema_mismatch"]
+    )
+    assert len(ov["closed_findings"]) == 2
+    assert "" not in ov["changed_nodes"]
+    assert "env:.:A" in ov["changed_nodes"]
+
+    # Exercise diff banner buttons, schema mismatch, resolved findings, changed-in-diff tag,
+    # removed-node command caveat, and empty-diff-filter state in the embedded browser script.
+    html = page(new, base=old)
+    res = _run_ui(
+        html,
+        r"""
+        const initialSide = ELEMENTS.side.textContent;
+        // Click "Removed" button inside the Diff overlay banner -> 0 removed nodes -> empty diff filter message
+        findButtons(ELEMENTS.side, "Removed")[0].dispatch("click");
+        const emptyRemovedText = ELEMENTS.canvas.textContent;
+        // Click "All" button, then pick `env:.:A` (changed in diff with resolved finding)
+        findButtons(ELEMENTS.side, "All")[0].dispatch("click");
+        pick("env:.:A");
+        const pickedChangedSide = ELEMENTS.side.textContent;
+        console.log(JSON.stringify({ initialSide, emptyRemovedText, pickedChangedSide }));
+        """,
+    )
+    assert "Base graph schema 1.2 differs" in res["initialSide"]
+    assert "Resolved findings (2)" in res["initialSide"]
+    assert "No nodes match the active diff filter." in res["emptyRemovedText"]
+    assert "changed in diff" in res["pickedChangedSide"]
+    assert "Diff findings" in res["pickedChangedSide"]
+
+
+def test_ui_js_edge_branches_blast_credential_nomad_shell_quote_and_escape():
+    doc = _investigation_graph()
+    doc["nodes"].extend(
+        [
+            {
+                "id": "nomad-task:.:job/grp/t",
+                "kind": "nomad-task",
+                "attrs": {"job": "job", "group": "grp", "task": "t"},
+            },
+            {"id": "runtime-reader:svc", "kind": "runtime-reader", "attrs": {"name": "svc"}},
+            {
+                "id": "endpoint:POST /internal",
+                "kind": "endpoint",
+                "attrs": {"method": "POST", "host": "internal", "path": "/internal"},
+            },
+            {
+                "id": "route:service-b:POST:/internal",
+                "kind": "route",
+                "attrs": {"method": "POST", "path": "/internal", "repository": "service-b"},
+            },
+            {
+                "id": "aws-sm:prod/blocked-ref",
+                "kind": "aws-secretsmanager",
+                "attrs": {"secret_id": "prod/blocked-ref"},
+            },
+            {
+                "id": "env:service-a:DEAD_ENV",
+                "kind": "env",
+                "attrs": {"name": "DEAD_ENV", "repository": "service-a"},
+            },
+            {
+                "id": "env:service-b:UNVERIFIED_OPENAI",
+                "kind": "env",
+                "attrs": {"name": "UNVERIFIED_OPENAI", "repository": "service-b"},
+            },
+        ]
+    )
+    doc["edges"].extend(
+        [
+            {
+                "src": "nomad-task:.:job/grp/t",
+                "dst": "env:service-a:OPENAI_API_KEY",
+                "kind": "reads",
+                "attrs": {"binding": "one-of-several", "where": "nomad.hcl"},
+                "evidence": [],
+            },
+            {
+                "src": "runtime-reader:svc",
+                "dst": "aws-sm:prod/openai",
+                "kind": "read-at-runtime",
+                "attrs": {},
+                "evidence": [],
+            },
+            # Cross-service served-by bridge between service-a and service-b
+            {
+                "src": "file:service-a/app.py",
+                "dst": "endpoint:POST /internal",
+                "kind": "calls",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "endpoint:POST /internal",
+                "dst": "route:service-b:POST:/internal",
+                "kind": "served-by",
+                "attrs": {},
+                "evidence": [],
+            },
+            # Blocked clean plan node
+            {
+                "src": "env:service-a:DEAD_ENV",
+                "dst": "aws-sm:prod/blocked-ref",
+                "kind": "bound-to",
+                "attrs": {},
+                "evidence": [],
+            },
+        ]
+    )
+    doc["gaps"].extend(
+        [
+            {"kind": "no-reference-read", "node": "aws-sm:prod/blocked-ref", "detail": "unused"},
+            {"kind": "read-not-used", "node": "env:service-a:DEAD_ENV", "detail": "dead code"},
+        ]
+    )
+
+    html = page(doc)
+    res = _run_ui(
+        html,
+        r"""
+        // 1. shellQuote edge cases (empty string, single quote, spaces, safe)
+        const quotes = {
+          empty: shellQuote(""),
+          single: shellQuote("a'b"),
+          space: shellQuote("a b"),
+          safe: shellQuote("aws-sm:prod/openai"),
+        };
+
+        // 2. matchesPattern `?` glob + single-sided `to` only + zero-match single-sided + Enter key
+        const qMatch = matchesPattern(byId.get("aws-sm:prod/openai"), "aws-sm:prod/opena?");
+        ELEMENTS["path-from"].value = "";
+        ELEMENTS["path-to"].value = "aws-sm:staging/*";
+        ELEMENTS["path-to"].dispatch("keydown", { key: "Enter", preventDefault() {} });
+        const toOnlyNodes = [...nodeShapes.keys()];
+
+        ELEMENTS["path-from"].value = "does-not-exist-xyz";
+        ELEMENTS["path-to"].value = "";
+        ELEMENTS["path-apply"].dispatch("click");
+        const noMatchText = ELEMENTS.canvas.textContent;
+        findButtons(ELEMENTS.canvas, "Clear path filter")[0].dispatch("click");
+
+        // 3. Cross-service path via served-by endpoint + container endpoint + 0-hop self match
+        ELEMENTS["path-from"].value = "file:service-a/app.py";
+        ELEMENTS["path-to"].value = "route:service-b:POST:/internal";
+        ELEMENTS["path-apply"].dispatch("click");
+        const crossService = [...nodeShapes.keys()];
+
+        ELEMENTS["path-from"].value = "aws-sm:prod/dead-secret";
+        ELEMENTS["path-to"].value = "aws-store:*";
+        ELEMENTS["path-apply"].dispatch("click");
+        const toContainer = [...nodeShapes.keys()];
+
+        ELEMENTS["path-from"].value = "aws-sm:prod/openai";
+        ELEMENTS["path-to"].value = "aws-sm:prod/openai";
+        ELEMENTS["path-apply"].dispatch("click");
+        const selfMatch = [...nodeShapes.keys()];
+        ELEMENTS["path-clear"].dispatch("click");
+
+        // 4. Blast radius on credential node, file node, nomad-task node, plus toggle-off & Escape key
+        pick("credential:openai-prod");
+        findButtons(ELEMENTS.side, "Simulate rotate")[0].dispatch("click");
+        const credBlast = canvasState();
+        // Clicking Simulate rotate again toggles blast OFF
+        findButtons(ELEMENTS.side, "Simulate rotate")[0].dispatch("click");
+        const toggledOff = svg.classList.contains("blasting");
+
+        pick("aws-sm:prod/openai");
+        findButtons(ELEMENTS.side, "Simulate delete")[0].dispatch("click");
+        const openaiDeleteSide = ELEMENTS.side.textContent;
+        // Escape key exits blast & clears selection
+        for (const fn of docListeners.keydown || []) fn({ key: "Escape" });
+        const afterEsc = { selectedId, blasting: svg.classList.contains("blasting") };
+
+        pick("file:service-a/app.py");
+        findButtons(ELEMENTS.side, "Simulate delete")[0].dispatch("click");
+        const fileBlastNodes = Object.keys(canvasState().nodes).filter((id) => canvasState().nodes[id].includes("blast-hit"));
+
+        // 5. Blocked clean plan renders unavailable message + clipboard fallback when clipboard is null
+        pick("aws-sm:prod/blocked-ref");
+        const blockedSide = ELEMENTS.side.textContent;
+        Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
+        const copyBtn = findButtons(ELEMENTS.side, "Copy")[0];
+        copyBtn.dispatch("click");
+        const fallbackLabel = copyBtn.textContent;
+
+        console.log(JSON.stringify({
+          quotes, qMatch, toOnlyNodes, noMatchText, crossService, toContainer, selfMatch,
+          credBlastNodes: credBlast.nodes, toggledOff, openaiDeleteSide, afterEsc, fileBlastNodes,
+          blockedSide, fallbackLabel,
+        }));
+        """,
+    )
+    assert res["quotes"] == {
+        "empty": "''",
+        "single": "'a'\\''b'",
+        "space": "'a b'",
+        "safe": "aws-sm:prod/openai",
+    }
+    assert res["qMatch"] is True
+    assert "aws-sm:staging/cache" in res["toOnlyNodes"]
+    assert 'No nodes matched "does-not-exist-xyz".' in res["noMatchText"]
+    assert set(res["crossService"]) == {
+        "file:service-a/app.py",
+        "endpoint:POST /internal",
+        "route:service-b:POST:/internal",
+    }
+    assert set(res["toContainer"]) == {"aws-sm:prod/dead-secret", "aws-store:prod:us-east-1"}
+    assert res["selfMatch"] == ["aws-sm:prod/openai"]
+    assert "blast-hit" in res["credBlastNodes"]["aws-sm:prod/openai"]
+    assert "blast-hit" in res["credBlastNodes"]["vault:[secret]prod/openai#api_key"]
+    assert res["toggledOff"] is False
+    assert "Runtime readers (1)" in res["openaiDeleteSide"]
+    assert "Workloads & tasks (2)" in res["openaiDeleteSide"]
+    assert "has fallback binding: nomad.hcl" in res["openaiDeleteSide"]
+    assert res["afterEsc"] == {"selectedId": "", "blasting": False}
+    assert "endpoint:POST /internal" in res["fileBlastNodes"]
+    assert "Clean plan unavailable:" in res["blockedSide"]
+    assert res["fallbackLabel"] == "Select it and copy"
