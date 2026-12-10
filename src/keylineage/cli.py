@@ -1665,7 +1665,14 @@ def _view(args: argparse.Namespace, document: dict) -> str | None:
         return markdown(document, args.title)
     if args.command == "ui":
         loaded_policy = naming.load_policy(args.policy) if args.policy else None
-        return ui_page(document, args.title, loaded_policy, args.policy or "naming.toml")
+        base_document = _load_graph(args.diff) if args.diff else None
+        return ui_page(
+            document,
+            args.title,
+            loaded_policy,
+            args.policy or "naming.toml",
+            base=base_document,
+        )
     return explain(document, args.name)
 
 
@@ -2109,6 +2116,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="NAME",
         help="treat this store entry or environment name as non-secret configuration; may be repeated",
+    )
+    ui_parser.add_argument(
+        "--diff",
+        default="",
+        metavar="BASE",
+        help="an earlier graph saved by `scan --json` to diff against `source` and overlay changes in the page (e.g. `keylineage ui --diff base.json head.json --out diff.html`)",
     )
     ui_parser.add_argument(
         "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE

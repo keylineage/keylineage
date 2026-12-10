@@ -16,7 +16,7 @@ from __future__ import annotations
 from .audit import BROKEN, DEAD, NOT_KNOWN
 from .link import RECORD_READERS
 from .model import MARKER_KEY, SCHEMA, bounded, scrubbed
-from .report import _show
+from .report import _show, files_read
 
 # what a change is told by: the facts that say something reads, fills, binds or sends a secret
 FACTS = (
@@ -140,6 +140,117 @@ def diff(old: dict, new: dict) -> str:
     if not (opened or closed or added or removed):
         lines.append("  nothing changed")
     return "\n".join(lines) + "\n"
+
+
+def overlay(old: dict, new: dict) -> dict:
+    """Structured diff data between `old` and `new` for the interactive UI diff overlay.
+
+    Compares nodes by id, edges by `(kind, src, dst)`, facts by `FACTS`, and findings by
+    `(kind, node, name, repository)` so the HTML page can highlight additions, render removed
+    ghost nodes/edges from `old`, and list opened/closed findings.
+
+    Args:
+        old: The earlier (base) graph document.
+        new: The later (head) graph document.
+
+    Returns:
+        Structured diff payload with summary counts, added/removed nodes and edges, and
+        opened/closed findings.
+    """
+    old_nodes = {str(n.get("id", "")): n for n in old.get("nodes", [])}
+    new_nodes = {str(n.get("id", "")): n for n in new.get("nodes", [])}
+    added_nodes = sorted(new_nodes.keys() - old_nodes.keys())
+    removed_node_ids = sorted(old_nodes.keys() - new_nodes.keys())
+    removed_nodes = [old_nodes[node_id] for node_id in removed_node_ids]
+
+    def edge_map(document: dict) -> dict[tuple[str, str, str], dict]:
+        found: dict[tuple[str, str, str], dict] = {}
+        for edge in document.get("edges", []):
+            key = (str(edge.get("kind", "")), str(edge.get("src", "")), str(edge.get("dst", "")))
+            found.setdefault(key, edge)
+        return found
+
+    old_edges = edge_map(old)
+    new_edges = edge_map(new)
+    added_edge_keys = sorted(new_edges.keys() - old_edges.keys())
+    removed_edge_keys = sorted(old_edges.keys() - new_edges.keys())
+    added_edges = [[kind, src, dst] for kind, src, dst in added_edge_keys]
+    removed_edges = [old_edges[key] for key in removed_edge_keys]
+
+    old_facts, new_facts = _facts(old), _facts(new)
+    old_gaps, new_gaps = _gaps(old), _gaps(new)
+    rank = ["broken", "dead", "not known", "other"]
+    opened_keys = sorted(
+        new_gaps.keys() - old_gaps.keys(),
+        key=lambda found: (rank.index(_group(found[0])), found),
+    )
+    closed_keys = sorted(
+        old_gaps.keys() - new_gaps.keys(),
+        key=lambda found: (rank.index(_group(found[0])), found),
+    )
+    opened_findings = [
+        {
+            "group": _group(gap[0]),
+            "kind": gap[0],
+            "node": gap[1],
+            "name": gap[2],
+            "repository": gap[3],
+            "detail": new_gaps[gap],
+        }
+        for gap in opened_keys
+    ]
+    closed_findings = [
+        {
+            "group": _group(gap[0]),
+            "kind": gap[0],
+            "node": gap[1],
+            "name": gap[2],
+            "repository": gap[3],
+            "detail": old_gaps[gap],
+        }
+        for gap in closed_keys
+    ]
+
+    changed: set[str] = set(added_nodes) | set(removed_node_ids)
+    for _, src, dst in (*added_edge_keys, *removed_edge_keys):
+        changed.add(src)
+        changed.add(dst)
+    for finding_item in (*opened_findings, *closed_findings):
+        if finding_item["node"]:
+            changed.add(finding_item["node"])
+
+    schemas = (str(old.get("schema", "")), str(new.get("schema", "")))
+    schema_mismatch = (
+        f"Base graph schema {schemas[0]} differs from head graph schema {schemas[1]} "
+        f"(this build writes {SCHEMA}): some changes may be one thing named two ways."
+        if schemas[0] != schemas[1]
+        else ""
+    )
+    return {
+        "summary": {
+            "facts_added": len(new_facts - old_facts),
+            "facts_removed": len(old_facts - new_facts),
+            "nodes_added": len(added_nodes),
+            "nodes_removed": len(removed_nodes),
+            "edges_added": len(added_edges),
+            "edges_removed": len(removed_edges),
+            "findings_opened": len(opened_findings),
+            "findings_closed": len(closed_findings),
+            "files_old": files_read(old),
+            "files_new": files_read(new),
+            "schema_mismatch": schema_mismatch,
+        },
+        "base_repositories": sorted(
+            str(repo) for repo in old.get("repositories", []) if isinstance(repo, str)
+        ),
+        "added_nodes": added_nodes,
+        "removed_nodes": removed_nodes,
+        "added_edges": added_edges,
+        "removed_edges": removed_edges,
+        "opened_findings": opened_findings,
+        "closed_findings": closed_findings,
+        "changed_nodes": sorted(changed),
+    }
 
 
 def _code(text: object) -> str:
