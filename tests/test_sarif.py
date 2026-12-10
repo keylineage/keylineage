@@ -360,7 +360,18 @@ def test_sarif_uri_normalization_and_unknown_rule_fallback():
                     {"file": "ok.py", "line": True},
                     {"file": "ok2.py", "line": 2},
                 ],
-            }
+            },
+            {
+                "kind": "custom-check",
+                "group": "other",
+                "severity": "warning",
+                "node": "env:.:BAR",
+                "node_kind": "",
+                "name": "",
+                "repository": "",
+                "detail": "password=direct-unscrubbed-secret",
+                "places": [{"file": "ok.py", "line": 9}],
+            },
         ],
         command="audit",
         run_properties={},
@@ -368,6 +379,7 @@ def test_sarif_uri_normalization_and_unknown_rule_fallback():
     run = _assert_valid_sarif(custom)
     assert run["tool"]["driver"]["rules"][0]["name"] == "CustomCheck"
     assert run["results"][0]["message"]["text"] == "env:.:FOO"
+    assert "direct-unscrubbed-secret" not in run["results"][1]["message"]["text"]
     assert run["results"][0]["locations"][0]["physicalLocation"] == {
         "artifactLocation": {"uri": "ok.py"}
     }
@@ -378,7 +390,7 @@ def test_sarif_uri_normalization_and_unknown_rule_fallback():
 
 
 def test_sarif_fingerprint_is_stable_across_line_shifts():
-    def make_doc(line: int) -> dict:
+    def make_doc(file: str, line: int) -> dict:
         return {
             MARKER_KEY: "graph",
             "schema": SCHEMA,
@@ -387,10 +399,10 @@ def test_sarif_fingerprint_is_stable_across_line_shifts():
             "nodes": [{"id": "env:.:API_KEY", "kind": "env", "attrs": {"name": "API_KEY"}}],
             "edges": [
                 {
-                    "src": "file:.:app.py",
+                    "src": f"file:.:{file}",
                     "dst": "env:.:API_KEY",
                     "kind": "reads",
-                    "evidence": [{"file": "app.py", "line": line, "reader": "python", "text": ""}],
+                    "evidence": [{"file": file, "line": line, "reader": "python", "text": ""}],
                 }
             ],
             "gaps": [{"kind": "no-binding-read", "node": "env:.:API_KEY", "detail": "unbound"}],
@@ -399,9 +411,11 @@ def test_sarif_fingerprint_is_stable_across_line_shifts():
             "probes": [],
         }
 
-    r1 = sarif.audit_sarif(make_doc(10))["runs"][0]["results"][0]
-    r2 = sarif.audit_sarif(make_doc(42))["runs"][0]["results"][0]
+    r1 = sarif.audit_sarif(make_doc("app.py", 10))["runs"][0]["results"][0]
+    r2 = sarif.audit_sarif(make_doc("app.py", 42))["runs"][0]["results"][0]
+    r3 = sarif.audit_sarif(make_doc("other.py", 10))["runs"][0]["results"][0]
     assert r1["partialFingerprints"] == r2["partialFingerprints"]
+    assert r1["partialFingerprints"] != r3["partialFingerprints"]
     assert r1["locations"][0]["physicalLocation"]["region"]["startLine"] == 10
     assert r2["locations"][0]["physicalLocation"]["region"]["startLine"] == 42
 
