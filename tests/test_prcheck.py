@@ -278,17 +278,26 @@ def test_where_a_finding_is_written_puts_the_binding_of_its_name_first_and_says_
 def test_the_github_action_is_a_composite_action_and_each_script_is_valid_shell():
     action = yaml.safe_load((REPO / "ci/github/action.yml").read_text())
     assert action["runs"]["using"] == "composite"
-    assert set(action["inputs"]) == {"kinds", "comment", "fail", "github-token", "comment-author"}
+    assert set(action["inputs"]) == {
+        "kinds",
+        "comment",
+        "fail",
+        "github-token",
+        "comment-author",
+        "sarif",
+    }
+    assert set(action["outputs"]) == {"findings", "sarif-file"}
     assert action["inputs"]["kinds"]["default"].split() == list(diff.PR_KINDS)
     scripts = [step["run"] for step in action["runs"]["steps"] if "run" in step]
-    assert len(scripts) == 4
+    assert len(scripts) == 5
     for script in scripts:
         # What the event says is handed in through the environment, never written into the script.
         assert "${{" not in script
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
-    assert diff.MARKER in scripts[2]
+    assert "--format sarif" in scripts[2]
+    assert diff.MARKER in scripts[3]
     # Only the check's own comment is updated: by its author as well as its first line.
-    assert 'select(.user.login == \\"$AUTHOR\\"' in scripts[2]
+    assert 'select(.user.login == \\"$AUTHOR\\"' in scripts[3]
 
 
 def test_the_gitlab_template_runs_on_merge_requests_and_each_script_is_valid():

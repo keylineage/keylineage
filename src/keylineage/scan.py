@@ -111,7 +111,18 @@ DATABRICKS_KIND = "databricks-secret-scopes"  # named here, not imported: the sc
 # What keylineage writes, by the value of its marker. A file is set aside as one only when the whole of it is one
 # of these: a file of a repository that only starts as one would be set aside unread, and what it reads unseen.
 WRITTEN = frozenset(
-    {"graph", "probe", "inventory", "rotation-plan", "naming-plan", "naming-check", "suggestions"}
+    {
+        "graph",
+        "probe",
+        "inventory",
+        "rotation-plan",
+        "naming-plan",
+        "naming-check",
+        "suggestions",
+        "audit",
+        "pr-check",
+        "evidence",
+    }
 )
 
 

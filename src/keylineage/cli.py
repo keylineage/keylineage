@@ -24,6 +24,7 @@ from . import (
     azure_probe,
     clean,
     copyfind,
+    evidence,
     gcp_probe,
     github_probe,
     naming,
@@ -31,6 +32,7 @@ from . import (
     probes,
     rendered,
     samekey,
+    sarif,
     settings,
     suggest,
     tools,
@@ -75,6 +77,8 @@ from .ui import page as ui_page
 from .walk import Root
 
 INCOMPLETE = 3
+AUDIT_FORMATS = ("text", "json", "sarif", "csv", "otel")
+EVIDENCE_FORMATS = ("json", "csv", "otel")
 
 MAX_GRAPH_BYTES = 256 * 1024 * 1024
 # Why a run's log cannot be opened, said plainly: what is at its place is not a file to append to.
@@ -398,6 +402,7 @@ def _pr_check(args: argparse.Namespace) -> int:
                 [probes.load(path) for path in args.probe],
                 addresses=_addresses(args.address),
                 progress=progress,
+                output_format=args.format,
             )
         if args.out:
             with open_to_write(args.out) as handle:
@@ -1456,7 +1461,27 @@ def _write_whole(files: list[tuple[str, str]]) -> None:
 
 
 def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
-    """Make a rotation plan, check it, or run it once its hash is approved."""
+    """Make a rotation plan, check it, run it once its hash is approved, or export compliance evidence."""
+    if args.rotate_command == "evidence":
+        doc = evidence.collect_plan_evidence(
+            args.source,
+            category="cleanup" if cleanup else "rotation",
+            since=args.since,
+            until=args.until,
+            include_checks=args.include_checks,
+        )
+        if args.format == "csv":
+            exported = evidence.evidence_csv(doc)
+        elif args.format == "otel":
+            exported = evidence.evidence_otel(doc)
+        else:
+            exported = evidence.evidence_json(doc)
+        if args.out:
+            with open_to_write(args.out) as handle:
+                handle.write(exported)
+        else:
+            sys.stdout.write(exported)
+        return 0
     if args.rotate_command == "plan" and args.recipe != datadog.RECIPE:
         given = [
             option
@@ -1641,6 +1666,16 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
 def _view(args: argparse.Namespace, document: dict) -> str | None:
     """What a command makes of a graph, as text; None when `explain` finds no such node."""
     if args.command == "audit":
+        if args.format == "sarif":
+            return sarif.dumps(
+                sarif.audit_sarif(document, args.repository, args.include_non_secrets)
+            )
+        if args.format == "json":
+            return evidence.audit_json(document, args.repository, args.include_non_secrets)
+        if args.format == "csv":
+            return evidence.audit_csv(document, args.repository, args.include_non_secrets)
+        if args.format == "otel":
+            return evidence.audit_otel(document, args.repository, args.include_non_secrets)
         return audit(document, args.repository, args.include_non_secrets)
     if args.command == "who-uses":
         entry = whouses.resolve(document, args.entry)
@@ -1658,6 +1693,44 @@ def _view(args: argparse.Namespace, document: dict) -> str | None:
             base=base_document,
         )
     return explain(document, args.name)
+
+
+def _add_evidence_parser(subparsers: argparse._SubParsersAction, help_text: str) -> None:
+    """Attach the shared `evidence` subcommand parser to `rotate` and `clean`."""
+    ev_parser = subparsers.add_parser("evidence", help=help_text)
+    ev_parser.add_argument(
+        "source",
+        help="a plan JSON file, or a directory containing plan JSON files and their .log files",
+    )
+    ev_parser.add_argument(
+        "--format",
+        default="json",
+        choices=EVIDENCE_FORMATS,
+        help="output format: structured JSON, compliance CSV, or OpenTelemetry OTLP/JSON (default: %(default)s)",
+    )
+    ev_parser.add_argument(
+        "--out",
+        default="",
+        metavar="FILE",
+        help="write the evidence export to FILE instead of printing it",
+    )
+    ev_parser.add_argument(
+        "--since",
+        default="",
+        metavar="DATE",
+        help="only include runs executed on or after this date (YYYY-MM-DD)",
+    )
+    ev_parser.add_argument(
+        "--until",
+        default="",
+        metavar="DATE",
+        help="only include runs executed on or before this date (YYYY-MM-DD)",
+    )
+    ev_parser.add_argument(
+        "--include-checks",
+        action="store_true",
+        help="include dry-run check executions alongside apply runs",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1858,7 +1931,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="a kind of finding to report; may be repeated (default: all three)",
     )
     check_parser.add_argument(
-        "--out", default="", metavar="FILE", help="also write the comment to FILE"
+        "--format",
+        default="markdown",
+        choices=prcheck.FORMATS,
+        help="output format: markdown PR comment, SARIF 2.1.0 for GitHub Code Scanning, or structured JSON (default: %(default)s)",
+    )
+    check_parser.add_argument(
+        "--out", default="", metavar="FILE", help="also write the output to FILE"
     )
     check_parser.add_argument(
         "--probe",
@@ -1891,6 +1970,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-non-secrets",
         action="store_true",
         help="include non-secret config entries stored in secret stores in normal audit sections",
+    )
+    audit_parser.add_argument(
+        "--format",
+        default="text",
+        choices=AUDIT_FORMATS,
+        help="output format: human text, structured JSON, SARIF 2.1.0, compliance CSV, or OpenTelemetry OTLP/JSON (default: %(default)s)",
+    )
+    audit_parser.add_argument(
+        "--out",
+        default="",
+        metavar="FILE",
+        help="write the output to FILE instead of printing it",
     )
     audit_parser.add_argument(
         "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
@@ -2506,6 +2597,10 @@ def build_parser() -> argparse.ArgumentParser:
                 metavar="HASH",
                 help="the plan hash that `clean plan` printed",
             )
+    _add_evidence_parser(
+        clean_commands,
+        "export structured JSON, CSV, or OpenTelemetry compliance evidence from dead-secret cleanup plans and logs",
+    )
     rotate_parser = commands.add_parser(
         "rotate", help="plan, check and run the replacement of a credential"
     )
@@ -2759,6 +2854,10 @@ def build_parser() -> argparse.ArgumentParser:
     apply_parser.add_argument(
         "--approve", required=True, metavar="HASH", help="the plan hash that `rotate plan` printed"
     )
+    _add_evidence_parser(
+        rotate_commands,
+        "export structured JSON, CSV, or OpenTelemetry compliance evidence from rotation plans and logs",
+    )
 
     return parser
 
@@ -2866,12 +2965,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             made = _view(args, document)
             # What is printed for a person names a render by the file given on this run. A page or a chart is kept and
             # passed on: it names no file of this run, and is the same bytes as one made from the saved graph.
-            if made is not None and args.command not in ("ui", "diagram"):
+            if (
+                made is not None
+                and args.command not in ("ui", "diagram")
+                and not (args.command == "audit" and args.format != "text")
+            ):
                 made = rendered.shown(made, renders)
         if made is None:
             sys.stderr.write(f"keylineage: no node id contains {args.name!r}\n")
             return 1
-        if args.command in ("diagram", "ui") and args.out:
+        if args.command in ("audit", "diagram", "ui") and args.out:
             with open_to_write(args.out) as handle:
                 handle.write(made)
         else:
