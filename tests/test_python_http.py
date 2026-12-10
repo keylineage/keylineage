@@ -569,3 +569,64 @@ def send(opaque_param, external_auth):
     unresolved_lines = {u["line"] for u in document["unresolved"]}
     assert {26, 27, 28, 29, 39, 42}.issubset(unresolved_lines)
     assert not ({17, 18, 22, 23, 24} & unresolved_lines)
+
+
+def test_httpx_async_client_initialized_in_classmethod_or_aenter_flows_to_outbound_calls(
+    tmp_path: Path,
+):
+    root = write_tree(
+        tmp_path,
+        {
+            "gh_client.py": """\
+import os
+from typing import Optional
+import httpx
+
+
+class GitHubClient:
+    def __init__(self, token: Optional[str] = None):
+        self.token = token
+        self._http_client: Optional[httpx.AsyncClient] = None
+
+    @classmethod
+    async def initialize(cls, token: Optional[str] = None) -> "GitHubClient":
+        github_token = token or os.getenv("A_GH_TOKEN")
+        if not github_token:
+            raise ValueError("GitHub token required")
+        client = cls(github_token)
+        client._http_client = httpx.AsyncClient(
+            timeout=30.0,
+            headers={
+                "Authorization": f"token {github_token}",
+                "Accept": "application/vnd.github.v3+json",
+            },
+        )
+        await client._http_client.get("https://api.github.com/user")
+        return client
+
+    async def get_repo(self):
+        return await self._http_client.get("https://api.github.com/repos/org/repo")
+
+
+class LazyAsyncClient:
+    def __init__(self):
+        self._client: Optional[httpx.AsyncClient] = None
+
+    async def __aenter__(self):
+        self._client = httpx.AsyncClient(
+            base_url="https://api.github.com",
+            headers={"Authorization": f"Bearer {os.getenv('LAZY_GH_TOKEN')}"},
+        )
+        return self
+
+    async def fetch_user(self):
+        return await self._client.get("/user")
+""",
+        },
+    )
+    document = scan(root)
+    pairs = sent(document)
+    assert ("env:.:A_GH_TOKEN", "endpoint:GET:api.github.com/user") in pairs
+    assert ("env:.:A_GH_TOKEN", "endpoint:GET:api.github.com/repos/org/repo") in pairs
+    assert ("env:.:LAZY_GH_TOKEN", "endpoint:GET:api.github.com/user") in pairs
+    assert document["unresolved"] == []
