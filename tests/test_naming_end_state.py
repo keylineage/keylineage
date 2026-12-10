@@ -1442,3 +1442,85 @@ oai = OpenAI(api_key=os.environ["LLM_OAI_KEY"])
     res_empty_spans = end_state.build_end_state(root_mw, policy, policy.raw_toml)
     assert res_empty_spans.document["not_changed"][0]["status"] == "skipped"
     assert "no editable" in res_empty_spans.document["not_changed"][0]["detail"]
+
+
+def test_end_state_without_policy_uses_default_policy_and_omits_policy_flag_in_steps(
+    tmp_path, capfd
+):
+    root = write_tree(
+        tmp_path / "repo",
+        {
+            "job.py": 'key = dbutils.secrets.get("ml-scope", "pinecone-api-key")\n',
+            "app.py": 'import os\nk = os.environ["PINECONE__PROD__PROJECT_EDITOR"]\n',
+        },
+    )
+    copies_path = tmp_path / "copies.toml"
+    copies_path.write_text(
+        "[copies]\npinecone-prod = [\n"
+        '  "databricks:ml-scope/pinecone-api-key",\n'
+        '  "databricks:ml-scope/PINECONE__PROD__PROJECT_EDITOR",\n'
+        "]\n",
+        encoding="utf-8",
+    )
+    probe_doc = probed(
+        Tool(
+            secrets={
+                "ml-scope": [
+                    {"key": "pinecone-api-key"},
+                    {"key": "PINECONE__PROD__PROJECT_EDITOR"},
+                ]
+            }
+        ),
+        pause_seconds=0,
+    )
+    probe_path = tmp_path / "dbx.json"
+    probe_path.write_text(json.dumps(probe_doc), encoding="utf-8")
+
+    assert (
+        main(
+            [
+                "naming",
+                "plan",
+                root,
+                "--copies",
+                str(copies_path),
+                "--probe",
+                str(probe_path),
+                "--end-state",
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    captured = capfd.readouterr()
+    assert (
+        "using default naming policy: PROVIDER__INSTANCE__ROLE (optional __SUB_CATEGORY)"
+        in captured.err
+    )
+    doc = json.loads(captured.out)
+    assert doc["summary"]["already_compliant"] == 1
+    assert doc["summary"]["store_entries_moved"] == 1
+    commands = [step["command"] for step in doc["steps"] if step["command"]]
+    assert commands and all("--policy" not in cmd for cmd in commands)
+
+    # Text mode without --policy also succeeds and omits --policy from rendered steps
+    assert (
+        main(
+            [
+                "naming",
+                "plan",
+                root,
+                "--copies",
+                str(copies_path),
+                "--probe",
+                str(probe_path),
+                "--end-state",
+            ]
+        )
+        == 0
+    )
+    captured_text = capfd.readouterr()
+    assert "using default naming policy:" in captured_text.err
+    assert "Steps to get there" in captured_text.out
+    assert "--policy" not in captured_text.out

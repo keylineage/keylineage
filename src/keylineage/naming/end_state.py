@@ -450,7 +450,7 @@ def _shared_flags(
     names: Sequence[str],
     include_copies: bool = True,
 ) -> list[str]:
-    flags = ["--policy", policy_display]
+    flags = ["--policy", policy_display] if policy_display else []
     for pat in exclude:
         flags.extend(["--exclude", pat])
     for p in probe_displays:

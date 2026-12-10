@@ -115,6 +115,79 @@ def test_a_twin_that_cannot_be_relied_on_holds_its_old_entry_and_a_credential_na
     assert "is not a directory" in capfd.readouterr().err
 
 
+def test_purgeable_without_policy_uses_default_policy(made, tmp_path, capfd):
+    root, statement, _ = made
+    assert (
+        main(
+            [
+                "naming",
+                "purgeable",
+                root,
+                "--copies",
+                str(statement),
+                "--probe",
+                str(tmp_path / "dbx.json"),
+                "--avp-backend",
+                "vault",
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    captured = capfd.readouterr()
+    assert "using default naming policy:" in captured.err
+    doc = json.loads(captured.out)
+    assert doc["$keylineage"] == "naming-purgeable"
+    assert doc["held"] == 2
+
+    # Full `naming plan --entries` -> `naming apply` round-trip without --policy
+    plan_file = tmp_path / "entries-default.json"
+    assert (
+        main(
+            [
+                "naming",
+                "plan",
+                root,
+                "--entries",
+                "--credential",
+                LABEL,
+                "--copies",
+                str(statement),
+                "--probe",
+                str(tmp_path / "dbx.json"),
+                "--avp-backend",
+                "vault",
+                "--out",
+                str(plan_file),
+            ]
+        )
+        == 0
+    )
+    plan_cap = capfd.readouterr()
+    assert "using default naming policy:" in plan_cap.err
+    plan_hash = json.loads(plan_file.read_text(encoding="utf-8"))["plan_hash"]
+    assert (
+        main(
+            [
+                "naming",
+                "apply",
+                str(plan_file),
+                "--approve",
+                plan_hash,
+                "--root",
+                root,
+                "--probe",
+                str(tmp_path / "dbx.json"),
+                "--copies",
+                str(statement),
+            ]
+        )
+        == 0
+    )
+    assert "verified" in capfd.readouterr().out
+
+
 def test_a_runtime_read_of_the_secret_is_a_note_since_the_log_cannot_say_which_field(tmp_path):
     secret = {
         "id": "vault:[secret]ml/pinecone",
