@@ -1047,16 +1047,22 @@ def _url_pieces(
                 pieces.append(part_text)
         return pieces
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = _url_pieces(f, node.left, scope, depth + 1)
-        if left is not None:
-            pieces.extend(left)
-        else:
+        if isinstance(node.left, ast.Name | ast.Attribute):
             put_dynamic(node.left)
-        right = _url_pieces(f, node.right, scope, depth + 1)
-        if right is not None:
-            pieces.extend(right)
         else:
+            left = _url_pieces(f, node.left, scope, depth + 1)
+            if left is not None:
+                pieces.extend(left)
+            else:
+                put_dynamic(node.left)
+        if isinstance(node.right, ast.Name | ast.Attribute):
             put_dynamic(node.right)
+        else:
+            right = _url_pieces(f, node.right, scope, depth + 1)
+            if right is not None:
+                pieces.extend(right)
+            else:
+                put_dynamic(node.right)
         return pieces if any(isinstance(p, str) for p in pieces) else None
     if (
         isinstance(node, ast.Call)
@@ -2043,6 +2049,11 @@ def _generic_sdk(f: _File, node: ast.Call, scope: _Scope, called: str) -> None:
         if bare is not None and _is_safe_host(bare):
             host_name = bare.split(":", 1)[0].lower()
             break
+    if not host_name and node.args and not any(isinstance(arg, ast.Starred) for arg in node.args):
+        url_text, _ = _url(f, node.args[0], scope)
+        place = _place(url_text, None)
+        if place is not None:
+            host_name = place[0]
     routes = tuple(_routes_at(f, scope))
     for kw in node.keywords:
         if kw.arg is None:
@@ -2389,7 +2400,8 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
         called = f.dotted(node.func, scope)
         if called in SESSIONS:
             if called in HOST_SESSIONS:
-                host_str = _const_str(f, _argument(node, "host", 0), scope)
+                host_arg = _argument(node, "host", 0)
+                host_str = _const_str(f, host_arg, scope) or _safe_url_fallback(f, host_arg, scope)
                 if host_str is None:
                     base: str | None = ""
                 elif host_str.startswith(("https://", "http://")):

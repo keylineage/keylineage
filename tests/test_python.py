@@ -1657,6 +1657,12 @@ def test_audit_edge_cases_for_pygithub_username_and_url_fallbacks(tmp_path):
         # Username with password= must not be flagged as a hardcoded credential literal.
         g = Github("bot-username", password=os.environ["GH_PASS"])
 
+        # BinOp(+) URL concatenation must inline safe host and reject secret-named vars.
+        SAFE_HOST = "concat.abc.com"
+        API_KEY = "planted.secret.com"
+        requests.get("https://" + SAFE_HOST + "/v1", headers={"Authorization": os.environ["K0"]})
+        requests.get("https://" + API_KEY + "/v1", headers={"Authorization": os.environ["K_BAD"]})
+
         # Secret-named env var or credential-shaped path segments must not be inlined as URL fallbacks.
         SECRET_NAMED = os.getenv("API_SECRET_URL", "https://secret-named.example.com/v1")
         CRED_PATH = os.getenv("API_URL", "https://cred-path.example.com/sk-live-1234567890abcdef123456")
@@ -1672,14 +1678,17 @@ def test_audit_edge_cases_for_pygithub_username_and_url_fallbacks(tmp_path):
     assert edges(document, "value-in-code") == []
     assert sent(document) == [
         ("env:.:GH_PASS", "provider:github"),
+        ("env:.:K0", "endpoint:GET:concat.abc.com/v1"),
         ("env:.:K1", "operation:http:GET($API_SECRET_URL)"),
         ("env:.:K2", "operation:http:GET($API_URL)"),
         ("env:.:K3", "operation:http:GET($EQ_URL)"),
+        ("env:.:K_BAD", "operation:http:GET"),
     ]
     raw = to_json(document)
     assert "sk-live-1234567890abcdef123456" not in raw
     assert "PLANTEDVAL" not in raw
     assert "secret-named.example.com" not in raw
+    assert "planted.secret.com" not in raw
 
 
 def test_generic_third_party_sdk_fallback_and_local_module_exclusion(tmp_path):
@@ -1698,6 +1707,7 @@ def test_generic_third_party_sdk_fallback_and_local_module_exclusion(tmp_path):
                 'Mistral(api_key=os.environ["MISTRAL_API_KEY"])\n'
                 'Gitlab(private_token=os.environ["GITLAB_TOKEN"])\n'
                 'Gitlab(url="https://gitlab.corp.example.com", private_token=os.environ["CORP_GITLAB_TOKEN"])\n'
+                'Gitlab("https://pos.gitlab.example.com", private_token=os.environ["POS_GITLAB_TOKEN"])\n'
                 'JIRA(server="https://jira.corp.example.com", token_auth=os.environ["JIRA_TOKEN"])\n'
                 'NotionClient(auth=os.environ["NOTION_TOKEN"])\n'
                 'NotionClient(auth="literal-not-flagged")\n'
@@ -1714,6 +1724,7 @@ def test_generic_third_party_sdk_fallback_and_local_module_exclusion(tmp_path):
         ("env:.:JIRA_TOKEN", "host:jira.corp.example.com"),
         ("env:.:MISTRAL_API_KEY", "provider:mistral"),
         ("env:.:NOTION_TOKEN", "provider:notion-client"),
+        ("env:.:POS_GITLAB_TOKEN", "host:pos.gitlab.example.com"),
     ]
     assert edges(document, "value-in-code") == []
     assert document["unresolved"] == []

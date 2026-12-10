@@ -28,6 +28,7 @@ from keylineage.model import (
     Edge,
     Evidence,
     Facts,
+    GenericSdkCall,
     HeaderHelperMade,
     HeaderHelperUse,
     HttpKeyRef,
@@ -606,6 +607,11 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         ir_http_refs=[
             HttpKeyRef("repo1", "a.py", 3, "python", "urllib", "GET", "api.example.com", "/v1")
         ],
+        generic_sdk_calls=[
+            GenericSdkCall(
+                "repo1", "a.py", 4, "python", "gitlab", "gitlab", "Gitlab(token", "env:T", "A"
+            )
+        ],
         module_paths={"dir1": ("dir1", (("@/*", ("src/*",)),))},
         terraform_runs=[TerraformRun("infra1", "org1", "explicit", "wf1.yml", 1)],
         k8s_configmaps={
@@ -669,6 +675,11 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         ir_method_calls=[MethodCall("repo1", "b.py", 2, "python", "", "b.py:1:0", ("find",))],
         ir_http_refs=[
             HttpKeyRef("repo1", "b.py", 3, "python", "urllib", "POST", "api.example.com", "/v2")
+        ],
+        generic_sdk_calls=[
+            GenericSdkCall(
+                "repo1", "b.py", 4, "python", "jira", "jira", "JIRA(token_auth", "env:S", "B"
+            )
         ],
         module_paths={"dir2": (None, ())},
         terraform_runs=[TerraformRun("infra2", "org2", "explicit", "wf2.yml", 2)],
@@ -738,6 +749,7 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
     assert [s.sink_id for s in target.ir_sink_calls] == ["a.py:1:0", "b.py:1:0"]
     assert [m.receiver_symbol for m in target.ir_method_calls] == ["a.py:1:0", "b.py:1:0"]
     assert [r.path for r in target.ir_http_refs] == ["/v1", "/v2"]
+    assert [g.package for g in target.generic_sdk_calls] == ["gitlab", "jira"]
     assert [r.directory for r in target.terraform_runs] == ["infra1", "infra2"]
     assert [r[3] for r in target.k8s_configmap_refs] == ["cm1", "cm2"]
     assert [t.source for t in target.template_links] == ["a.ctmpl", "b.tmpl"]
