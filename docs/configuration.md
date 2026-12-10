@@ -864,6 +864,47 @@ What to know before you run it:
   which categories Datadog uses, whether an API delete revokes or removes a key, and whether a revoked key's
   name may be used again before its 7 days.
 
+### An Azure Entra ID application secret (`rotate plan azure-app-secret`)
+
+Entra ID application secrets and Azure Storage / AI account keys are rotated through `az` using the
+signed-in Azure CLI session. For `azure-app-secret`, `introduce` appends a new client secret beside
+the old one (`az ad app credential reset --append`) and stores it; `retire` deletes the old secret
+once consumers have switched.
+
+Required permissions for the signed-in principal:
+
+| Recipe | Phase | Minimum Entra ID / Azure RBAC permissions |
+|---|---|---|
+| `azure-app-secret` | `check` (`--check-permissions`) | Microsoft Graph `Application.Read.All` (or app owner) to read the app and service principal |
+| `azure-app-secret` | `introduce` / `retire` | Microsoft Graph `Application.ReadWrite.OwnedBy` (as app owner) or `Application.ReadWrite.All`, or Entra **Application Administrator** / **Cloud Application Administrator** role |
+| `azure-storage-key` | `introduce` / `retire` | `Microsoft.Storage/storageAccounts/listKeys/action` and `Microsoft.Storage/storageAccounts/regenerateKey/action` (e.g. **Storage Account Key Operator Service Role**) |
+| `azure-ai-key` | `introduce` / `retire` | `Microsoft.CognitiveServices/accounts/listKeys/action` and `Microsoft.CognitiveServices/accounts/regenerateKey/action` (e.g. **Cognitive Services Contributor**) |
+| Any recipe writing to `azure-kv:` | `introduce` | Key Vault **Secrets Officer** (RBAC) or Key Vault access policy `Secrets: Set` (and `Get` when copying across stores) |
+
+Endpoint pinning and preflight checks (`azure-app-secret` only):
+
+- `--azure-cloud NAME` pins the Azure CLI cloud (`AzureCloud`, `AzureUSGovernment`,
+  `AzureChinaCloud`, `AzureGermanCloud`) via `az cloud show`, verifying which authority and
+  Microsoft Graph endpoints `az` targets (`graph.microsoft.com`, `graph.microsoft.us`,
+  `microsoftgraph.chinacloudapi.cn`, `graph.microsoft.de`).
+- `--azure-tenant GUID` pins the Entra tenant via `az account show --query tenantId`.
+- `--check-permissions` adds read-only `az ad app show` and `az ad sp show` preflight steps so
+  `rotate check` verifies the login can reach the application and service principal in Microsoft
+  Graph before any secret is created.
+- At `rotate check` and `rotate apply`, `AZURE_AUTHORITY_HOST` and `AZURE_IDENTITY_AUTHORITY_HOST`
+  are checked: any non-HTTPS value or host outside Microsoft Entra authority hosts is refused.
+
+```sh
+keylineage rotate plan azure-app-secret --app-id APP_GUID --old-key OLD_KEY_GUID \
+  --azure-cloud AzureCloud --azure-tenant TENANT_GUID --check-permissions \
+  --store azure-kv:kv-prod/billing-client-secret --out entra.json
+keylineage rotate check entra.json
+keylineage rotate apply entra.json --approve HASH
+```
+
+`--azure-cloud`, `--azure-tenant`, and `--check-permissions` are `azure-app-secret`'s: other recipes
+refuse them.
+
 ### Between introduce and retire: Kubernetes (`rotate plan kubernetes-sync`)
 
 Once `introduce` has written the new key to Vault or AWS Secrets Manager, a cluster still holds the old

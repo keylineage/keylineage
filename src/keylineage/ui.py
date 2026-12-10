@@ -258,8 +258,8 @@ const COLUMNS = [
   ["Read at runtime", ["runtime-reader"]],
   ["The developer's shell", ["shell-env"]],
   ["Credentials", ["credential"]],
-  ["Sent to", ["provider", "host", "action", "mcp-server"]],
-  ["Endpoints", ["endpoint", "operation", "pinecone-index"]],
+  ["Sent to", ["provider", "host", "action", "mcp-server", "entra-app", "azure-permission"]],
+  ["Endpoints", ["endpoint", "operation", "pinecone-index", "azure-scope"]],
 ];
 // Files a name is set in that read, name and call nothing: they stand among the readers, and are not one.
 const doers = new Set(allEdges.filter((edge) => edge.kind !== "set-in").map((edge) => edge.src));
@@ -316,6 +316,9 @@ function label(node) {
     return prov && call ? prov + ": " + call : prov || call || node.id;
   }
   if (node.kind === "pinecone-index") return "pinecone index " + (a.host || a.name || "");
+  if (node.kind === "entra-app") return a.display_name || a.app_id || node.id;
+  if (node.kind === "azure-scope") return a.scope || node.id;
+  if (node.kind === "azure-permission") return (a.auth_kind ? a.auth_kind + ": " : "") + (a.permission || "") + (a.resource ? " on " + a.resource : "");
   if (node.kind === "k8s-secret") return (a.name || "") + (a.key ? " \\u00b7 " + a.key : "") + unit(a.unit);
   if (node.kind === "databricks-scope") return (a.workspace ? a.workspace + " \\u00b7 " : "") + (a.scope || "") + (a.outcome === "readable" ? "" : " (" + (a.outcome || "not asked") + ")");
   if (node.kind === "credential") return a.label || node.id;
@@ -700,7 +703,7 @@ function draw() {
 const LEAF_KINDS = new Set(["file", "route", "workload"]);
 const CONTAINER_EDGES = new Set(["in-scope", "in-mount", "in-store"]);
 const PARENT_EDGES = new Set(["part-of", "in-secret"]);
-const SINK_KINDS = new Set(["endpoint", "operation", "pinecone-index", "provider", "host", "action", "mcp-server"]);
+const SINK_KINDS = new Set(["endpoint", "operation", "pinecone-index", "provider", "host", "action", "mcp-server", "entra-app", "azure-scope", "azure-permission"]);
 function reach(start, table, end) {
   const seen = new Set([start]), found = new Set(), queue = [start];
   const forward = end === "dst";

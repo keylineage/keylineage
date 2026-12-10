@@ -9,6 +9,8 @@ from keylineage.audit import audit
 from keylineage.diff import diff
 from keylineage.readers import terraform
 from keylineage.scan import scan
+from keylineage.whouses import lists as whouses_lists
+from keylineage.whouses import who_uses
 
 READS = """
 data "aws_secretsmanager_secret_version" "db" {
@@ -502,3 +504,76 @@ def test_what_a_module_starts_to_manage_and_to_copy_is_said_by_the_diff(tmp_path
     added = diff(old, new).split("Added")[1]
     assert "  file:main.tf  manages  gh-secret:app:DB\n" in added
     assert "  gh-secret:app:DB  copied-from  aws-sm:prod/db\n" in added
+
+
+def test_terraform_entra_permissions_rbac_and_who_uses_linkage(tmp_path):
+    tf = """
+resource "azuread_application" "svc" {
+  display_name = "billing-svc"
+  required_resource_access {
+    resource_app_id = "00000003-0000-0000-c000-000000000000"
+    resource_access {
+      id   = "df021288-bdef-4463-88db-98f22de89214"
+      type = "Role"
+    }
+  }
+}
+
+resource "azuread_service_principal" "svc" {
+  client_id = azuread_application.svc.client_id
+}
+
+resource "azuread_application_password" "svc" {
+  application_id = azuread_application.svc.id
+}
+
+resource "azurerm_key_vault" "prod" {
+  name = "prod-kv"
+}
+
+resource "azurerm_key_vault_secret" "svc_secret" {
+  name         = "billing-client-secret"
+  value        = azuread_application_password.svc.value
+  key_vault_id = azurerm_key_vault.prod.id
+}
+
+resource "azurerm_role_assignment" "kv_reader" {
+  scope                = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/prod-kv"
+  role_definition_name = "Key Vault Secrets User"
+  principal_id         = azuread_service_principal.svc.object_id
+}
+
+resource "azurerm_key_vault_access_policy" "legacy" {
+  key_vault_id       = azurerm_key_vault.prod.id
+  object_id          = azuread_service_principal.svc.object_id
+  secret_permissions = ["Get", "List"]
+}
+"""
+    document = scan(write_tree(tmp_path / "t", {"main.tf": tf}))
+    edges = {(e["src"], e["kind"], e["dst"]) for e in document["edges"]}
+    assert ("azure-kv:prod-kv/billing-client-secret", "sent-to", "entra-app:tf.svc") in edges
+    assert (
+        "entra-app:tf.svc",
+        "allows",
+        "azure-permission:api-access:graph.microsoft.com:User.Read.All",
+    ) in edges
+    assert (
+        "azure-permission:api-access:graph.microsoft.com:User.Read.All",
+        "allows",
+        "host:graph.microsoft.com",
+    ) in edges
+    assert (
+        "entra-app:tf.svc",
+        "allows",
+        "azure-permission:rbac:/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/prod-kv:Key Vault Secrets User",
+    ) in edges
+    assert (
+        "azure-permission:rbac:/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/prod-kv:Key Vault Secrets User",
+        "allows",
+        "host:prod-kv.vault.azure.net",
+    ) in edges
+
+    text = "\n".join(whouses_lists(who_uses(document, "azure-kv:prod-kv/billing-client-secret")))
+    assert "sent to  entra-app:tf.svc" in text
+    assert "allows  azure-permission:api-access:graph.microsoft.com:User.Read.All" in text
+    assert "allows  host:prod-kv.vault.azure.net" in text

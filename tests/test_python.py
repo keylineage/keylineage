@@ -1300,7 +1300,7 @@ def test_the_table_of_clients_names_an_import_path_a_provider_and_its_key_parame
             and parameters
             and all(p.isidentifier() for p in parameters)
         )
-        assert position is None or position in (0, 1)
+        assert position is None or position in (0, 1, 2)
     assert python_reader.provider("pinecone").id == "provider:pinecone"
     assert python_reader.host("API.Example.COM").id == "host:api.example.com"
 
@@ -1481,3 +1481,71 @@ def test_mock_patch_in_a_test_is_no_patch_route_and_a_router_patch_still_is(tmp_
     assert [n["id"] for n in document["nodes"] if n["kind"] == "route"] == [
         "route:.:PATCH:/items/{id}"
     ]
+
+
+def test_azure_entra_client_secret_scopes_authority_and_downstream_client(tmp_path):
+    code = (
+        "import os\n"
+        "from azure.identity import ClientSecretCredential\n"
+        "from azure.keyvault.secrets import SecretClient\n"
+        "cred = ClientSecretCredential(\n"
+        "    tenant_id='11111111-1111-1111-1111-111111111111',\n"
+        "    client_id='22222222-2222-2222-2222-222222222222',\n"
+        "    client_secret=os.environ['AZURE_CLIENT_SECRET'],\n"
+        "    authority='https://login.microsoftonline.us',\n"
+        ")\n"
+        "cred.get_token('https://graph.microsoft.com/.default')\n"
+        "client = SecretClient(vault_url='https://prod-kv.vault.azure.net', credential=cred)\n"
+    )
+    document = scanned(tmp_path, code)
+    sent_pairs = set(sent(document))
+    assert ("env:.:AZURE_CLIENT_SECRET", "host:login.microsoftonline.us") in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "entra-app:22222222-2222-2222-2222-222222222222",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://graph.microsoft.com/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://prod-kv.vault.azure.net/.default",
+    ) in sent_pairs
+    edges = {(e["src"], e["kind"], e["dst"]) for e in document["edges"]}
+    assert (
+        "azure-scope:https://graph.microsoft.com/.default",
+        "allows",
+        "host:graph.microsoft.com",
+    ) in edges
+    assert (
+        "azure-scope:https://prod-kv.vault.azure.net/.default",
+        "allows",
+        "host:prod-kv.vault.azure.net",
+    ) in edges
+
+
+def test_azure_entra_computed_scope_is_unresolved_and_msal_scopes_are_extracted(tmp_path):
+    code = (
+        "import os\n"
+        "import msal\n"
+        "from azure.identity import ClientSecretCredential\n"
+        "def run(dynamic_scope):\n"
+        "    cred = ClientSecretCredential('t', 'c', os.environ['ENTRA_SECRET'])\n"
+        "    cred.get_token(dynamic_scope)\n"
+        "    app = msal.ConfidentialClientApplication(\n"
+        "        '33333333-3333-3333-3333-333333333333',\n"
+        "        client_credential=os.environ['MSAL_SECRET'],\n"
+        "    )\n"
+        "    app.acquire_token_for_client(scopes=['https://management.azure.com/.default'])\n"
+    )
+    document = scanned(tmp_path, code)
+    sent_pairs = set(sent(document))
+    assert (
+        "env:.:MSAL_SECRET",
+        "azure-scope:https://management.azure.com/.default",
+    ) in sent_pairs
+    assert any(
+        u["reader"] == "python.key-sent" and "get_token" in u["text"]
+        for u in document["unresolved"]
+    )

@@ -39,6 +39,7 @@ NEEDS = {
     "probe aws-secrets": ("aws",),
     "probe aws-secret-reads": ("aws",),
     "probe azure-keyvault": ("az",),
+    "probe azure-entra": ("az",),
     "probe gcp-secrets": ("gcloud",),
     "rotate aws-iam-key": ("aws",),
     "rotate azure-storage-key": ("az",),

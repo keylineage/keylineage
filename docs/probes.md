@@ -32,6 +32,7 @@ below.
 | `aws-secrets` | AWS Secrets Manager and SSM Parameter Store | `aws` | `secretsmanager:ListSecrets`, `ssm:DescribeParameters`; `ec2:DescribeRegions` with `--all-regions` | one request a second; `--region` or the profile's region |
 | `aws-secret-reads` | AWS CloudTrail (which secrets were read, and by whom) | `aws` | `cloudtrail:LookupEvents`, `sts:GetCallerIdentity` | at most 90 days; `--max-events` per region |
 | `azure-keyvault` | Azure Key Vault | `az` | list on each vault's secrets, for the vaults you want listed; a vault it cannot list is "not visible" | one request a second; `--max-vaults` (200 by default) |
+| `azure-entra` | Microsoft Entra ID applications, API permissions, and Azure RBAC assignments | `az` | `Application.Read.All` (Graph) and `Reader` on the subscription's RBAC assignments | one request a second; `--max-apps` (100 by default); reads metadata and expiry only, never secret hints or values |
 | `gcp-secrets` | Google Secret Manager | `gcloud` | `secretmanager.secrets.list`; `resourcemanager.projects.get` is optional | one request a second; `--location` for regional secrets |
 | `vault-kv` | HashiCorp Vault KV | `vault` | list on the KV paths; read on metadata with `--metadata` | 2,000 requests (default); 32 folders deep |
 | `vault-audit` | Vault's file audit log | a file you give it | none: Vault is not asked | reads `--log FILE` only |

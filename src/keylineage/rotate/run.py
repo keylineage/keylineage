@@ -20,11 +20,12 @@ import sys
 import tempfile
 import termios
 import time
+import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import IO
 
-from .. import settings, workdir
+from .. import entra, settings, workdir
 from ..model import _NOT_SHOWN, bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
@@ -110,6 +111,14 @@ CURL_UNSET = ("CURL_HOME", "SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "
 # A proxy named in HTTPS_PROXY is still used (docs/configuration.md). Nor a host or repository of the shell's, which
 # gh takes where a command names none (the logic re-check of #20): every gh command a plan runs names both.
 GH_UNSET = ("SSL_CERT_FILE", "SSL_CERT_DIR", "GH_HOST", "GH_REPO")
+AZ_UNSET = (
+    "AZURE_CLI_DISABLE_CONNECTION_VERIFICATION",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "AZURE_HTTP_LOGGING_ENABLE",
+)
 # The GitHub hosts this run's settings list, read once, before any step, by `github_refusal`: `_environment` gives gh
 # the enterprise tokens only for one of them, and reads the settings no more.
 LISTED: set[str] = set()
@@ -139,6 +148,9 @@ READS: dict[str, set[tuple[str, ...]]] = {
     },
     "az": {
         ("account", "show"),
+        ("cloud", "show"),
+        ("ad", "app", "show"),
+        ("ad", "sp", "show"),
         ("ad", "app", "credential", "list"),
         ("keyvault", "secret", "list"),
         ("storage", "account", "keys", "list"),
@@ -186,7 +198,7 @@ _ID = r"'[A-Za-z0-9-]{1,128}'"
 # Every query a recipe or a cleanup gives a read, as a shape (the audit of 2026-11-29, S7): a query that would print
 # a description, a tag or a policy is none of these.
 QUERIES = re.compile(
-    r"Account|Arn|Name|AccessKeyLastUsed\.LastUsedDate"
+    r"Account|Arn|Name|tenantId|name|appId|AccessKeyLastUsed\.LastUsedDate"
     rf"|AccessKeyMetadata\[\?AccessKeyId(?:!=|==){_ID}\]\.(?:AccessKeyId|Status) \| \[0\]"
     r"|join\(',', (?:sort\()?AccessKeyMetadata\[\]\.AccessKeyId\)?\)"
     rf"|\[\?displayName=={_ID}(?: \|\| displayName=={_ID})?\]\.keyId \| \[0\]"
@@ -607,6 +619,38 @@ def github_refusal(plan: Plan) -> str:
     return ""
 
 
+def azure_refusal(plan: Plan, environ: Mapping[str, str] | None = None) -> str:
+    """Refuse to run `az` commands when `AZURE_AUTHORITY_HOST` points outside Microsoft Entra authority hosts.
+
+    Args:
+        plan: Rotation plan to inspect for `az` commands.
+        environ: Optional environment mapping; defaults to `os.environ`.
+
+    Returns:
+        Refusal message if an ambient authority host variable is unsafe, else empty string.
+    """
+    has_az = any(
+        command[0] == "az"
+        for step in plan.steps
+        for command in (c for inner in (step, *step.undo) for c in inner.pipeline)
+    )
+    if not has_az:
+        return ""
+    env = os.environ if environ is None else environ
+    for var in ("AZURE_AUTHORITY_HOST", "AZURE_IDENTITY_AUTHORITY_HOST"):
+        raw = env.get(var, "").strip()
+        if not raw:
+            continue
+        parsed = urllib.parse.urlparse(raw if "://" in raw else f"https://{raw}")
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() != "https" or host not in entra.AUTHORITY_HOSTS:
+            return (
+                f"{var} names {bounded(raw)}: keylineage runs az only against Microsoft Entra "
+                "authority endpoints; unset it or point it at a Microsoft Entra cloud host"
+            )
+    return ""
+
+
 def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     """Build the subprocess environment for a rotation step command.
 
@@ -618,9 +662,15 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     environment would log the key.
     """
     curl = command[:1] == (http.PROGRAM,)
+    az = command[:1] == ("az",)
     given = {name for name in http.ADMIN_KEYS if curl and f"%{name}" in command}
     # No program a run starts writes TLS session keys (`http.KEY_LOG`).
-    unset = (http.ADMIN_KEYS - given) | {http.KEY_LOG} | (set(CURL_UNSET) if curl else set())
+    unset = (
+        (http.ADMIN_KEYS - given)
+        | {http.KEY_LOG}
+        | (set(CURL_UNSET) if curl else set())
+        | (set(AZ_UNSET) if az else set())
+    )
     unset |= _github_unset(command)
     # No trace of a tool's HTTP traffic, which would hold the value it carries, as `copies verify` runs its tools.
     # Nor what makes a program run other code, or read a Databricks bundle, first (`workdir.unsteered`).
@@ -1476,6 +1526,9 @@ def execute(
     """
     # Before anything else, a check's read too: a host the person running this has not listed is never asked.
     elsewhere = github_refusal(plan)
+    if elsewhere:
+        raise PlanError(elsewhere)
+    elsewhere = azure_refusal(plan)
     if elsewhere:
         raise PlanError(elsewhere)
     elsewhere = vault_refusal(plan, vault_asked(None))

@@ -15,7 +15,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
 
-from . import crossfile, deadcode, serving
+from . import crossfile, deadcode, entra, serving
 from .copies import READER as COPIES_READER
 from .copies import TAG, kind_of, label
 from .model import (
@@ -38,12 +38,14 @@ from .model import (
     attrs,
     aws_parameter,
     aws_secret,
+    azure_permission,
     azure_secret,
     bounded,
     credential,
     databricks_scope,
     databricks_stored,
     ends_as_key,
+    entra_app,
     external,
     file_node,
     gcp_secret,
@@ -61,6 +63,8 @@ from .readers.actions import organisation_secret
 from .readers.actions import secret as github_secret
 from .readers.python import _ENV_NAME, KEY_HEADERS
 from .readers.python import env as env_node
+from .readers.python import host as host_node
+from .readers.python import provider as provider_node
 from .readers.written import (
     GCP_LOCATION,
     GCP_PROJECT,
@@ -120,6 +124,7 @@ RETIRED = (
 )
 AWS_READER = "probe.aws-secrets"
 AZURE_READER = "probe.azure-keyvault"
+AZURE_ENTRA_READER = "probe.azure-entra"
 GCP_READER = "probe.gcp-secrets"
 VAULT_AUDIT_READER = "audit.vault"
 # On a KV version 2 mount, the paths that read no value: a first part of these, or `config` alone.
@@ -1815,6 +1820,110 @@ def _apply_azure(facts: Facts, probe: dict) -> list[dict[str, str]]:
     return gaps
 
 
+def _apply_azure_entra(facts: Facts, probe: dict) -> list[dict[str, str]]:
+    """Join an `azure-entra` probe's Graph/API permissions, RBAC assignments, and credential expiry."""
+    file = _told(probe.get("file"))
+    finished = _told(probe.get("finished_at"))
+    known_by_id: dict[str, Node] = {}
+    known_by_name: dict[str, list[Node]] = defaultdict(list)
+    for node in facts.nodes.values():
+        if node.kind != "entra-app":
+            continue
+        found = dict(node.attrs)
+        app_id = str(found.get("app_id", "")).lower()
+        if app_id:
+            known_by_id[app_id] = node
+        if disp := str(found.get("display_name", "")).strip().lower():
+            known_by_name[disp].append(node)
+
+    gaps: list[dict[str, str]] = []
+    prov_id = facts.node(provider_node("azure-entra"))
+
+    def attach_perm(
+        target_app_id: str,
+        auth_kind: str,
+        resource: str,
+        perm: str,
+        scope_str: str,
+        ep_host: str,
+        broad_seen: list[str],
+    ) -> None:
+        perm_node = azure_permission(auth_kind, resource, perm, scope=scope_str, host=ep_host)
+        perm_id = facts.node(perm_node)
+        shown = bounded(f"{auth_kind}: {perm}")
+        facts.edge(
+            Edge(target_app_id, perm_id, "allows"),
+            Evidence(file, 1, AZURE_ENTRA_READER, shown),
+        )
+        facts.edge(
+            Edge(perm_id, prov_id, "on"),
+            Evidence(file, 1, AZURE_ENTRA_READER, shown),
+        )
+        if ep_host:
+            facts.edge(
+                Edge(perm_id, facts.node(host_node(ep_host)), "allows", "", attrs(permission=perm)),
+                Evidence(file, 1, AZURE_ENTRA_READER, bounded(ep_host)),
+            )
+        if entra.is_broad_permission(auth_kind, perm, scope_str):
+            broad_seen.append(f"{perm} on {resource}")
+
+    for app in probe.get("apps", []):
+        app_id = str(app.get("app_id", "")).lower()
+        disp = str(app.get("display_name", "")).strip().lower()
+        matched = known_by_id.get(app_id)
+        if matched is None and disp and len(known_by_name.get(disp, ())) == 1:
+            matched = known_by_name[disp][0]
+        if matched is None:
+            continue
+        node_id = matched.id
+        facts.node(entra_app(app_id, str(app.get("display_name", "")), str(app.get("sp_id", ""))))
+        broad: list[str] = []
+        for req in app.get("required_resource_access", []):
+            res_name, res_host = entra.resolve_resource_app(str(req.get("resource_app_id", "")))
+            perm_name, _ = entra.resolve_graph_role(str(req.get("id", "")))
+            attach_perm(
+                node_id,
+                "api-access",
+                res_host or res_name or "entra-resource",
+                perm_name,
+                "",
+                res_host,
+                broad,
+            )
+        for role in (app.get("app_roles") or {}).get("entries", []):
+            perm_name, _ = entra.resolve_graph_role(str(role.get("app_role_id", "")))
+            res_disp = str(role.get("resource_display_name") or role.get("resource_id") or "entra")
+            res_host = "graph.microsoft.com" if perm_name != role.get("app_role_id") else ""
+            attach_perm(node_id, "app-role", res_disp, perm_name, "", res_host, broad)
+        for assign in (app.get("rbac") or {}).get("entries", []):
+            role_name = entra.resolve_rbac_role(str(assign.get("role", "")))
+            scope_str = str(assign.get("scope", ""))
+            ep_host = entra.host_for_arm_scope(scope_str)
+            attach_perm(node_id, "rbac", scope_str, role_name, scope_str, ep_host, broad)
+
+        if broad:
+            shown = ", ".join(sorted(set(broad))[:3])
+            gaps.append(
+                {
+                    "kind": "entra-broad-permission",
+                    "node": node_id,
+                    "detail": f"Entra app holds privileged or broad permissions: {bounded(shown)}",
+                }
+            )
+        creds = app.get("credentials") or []
+        if creds and finished:
+            expiries = [str(c.get("expires", "")) for c in creds]
+            if all(exp and exp < finished for exp in expiries):
+                gaps.append(
+                    {
+                        "kind": "not-usable",
+                        "node": node_id,
+                        "detail": "all client secrets on this Entra ID application are past their expiry date",
+                    }
+                )
+    return gaps
+
+
 def _apply_gcp(facts: Facts, probe: dict) -> list[dict[str, str]]:
     """Join what a probe of Google Secret Manager listed to what the files and code reference.
 
@@ -3366,6 +3475,8 @@ def link(
             gaps += _apply_aws(facts, probe)
         elif probe.get("kind") == "azure-keyvault":
             gaps += _apply_azure(facts, probe)
+        elif probe.get("kind") == "azure-entra":
+            gaps += _apply_azure_entra(facts, probe)
         elif probe.get("kind") == "gcp-secrets":
             gaps += _apply_gcp(facts, probe)
     gaps += _apply_databricks(

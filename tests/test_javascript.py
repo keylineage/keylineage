@@ -500,9 +500,9 @@ def test_every_known_client_sends_the_key_it_is_given_to_its_provider(
 
 
 def test_the_table_of_clients_holds_what_the_tests_take_it_to_hold():
-    assert len(CLIENTS) == 45 and len(CLIENT_CASES) == 67
+    assert len(CLIENTS) == 48 and len(CLIENT_CASES) == 71
     assert {name for name, _, _ in CLIENTS.values()} == {
-        "anthropic", "azure-openai", "cohere", "github", "google-genai", "groq", "huggingface", "langsmith", "mistral",
+        "anthropic", "azure-entra", "azure-openai", "cohere", "github", "google-genai", "groq", "huggingface", "langsmith", "mistral",
         "openai", "pinecone", "resend", "sendgrid", "slack", "snowflake", "stripe", "supabase", "twilio",
     }  # fmt: skip
     assert all(options or position is not None for _, options, position in CLIENTS.values())
@@ -3553,3 +3553,49 @@ def test_a_private_folder_of_next_serves_nothing():
         and next_path("app/api/_internal/x/route.ts", ".") is None
     )
     assert next_path("app/api/under_score/route.ts", ".") == "/api/under_score"
+
+
+def test_azure_entra_js_scopes_authority_and_downstream_client(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import { ClientSecretCredential } from "@azure/identity";
+        import { SecretClient } from "@azure/keyvault-secrets";
+        import { ConfidentialClientApplication } from "@azure/msal-node";
+
+        const cred = new ClientSecretCredential(
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+            process.env.AZURE_CLIENT_SECRET,
+            { authorityHost: "https://login.microsoftonline.us" }
+        );
+        cred.getToken("https://graph.microsoft.com/.default");
+        const kv = new SecretClient("https://prod-kv.vault.azure.net", cred);
+
+        const cca = new ConfidentialClientApplication({
+            auth: {
+                clientId: "33333333-3333-3333-3333-333333333333",
+                clientSecret: process.env.MSAL_CLIENT_SECRET,
+            }
+        });
+        cca.acquireTokenByClientCredential({ scopes: ["https://management.azure.com/.default"] });
+        """,
+    )
+    sent_pairs = set(sent(document))
+    assert ("env:.:AZURE_CLIENT_SECRET", "host:login.microsoftonline.us") in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "entra-app:22222222-2222-2222-2222-222222222222",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://graph.microsoft.com/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://prod-kv.vault.azure.net/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:MSAL_CLIENT_SECRET",
+        "azure-scope:https://management.azure.com/.default",
+    ) in sent_pairs

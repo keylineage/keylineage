@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import IO
 
-SCHEMA = "1.9"  # 1.9: the folders that hold a kustomization file are listed (`kustomizations`) (1.8: a Kustomize object a `namePrefix` or `nameSuffix` renames is listed (`kustomize.renamed`), and a plain `namespace:` is applied to what a kustomization takes in (1.7: a Pinecone index a client opens is a node of its own, `pinecone-index:HOST` (1.6: `--serves` joins an endpoint to the route that serves it (`served-by`), and the keys on the two sides are compared (1.5: a Kustomize base's files are read in the unit of each overlay that takes them in, so their nodes are named by that unit (1.4: an organisation's GitHub Actions secret is one entry, `gh-org-secret:HOST/OWNER:NAME`, not one for each repository (1.3: shell scripts, a workflow's env, Compose files, Dockerfiles and .env files are read; 1.2: a Databricks key a probe listed is named by its workspace))))))
+SCHEMA = "1.10"  # 1.10: Entra ID permissions, token scopes, and allowed Azure endpoints (entra-app, azure-scope, azure-permission) (1.9: the folders that hold a kustomization file are listed (`kustomizations`) (1.8: a Kustomize object a `namePrefix` or `nameSuffix` renames is listed (`kustomize.renamed`), and a plain `namespace:` is applied to what a kustomization takes in (1.7: a Pinecone index a client opens is a node of its own, `pinecone-index:HOST` (1.6: `--serves` joins an endpoint to the route that serves it (`served-by`), and the keys on the two sides are compared (1.5: a Kustomize base's files are read in the unit of each overlay that takes them in, so their nodes are named by that unit (1.4: an organisation's GitHub Actions secret is one entry, `gh-org-secret:HOST/OWNER:NAME`, not one for each repository (1.3: shell scripts, a workflow's env, Compose files, Dockerfiles and .env files are read; 1.2: a Databricks key a probe listed is named by its workspace)))))))
 # A Pinecone index's host, as Pinecone gives one: `NAME-SUFFIX.svc[.private].REGION.pinecone.io`
 # ("Target an index", docs.pinecone.io, read 2026-12-01). What the suffix encodes is not said, so a
 # host is matched whole and never taken apart.
@@ -837,6 +837,7 @@ class ClientUse:
             `import * as y`, a default import), and the first name of `call` may then be the export.
         call: The names after it, up to the call (`chat`, `completions`, `create`).
         routes: Each route of ours the call is made from, and how.
+        scopes: Literal Entra ID OAuth scopes extracted from token acquisition calls, when any.
     """
 
     repository: str
@@ -847,6 +848,7 @@ class ClientUse:
     name: str
     call: tuple[str, ...]
     routes: tuple[tuple[Node, str], ...] = ()
+    scopes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, order=True)
@@ -1373,6 +1375,75 @@ def pinecone_index(host: str = "", name: str = "") -> Node:
         f"pinecone-index:{host}" if host else f"pinecone-index:name:{name}",
         "pinecone-index",
         attrs(host=host, name=name),
+    )
+
+
+def entra_app(app_id: str, display_name: str = "", object_id: str = "") -> Node:
+    """An Entra ID application (client) identity that credentials and permissions belong to.
+
+    Args:
+        app_id: Application (client) GUID or Terraform identifier.
+        display_name: Human-readable application display name, when known.
+        object_id: Directory object GUID of the application or service principal, when known.
+
+    Returns:
+        The Entra application node (`entra-app:APP_ID`).
+    """
+    clean = app_id.strip().lower()
+    return Node(
+        f"entra-app:{clean}",
+        "entra-app",
+        attrs(app_id=clean, display_name=display_name.strip(), object_id=object_id.strip().lower()),
+    )
+
+
+def azure_scope(scope: str, resource: str = "", host: str = "") -> Node:
+    """An Entra ID OAuth scope or target resource URI requested or permitted for a token.
+
+    Args:
+        scope: The requested or permitted OAuth scope string (for example `https://graph.microsoft.com/.default`).
+        resource: Human-readable resource or API name.
+        host: Target endpoint hostname, when URL- or resource-backed.
+
+    Returns:
+        The Azure scope node (`azure-scope:SCOPE`).
+    """
+    clean = scope.strip()
+    return Node(
+        f"azure-scope:{clean}",
+        "azure-scope",
+        attrs(scope=clean, resource=resource.strip(), host=host.strip().lower()),
+    )
+
+
+def azure_permission(
+    auth_kind: str, resource: str, permission: str, scope: str = "", host: str = ""
+) -> Node:
+    """An Entra ID API permission, app role, RBAC role assignment, or Key Vault access policy.
+
+    Args:
+        auth_kind: Permission category (`rbac`, `app-role`, `api-access`, or `keyvault-policy`).
+        resource: Target resource name, app name, or ARM resource scope.
+        permission: Granted role name, Graph permission value, or Key Vault permission list.
+        scope: Canonical ARM scope or OAuth scope URI, when known.
+        host: Target Azure endpoint hostname, when known.
+
+    Returns:
+        The Azure permission node (`azure-permission:KIND:RESOURCE:PERMISSION`).
+    """
+    clean_kind = auth_kind.strip().lower()
+    clean_res = resource.strip()
+    clean_perm = permission.strip()
+    return Node(
+        f"azure-permission:{clean_kind}:{clean_res}:{clean_perm}",
+        "azure-permission",
+        attrs(
+            auth_kind=clean_kind,
+            resource=clean_res,
+            permission=clean_perm,
+            scope=scope.strip(),
+            host=host.strip().lower(),
+        ),
     )
 
 

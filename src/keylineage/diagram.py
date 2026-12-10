@@ -39,8 +39,14 @@ GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("kms", "Encryption keys (KMS, age, PGP)", ("kms-key",)),
     ("external", "Store not read", ("external",)),
     ("credentials", "Copies of one credential", ("credential",)),
-    ("called", "Endpoints and operations", ("endpoint", "operation", "pinecone-index")),
+    (
+        "called",
+        "Endpoints and operations",
+        ("endpoint", "operation", "pinecone-index", "azure-scope"),
+    ),
     ("shell_env", "The developer's shell", ("shell-env",)),
+    ("entra_apps", "Microsoft Entra ID applications", ("entra-app",)),
+    ("azure_permissions", "Azure Entra & RBAC permissions", ("azure-permission",)),
     ("sent", "Sent to", ("provider", "host", "action", "mcp-server")),
 )
 
@@ -137,6 +143,12 @@ def _node_label(node: dict) -> str:
         return f"{attrs.get('provider', '')}: {attrs.get('call', '')}"
     if kind == "pinecone-index":
         return f"pinecone index {attrs.get('host') or attrs.get('name', '')}"
+    if kind == "entra-app":
+        return str(attrs.get("display_name") or attrs.get("app_id", ""))
+    if kind == "azure-scope":
+        return str(attrs.get("scope", ""))
+    if kind == "azure-permission":
+        return f"{attrs.get('auth_kind', '')}: {attrs.get('permission', '')} on {attrs.get('resource', '')}"
     if kind == "databricks-scope":
         readable = (
             "" if attrs.get("outcome") == "readable" else f" ({attrs.get('outcome', 'not asked')})"

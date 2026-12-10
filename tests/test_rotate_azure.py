@@ -707,3 +707,82 @@ def test_two_secrets_of_the_plan_s_name_are_never_taken_one_for_the_other():
     results = {result.id: result for result in rotate_run.execute(Plan(plan.recipe, plan.phase, plan.inputs, (create,)), False, answer)}  # fmt: skip
     assert results["add-and-store/undo/find-the-new-secret"].status == "failed"
     assert not [command for command in ran if "delete" in command]
+
+
+def test_entra_preflight_cloud_tenant_and_permissions_pass_and_fail(
+    clouds, tmp_path, capfd, monkeypatch
+):
+    tenant = "22222222-2222-2222-2222-222222222222"
+    path, _ = planned(
+        tmp_path,
+        capfd,
+        *APP_SECRET,
+        "--store",
+        "azure-kv:kv-prod/rag-client-secret",
+        "--azure-cloud",
+        "AzureCloud",
+        "--azure-tenant",
+        tenant,
+        "--check-permissions",
+    )
+    assert main(["rotate", "check", str(path)]) == 0
+    out = capfd.readouterr().out
+    assert "ok       cloud-matches [read]: AzureCloud" in out
+    assert f"ok       tenant-matches [read]: {tenant}" in out
+    assert f"ok       app-readable [read]: {APP}" in out
+    assert f"ok       sp-readable [read]: {APP}" in out
+
+    # Cloud mismatch fails with clear guidance.
+    (clouds.az / "cloud").write_text("AzureUSGovernment")
+    assert main(["rotate", "check", str(path)]) == 1
+    out = capfd.readouterr().out
+    assert "failed   cloud-matches [read]: AzureUSGovernment (expected AzureCloud" in out
+    assert "az cloud set --name AzureCloud" in out
+    (clouds.az / "cloud").write_text("AzureCloud")
+
+    # Tenant mismatch fails with clear guidance.
+    (clouds.az / "tenant").write_text("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+    assert main(["rotate", "check", str(path)]) == 1
+    out = capfd.readouterr().out
+    assert "failed   tenant-matches [read]:" in out
+    assert f"az login --tenant {tenant}" in out
+    (clouds.az / "tenant").write_text(tenant)
+
+    # Permission failure on `ad app show` surfaces Entra Graph role guidance.
+    (clouds.az / "fail").write_text("show")
+    assert main(["rotate", "check", str(path)]) == 1
+    out = capfd.readouterr().out
+    assert "Application.ReadWrite.All" in out
+    (clouds.az / "fail").unlink()
+
+    # Ambient AZURE_AUTHORITY_HOST pointing outside Entra authority hosts is refused.
+    monkeypatch.setenv("AZURE_AUTHORITY_HOST", "https://evil.example.com")
+    assert main(["rotate", "check", str(path)]) == 1
+    err = capfd.readouterr().err
+    assert "Microsoft Entra authority endpoints" in err
+
+
+def test_entra_preflight_flags_are_refused_on_other_recipes(tmp_path, capsys):
+    assert (
+        main(
+            [
+                "rotate",
+                "plan",
+                "azure-storage-key",
+                "--resource-group",
+                GROUP,
+                "--account",
+                STORAGE_ACCOUNT,
+                "--in-use",
+                "key1",
+                "--store",
+                "azure-kv:kv-prod/k",
+                "--azure-cloud",
+                "AzureCloud",
+                "--out",
+                str(tmp_path / "bad.json"),
+            ]
+        )
+        == 1
+    )
+    assert "--azure-cloud is azure-app-secret's" in capsys.readouterr().err
