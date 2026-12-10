@@ -821,6 +821,7 @@ class ClientMade:
     name: str
     provider: str
     keys: tuple[tuple[str, str, str, str], ...] = ()
+    host_name: str = ""
 
 
 @dataclass(frozen=True, order=True)
@@ -1000,6 +1001,7 @@ class SinkCall:
     exported_as: str = ""
     has_star_args: bool = False
     stated_params: tuple[str, ...] = ()
+    host_name: str = ""
 
 
 @dataclass(frozen=True, order=True)
@@ -1035,6 +1037,23 @@ class HttpKeyRef:
     refs: tuple[tuple[str, str, str], ...] = ()
     routes: tuple[tuple[Node, str], ...] = ()
     op_name: str = ""
+
+
+@dataclass(frozen=True, order=True)
+class GenericSdkCall:
+    """A call to an uncataloged imported third-party SDK passing a traced credential read."""
+
+    repository: str
+    file: str
+    line: int
+    language: str
+    module: str
+    package: str
+    how: str
+    key_id: str
+    written: str
+    host_name: str = ""
+    routes: tuple[tuple[Node, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1147,6 +1166,7 @@ class Facts:
     ir_sink_calls: list[SinkCall] = field(default_factory=list)
     ir_method_calls: list[MethodCall] = field(default_factory=list)
     ir_http_refs: list[HttpKeyRef] = field(default_factory=list)
+    generic_sdk_calls: list[GenericSdkCall] = field(default_factory=list)
     # TypeScript: by the directory of each tsconfig.json or jsconfig.json, the directory bare module names are
     # resolved from (`baseUrl`, None when it states none) and its `paths`, each pattern with its targets as paths
     # from the tree's top.

@@ -2824,7 +2824,13 @@ def credential_sinks(document: Mapping[str, object]) -> set[str]:
             if (
                 (through.startswith("with ") and says_key(through[5:]))
                 or dst_kind in ("provider", "endpoint", "operation", "pinecone-index")
-                or (dst_kind == "host" and any(h in through.lower() for h in KEY_HEADERS))
+                or (
+                    dst_kind == "host"
+                    and (
+                        any(h in through.lower() for h in KEY_HEADERS)
+                        or (not through.lower().startswith("headers[") and "(" in through)
+                    )
+                )
             ):
                 sinks.add(src)
         elif kind in ("bound-to", "synced-from", "in-secret"):
@@ -3051,7 +3057,13 @@ def _mark_non_secrets(facts: Facts, non_secrets: Sequence[str] = ()) -> None:
             if (
                 (through.startswith("with ") and says_key(through[5:]))
                 or dst_kind in ("provider", "endpoint", "operation", "pinecone-index")
-                or (dst_kind == "host" and any(h in through.lower() for h in KEY_HEADERS))
+                or (
+                    dst_kind == "host"
+                    and (
+                        any(h in through.lower() for h in KEY_HEADERS)
+                        or (not through.lower().startswith("headers[") and "(" in through)
+                    )
+                )
             ):
                 credential_sinks.add(edge.src)
         elif edge.kind in ("bound-to", "synced-from", "in-secret"):

@@ -8,8 +8,11 @@ from pathlib import Path
 
 import pytest
 from conftest import edges, node_ids, write_tree
+from test_invariants import check
 
+from keylineage import crossfile
 from keylineage.lines import LineIndex
+from keylineage.model import Facts, GenericSdkCall
 from keylineage.readers import python as python_reader
 from keylineage.readers.python import CLIENTS, HTTP_CALLS, KEY_ATTRIBUTES
 from keylineage.readers.written import bound_name
@@ -1481,6 +1484,334 @@ def test_mock_patch_in_a_test_is_no_patch_route_and_a_router_patch_still_is(tmp_
     assert [n["id"] for n in document["nodes"] if n["kind"] == "route"] == [
         "route:.:PATCH:/items/{id}"
     ]
+
+
+def test_pygithub_clients_auth_wrappers_and_base_url_hosts(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        from github import Auth, Github, GithubIntegration
+        from github.MainClass import Github as MainGithub
+
+        CORP_URL = "https://corp.example.com/api/v3"
+
+        plain = Github(os.environ["PLAIN_GH_TOKEN"])
+        kw = Github(login_or_token=os.environ["KW_GH_TOKEN"])
+        token_auth = Auth.Token(os.environ["CORP_GH_TOKEN"])
+        corp = Github(auth=token_auth, base_url=CORP_URL)
+        corp.get_repo("org/internal")
+
+        public = MainGithub(
+            auth=Auth.Token(os.environ["PUBLIC_GH_TOKEN"]),
+            base_url="https://github.com/api/v3",
+        )
+        public.get_user()
+
+        login_client = Github(
+            auth=Auth.Login("bot", os.environ["LOGIN_GH_PASSWORD"]),
+            base_url="https://api.github.com",
+        )
+        app_auth = Auth.AppAuth(12345, os.environ["APP_PRIVATE_KEY"])
+        inst_client = Github(auth=app_auth.get_installation_auth(99))
+        wrapped_inst = Github(auth=Auth.AppInstallationAuth(app_auth, 100))
+        integ = GithubIntegration(12345, os.environ["INTEG_KEY"], base_url=CORP_URL)
+        dyn = Github(os.environ["DYN_GH_TOKEN"], base_url=os.environ["GH_BASE_URL"])
+        """,
+    )
+
+    assert sent(document) == [
+        ("env:.:APP_PRIVATE_KEY", "provider:github"),
+        ("env:.:CORP_GH_TOKEN", "operation:corp.example.com:get_repo"),
+        ("env:.:DYN_GH_TOKEN", "provider:github"),
+        ("env:.:INTEG_KEY", "host:corp.example.com"),
+        ("env:.:KW_GH_TOKEN", "provider:github"),
+        ("env:.:LOGIN_GH_PASSWORD", "host:api.github.com"),
+        ("env:.:PLAIN_GH_TOKEN", "provider:github"),
+        ("env:.:PUBLIC_GH_TOKEN", "operation:github.com:get_user"),
+    ]
+    assert sorted((e["src"], e["dst"]) for e in edges(document, "on")) == [
+        ("operation:corp.example.com:get_repo", "host:corp.example.com"),
+        ("operation:github.com:get_user", "host:github.com"),
+    ]
+    assert document["unresolved"] == []
+
+
+def test_pygithub_literal_inside_auth_wrapper_is_recorded_without_leaking_value(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        from github import Auth, Github
+
+        client = Github(
+            auth=Auth.Token("PLANTED-GH-TOKEN"),
+            base_url="https://corp.example.com/api/v3",
+        )
+        """,
+    )
+
+    assert [
+        (e["src"], e["dst"], e["evidence"][0]["text"]) for e in edges(document, "value-in-code")
+    ] == [("file:app.py", "host:corp.example.com", "Github(auth=<a literal>)")]
+    assert "PLANTED-GH-TOKEN" not in to_json(document)
+
+
+def test_pygithub_crossfile_client_and_config_with_base_url_hosts(tmp_path):
+    root = write_tree(
+        tmp_path,
+        {
+            "config.py": (
+                "import os\n"
+                "from github import Auth\n"
+                'GH_CORP_TOKEN = os.environ["GH_CORP_TOKEN"]\n'
+                'PUB_AUTH = Auth.Token(os.environ["GH_PUB_TOKEN"])\n'
+            ),
+            "clients.py": (
+                "import os\n"
+                "from github import Auth, Github\n"
+                'CORP_GH = Github(auth=Auth.Token(os.environ["EXPORTED_CORP_TOKEN"]), base_url="https://corp.example.com/api/v3")\n'
+            ),
+            "service.py": (
+                "from github import Auth, Github\n"
+                "from clients import CORP_GH\n"
+                "from config import GH_CORP_TOKEN, PUB_AUTH\n"
+                'CORP_GH.get_repo("org/app")\n'
+                'g1 = Github(auth=Auth.Token(GH_CORP_TOKEN), base_url="https://corp.example.com/api/v3")\n'
+                'g1.get_organization("org")\n'
+                'g2 = Github(auth=PUB_AUTH, base_url="https://github.com/api/v3")\n'
+                "g2.get_user()\n"
+            ),
+        },
+    )
+    document = scan(root)
+    check(document, str(root))
+
+    assert sent(document) == [
+        ("env:.:EXPORTED_CORP_TOKEN", "host:corp.example.com"),
+        ("env:.:EXPORTED_CORP_TOKEN", "operation:corp.example.com:get_repo"),
+        ("env:.:GH_CORP_TOKEN", "operation:corp.example.com:get_organization"),
+        ("env:.:GH_PUB_TOKEN", "operation:github.com:get_user"),
+    ]
+    assert sorted((e["src"], e["dst"]) for e in edges(document, "on")) == [
+        ("operation:corp.example.com:get_organization", "host:corp.example.com"),
+        ("operation:corp.example.com:get_repo", "host:corp.example.com"),
+        ("operation:github.com:get_user", "host:github.com"),
+    ]
+    assert document["unresolved"] == []
+
+
+def test_requests_resolves_safe_domain_ip_and_env_default_urls_without_leaking_secrets(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        import requests
+
+        HOST = "abc.com"
+        IP_HOST = "10.0.1.5:8080"
+        ENV_URL = os.getenv("ABC_URL", "https://abc.com/v1")
+        OR_URL = os.environ.get("FALLBACK_URL") or "https://fallback.abc.com"
+        ENV_HOST = os.environ.get("ABC_HOST", "api.abc.com")
+        BAD_USERINFO = os.getenv("LEAK_URL", "https://user:PLANTED-PASS@secret.example.com")
+        BAD_SECRET = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.PLANTEDSIGNATURE"
+
+        requests.get(f"https://{HOST}/items", headers={"Authorization": f"Bearer {os.environ['K1']}"})
+        requests.post(f"http://{IP_HOST}/ingest", headers={"X-API-Key": os.environ["K2"]})
+        requests.get(f"{ENV_URL}/records", headers={"Authorization": os.environ["K3"]})
+        requests.get(f"{OR_URL}/health", headers={"Authorization": os.environ["K4"]})
+        requests.get(f"https://{ENV_HOST}/v2", headers={"Authorization": os.environ["K5"]})
+        requests.get(BAD_USERINFO, headers={"Authorization": os.environ["K6"]})
+        requests.get(f"https://{BAD_SECRET}/v1", headers={"Authorization": os.environ["K7"]})
+        """,
+    )
+    check(document, str(tmp_path))
+
+    assert sent(document) == [
+        ("env:.:K1", "endpoint:GET:abc.com/items"),
+        ("env:.:K2", "endpoint:POST:10.0.1.5/ingest"),
+        ("env:.:K3", "endpoint:GET:abc.com/v1/records"),
+        ("env:.:K4", "endpoint:GET:fallback.abc.com/health"),
+        ("env:.:K5", "endpoint:GET:api.abc.com/v2"),
+        ("env:.:K6", "operation:http:GET($LEAK_URL)"),
+        ("env:.:K7", "operation:http:GET"),
+    ]
+    assert sorted((e["src"], e["dst"]) for e in edges(document, "on")) == [
+        ("endpoint:GET:abc.com/items", "host:abc.com"),
+        ("endpoint:GET:abc.com/v1/records", "host:abc.com"),
+        ("endpoint:GET:api.abc.com/v2", "host:api.abc.com"),
+        ("endpoint:GET:fallback.abc.com/health", "host:fallback.abc.com"),
+        ("endpoint:POST:10.0.1.5/ingest", "host:10.0.1.5"),
+        ("operation:http:GET", "provider:http"),
+        ("operation:http:GET($LEAK_URL)", "provider:http"),
+    ]
+    assert "PLANTED-PASS" not in to_json(document)
+    assert "PLANTEDSIGNATURE" not in to_json(document)
+
+
+def test_audit_edge_cases_for_pygithub_username_and_url_fallbacks(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        import requests
+        from github import Github
+
+        # Username with password= must not be flagged as a hardcoded credential literal.
+        g = Github("bot-username", password=os.environ["GH_PASS"])
+
+        # BinOp(+) URL concatenation must inline safe host and reject secret-named vars.
+        SAFE_HOST = "concat.abc.com"
+        API_KEY = "planted.secret.com"
+        requests.get("https://" + SAFE_HOST + "/v1", headers={"Authorization": os.environ["K0"]})
+        requests.get("https://" + API_KEY + "/v1", headers={"Authorization": os.environ["K_BAD"]})
+
+        # Secret-named env var or credential-shaped path segments must not be inlined as URL fallbacks.
+        SECRET_NAMED = os.getenv("API_SECRET_URL", "https://secret-named.example.com/v1")
+        CRED_PATH = os.getenv("API_URL", "https://cred-path.example.com/sk-live-1234567890abcdef123456")
+        EQ_PATH = os.getenv("EQ_URL", "https://eq-path.example.com/token=PLANTEDVAL")
+
+        requests.get(SECRET_NAMED, headers={"Authorization": os.environ["K1"]})
+        requests.get(CRED_PATH, headers={"Authorization": os.environ["K2"]})
+        requests.get(EQ_PATH, headers={"Authorization": os.environ["K3"]})
+        """,
+    )
+    check(document, str(tmp_path))
+
+    assert edges(document, "value-in-code") == []
+    assert sent(document) == [
+        ("env:.:GH_PASS", "provider:github"),
+        ("env:.:K0", "endpoint:GET:concat.abc.com/v1"),
+        ("env:.:K1", "operation:http:GET($API_SECRET_URL)"),
+        ("env:.:K2", "operation:http:GET($API_URL)"),
+        ("env:.:K3", "operation:http:GET($EQ_URL)"),
+        ("env:.:K_BAD", "operation:http:GET"),
+    ]
+    raw = to_json(document)
+    assert "sk-live-1234567890abcdef123456" not in raw
+    assert "PLANTEDVAL" not in raw
+    assert "secret-named.example.com" not in raw
+    assert "planted.secret.com" not in raw
+
+
+def test_generic_third_party_sdk_fallback_and_local_module_exclusion(tmp_path):
+    root = write_tree(
+        tmp_path,
+        {
+            "helpers.py": "def make_client(api_key):\n    return api_key\n",
+            "app.py": (
+                "import os\n"
+                "from mistralai import Mistral\n"
+                "from gitlab import Gitlab\n"
+                "from jira import JIRA\n"
+                "from notion_client import Client as NotionClient\n"
+                "from helpers import make_client\n"
+                "\n"
+                'Mistral(api_key=os.environ["MISTRAL_API_KEY"])\n'
+                'Gitlab(private_token=os.environ["GITLAB_TOKEN"])\n'
+                'Gitlab(url="https://gitlab.corp.example.com", private_token=os.environ["CORP_GITLAB_TOKEN"])\n'
+                'Gitlab("https://pos.gitlab.example.com", private_token=os.environ["POS_GITLAB_TOKEN"])\n'
+                'JIRA(server="https://jira.corp.example.com", token_auth=os.environ["JIRA_TOKEN"])\n'
+                'NotionClient(auth=os.environ["NOTION_TOKEN"])\n'
+                'NotionClient(auth="literal-not-flagged")\n'
+                'make_client(api_key=os.environ["LOCAL_HELPER_KEY"])\n'
+            ),
+        },
+    )
+    document = scan(root)
+    check(document, str(root))
+
+    assert sent(document) == [
+        ("env:.:CORP_GITLAB_TOKEN", "host:gitlab.corp.example.com"),
+        ("env:.:GITLAB_TOKEN", "provider:gitlab"),
+        ("env:.:JIRA_TOKEN", "host:jira.corp.example.com"),
+        ("env:.:MISTRAL_API_KEY", "provider:mistral"),
+        ("env:.:NOTION_TOKEN", "provider:notion-client"),
+        ("env:.:POS_GITLAB_TOKEN", "host:pos.gitlab.example.com"),
+    ]
+    assert edges(document, "value-in-code") == []
+    assert document["unresolved"] == []
+
+
+def test_safe_host_and_url_helpers_and_edge_branches(tmp_path):
+    assert not python_reader._is_safe_host("")
+    assert not python_reader._is_safe_host("bad_host.com")
+    assert not python_reader._is_safe_host("abc.com:0")
+    assert not python_reader._is_safe_host("abc.com:99999")
+    assert not python_reader._is_safe_host("abc.com:notaport")
+    assert not python_reader._is_safe_host("localhost")
+    assert not python_reader._is_safe_host(
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklm"
+    )
+    assert python_reader._is_safe_host("10.0.1.5:8080")
+    assert not python_reader._is_safe_host_or_url("https://localhost/v1")
+
+    root = write_tree(
+        tmp_path,
+        {
+            "pkg/__init__.py": "",
+            "app.py": (
+                "import os\n"
+                "import requests\n"
+                "from fastapi import FastAPI\n"
+                "from github import Auth, Github\n"
+                "from gitlab import Gitlab\n"
+                "from pkg.missing_sub import local_fn\n"
+                "\n"
+                "app = FastAPI()\n"
+                "\n"
+                "# Direct os.getenv fallback, non-env Or fallback, secret-named Or fallback, deep chain, BinOp(+) calls\n"
+                'u1 = os.getenv("DEEP_URL", "https://deep.abc.com")\n'
+                "u2 = u1\nu3 = u2\nu4 = u3\nu5 = u4\n"
+                'requests.get(f"{u5}/x", headers={"Authorization": os.environ["K_DEEP"]})\n'
+                'requests.get(os.getenv("DIRECT_URL", "https://direct.abc.com/v1"), headers={"Authorization": os.environ["K_DIR"]})\n'
+                'requests.get(other_url() or "https://or-other.abc.com/v1", headers={"Authorization": os.environ["K_OR1"]})\n'
+                'requests.get(os.environ.get("API_SECRET_URL") or "https://or-secret.abc.com/v1", headers={"Authorization": os.environ["K_OR2"]})\n'
+                'requests.get(get_base() + "/v1", headers={"Authorization": os.environ["K_LEFT"]})\n'
+                'requests.get("https://right.abc.com/" + get_path(), headers={"Authorization": os.environ["K_RIGHT"]})\n'
+                "\n"
+                "# Empty Auth.Token() and overly deep auth chain\n"
+                "Github(auth=Auth.Token())\n"
+                'a0 = Auth.Token(os.environ["K_AUTH_DEEP"])\n'
+                "a1 = a0\na2 = a1\na3 = a2\na4 = a3\na5 = a4\na6 = a5\na7 = a6\na8 = a7\n"
+                "Github(auth=a8)\n"
+                "\n"
+                "# Generic SDK: bare host, invalid bare host, **kwargs, local parent package, and route handler\n"
+                'Gitlab(host="bare.gitlab.example.com", private_token=os.environ["K_BARE"], **extra)\n'
+                'Gitlab(host="not-a-host", private_token=os.environ["K_BADHOST"])\n'
+                'local_fn(api_key=os.environ["K_LOCAL_PKG"])\n'
+                "\n"
+                '@app.get("/sync")\n'
+                "def sync():\n"
+                '    return Gitlab(private_token=os.environ["K_ROUTE"])\n'
+            ),
+        },
+    )
+    document = scan(root)
+    check(document, str(root))
+
+    assert ("env:.:K_DIR", "endpoint:GET:direct.abc.com/v1") in sent(document)
+    assert ("env:.:K_OR1", "endpoint:GET:or-other.abc.com/v1") in sent(document)
+    assert ("env:.:K_OR2", "operation:http:GET($API_SECRET_URL)") in sent(document)
+    assert ("env:.:K_RIGHT", "endpoint:GET:right.abc.com/{}") in sent(document)
+    assert ("env:.:K_BARE", "host:bare.gitlab.example.com") in sent(document)
+    assert ("env:.:K_BADHOST", "provider:gitlab") in sent(document)
+    assert ("env:.:K_ROUTE", "provider:gitlab") in sent(document)
+    assert not any(src == "env:.:K_LOCAL_PKG" for src, _ in sent(document))
+    assert ("route:.:GET:/sync", "provider:gitlab") in [
+        (e["src"], e["dst"]) for e in edges(document, "calls")
+    ]
+    assert "or-secret.abc.com" not in to_json(document)
+
+
+def test_resolve_generic_sdk_skips_empty_slug():
+    facts = Facts()
+    facts.generic_sdk_calls.append(
+        GenericSdkCall(
+            "r", "a.py", 1, "python", "___", "___", "f(token", "env:r:K", "os.environ[K]"
+        )
+    )
+    crossfile.resolve(facts)
+    assert facts.edges == {}
 
 
 def test_azure_entra_client_secret_scopes_authority_and_downstream_client(tmp_path):
