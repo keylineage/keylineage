@@ -58,7 +58,7 @@ from .model import (
     open_to_write,
     read_json,
 )
-from .naming import purge
+from .naming import end_state, purge
 from .progress import Progress
 from .readers import terraform as terraform_reader
 from .remote import api as remote_api
@@ -129,11 +129,17 @@ MAKING = {
 }
 
 
-def _load_graph(path: str) -> dict:
+def _load_graph(path: str, *, allow_projected: bool = True) -> dict:
     document = read_json(path, MAX_GRAPH_BYTES, "graph")
     # A probe record, an inventory or a plan is a keylineage document too, and none of them is a graph.
     if not isinstance(document, dict) or document.get(MARKER_KEY) != "graph":
         raise ValueError("the graph file is not a keylineage graph")
+    if "projected" in document and not isinstance(document["projected"], bool):
+        raise ValueError("the graph file's projected field must be true or false")
+    if not allow_projected and document.get("projected"):
+        raise ValueError(
+            "this graph is a projection (naming plan --end-state) and names twins that may not exist yet; a real scan graph is required"
+        )
     major = str(document.get("schema", "")).split(".", 1)[0]
     if major != SCHEMA.split(".", 1)[0]:
         raise ValueError(
@@ -257,7 +263,7 @@ def _find_copies(args: argparse.Namespace) -> int:
             document, _ = _scan(args.source, args, progress)
         else:
             progress.stage("reading the graph")
-            document = _load_graph(args.source)
+            document = _load_graph(args.source, allow_projected=False)
         found = copyfind.candidates(document, args.provider, args.entry, args.all)
     options = _read_options(args, copyfind.profiles(document))
     if not found:
@@ -339,7 +345,7 @@ def _classify_values(args: argparse.Namespace) -> int:
             document, _ = _scan(args.source, args, progress)
         else:
             progress.stage("reading the graph")
-            document = _load_graph(args.source)
+            document = _load_graph(args.source, allow_projected=False)
         found = classify_module.candidates(document, args.entry, args.all)
     options = _read_options(args, classify_module.profiles(document))
     if not found:
@@ -467,20 +473,66 @@ def _naming(args: argparse.Namespace) -> int:
     if args.naming_command == "plan":
         if not os.path.isdir(args.root):
             raise ValueError(f"{args.root} is not a directory")
+        if args.end_state:
+            if (
+                args.entries
+                or args.credential
+                or args.mode is not None
+                or args.scope is not None
+                or args.out
+            ):
+                raise ValueError(
+                    "--end-state shows the projected end state and writes no plan: --entries, --credential, --mode, --scope and --out do not apply"
+                )
+            policy = naming.load_policy(args.policy)
+            loaded = [probes.load(path) for path in args.probe]
+            with Progress(sys.stderr) as progress:
+                projected = end_state.build_end_state(
+                    args.root,
+                    policy,
+                    policy.raw_toml,
+                    names=args.name,
+                    exclude=args.exclude,
+                    probes=loaded,
+                    avp_backend=args.avp_backend,
+                    deploys=_deploys(args.deploys),
+                    copies=_copies(args.copies),
+                    progress=progress,
+                    rewrite_default_reads=args.rewrite_default_reads,
+                    rename_globals=args.rename_globals,
+                    root_display=args.root,
+                    policy_display=args.policy,
+                    probe_displays=args.probe,
+                    copies_display=args.copies,
+                )
+            if args.graph_out:
+                with open_to_write(args.graph_out) as handle:
+                    handle.write(to_json(projected.projected_graph))
+            fmt = args.format or "text"
+            sys.stdout.write(
+                end_state.end_state_to_json(projected)
+                if fmt == "json"
+                else end_state.render_end_state(projected)
+            )
+            return 0
+        if args.graph_out or args.format is not None:
+            raise ValueError("--graph-out and --format are only for --end-state")
         if args.entries != bool(args.credential):
             raise ValueError(
                 "--entries needs --credential LABEL, the credential whose entries' references move; --credential is only for --entries"
             )
         if args.entries and (
             args.name
-            or args.mode != "introduce"
-            or args.scope != "all"
+            or args.mode is not None
+            or args.scope is not None
             or args.rewrite_default_reads
             or args.rename_globals
         ):
             raise ValueError(
                 "--entries moves references to store entries, not names: --name, --mode, --scope, --rewrite-default-reads and --rename-globals do not apply"
             )
+        mode = args.mode or "introduce"
+        scope = args.scope or "all"
         policy = naming.load_policy(args.policy)
         loaded = [probes.load(path) for path in args.probe]
         with Progress(sys.stderr) as progress:
@@ -504,8 +556,8 @@ def _naming(args: argparse.Namespace) -> int:
                 policy,
                 policy.raw_toml,
                 names=args.name,
-                mode=args.mode,
-                scope=args.scope,
+                mode=mode,
+                scope=scope,
                 exclude=args.exclude,
                 probes=loaded,
                 avp_backend=args.avp_backend,
@@ -895,7 +947,7 @@ def _clean(args: argparse.Namespace) -> int:
             raise ValueError(NOT_LEFT_OUT)
         else:
             progress.stage("reading the graph")
-            document = _load_graph(args.source)
+            document = _load_graph(args.source, allow_projected=False)
         progress.stage("making the plan")
         plan, bindings = clean.plan(
             document,
@@ -1086,7 +1138,7 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
     for env, namespace in chain:
         path = graphs.get(env.name if env else "", graphs.get("", ""))
         if args.credential and path not in loaded:
-            loaded[path] = _load_graph(path)
+            loaded[path] = _load_graph(path, allow_projected=False)
             schema = str(loaded[path].get("schema", ""))
             minor = schema.partition(".")[2]
             # An older scan names renamed objects as their files do, and planned them so; and one before 1.9 does
@@ -1457,7 +1509,7 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
             )
         if args.by_hand and not args.credential:
             raise ValueError("--by-hand names a copy of the credential --credential names")
-        graph = _load_graph(args.graph) if args.graph else None
+        graph = _load_graph(args.graph, allow_projected=False) if args.graph else None
         options = vars(args)
         by_hand: list[str] = []
         listed: list[str] = []
@@ -2067,17 +2119,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     naming_plan.add_argument(
         "--mode",
-        default="introduce",
+        default=None,
         choices=naming.MODES,
-        help="introduce (dual-bind; code reads the new name and falls back to the old), retire (remove old), or atomic (single-PR)",
+        help="introduce (dual-bind; code reads the new name and falls back to the old), retire (remove old), or atomic (single-PR) (default: introduce)",
     )
     naming_plan.add_argument(
         "--scope",
-        default="all",
+        default=None,
         choices=naming.SCOPES,
-        help="which sites to edit: all, config, or code",
+        help="which sites to edit: all, config, or code (default: all)",
     )
     naming_plan.add_argument("--out", metavar="FILE", help="write the plan JSON to FILE")
+    naming_plan.add_argument(
+        "--end-state",
+        action="store_true",
+        help="dry run of the end state: show every key renamed, every store-entry twin (projected where absent), the projected graph diff, and ordered steps; writes no plan",
+    )
+    naming_plan.add_argument(
+        "--format",
+        default=None,
+        choices=("text", "json"),
+        help="with --end-state: how the output is printed (default: text)",
+    )
+    naming_plan.add_argument(
+        "--graph-out",
+        metavar="FILE",
+        help="with --end-state: write the projected graph JSON to FILE for `ui` and `diff` to read",
+    )
     naming_plan.add_argument(
         "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE
     )

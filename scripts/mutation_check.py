@@ -374,7 +374,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('js: a call with no method stated is any method', JS, '    if stated is None:\n        return "GET"', '    if stated is None:\n        return "*"'),
     ('js: a method that is no method is kept', JS, 'return text if _METHOD.fullmatch(text) else "*"', 'return text'),
     ('js: header names are matched by case', JS, '        ("headers", is_key_header),', '        ("headers", lambda n: n in {"Authorization", "X-API-Key"}),'),
-    ('js: a query key needs no query', JS, 'if named is not None and "?" in text and named[1].lower() in KEY_PARAMS:', 'if named is not None and named[1].lower() in KEY_PARAMS:'),
+    ('js: a query key needs no query', JS, 'if named is not None and "?" in text and is_key_param(named[1]):', 'if named is not None and is_key_param(named[1]):'),
     ('js: a query key need not end where the value starts', JS, '_QUERY_KEY = re.compile(r"[?&]([A-Za-z0-9_.-]{1,64})=$")', '_QUERY_KEY = re.compile(r"[?&]([A-Za-z0-9_.-]{1,64})=")'),
     ('js: axios options are always the second argument', JS, '_at(arguments, 2 if tail in body_first else 1)', '_at(arguments, 1)'),
     ('js: any library takes one object as the whole call', JS, 'config = _object(f, first, scope) if whole and tail in ("", "request") else None', 'config = _object(f, first, scope) if tail in ("", "request") else None'),
@@ -649,9 +649,9 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("audit: what the audit rests on is not printed", AUD, '    lines = [found["summary"], *found["rests_on"]]', '    lines = [found["summary"]]'),
     ("audit: what is in use is not printed", AUD, '    if found["in_use"]:\n        lines +=', '    if False:\n        lines +='),
     # Keys sent in a body, and the credential kinds a provider has retired.
-    ("body: a form body is not read in python", PY, '    for argument in ("params", *BODIES):\n        for name, value, value_scope in _dict_items(\n            f, _argument(call, argument), scope, at_line=at_line\n        ):', '    for argument in ("params",):\n        for name, value, value_scope in _dict_items(\n            f, _argument(call, argument), scope, at_line=at_line\n        ):'),
+    ("body: a form body is not read in python", PY, '    for argument in ("params", *BODIES):\n        found.extend(_body_keys(f, argument, _argument(call, argument), scope, at_line))', '    for argument in ("params",):\n        found.extend(_body_keys(f, argument, _argument(call, argument), scope, at_line))'),
     ("body: a client secret is not a key name", PY, '        "client_secret",\n        "refresh_token",\n        "client_assertion",\n', ''),
-    ("body: a body option is not read in javascript", JS, '    for argument, check in (\n        ("headers", is_key_header),\n        (query, lambda n: n.lower() in KEY_PARAMS),\n        *((body, lambda n: n.lower() in KEY_PARAMS) for body in bodies),\n    ):\n', '    for argument, check in (("headers", is_key_header), (query, lambda n: n.lower() in KEY_PARAMS)):\n'),
+    ("body: a body option is not read in javascript", JS, '    for argument, check in (\n        ("headers", is_key_header),\n        (query, is_key_param),\n        *((body, is_key_param) for body in bodies),\n    ):\n', '    for argument, check in (("headers", is_key_header), (query, is_key_param)):\n'),
     ("body: JSON.stringify is not seen through", JS, '        and _dotted(_ref(f, _called(_unwrap(node)), scope)) == "JSON.stringify"\n', '        and _dotted(_ref(f, _called(_unwrap(node)), scope)) == "JSON.parse"\n'),
     ("body: axios's second argument is not read", JS, "        apart = _sent_body(f, _at(arguments, 1), scope) if tail in body_first else []", "        apart = []"),
     ("body: fetch's body is not read", JS, '        _http(\n            f,\n            node,\n            scope,\n            shown,\n            method,\n            (_at(arguments, 0), scope),\n            options,\n            ("", ()),\n            None,\n            FETCH_BODIES,\n        )\n', '        _http(f, node, scope, shown, method, (_at(arguments, 0), scope), options, ("", ()), None)\n'),
@@ -4377,6 +4377,12 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("phase5: js dynamic URL drops env name from operation", JS, '        f"{method}(${url_env})"\n        if place is None and (url_env := _url_env_name(f, url[0], url[1]))', '        f"{method}"\n        if place is None and (url_env := _url_env_name(f, url[0], url[1]))'),
     ("phase5: crossfile HttpKeyRef drops dynamic-URL operation fallback", "src/keylineage/crossfile.py", '                if hr.host_name:\n                    target_node = endpoint(hr.method, hr.host_name, hr.path)', '                if True:\n                    target_node = endpoint(hr.method, hr.host_name, hr.path)'),
     ("phase5: crossfile cycle detection drops cached in_cycle error", "src/keylineage/crossfile.py", "            if key in in_cycle:\n                self.errors[key] = CYCLE\n                continue", "            if key in in_cycle:\n                continue"),
+    # Issue #48: naming plan --end-state
+    ("end-state: projected graph omits projected marker", "src/keylineage/naming/end_state.py", '    projected_graph["projected"] = True\n', ""),
+    ("end-state: clean.plan accepts projected graph", "src/keylineage/clean.py", '    if document.get("projected"):\n', "    if False:\n"),
+    ("end-state: guard.refusals accepts projected graph", "src/keylineage/rotate/guard.py", '    if document.get("projected"):\n', "    if False:\n"),
+    ("end-state: cli _load_graph ignores allow_projected=False", "src/keylineage/cli.py", '    if not allow_projected and document.get("projected"):', "    if False:"),
+    ("end-state: cli naming plan --end-state accepts incompatible flags", "src/keylineage/cli.py", "            if (\n                args.entries\n                or args.credential\n                or args.mode is not None\n                or args.scope is not None\n                or args.out\n            ):", "            if False:"),
 ]
 
 

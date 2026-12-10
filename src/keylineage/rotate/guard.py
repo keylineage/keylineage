@@ -79,6 +79,7 @@ class Lookup:
     """A graph indexed once, for asking `refusals` of many stores: each is then asked of its own records alone."""
 
     def __init__(self, document: dict) -> None:
+        self._projected = bool(document.get("projected"))
         self._writers: dict[str, list[dict]] = defaultdict(list)  # `manages` edges, by the entry
         self._sources: dict[str, list[dict]] = defaultdict(list)  # `copied-from` edges, by the copy
         self._aliases: dict[str, set[str]] = defaultdict(
@@ -110,6 +111,7 @@ class Lookup:
         aliases = sorted(self._aliases.get(store, ()))
         named = sorted({_same(store), _same(_bare(store)), *aliases})
         about = {
+            "projected": self._projected,
             "edges": [
                 edge
                 for name in named
@@ -141,6 +143,10 @@ def refusals(
     Returns:
         The reason each store may not be rotated in place; empty when none may not.
     """
+    if document.get("projected"):
+        return [
+            "this graph is a projection (naming plan --end-state) and names twins that may not exist yet; rotate plan --graph requires a graph from `keylineage scan`"
+        ]
     edges = document.get("edges", [])
     gaps = document.get("gaps", [])
     ids = [node["id"] for node in document.get("nodes", [])]

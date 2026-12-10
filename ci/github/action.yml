@@ -8,7 +8,7 @@
 #       steps:
 #         - uses: actions/checkout@v4
 #           with: {fetch-depth: 0}
-#         - uses: keylineage/keylineage/ci/github@v0.2.0
+#         - uses: keylineage/keylineage/ci/github@v0.2.1
 #
 # It scans the pull request's base and its head, and comments on what the change adds: a name code
 # reads that nothing binds (no-binding-read), a broken reference (not-in-store) or a binding nothing

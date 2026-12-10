@@ -1366,6 +1366,36 @@ keylineage naming purgeable DIR ... --format json --out purgeable.json   # a log
 - **Vault keeps versions.** The command removes the field from the latest version of the secret;
   earlier versions keep it until they are destroyed.
 
+### Previewing the end state (`naming plan --end-state`)
+
+Before starting any rename, `--end-state` runs a read-only projection of the whole result: every
+environment variable that would be renamed (after both `introduce` and `retire`, plus finishing any
+in-progress `retire`), every old Vault field or Databricks key and its standardized twin from the
+policy, what would not change and why, and the ordered commands that plan each step:
+
+```sh
+keylineage naming plan DIR --policy naming.toml --end-state
+keylineage naming plan DIR --policy naming.toml --end-state --format json --graph-out projected.json
+keylineage diff current.json projected.json
+keylineage ui projected.json --out projected.html
+```
+
+- **Changes nothing, writes no plan.** No file in the tree is modified, no vendor tool is run, no
+  secret value is read, and no `plan_hash` or plan file is emitted. Each step still needs its own
+  plan made against the tree as it is then.
+- **Projected twins.** Each Databricks twin is marked `exists` (listed by a `--probe`) or
+  `projected`; each Vault twin is marked `stated` (in `--copies`) or `projected`, since a Vault
+  probe cannot list a secret's fields without reading their values. Entries whose standardized name
+  or Vault mount cannot be determined without guessing are listed as not moved, with the reason.
+- **Projected graphs are refused by write commands.** `--graph-out FILE` writes the scanned graph
+  of an edited temporary copy marked `"projected": true`. Read-only views (`ui`, `diff`, `audit`,
+  `naming check`) accept it; `clean plan`, `rotate plan --graph`, `rotate plan kubernetes-sync --graph`,
+  `copies find`, and `classify` refuse it so nothing is removed, rotated, or probed on the strength
+  of a projection.
+- **Combining flags.** `--name`, `--rewrite-default-reads`, and `--rename-globals` apply to the
+  projection; `--mode`, `--scope`, `--out`, `--entries`, and `--credential` are refused with
+  `--end-state`.
+
 ## The known-key catalog
 
 keylineage ships a catalog of the environment variables that vendors' own SDKs read as a key: names such

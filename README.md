@@ -6,6 +6,8 @@
 
 > **Work in progress.** keylineage is early software, and it probably has many bugs nobody has caught yet. Check what it reports before you act on it, and take particular care with the commands that change things (`rotate`, `clean`, `naming apply`).
 
+![keylineage UI showing secret lineage from stores to endpoints for NIST_API_KEY](https://raw.githubusercontent.com/keylineage/keylineage/main/docs/images/ui-sample.jpg)
+
 ---
 
 ## Install

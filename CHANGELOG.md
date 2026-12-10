@@ -6,14 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-08
+
 ### Added
-- Declarative secret-loader config readers (issue #56):
+- **Shared taint & call-graph IR and cross-file fixpoint solver** (`crossfile.py`, `model.py`, `readers/python.py`, issue #66): intra- and inter-file dataflow/taint propagation across Python modules with fixpoint solving, integrated into `scan` and `audit`.
+- **Language-agnostic sink registry** (`sinks.toml`, `sinks.py`, issue #65): centralized declarative catalog of credential sinks (client constructors, connection calls, HTTP clients, and stdlib network sinks) across Python, JavaScript/TypeScript, Go, Java, Rust, and C++, with migration of Python and JS/TS readers.
+- **Phase 5 integration, dynamic-URL HTTP lineage, and monorepo guardrails** (issue #68): aligned providers and rotation recipes (`providers.toml`), wired UI operations, tracked dynamic-URL HTTP lineage across Python and JS/TS, and added monorepo performance guardrails.
+- **Cross-file HTTP session resolution** (`crossfile.py`, `readers/python.py`, `readers/javascript.py`, issue #54): resolves cross-file HTTP sessions, opaque HTTP headers/auth, cross-file header helpers, LangChain clients, and template/URI ingest across Python and JS/TS.
+- **Opt-in zero-custody remote value shape classification** (`classify.py`, `verify.py`, issue #50): added `keylineage classify [--read-values]` to classify ambiguous remote store entries using `verify.HASHER` in `classify` mode without bringing plaintext into `keylineage`.
+- **Transient literal shape tracking in config readers** (`appsettings.py`, `ecs.py`, `java.py`, `k8s.py`, `terraform.py`, issue #51): records literal shapes for transient configuration values in ECS, Azure App Service, Spring, Terraform, and Kubernetes ConfigMap readers.
+- **Multicore `scan` and `audit` worker pool** (`scan.py`, `cli.py`, issue #49): added `--jobs` / `-j` worker pool support to speed up file scanning across `scan`, `audit`, `who-uses`, `explain`, `diagram`, and `ui`.
+- **Declarative secret-loader config readers (issue #56)**:
   - **Vault Agent HCL & Consul Template** (`vault_agent.py`, `vault_template.py`): reads Vault Agent HCL configs (`.hcl`), tracks `vault { address, namespace }` scope and `template` stanzas (`source`/`contents`/`destination`), and resolves Go/Consul `secret` / `with secret` template lookups (including HCL-escaped `\"...\"` and optional `version=N`) across target template files.
   - **HashiCorp Nomad jobspecs** (`nomad.py`): reads `.nomad` and `.nomad.hcl` jobspecs, models `nomad-task` nodes across job/group/task hierarchy, inherits `vault` stanza scope (`namespace`, `policies`), and resolves `template` stanzas (`env = true` bindings vs rendered files).
   - **Teller** (`teller.py`): reads `.teller.yml` / `.teller.yaml` across `providers` (`aws_secretsmanager`, `aws_ssm`, `hashicorp_vault`, `google_secretmanager`, `azure_keyvault`, `dotenv`) and `maps`, binding env names via `env` or `maps.keys` (`==` identity or explicit mapping) and recording whole-secret mentions for bulk syncs.
   - **Summon** (`summon.py`): reads `secrets.yml` / `secrets.yaml` with `!var` / `!file` / `!str` YAML tags, infers provider (`aws-sm`, `aws-ssm`, `gcp-sm`, `azure-kv`, `vault`, `env`, or repository default) from `summon.provider` / `SUMMON_PROVIDER` or path shape, and records `ENV` bindings and file writes.
   - **SOPS** (`sops.py`): reads `.sops.yaml` / `.sops.yml` creation rules (`kms`, `gcp_kms`, `azure_kv`, `age`, `pgp`, `hc_vault_transit`) and SOPS-encrypted YAML/JSON/dotenv/Kubernetes Secret files; extracts `encrypted-with` edges to KMS/key nodes and `sops_ciphertext` guards prevent `ENC[AES256_GCM,...]` from being misclassified as plaintext literals in `k8s`, `places`, `java`, `ecs`, `appsettings`, and `mcp`.
 - `rotate plan pinecone-api-key --link-names` writes the new key under its standardized name beside every store, not only Vault and Databricks: a secret of the same Key Vault, spelled with `-` for `_` (`PINECONE--PROD--PROJECT-EDITOR`), since Key Vault takes no `_`; a secret or parameter on the same AWS path, account and region; a secret of the same GitHub repository. A Secrets Manager twin is a new secret, made with `create-secret` under the old secret's KMS key; before anything is made, the plan reads that key and that no secret of the twin's name is there. A parameter twin keeps the old parameter's KMS key and tier, and a GitHub twin is read back by its name. A store that would not take the name has no twin, and is listed under `not_linked`: a secret named by its ARN, a Key Vault name over 127 characters, a parameter led by `aws` or `ssm`, a GitHub name led by `GITHUB_`. `rotate check` runs the two new reads, `secretsmanager list-secrets` of one name and `describe-secret` for its KMS key alone, and no other shape of them. Plans that write no such twin are unchanged.
+
+### Changed
+- **UI improvements** (`ui.py`, `examples/sample.ui.html`, issue #52, PR #64, PR #72): filtered non-secret configuration env vars and store entries from the default UI view, scoped the "Show non-secrets" toggle to selected repositories while distinguishing Config entries, placed templated config files to the left of Stores, improved column ordering, added type-only rotation recipes, and refined URL/host filtering and clean pathing.
+
+### Fixed
+- **Google Secret Manager under `--link-names`**: `gcp-sm` stores no longer receive an `aws-sm` twin under `rotate plan --link-names`.
+- **Non-secret classification**: preserved real credentials (names ending in URL/URI/DSN/WEBHOOK/ENDPOINT/HOST/CONNECTION_STRING, `[naming.keys]` entries, `*_PASSWORD`, `NODE_ENV`/`APP_ENV`, and `synced-from` copies) from being hidden as non-secret configuration.
 
 ## [0.2.0] - 2026-12-06
 
