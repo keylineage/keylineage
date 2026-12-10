@@ -70,6 +70,7 @@ _REMEDIATION: dict[str, str] = {
     "no-binding-read": "Bind this name in deployment configuration, or pass `--deploys DIR=REPOSITORY` if manifests live elsewhere.",
     "no-source-read": "Identify what populates this Kubernetes Secret (operator, chart render `--rendered`, or another repository).",
     "multiple-bindings": "Review each listed binding; multiple bindings are expected when separate environments bind the same name.",
+    "entra-broad-permission": "Review the Entra ID identity's RBAC and Microsoft Graph permissions and scope them to least privilege.",
     "config-in-secrets": "Move plain non-secret configuration out of the secret store into regular config or Actions variables.",
 }
 
