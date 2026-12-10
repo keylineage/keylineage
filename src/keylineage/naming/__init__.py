@@ -18,11 +18,13 @@ from .plan import (
     render_plan,
 )
 from .policy import (
+    DEFAULT_POLICY_TOML,
     KeyRule,
     Policy,
     PolicyError,
     Schema,
     assemble,
+    default_policy,
     load_policy,
     load_policy_bytes,
     normalize_segment,
@@ -32,6 +34,7 @@ from .policy import (
 from .spans import EditSpan, ManualHit, apply_spans
 
 __all__ = (
+    "DEFAULT_POLICY_TOML",
     "MODES",
     "SCOPES",
     "ApplyResult",
@@ -54,6 +57,7 @@ __all__ = (
     "check_json",
     "check_text",
     "collect_repo_words",
+    "default_policy",
     "evaluate",
     "load_plan",
     "load_policy",
