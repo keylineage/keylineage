@@ -1160,14 +1160,6 @@ def _in_header_all(
     return _dedupe_reads(collected)
 
 
-def _in_header(
-    f: _File, value: ast.expr, scope: _Scope, depth: int = 0
-) -> tuple[str, Node | None, str] | None:
-    """The first read inside a header's value."""
-    results = _in_header_all(f, value, scope, depth)
-    return results[0] if results else None
-
-
 def _const_str(f: _File, node: ast.expr | None, scope: _Scope, depth: int = 0) -> str | None:
     """A string literal, or a single-assigned variable / `self.<attr>` holding one."""
     if node is None or depth >= MAX_HOPS:
@@ -1674,20 +1666,6 @@ def _sent_all(
         )
         sent_ids.append(node_read.id)
     return sent_ids
-
-
-def _sent(
-    f: _File,
-    at: ast.AST,
-    target: Node,
-    how: str,
-    key: ast.expr,
-    scope: _Scope,
-    in_header: bool = False,
-) -> str | None:
-    """Record where one key argument goes, returning the first key id (or '' for literal, None when unrecorded)."""
-    sent_ids = _sent_all(f, at, target, how, key, scope, in_header)
-    return sent_ids[0] if sent_ids else None
 
 
 def _routes_at(f: _File, scope: _Scope | None) -> list[tuple[Node, str]]:
@@ -2871,19 +2849,16 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
             writes.extend((val, fn_scope) for val in fn_scope.all_bindings.get(gname, []))
     for node, scope in visited:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            body_scope = fn_scopes.get(id(node))
-            if body_scope is not None:
-                is_fn_top = scope is f.module
-                is_fn_method = scope.cls is not None and scope.owner is None
-                if is_fn_top or is_fn_method:
-                    returns = _returns_of(node)
-                    if returns:
-                        fn_key = (None if is_fn_top else id(scope.cls), node.name)
-                        f.fn_returns[fn_key] = (
-                            None
-                            if fn_key in f.fn_returns
-                            else [(ret, body_scope) for ret in returns]
-                        )
+            body_scope = fn_scopes[id(node)]
+            is_fn_top = scope is f.module
+            is_fn_method = scope.cls is not None and scope.owner is None
+            if is_fn_top or is_fn_method:
+                returns = _returns_of(node)
+                if returns:
+                    fn_key = (None if is_fn_top else id(scope.cls), node.name)
+                    f.fn_returns[fn_key] = (
+                        None if fn_key in f.fn_returns else [(ret, body_scope) for ret in returns]
+                    )
             args = node.args
             if args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg:
                 continue
@@ -2897,7 +2872,7 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
             if not (is_top or is_method):
                 continue
             returned = _single_return(node)
-            if returned is not None and body_scope is not None:
+            if returned is not None:
                 key = (None if is_top else id(scope.cls), node.name)
                 f.helpers[key] = None if key in f.helpers else (returned, body_scope)
     # Local dict mutations (`d["Authorization"] = ...`, `d.update(...)`) for plain non-session dicts.
@@ -4107,12 +4082,10 @@ def _ir_extract_expr(
             refs.update(p_ref)
             any_dyn = any_dyn or p_dyn
         return tuple(sorted(sources)), tuple(sorted(refs)), any_dyn and not sources and not refs
-    followed_all = [item for item in _follow_all(f, expr, scope) if item[1] is not None]
+    followed_all = [(n, how) for _, n, how in _follow_all(f, expr, scope) if n is not None]
     if followed_all:
         ir_sources: list[IrSource] = []
-        for _, read_node, how in followed_all:
-            if read_node is None:
-                continue
+        for read_node, how in followed_all:
             reader = (
                 READER_SETTINGS
                 if "." in how and not how.startswith("os.") and not how.startswith("dbutils.")
@@ -4487,8 +4460,6 @@ def _emit_ir_bindings(
             )
         )
     for gname in sorted(f.global_writes):
-        if module.bound.get(gname) is not None:
-            continue
         sources, _, _ = _ir_extract_expr(f, ast.Name(id=gname, ctx=ast.Load()), module)
         if sources:
             _append_binding(f, gname, 1, sources, ())
@@ -4513,11 +4484,13 @@ def _emit_ir_bindings(
                     is_composite=_flatten_string_expr(rets[0]) is not None,
                 )
         else:
-            agreed = _agree_all(f, [(r, fn_scope) for r in rets], 0, frozenset())
+            agreed = [
+                (n, how)
+                for _, n, how in _agree_all(f, [(r, fn_scope) for r in rets], 0, frozenset())
+                if n is not None
+            ]
             ir_srcs: list[IrSource] = []
-            for _, read_node, how in agreed:
-                if read_node is None:
-                    continue
+            for read_node, how in agreed:
                 reader = (
                     READER_SETTINGS
                     if "." in how and not how.startswith("os.") and not how.startswith("dbutils.")

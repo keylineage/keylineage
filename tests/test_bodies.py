@@ -485,3 +485,151 @@ def run():
         and e["evidence"][0]["text"] == "httpx.post(data[code]=<a literal>)"
         for e in edges(document, "value-in-code")
     )
+
+
+def test_token_exchange_and_tracing_edge_branches(tmp_path):
+    code = """
+import json
+import os
+import urllib.request
+import requests
+import some_third_party_sdk
+
+_OPAQUE_GLOBAL = None
+_CYCLIC_GLOBAL = None
+
+
+def _mutate_opaque():
+    global _OPAQUE_GLOBAL
+    _OPAQUE_GLOBAL += "x"
+
+
+def _write_uninitialized_global():
+    global _NO_MODULE_INIT
+    _NO_MODULE_INIT = os.getenv("A_UNINIT_GLOBAL")
+
+
+def _write_uninitialized_global_again():
+    global _NO_MODULE_INIT
+    _NO_MODULE_INIT = os.getenv("A_UNINIT_GLOBAL")
+
+
+def _write_cyclic_global():
+    global _CYCLIC_GLOBAL
+    _CYCLIC_GLOBAL = _read_cyclic_global()
+
+
+def _read_cyclic_global():
+    return _CYCLIC_GLOBAL
+
+
+def _self_recursive():
+    return _self_recursive()
+
+
+def _or_unresolved(a, b):
+    return a or b
+
+
+def _mint_via_urlopen():
+    req = urllib.request.Request(
+        "https://auth.example.com/oauth/token",
+        headers={"X-API-Key": os.getenv("A_URLOPEN_KEY")},
+    )
+    return json.loads(urllib.request.urlopen(req).read())["access_token"]
+
+
+def _mint_via_urlopen_dynamic(dynamic_url):
+    return json.loads(urllib.request.urlopen(dynamic_url).read())["access_token"]
+
+
+def _mint_via_session_send():
+    sess = requests.Session()
+    req = requests.Request(
+        "POST",
+        "https://auth.example.com/oauth/token",
+        data={"client_secret": os.getenv("A_SEND_SECRET")},
+    )
+    return sess.send(req).json()["access_token"]
+
+
+def _mint_duplicate_reads():
+    resp = requests.post(
+        "https://auth.example.com/oauth/token",
+        data={
+            "grant_type": "authorization_code",
+            "client_secret": os.getenv("A_DUP_SECRET"),
+            "code": os.getenv("A_DUP_SECRET"),
+        },
+    ).json()
+    return resp["access_token"]
+
+
+class TokenService:
+    def _get_token(self):
+        resp = requests.post(
+            "https://auth.example.com/oauth/token",
+            data={"client_secret": os.getenv("A_METHOD_SECRET")},
+        ).json()
+        return resp["access_token"]
+
+    def call_api(self):
+        requests.get(
+            "https://api.github.com/method",
+            headers={"Authorization": f"Bearer {self._get_token()}"},
+        )
+
+
+def exercise_edges(param_dict, cond, dyn_env, p1, p2):
+    # Unbound param, non-HTTP call, dict literal, and deep subscript chain in _unwrap_token_exchange:
+    t_param = param_dict["access_token"]
+    t_non_http = dict()["access_token"]
+    t_dict_lit = {"access_token": "x"}["access_token"]
+    t_deep = param_dict["a"]["b"]["c"]["d"]["e"]["f"]["g"]["h"]["i"]["access_token"]
+    # None-only IfExp, failing BoolOp(Or), cycle guards (fn, var, global, header):
+    t_none_if = None if cond else None
+    t_or_fail = p1 or p2
+    v_a = v_b
+    v_b = v_a
+    h_a = f"Bearer {h_b}"
+    h_b = f"Bearer {h_a}"
+    for tok in (
+        t_param,
+        t_non_http,
+        t_deep,
+        t_none_if,
+        t_or_fail,
+        _self_recursive(),
+        v_a,
+        _OPAQUE_GLOBAL,
+        _CYCLIC_GLOBAL,
+        _mint_via_urlopen_dynamic(dyn_env),
+    ):
+        pass
+    requests.get("https://api.github.com/e1", headers={"Authorization": f"Bearer {t_param}"})
+    requests.get("https://api.github.com/e2", headers={"Authorization": f"Bearer {t_non_http}"})
+    requests.get("https://api.github.com/e2b", headers={"Authorization": f"Bearer {t_dict_lit}"})
+    requests.get("https://api.github.com/e3", headers={"Authorization": f"Bearer {t_deep}"})
+    requests.get("https://api.github.com/e4", headers={"Authorization": f"Bearer {t_none_if}"})
+    requests.get("https://api.github.com/e5", headers={"Authorization": f"Bearer {t_or_fail}"})
+    requests.get("https://api.github.com/e6", headers={"Authorization": f"Bearer {_self_recursive()}"})
+    requests.get("https://api.github.com/e7", headers={"Authorization": f"Bearer {v_a}"})
+    requests.get("https://api.github.com/e8", headers={"Authorization": h_a})
+    requests.get("https://api.github.com/e9", headers={"Authorization": f"Bearer {_OPAQUE_GLOBAL}"})
+    requests.get("https://api.github.com/e10", headers={"Authorization": f"Bearer {_CYCLIC_GLOBAL}"})
+    requests.get("https://api.github.com/e11", headers={"Authorization": f"Bearer {_mint_via_urlopen_dynamic(dyn_env)}"})
+    # Working paths:
+    requests.get("https://api.github.com/u1", headers={"Authorization": f"Bearer {_mint_via_urlopen()}"})
+    requests.get("https://api.github.com/u2", headers={"Authorization": f"Bearer {_mint_via_session_send()}"})
+    requests.get("https://api.github.com/u3", headers={"Authorization": f"Bearer {_mint_duplicate_reads()}"})
+    requests.get("https://api.github.com/u4", headers={"Authorization": f"Bearer {_NO_MODULE_INIT}"})
+    # Computed env key passed to generic 3rd-party SDK (traced[1] is None):
+    some_third_party_sdk.Client(api_key=os.environ[dyn_env])
+"""
+    document = scanned(tmp_path, code, "edges.py")
+    pairs = {(src, dst) for src, dst, _ in sent(document)}
+    assert ("A_URLOPEN_KEY", "endpoint:GET:api.github.com/u1") in pairs
+    assert ("A_SEND_SECRET", "endpoint:GET:api.github.com/u2") in pairs
+    assert ("A_DUP_SECRET", "endpoint:GET:api.github.com/u3") in pairs
+    assert ("A_UNINIT_GLOBAL", "endpoint:GET:api.github.com/u4") in pairs
+    assert ("A_METHOD_SECRET", "endpoint:GET:api.github.com/method") in pairs
