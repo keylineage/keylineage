@@ -546,7 +546,12 @@ client = Pinecone(api_key=os.environ["PINECONE_API_KEY"])
     )
     doc2 = json.loads(capfd.readouterr().out)
     statuses = {e["old"]: e["twin_status"] for e in doc2["entries"]}
-    assert statuses["databricks:ml-scope/pinecone-api-key"] == "exists"
+    assert any(
+        old.startswith("databricks:[")
+        and old.endswith("]ml-scope/pinecone-api-key")
+        and st == "exists"
+        for old, st in statuses.items()
+    )
     assert statuses["vault:[secret]ml/pinecone#api_key"] == "stated"
     # No "Create the projected twin entries" step when all twins already exist/are stated.
     assert all(step["command"] for step in doc2["steps"])
@@ -1164,3 +1169,276 @@ def test_end_state_vault_probe_avp_copies_conflicts_and_empty_tree(tmp_path: Pat
     doc_old_only = json.loads(capfd.readouterr().out)
     assert doc_old_only["entries"][0]["twin_status"] == "projected"
     assert doc_old_only["entries"][0]["credential"] == "pc"
+
+
+def test_end_state_multi_field_vault_multi_server_multi_cred_and_empty_spans(
+    tmp_path: Path, capfd, monkeypatch
+) -> None:
+    # 1. Multi-field Vault secret: two fields in the same Vault secret bound to two different env vars
+    #    must not cross-contaminate each other via `in-secret` to the parent Vault secret.
+    multi_eso = """\
+apiVersion: external-secrets.io/v1beta1
+kind: SecretStore
+metadata:
+  name: vault-backend
+spec:
+  provider:
+    vault:
+      server: https://vault.example.com
+      path: secret
+      version: v2
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: shared-secret
+spec:
+  secretStoreRef:
+    name: vault-backend
+    kind: SecretStore
+  target:
+    name: shared-k8s-secret
+  data:
+    - secretKey: PC_KEY
+      remoteRef:
+        key: ml/pinecone
+        property: pc_field
+    - secretKey: OAI_KEY
+      remoteRef:
+        key: ml/pinecone
+        property: oai_field
+"""
+    multi_k8s = """\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: multi
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          env:
+            - name: VECTOR_STORE_PC
+              valueFrom:
+                secretKeyRef:
+                  name: shared-k8s-secret
+                  key: PC_KEY
+            - name: LLM_OAI_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: shared-k8s-secret
+                  key: OAI_KEY
+"""
+    multi_app = """\
+import os
+from openai import OpenAI
+from pinecone import Pinecone
+
+pc = Pinecone(api_key=os.environ["VECTOR_STORE_PC"])
+oai = OpenAI(api_key=os.environ["LLM_OAI_KEY"])
+"""
+    root_mf = write_tree(
+        tmp_path / "mf",
+        {
+            "app.py": multi_app,
+            "eso.yaml": multi_eso,
+            "deploy.yaml": multi_k8s,
+        },
+    )
+    (tmp_path / "mf" / ".git").mkdir()
+    policy_path = _write_policy(tmp_path)
+    policy_mf = tmp_path / "policy-mf.toml"
+    policy_mf.write_text(
+        POLICY_TOML
+        + '\n[naming.schemas.openai]\nsegments = ["provider", "project", "role"]\n'
+        + '[naming.keys.LLM_OAI_KEY]\nrole = "project_editor"\n',
+        encoding="utf-8",
+    )
+    vault_probe_1 = tmp_path / "vault1.json"
+    vault_probe_1.write_text(json.dumps(VAULT_PROBE), encoding="utf-8")
+
+    # Also test two Vault servers probing the same mount/key: both servers stay distinct, and stating a twin
+    # on server `prod` leaves server `eu`'s twin as `projected` rather than `stated`.
+    vault_probe_2_doc = {
+        **VAULT_PROBE,
+        "server": "eu",
+        "address": "https://vault-eu.example.com:8200",
+    }
+    vault_probe_2 = tmp_path / "vault2.json"
+    vault_probe_2.write_text(json.dumps(vault_probe_2_doc), encoding="utf-8")
+    copies_vault_servers = tmp_path / "copies-vault-servers.toml"
+    copies_vault_servers.write_text(
+        "[copies]\n"
+        'team-pc = ["vault:[prod][secret]ml/pinecone#pc_field", '
+        '"vault:[prod][secret]ml/pinecone#PINECONE__DEFAULT__PROJECT_EDITOR", '
+        '"vault:[eu][secret]ml/pinecone#pc_field"]\n',
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "naming",
+                "plan",
+                root_mf,
+                "--policy",
+                str(policy_mf),
+                "--probe",
+                str(vault_probe_1),
+                "--probe",
+                str(vault_probe_2),
+                "--copies",
+                str(copies_vault_servers),
+                "--end-state",
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    doc_mf = json.loads(capfd.readouterr().out)
+    assert doc_mf["entries_not_moved"] == []
+    by_old = {e["old"]: e for e in doc_mf["entries"]}
+    assert by_old["vault:[prod][secret]ml/pinecone#pc_field"]["twin_status"] == "stated"
+    assert by_old["vault:[eu][secret]ml/pinecone#pc_field"]["twin_status"] == "projected"
+    assert (
+        by_old["vault:[secret]ml/pinecone#oai_field"]["twin"]
+        == "vault:[secret]ml/pinecone#OPENAI__DEFAULT__PROJECT_EDITOR"
+    )
+    assert by_old["vault:[secret]ml/pinecone#oai_field"]["twin_status"] == "projected"
+    assert any("--out entries-team-pc-plan.json" in step["command"] for step in doc_mf["steps"])
+
+    # 2. Multi-workspace Databricks with host-qualified `--copies` twins (one per workspace)
+    #    must not falsely collide, and hostless code references merge into host-qualified entries.
+    job_json = json.dumps(
+        {
+            "name": "job",
+            "new_cluster": {
+                "spark_env_vars": {"PINECONE_API_KEY": "{{secrets/ml-scope/pinecone-api-key}}"}
+            },
+        },
+        indent=2,
+    )
+    root_mw = write_tree(
+        tmp_path / "mw",
+        {
+            "job.py": 'import os\nfrom pinecone import Pinecone\nclient = Pinecone(api_key=os.environ["PINECONE_API_KEY"])\n',
+            "databricks/job.json": job_json + "\n",
+        },
+    )
+    (tmp_path / "mw" / ".git").mkdir()
+    twin_name = "PINECONE__DEFAULT__PROJECT_EDITOR"
+    probe_ws1 = probed(
+        Tool(secrets={"ml-scope": [{"key": "pinecone-api-key"}, {"key": twin_name}]}),
+        pause_seconds=0,
+    )
+    probe_ws2 = probed(
+        Tool(secrets={"ml-scope": [{"key": "pinecone-api-key"}]}),
+        pause_seconds=0,
+    )
+    probe_ws2["host"] = "second.cloud.databricks.com"
+    probe_ws2["workspace"] = "second-ws"
+    ws1_host = probe_ws1["host"]
+    ws1_path = tmp_path / "ws1.json"
+    ws2_path = tmp_path / "ws2.json"
+    ws1_path.write_text(json.dumps(probe_ws1), encoding="utf-8")
+    ws2_path.write_text(json.dumps(probe_ws2), encoding="utf-8")
+    copies_mw = tmp_path / "copies-mw.toml"
+    copies_mw.write_text(
+        "[copies]\n"
+        f'pc = ["databricks:[{ws1_host}]ml-scope/pinecone-api-key", '
+        f'"databricks:[{ws1_host}]ml-scope/{twin_name}", '
+        '"databricks:[second.cloud.databricks.com]ml-scope/pinecone-api-key", '
+        f'"databricks:[second.cloud.databricks.com]ml-scope/{twin_name}"]\n',
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "naming",
+                "plan",
+                root_mw,
+                "--policy",
+                str(policy_path),
+                "--probe",
+                str(ws1_path),
+                "--probe",
+                str(ws2_path),
+                "--copies",
+                str(copies_mw),
+                "--end-state",
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    doc_mw = json.loads(capfd.readouterr().out)
+    assert doc_mw["entries_not_moved"] == []
+    mw_statuses = {e["old"]: e["twin_status"] for e in doc_mw["entries"]}
+    assert mw_statuses[f"databricks:[{ws1_host}]ml-scope/pinecone-api-key"] == "exists"
+    assert (
+        mw_statuses["databricks:[second.cloud.databricks.com]ml-scope/pinecone-api-key"]
+        == "projected"
+    )
+
+    # Also exercise host-qualified `--copies` with a hostless reference (no Databricks probe).
+    assert (
+        main(
+            [
+                "naming",
+                "plan",
+                root_mw,
+                "--policy",
+                str(policy_path),
+                "--copies",
+                str(copies_mw),
+                "--end-state",
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    doc_mw_no_probe = json.loads(capfd.readouterr().out)
+    assert len(doc_mw_no_probe["entries"]) == 2
+
+    # 3. Entry belonging to multiple credentials (host-qualified + hostless in `--copies`)
+    #    is deterministically reported as `not-projected`.
+    copies_multi_cred = tmp_path / "copies-multi-cred.toml"
+    copies_multi_cred.write_text(
+        "[copies]\n"
+        f'cred-b = ["databricks:[{ws1_host}]ml-scope/pinecone-api-key", "aws-sm:prod/b"]\n'
+        'cred-a = ["databricks:ml-scope/pinecone-api-key", "aws-sm:prod/a"]\n',
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "naming",
+                "plan",
+                root_mw,
+                "--policy",
+                str(policy_path),
+                "--probe",
+                str(ws1_path),
+                "--copies",
+                str(copies_multi_cred),
+                "--end-state",
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    doc_mc = json.loads(capfd.readouterr().out)
+    assert len(doc_mc["entries_not_moved"]) == 1
+    assert doc_mc["entries_not_moved"][0]["credential"] == "cred-a,cred-b"
+    assert "several credentials" in doc_mc["entries_not_moved"][0]["detail"]
+
+    # 4. `collect_key_plan_edits` returning no spans and no blockers records `skipped` instead of crashing.
+    policy = load_policy_bytes(policy_path.read_bytes())
+    monkeypatch.setattr(end_state, "collect_key_plan_edits", lambda *a, **kw: ([], [], []))
+    res_empty_spans = end_state.build_end_state(root_mw, policy, policy.raw_toml)
+    assert res_empty_spans.document["not_changed"][0]["status"] == "skipped"
+    assert "no editable" in res_empty_spans.document["not_changed"][0]["detail"]

@@ -72,7 +72,7 @@ def _store_links(
     dict[str, set[str]],
     dict[str, set[str]],
     dict[str, set[str]],
-    dict[str, str],
+    dict[str, list[str]],
     set[tuple[str, str, str]],
 ]:
     """Index env-to-store links, `copy-of` credentials, `in-secret` placements, and Databricks probe keys."""
@@ -110,12 +110,22 @@ def _store_links(
             for target in k8s_stores.get(k8s_id, ()):
                 store_envs[target].add(env_id)
 
-    # Propagate env links across `in-secret` (e.g. `databricks:scope/key` <-> `databricks:[ws]scope/key`).
-    for src, dsts in in_secret.items():
-        envs = set(store_envs.get(src, ())) | {e for dst in dsts for e in store_envs.get(dst, ())}
-        if envs:
+    vault_mounts = {
+        nid
+        for nid, n in nodes.items()
+        if n.get("kind") == "vault" and not (n.get("attrs") or {}).get("field") and "[" in nid
+    }
+
+    # Propagate env links across same-entry `in-secret` aliases (e.g. `databricks:scope/key` <->
+    # `databricks:[ws]scope/key`), never through a multi-field Vault secret container.
+    for src, dsts in sorted(in_secret.items()):
+        same_entry_dsts = [dst for dst in sorted(dsts) if dst not in vault_mounts]
+        envs = set(store_envs.get(src, ())) | {
+            e for dst in same_entry_dsts for e in store_envs.get(dst, ())
+        }
+        if envs and same_entry_dsts:
             store_envs[src].update(envs)
-            for dst in dsts:
+            for dst in same_entry_dsts:
                 store_envs[dst].update(envs)
 
     # Propagate env links across copies of the same credential.
@@ -129,16 +139,11 @@ def _store_links(
             if cred_envs.get(label):
                 store_envs[node_id].update(cred_envs[label])
 
-    vault_mounts = {
-        nid: nid
-        for nid, n in nodes.items()
-        if n.get("kind") == "vault" and not (n.get("attrs") or {}).get("field") and "[" in nid
-    }
-    in_secret_vault: dict[str, str] = {}
-    for src, dsts in in_secret.items():
-        for dst in dsts:
-            if dst in vault_mounts:
-                in_secret_vault[src] = dst
+    in_secret_vault: dict[str, list[str]] = {}
+    for src, dsts in sorted(in_secret.items()):
+        mounts = sorted(dst for dst in dsts if dst in vault_mounts)
+        if mounts:
+            in_secret_vault[src] = mounts
 
     listed_dbx = {
         (str(attrs.get("workspace")), str(attrs.get("scope")), str(attrs.get("key")))
@@ -155,7 +160,7 @@ def _collect_store_candidates(
     store_envs: dict[str, set[str]],
     cred_of: dict[str, set[str]],
     in_secret: dict[str, set[str]],
-    in_secret_vault: dict[str, str],
+    in_secret_vault: dict[str, list[str]],
 ) -> tuple[list[tuple[Entry, set[str], set[str]]], list[dict]]:
     """Discover old Vault fields and Databricks keys from `--copies` and graph references."""
     nodes = {str(n["id"]): n for n in document.get("nodes", [])}
@@ -168,6 +173,7 @@ def _collect_store_candidates(
 
     candidates: dict[str, tuple[Entry, set[str], set[str]]] = {}
     by_bare: dict[tuple[str, ...], list[str]] = defaultdict(list)
+    hostless_meta: dict[tuple[str, ...], tuple[set[str], set[str]]] = {}
     unplaced: list[dict] = []
 
     def _add(entry: Entry, envs: set[str], creds: set[str]) -> None:
@@ -180,20 +186,37 @@ def _collect_store_candidates(
             return
         bare = _entry_key_without_host(entry)
         existing_specs = by_bare.get(bare, [])
-        # Merge hostless (`--copies` without `[host]`) with a matching entry, keeping distinct hosts separate.
-        for existing_spec in existing_specs:
-            prev_entry, prev_envs, prev_creds = candidates[existing_spec]
-            if not prev_entry.place[0] or not entry.place[0]:
-                prev_envs.update(envs)
-                prev_creds.update(creds)
+        if not entry.place[0]:
+            h_envs, h_creds = hostless_meta.setdefault(bare, (set(), set()))
+            h_envs.update(envs)
+            h_creds.update(creds)
+            if existing_specs:
+                for existing_spec in existing_specs:
+                    _, prev_envs, prev_creds = candidates[existing_spec]
+                    prev_envs.update(envs)
+                    prev_creds.update(creds)
                 return
+        else:
+            merged_envs = set(envs)
+            merged_creds = set(creds)
+            if bare in hostless_meta:
+                h_envs, h_creds = hostless_meta[bare]
+                merged_envs.update(h_envs)
+                merged_creds.update(h_creds)
+            # Upgrade any hostless placeholder to this host-qualified entry while keeping distinct hosts separate.
+            hostless_specs = [s for s in existing_specs if not candidates[s][0].place[0]]
+            for hostless_spec in hostless_specs:
+                _, prev_envs, prev_creds = candidates.pop(hostless_spec)
+                merged_envs.update(prev_envs)
+                merged_creds.update(prev_creds)
+                existing_specs.remove(hostless_spec)
+            envs = merged_envs
+            creds = merged_creds
         candidates[entry.spec] = (entry, set(envs), set(creds))
         by_bare[bare].append(entry.spec)
 
-    # 1. Stated entries in `--copies` always stay in scope (hostless entries first so probes merge into them).
-    for node_id, labels in sorted(
-        cred_of.items(), key=lambda item: (1 if "[" in item[0].split(":", 1)[1] else 0, item[0])
-    ):
+    # 1. Stated entries in `--copies` always stay in scope.
+    for node_id, labels in sorted(cred_of.items()):
         if (entry := entries_module.parse_entry(node_id)) is not None:
             _add(entry, set(store_envs.get(node_id, ())), set(labels))
 
@@ -246,9 +269,10 @@ def _collect_store_candidates(
         if entries_module._standardized(policy, field):
             continue
         if node_id in in_secret_vault:
-            entry = entries_module.parse_entry(f"{in_secret_vault[node_id]}#{field}")
-            assert entry is not None
-            _add(entry, set(store_envs.get(node_id, ())), set(cred_of.get(node_id, ())))
+            for mount_id in in_secret_vault[node_id]:
+                entry = entries_module.parse_entry(f"{mount_id}#{field}")
+                assert entry is not None
+                _add(entry, set(store_envs.get(node_id, ())), set(cred_of.get(node_id, ())))
             continue
         path = str(attrs["path"])
         matched = [
@@ -287,10 +311,19 @@ def _resolve_twin_name(
     env_end_targets: dict[str, tuple[str, str, str]],
 ) -> tuple[str, str, str]:
     """Determine `(twin_name, credential_label, blocker_reason)` for `entry` without guessing."""
-    label = next(iter(creds)) if creds else ""
+    ordered_creds = sorted(creds)
+    if len(ordered_creds) > 1:
+        return (
+            "",
+            ",".join(ordered_creds),
+            f"entry belongs to several credentials ({', '.join(ordered_creds)})",
+        )
+    label = ordered_creds[0] if ordered_creds else ""
     stated_name = ""
     if label:
-        group = copies_twins.get((label, entry.kind, entry.place[1:]), ())
+        group = copies_twins.get((label, entry.kind, entry.place), ())
+        if not group and entry.place[0]:
+            group = copies_twins.get((label, entry.kind, ("", *entry.place[1:])), ())
         if len(group) > 1:
             specs = ", ".join(e.spec for e in group)
             return (
@@ -354,7 +387,7 @@ def _twin_spec(old: Entry, twin_name: str) -> Entry:
 def _twin_status(
     twin: Entry,
     listed_dbx: set[tuple[str, str, str]],
-    stated_vault: set[tuple[str, str, str]],
+    stated_vault: set[tuple[str, str, str, str]],
 ) -> str:
     if twin.kind == "databricks":
         host, scope = twin.place
@@ -362,8 +395,11 @@ def _twin_status(
             (not host or ws == host) and (scope, twin.name) == (s, k) for ws, s, k in listed_dbx
         )
         return "exists" if exists else "projected"
-    _, mount, key = twin.place
-    return "stated" if (mount, key, twin.name) in stated_vault else "projected"
+    server, mount, key = twin.place
+    stated = (server, mount, key, twin.name) in stated_vault or (
+        bool(server) and ("", mount, key, twin.name) in stated_vault
+    )
+    return "stated" if stated else "projected"
 
 
 def _project_probes_and_copies(
@@ -496,7 +532,9 @@ def _build_steps(
                         "--credential",
                         label,
                         "--out",
-                        f"entries-{label}-plan.json" if label != "<LABEL>" else "entries-plan.json",
+                        f"entries-{label.replace('/', '-')}-plan.json"
+                        if label != "<LABEL>"
+                        else "entries-plan.json",
                     ],
                 )
 
@@ -766,7 +804,20 @@ def build_end_state(
                 }
             )
             continue
-        assert key_spans
+        if not key_spans:
+            detail = f"no editable all sites found for {mode}"
+            env_end_targets[node_id] = ("", "skipped", detail)
+            not_changed_out.append(
+                {
+                    "repository": repo,
+                    "name": old_name,
+                    "status": "skipped",
+                    "target": new_name,
+                    "missing_fields": [],
+                    "detail": detail,
+                }
+            )
+            continue
 
         if in_progress:
             has_retire = True
@@ -802,16 +853,16 @@ def build_end_state(
     # Store entries -> standardized twins.
     store_envs, cred_of, in_secret, in_secret_vault, listed_dbx = _store_links(before_doc)
     copies_twins: dict[tuple[str, str, tuple[str, ...]], list[Entry]] = defaultdict(list)
-    stated_vault: set[tuple[str, str, str]] = set()
+    stated_vault: set[tuple[str, str, str, str]] = set()
     for node_id, labels in sorted(cred_of.items()):
         parsed = entries_module.parse_entry(node_id)
         if parsed is None:
             continue
         if entries_module._standardized(policy, parsed.name):
             for label in labels:
-                copies_twins[(label, parsed.kind, parsed.place[1:])].append(parsed)
+                copies_twins[(label, parsed.kind, parsed.place)].append(parsed)
             if parsed.kind == "vault":
-                stated_vault.add((parsed.place[1], parsed.place[2], parsed.name))
+                stated_vault.add((parsed.place[0], parsed.place[1], parsed.place[2], parsed.name))
 
     candidates, unplaced_entries = _collect_store_candidates(
         before_doc,
@@ -902,7 +953,7 @@ def build_end_state(
 
         for span in spans:
             spans_by_file.setdefault(span.rel, []).append(span)
-        if spans:
+        if spans or t_status == "projected":
             moved_pairs.append((old, twin, label))
         entries_out.append(
             {
