@@ -85,6 +85,7 @@ the entry.
 | `multiple-bindings` | Read by code, and bound in more than one place. | Each binding is listed. Nothing to fix where each is one environment's; the audit does not pick one. |
 | `bound-not-read` | Bound to a name that code holds, in no form read as a read. | Check the code by hand: a helper of its own may read the environment. |
 | `set-in-file` | Read by code, and set in a file that names no store. | Look at the file: where its value comes from is not written. |
+| `entra-broad-permission` | Entra ID identity holds broad or privileged permissions (RBAC or Graph). | Scope down the Entra app's Microsoft Graph app roles or Azure RBAC role assignments before relying on or rotating the credential. |
 | `file-not-read` | Stored or bound, and a file that may reference it was not read. | Fix or render the file and scan again. `clean plan` refuses such an entry until then, or until `--accept-unread` names it. |
 | `not-probed` | Referenced, and not asked by the probe. | Run the probe for that store, region or scope, or again with more room if it stopped (exit 3). |
 | `not-visible` | Referenced, and not visible to this login. | Give the probe's login the right to list it, or accept that it is unseen. |

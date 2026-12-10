@@ -53,6 +53,7 @@ import posixpath
 import re
 import threading
 import traceback
+import urllib.parse
 from collections.abc import Callable
 
 import tree_sitter_javascript
@@ -60,7 +61,7 @@ import tree_sitter_typescript
 from tree_sitter import Language, Parser
 from tree_sitter import Node as Syntax
 
-from .. import sinks
+from .. import entra, sinks
 from ..model import (
     PINECONE_HOST,
     PINECONE_INDEX,
@@ -79,8 +80,10 @@ from ..model import (
     attrs,
     aws_parameter,
     aws_secret,
+    azure_scope,
     azure_secret,
     bounded,
+    entra_app,
     file_node,
     pinecone_index,
     vault_path,
@@ -88,6 +91,7 @@ from ..model import (
 from .python import (
     _AWS_ID,
     _ENV_NAME,
+    _HOST,
     _METHOD,
     _PATH,
     _URL_PATH,
@@ -181,11 +185,25 @@ ENV_OBJECTS = {
 
 # what is made or called -> (provider, the options that carry a key, the position of a key passed by position)
 CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = sinks.clients_for("javascript")
+ALL_SINKS: dict[str, sinks.Sink] = sinks.for_language("javascript")
 
 # What a client reads from the environment when it is made with no key: each name, with the options that keep it from
 # being read. The first name is the one the library documents; the others are read as well, or instead.
 ANY_OPTION = "*"  # a client that reads the environment only when it is given no options at all
 DEFAULTS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = sinks.defaults_for("javascript")
+_ENTRA_TOKEN_CALLS = frozenset({"getToken", "acquireTokenByClientCredential", "acquireTokenSilent"})
+_ENTRA_TOKEN_PROVIDERS = frozenset({"@azure/identity:getBearerTokenProvider"})
+_AZURE_CREDENTIAL_ENDPOINTS: dict[str, tuple[str, int | None, int | None, str]] = {
+    "@azure/keyvault-secrets:SecretClient": ("vaultUrl", 0, 1, "Azure Key Vault"),
+    "@azure/keyvault-keys:KeyClient": ("vaultUrl", 0, 1, "Azure Key Vault"),
+    "@azure/keyvault-certificates:CertificateClient": ("vaultUrl", 0, 1, "Azure Key Vault"),
+    "@azure/storage-blob:BlobServiceClient": ("accountUrl", 0, 1, "Azure Storage"),
+    "@azure/service-bus:ServiceBusClient": ("fullyQualifiedNamespace", 0, 1, "Azure Service Bus"),
+    "openai:AzureOpenAI": ("endpoint", None, None, "Azure OpenAI"),
+}
+_ENTRA_GUID = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 
 # A schema parsed over the environment reads each name it writes out.
 ZOD = frozenset({"zod", "zod/v3", "zod/v4", "zod/mini", "zod/v4-mini", "zod/v4/mini"})
@@ -404,6 +422,12 @@ class _File:
         self.uses: dict[
             int, list[tuple[str, Syntax, _Scope]]
         ] = {}  # calls made on a known client, by the call that made it
+        self.entra_scopes: dict[
+            int, list[tuple[str, str, Syntax, _Scope]]
+        ] = {}  # synthetic Entra scope targets `(scope, resource, call, scope)` for a credential call
+        self.token_providers: dict[
+            int, tuple[Syntax, str]
+        ] = {}  # getBearerTokenProvider call id -> (underlying Entra credential Syntax node, dotted name)
         self.routes: dict[
             int, list[tuple[Node, str]]
         ] = {}  # by function: the routes it serves, and how
@@ -1530,15 +1554,256 @@ def _library_call(
         )
 
 
+def _js_scope_strings(f: _File, expr: Syntax | None, scope: _Scope) -> tuple[list[str], bool]:
+    """Resolve literal Entra OAuth scope strings from a string, array, or single-bound identifier."""
+    if expr is None:
+        return [], False
+    expr = _unwrap(expr)
+    if expr.type in NAMES:
+        given = _once(expr, scope)
+        if given is None:
+            return [], True
+        expr, scope = given
+    if expr.type == "array":
+        items: list[str] = []
+        opaque = False
+        for elt in _named(expr):
+            sub, sub_opaque = _js_scope_strings(f, elt, scope)
+            items.extend(sub)
+            opaque = opaque or sub_opaque
+        return items, opaque
+    text = _text(expr)
+    if text is None:
+        return [], True
+    return [text], False
+
+
+def _entra_call_scopes(
+    f: _File, call: str, use: Syntax, use_scope: _Scope
+) -> tuple[list[tuple[str, str, str]], bool]:
+    """Extract parsed `(scope, resource, host)` tuples from a JS/TS Entra token call."""
+    arguments = _arguments(use)
+    raw_exprs: list[Syntax] = []
+    first = _at(arguments, 0)
+    if first is not None:
+        obj = _object(f, first, use_scope)
+        if obj is not None:
+            pairs = _pairs(f, obj[0])
+            if "scopes" in pairs:
+                raw_exprs.append(pairs["scopes"])
+        else:
+            raw_exprs.append(first)
+    parsed: list[tuple[str, str, str]] = []
+    opaque = not raw_exprs
+    for expr in raw_exprs:
+        texts, had_opaque = _js_scope_strings(f, expr, use_scope)
+        opaque = opaque or had_opaque
+        for raw in texts:
+            item = entra.parse_scope(raw)
+            if item is not None:
+                parsed.append(item)
+            else:
+                opaque = True
+    return parsed, opaque
+
+
+def _emit_entra_scope(
+    f: _File,
+    key_id: str,
+    how: str,
+    evidence_text: str,
+    reader: str,
+    scope_str: str,
+    resource: str,
+    scope_host: str,
+    use: Syntax,
+    use_scope: _Scope,
+) -> None:
+    """Emit an `azure-scope` target, its `on -> provider:azure-entra` link, and `allows -> host`."""
+    target = azure_scope(scope_str, resource, scope_host)
+    target_id = f.facts.node(target)
+    f.facts.edge(
+        Edge(key_id, target_id, "sent-to", "", attrs(through=how)),
+        f.evidence(use, reader, evidence_text),
+    )
+    if scope_host:
+        f.facts.edge(
+            Edge(target_id, f.facts.node(host(scope_host)), "allows", "", attrs(scope=scope_str)),
+            f.evidence(use, reader, scope_str),
+        )
+    _reaches(f, use, use_scope, target, provider("azure-entra"), f"azure-entra {scope_str}", key_id)
+
+
+def _emit_entra_context(
+    f: _File, node: Syntax, scope: _Scope, dotted: str, key_id: str, how: str, reader: str
+) -> None:
+    """Attach literal `authorityHost`/`authority` and `clientId` Entra app identity from JS ctor."""
+    arguments = _arguments(node)
+    auth_expr: Syntax | None = None
+    client_expr: Syntax | None = None
+    if "msal-node" in dotted:
+        top = _object(f, _at(arguments, 0), scope)
+        top_pairs = _pairs(f, top[0]) if top is not None else {}
+        auth_obj = _object(f, top_pairs.get("auth"), top[1]) if top is not None else None
+        auth_pairs = _pairs(f, auth_obj[0]) if auth_obj is not None else {}
+        auth_expr = auth_pairs.get("authority")
+        client_expr = auth_pairs.get("clientId")
+    else:
+        client_expr = _at(arguments, 1)
+        opt_pos = 3 if "ClientSecretCredential" in dotted else 0
+        opts = _object(f, _at(arguments, opt_pos), scope)
+        if opts is not None:
+            opt_pairs = _pairs(f, opts[0])
+            auth_expr = opt_pairs.get("authorityHost") or opt_pairs.get("authority")
+            if client_expr is None:
+                client_expr = opt_pairs.get("clientId")
+    if auth_expr is not None:
+        texts, _ = _js_scope_strings(f, auth_expr, scope)
+        for auth_text in texts[:1]:
+            auth_host = (urllib.parse.urlparse(auth_text).hostname or "").lower()
+            if auth_host and _HOST.fullmatch(auth_host):
+                auth_node = host(auth_host)
+                f.facts.edge(
+                    Edge(
+                        key_id,
+                        f.facts.node(auth_node),
+                        "sent-to",
+                        "",
+                        attrs(through=f"{how}(authority)"),
+                    ),
+                    f.evidence(node, reader, auth_host),
+                )
+                f.facts.edge(
+                    Edge(f.facts.node(auth_node), f.facts.node(provider("azure-entra")), "on"),
+                    f.evidence(node, reader, auth_host),
+                )
+    if client_expr is not None:
+        c_texts, _ = _js_scope_strings(f, client_expr, scope)
+        for client_id in c_texts[:1]:
+            if _ENTRA_GUID.fullmatch(client_id):
+                app_node = entra_app(client_id)
+                f.facts.edge(
+                    Edge(
+                        key_id,
+                        f.facts.node(app_node),
+                        "sent-to",
+                        "",
+                        attrs(through=f"{how}(clientId)"),
+                    ),
+                    f.evidence(node, reader, client_id.lower()),
+                )
+                f.facts.edge(
+                    Edge(f.facts.node(app_node), f.facts.node(provider("azure-entra")), "on"),
+                    f.evidence(node, reader, client_id.lower()),
+                )
+
+
+def _emit_client_uses(
+    f: _File,
+    name: str,
+    dotted: str,
+    key_id: str,
+    how: str,
+    evidence_prefix: str,
+    reader: str,
+    node: Syntax,
+    scope: _Scope,
+    uses: list[tuple[str, Syntax, _Scope]],
+) -> None:
+    """Emit `sent-to`, Entra scope/endpoint links, and route reachability for JS client uses."""
+    entra_scopes = f.entra_scopes.get(node.id, [])
+    if name == "azure-entra":
+        _emit_entra_context(f, node, scope, dotted, key_id, how, reader)
+    if not uses and not entra_scopes:
+        f.facts.edge(
+            Edge(key_id, f.facts.node(provider(name)), "sent-to", "", attrs(through=how)),
+            f.evidence(node, reader, evidence_prefix),
+        )
+        _reaches(f, node, scope, provider(name), None, name, key_id)
+        return
+    for call, use, use_scope in uses:
+        if name == "azure-entra" and call in _ENTRA_TOKEN_CALLS:
+            scopes, opaque = _entra_call_scopes(f, call, use, use_scope)
+            if opaque:
+                f.unresolved(
+                    use,
+                    READER_KEY,
+                    "the Entra token scope requested is computed or dynamic",
+                    f"{call}(...)",
+                )
+            if scopes:
+                for scope_str, resource, scope_host in scopes:
+                    _emit_entra_scope(
+                        f,
+                        key_id,
+                        how,
+                        f"{evidence_prefix}.{call}({scope_str})",
+                        reader,
+                        scope_str,
+                        resource,
+                        scope_host,
+                        use,
+                        use_scope,
+                    )
+                continue
+        target = _opened(f, name, call, use, use_scope) or operation(name, call)
+        f.facts.edge(
+            Edge(key_id, f.facts.node(target), "sent-to", "", attrs(through=how)),
+            f.evidence(use, reader, f"{evidence_prefix}.{call}"),
+        )
+        _reaches(f, use, use_scope, target, provider(name), f"{name} {call}", key_id)
+    for scope_str, resource, use, use_scope in entra_scopes:
+        parsed = entra.parse_scope(scope_str)
+        assert parsed is not None
+        norm, res_name, scope_host = parsed
+        _emit_entra_scope(
+            f,
+            key_id,
+            how,
+            f"{evidence_prefix} -> {norm}",
+            reader,
+            norm,
+            resource or res_name,
+            scope_host,
+            use,
+            use_scope,
+        )
+
+
+def _tracked_client(dotted: str) -> tuple[str, tuple[str, ...], int | None] | None:
+    """Return `(provider, options, position)` for direct `CLIENTS` or defaults-only `azure-entra` sinks."""
+    if dotted in CLIENTS:
+        return CLIENTS[dotted]
+    sink = ALL_SINKS.get(dotted)
+    if sink is not None and sink.provider == "azure-entra":
+        return (
+            sink.provider,
+            sink.credential_params,
+            sink.credential_positions[0] if sink.credential_positions else None,
+        )
+    return None
+
+
 def _client(f: _File, node: Syntax, scope: _Scope, dotted: str) -> None:
     """A known client being made: its key goes to each call later made on it, or to the provider if none is seen."""
-    name, options, position = CLIENTS[dotted]
+    client = _tracked_client(dotted)
+    assert client is not None
+    name, options, position = client
     short = dotted.rsplit(":", 1)[-1]
     uses = f.uses.get(node.id, [])
     arguments = _arguments(node)
     written = _object(f, _at(arguments, 0), scope) if options else None
     given = _pairs(f, written[0]) if written is not None else {}
     keys = [(option, given[option], written[1]) for option in options if option in given]  # type: ignore[index]
+    if not keys and "msal-node" in dotted and "auth" in given and written is not None:
+        auth_obj = _object(f, given["auth"], written[1])
+        if auth_obj is not None:
+            auth_pairs = _pairs(f, auth_obj[0])
+            keys = [
+                (option, auth_pairs[option], auth_obj[1])
+                for option in options
+                if option in auth_pairs
+            ]
     positional = _at(arguments, position) if position is not None else None
     if positional is not None:
         keys.append((f"argument {position + 1}", positional, scope))  # type: ignore[operator]
@@ -1550,21 +1815,24 @@ def _client(f: _File, node: Syntax, scope: _Scope, dotted: str) -> None:
         how = f"{short}({parameter}"
         traced = _trace(f, key, key_scope)
         if isinstance(traced, tuple):
-            carried.append((f.facts.node(traced[0]), how, READER_KEY, traced[1]))
-        if not uses or not isinstance(traced, tuple):
-            sent = _sent(f, node, provider(name), how, key, key_scope)
-            if sent is not None:
-                _reaches(f, node, scope, provider(name), None, name, sent)
-            continue
-        for call, use, use_scope in uses:
-            target = _opened(f, name, call, use, use_scope) or operation(name, call)
-            f.facts.edge(
-                Edge(
-                    f.facts.node(traced[0]), f.facts.node(target), "sent-to", "", attrs(through=how)
-                ),
-                f.evidence(use, READER_KEY, f"{how}=<{traced[1]}>).{call}"),
+            key_id = f.facts.node(traced[0])
+            carried.append((key_id, how, READER_KEY, traced[1]))
+            _emit_client_uses(
+                f,
+                name,
+                dotted,
+                key_id,
+                how,
+                f"{how}=<{traced[1]}>)",
+                READER_KEY,
+                node,
+                scope,
+                uses,
             )
-            _reaches(f, use, use_scope, target, provider(name), f"{name} {call}", traced[0].id)
+            continue
+        sent = _sent(f, node, provider(name), how, key, key_scope)
+        if sent is not None:
+            _reaches(f, node, scope, provider(name), None, name, sent)
     for exported in sorted(f.made.get(node.id, ())):
         # Made at the top of the file and exported: a call another file makes on that name carries the same keys.
         f.facts.clients_made.append(ClientMade(f.repository, f.rel, exported, name, tuple(carried)))
@@ -1584,7 +1852,9 @@ def _by_default(
     or are written to again: one of them may be the key. What comes back is each such read, as a
     call made on the client from another file carries it.
     """
-    name, options, _ = CLIENTS[dotted]
+    client = _tracked_client(dotted)
+    assert client is not None
+    name, options, _ = client
     short = dotted.rsplit(":", 1)[-1]
     arguments = _arguments(node)
     if any(argument.type == "spread_element" for argument in arguments):
@@ -1600,7 +1870,10 @@ def _by_default(
         stated = {ANY_OPTION, *_pairs(f, written[0])}
     how = f"{short}() by its own default"
     found: list[tuple[str, str, str, str]] = []
-    for index, (variable, unless) in enumerate(DEFAULTS.get(dotted, ())):
+    defaults = DEFAULTS.get(dotted) or (
+        tuple((d.env, d.unless) for d in ALL_SINKS[dotted].defaults) if dotted in ALL_SINKS else ()
+    )
+    for index, (variable, unless) in enumerate(defaults):
         if stated & set(unless):
             continue
         read = f.facts.node(env(f.repository, variable))
@@ -1617,19 +1890,7 @@ def _by_default(
                 Edge(f.facts.node(served), read, "reads", "", attrs(how=via, **dict(rank))),
                 f.evidence(node, READER_ROUTE, f"{short}() reads {variable}"),
             )
-        if not uses:
-            f.facts.edge(
-                Edge(read, f.facts.node(provider(name)), "sent-to", "", attrs(through=how)),
-                f.evidence(node, READER_DEFAULT, how),
-            )
-            _reaches(f, node, scope, provider(name), None, name, read)
-        for call, use, use_scope in uses:
-            target = _opened(f, name, call, use, use_scope) or operation(name, call)
-            f.facts.edge(
-                Edge(read, f.facts.node(target), "sent-to", "", attrs(through=how)),
-                f.evidence(use, READER_DEFAULT, f"{how}.{call}"),
-            )
-            _reaches(f, use, use_scope, target, provider(name), f"{name} {call}", read)
+        _emit_client_uses(f, name, dotted, read, how, how, READER_DEFAULT, node, scope, uses)
     return found
 
 
@@ -1678,7 +1939,7 @@ def _call(f: _File, node: Syntax, scope: _Scope) -> None:
     called = _called(node)
     ref = _ref(f, called, scope)
     dotted = _dotted(ref)
-    if dotted in CLIENTS:
+    if _tracked_client(dotted) is not None:
         _client(f, node, scope, dotted)
     elif node.type != "call_expression":
         return
@@ -2140,12 +2401,70 @@ def _find_carriers(f: _File) -> None:
         _, session.opaque_auth = _auth_in(f, options)
         f.sessions[node.id] = session
     for node, scope in f.calls:
+        dotted_call = _dotted(_ref(f, _called(node), scope))
+        if dotted_call in _ENTRA_TOKEN_PROVIDERS:
+            arguments = _arguments(node)
+            cred_made = _made(_at(arguments, 0), scope)
+            if (
+                cred_made is not None
+                and _tracked_client(cred_d := _dotted(_ref(f, _called(cred_made[0]), cred_made[1])))
+                is not None
+            ):
+                f.token_providers[node.id] = (cred_made[0], cred_d)
+                for arg in arguments[1:]:
+                    texts, _ = _js_scope_strings(f, arg, scope)
+                    for raw in texts:
+                        if parsed := entra.parse_scope(raw):
+                            f.entra_scopes.setdefault(cred_made[0].id, []).append(
+                                (parsed[0], parsed[1], node, scope)
+                            )
+    for node, scope in f.calls:
+        dotted_call = _dotted(_ref(f, _called(node), scope))
+        if dotted_call in _AZURE_CREDENTIAL_ENDPOINTS:
+            ep_prop, ep_pos, cred_pos, resource_label = _AZURE_CREDENTIAL_ENDPOINTS[dotted_call]
+            arguments = _arguments(node)
+            opts = _object(f, _at(arguments, 0), scope)
+            opt_pairs = _pairs(f, opts[0]) if opts is not None else {}
+            cred_expr = (
+                opt_pairs.get("azureADTokenProvider")
+                or opt_pairs.get("credential")
+                or (_at(arguments, cred_pos) if cred_pos is not None else None)
+            )
+            cred_made = _made(cred_expr, scope)
+            cred_node: Syntax | None = None
+            if cred_made is not None and cred_made[0].id in f.token_providers:
+                cred_node, cred_dotted = f.token_providers[cred_made[0].id]
+            else:
+                cred_node = cred_made[0] if cred_made is not None else None
+                cred_dotted = (
+                    _dotted(_ref(f, _called(cred_made[0]), cred_made[1]))
+                    if cred_made is not None
+                    else ""
+                )
+            if cred_node is not None and _tracked_client(cred_dotted) is not None:
+                ep_expr = opt_pairs.get(ep_prop) or (
+                    _at(arguments, ep_pos) if ep_pos is not None else None
+                )
+                ep_texts, _ = _js_scope_strings(
+                    f, ep_expr, opts[1] if ep_prop in opt_pairs and opts is not None else scope
+                )
+                for ep_text in ep_texts[:1]:
+                    ep_host = (
+                        urllib.parse.urlparse(ep_text).hostname or ep_text
+                        if "://" in ep_text
+                        else ep_text.split("/", 1)[0]
+                    ).lower()
+                    if ep_host and _HOST.fullmatch(ep_host):
+                        f.entra_scopes.setdefault(cred_node.id, []).append(
+                            (f"https://{ep_host}/.default", resource_label, node, scope)
+                        )
+    for node, scope in f.calls:
         root, names = _chain(_called(node))
         made = _made(root, scope) if names else None
         here = (
             made is not None
             and made[0].id not in f.sessions
-            and _dotted(_ref(f, _called(made[0]), made[1])) in CLIENTS
+            and _tracked_client(_dotted(_ref(f, _called(made[0]), made[1]))) is not None
         )
         if here:
             f.uses.setdefault(made[0].id, []).append((".".join(names), node, scope))  # type: ignore[index]
@@ -2153,6 +2472,10 @@ def _find_carriers(f: _File) -> None:
         if ref is not None and ref[0] is not None:
             # A call on a name that comes from another module: the linker knows whether that module is a file of
             # this repository, and whether it makes a client under the name (`crossfile.py`).
+            use_scopes: tuple[str, ...] = ()
+            if names and names[-1] in _ENTRA_TOKEN_CALLS:
+                parsed_scopes, _ = _entra_call_scopes(f, names[-1], node, scope)
+                use_scopes = tuple(s for s, _, _ in parsed_scopes)
             f.facts.client_uses.append(
                 ClientUse(
                     f.repository,
@@ -2163,6 +2486,7 @@ def _find_carriers(f: _File) -> None:
                     ref[1][0] if ref[1] else "",
                     (*ref[1][1:], *names),  # what stands between the imported name and the call
                     tuple(_routes_at(f, scope)),
+                    use_scopes,
                 )
             )
     for node, scope in f.assigns:

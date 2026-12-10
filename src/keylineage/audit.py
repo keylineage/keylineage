@@ -181,6 +181,10 @@ NOT_KNOWN = (
         "Called with a key, and served by a route that reads none here: a check in middleware is not read (`--serves`)",
     ),
     ("set-in-file", "Read by code, and set in a file that names no store"),
+    (
+        "entra-broad-permission",
+        "Entra ID identity holds broad or privileged permissions (RBAC or Graph)",
+    ),
     ("file-not-read", "Stored or bound, and a file that may reference it was not read"),
     (
         "organisation-not-named",

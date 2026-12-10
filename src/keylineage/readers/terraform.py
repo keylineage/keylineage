@@ -51,6 +51,7 @@ import tree_sitter_hcl
 from tree_sitter import Language, Parser
 from tree_sitter import Node as Syntax
 
+from .. import entra
 from ..model import (
     Edge,
     Evidence,
@@ -62,9 +63,11 @@ from ..model import (
     attrs,
     aws_parameter,
     aws_secret,
+    azure_permission,
     azure_secret,
     bounded,
     databricks_secret,
+    entra_app,
     file_node,
     gcp_secret,
     literal_shape,
@@ -77,6 +80,7 @@ from .actions import organisation_secret
 from .actions import secret as github_secret
 from .ecs import _ENV as _ENV_NAME
 from .ecs import entry as ecs_entry
+from .python import host, provider
 from .written import _AWS_ID, _SM_ARN_WHOLE, _SSM_NAME, GCP_NAME, GCP_PROJECT, GCP_SECRET, KV_NAME
 
 READER_DATA = "terraform.data"
@@ -129,11 +133,37 @@ MAX_MODULE_DEPTH = 8  # how many calls deep a module is read
 MODULE_META = frozenset({"source", "version", "count", "for_each", "providers", "depends_on"})
 
 _HCL = Language(tree_sitter_hcl.language())
+_AZ_GUID = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_ENTRA_APP_KINDS = frozenset(
+    {"azuread_application", "azuread_application_registration", "azuread_service_principal"}
+)
+_ENTRA_SECRET_KINDS = frozenset(
+    {"azuread_application_password", "azuread_service_principal_password"}
+)
 
 
 # For a block another refers to: which of its arguments an attribute asked of it comes to.
 NAMING: dict[str, dict[str, str]] = {
     "azurerm_key_vault": {"id": "name", "name": "name"},
+    "azurerm_storage_account": {"id": "name", "name": "name"},
+    "azurerm_cognitive_account": {"id": "name", "name": "name", "endpoint": "endpoint"},
+    "azurerm_servicebus_namespace": {"id": "name", "name": "name"},
+    "azuread_application": {
+        "client_id": "client_id",
+        "application_id": "application_id",
+        "display_name": "display_name",
+    },
+    "azuread_application_registration": {
+        "client_id": "client_id",
+        "display_name": "display_name",
+    },
+    "azuread_service_principal": {
+        "client_id": "client_id",
+        "application_id": "application_id",
+        "display_name": "display_name",
+    },
     "aws_secretsmanager_secret": {"id": "name", "arn": "name", "name": "name"},
     "google_secret_manager_secret": {
         "secret_id": "secret_id",
@@ -1344,6 +1374,362 @@ def _read(
                             bounded(f"{block.labels[0]}.{block.labels[1]}{key}.{argument}"),
                         ),
                     )
+    _azure_entra(values, module, repository, facts)
+
+
+def _tf_ref(values: _Values, block: _Block, expression: Syntax) -> tuple[_Block, str] | None:
+    """Resolve a Terraform expression (through `local.*` aliases) to `(target_block, attribute)`."""
+    node = _unwrapped(expression)
+    children = node.named_children if node.type == "expression" else []
+    path = values.path(block, node) if children and children[0].type == "variable_expr" else None
+    for _ in range(MAX_DEPTH):
+        if path is None or len(path) != 2 or path[0] != "local":
+            break
+        found = values.module.values.get(f"local.{path[1]}")
+        if (
+            found is None
+            or not found[1].named_children
+            or found[1].named_children[0].type != "variable_expr"
+        ):
+            path = None
+            break
+        path = values.path(found[0], found[1])
+    return values.target(path) if path is not None else None
+
+
+def _entra_app_node(values: _Values, block: _Block, depth: int = 0) -> Node:
+    """Resolve an `azuread_application*` or `azuread_service_principal` block to an `entra-app` node."""
+    if block.labels[0] == "azuread_service_principal" and depth < MAX_DEPTH:
+        for attr_name in ("client_id", "application_id"):
+            if (
+                (expr := block.attributes.get(attr_name)) is not None
+                and (target := _tf_ref(values, block, expr)) is not None
+                and target[0].labels[0] in _ENTRA_APP_KINDS
+            ):
+                return _entra_app_node(values, target[0], depth + 1)
+    display_name = ""
+    if "display_name" in block.attributes:
+        display_name = values.string(block, block.attributes["display_name"]) or ""
+    for attr_name in ("client_id", "application_id"):
+        if attr_name in block.attributes:
+            raw_id = values.string(block, block.attributes[attr_name])
+            if raw_id and _AZ_GUID.fullmatch(raw_id):
+                return entra_app(raw_id, display_name)
+    return entra_app(f"tf.{block.labels[1]}", display_name or block.labels[1])
+
+
+def _entra_app_for_expr(values: _Values, block: _Block, expr: Syntax | None) -> Node | None:
+    """Resolve an `application_id`, `principal_id`, or `object_id` expression to an `entra-app` node."""
+    if expr is None:
+        return None
+    target = _tf_ref(values, block, expr)
+    if target is not None and target[0].labels[0] in _ENTRA_APP_KINDS:
+        return _entra_app_node(values, target[0])
+    if (text := values.string(block, expr)) and _AZ_GUID.fullmatch(text):
+        return entra_app(text)
+    return None
+
+
+def _emit_tf_permission(
+    facts: Facts,
+    block: _Block,
+    expr: Syntax | None,
+    app_node: Node,
+    auth_kind: str,
+    resource: str,
+    perm: str,
+    scope_str: str = "",
+    ep_host: str = "",
+) -> None:
+    """Emit `entra-app -> allows -> azure-permission`, `on -> provider:azure-entra`, and `allows -> host`."""
+    perm_node = azure_permission(auth_kind, resource, perm, scope=scope_str, host=ep_host)
+    app_id = facts.node(app_node)
+    perm_id = facts.node(perm_node)
+    line = block.line(expr)
+    shown = bounded(f"{block.labels[0]}.{block.labels[1]}: {perm}")
+    facts.edge(
+        Edge(app_id, perm_id, "allows"),
+        Evidence(block.rel, line, READER_RESOURCE, shown),
+    )
+    facts.edge(
+        Edge(perm_id, facts.node(provider("azure-entra")), "on"),
+        Evidence(block.rel, line, READER_RESOURCE, shown),
+    )
+    facts.edge(
+        Edge(app_id, facts.node(provider("azure-entra")), "on"),
+        Evidence(block.rel, line, READER_RESOURCE, bounded(f"{block.labels[0]}.{block.labels[1]}")),
+    )
+    if ep_host:
+        facts.edge(
+            Edge(perm_id, facts.node(host(ep_host)), "allows", "", attrs(permission=perm)),
+            Evidence(block.rel, line, READER_RESOURCE, bounded(ep_host)),
+        )
+
+
+def _azure_entra(values: _Values, module: _Module, repository: str, facts: Facts) -> None:
+    """Extract Entra app secrets stored in TF, Entra Graph/API permissions, and Azure RBAC roles."""
+    for block in module.blocks:
+        if block.kind != "resource" or len(block.labels) != 2:
+            continue
+        kind = block.labels[0]
+        if kind in WRITES:
+            for _, instance in _instances(values, block)[0]:
+                values.instance = instance
+                written = _Entry(values, block, repository).node()
+                if written is None:
+                    continue
+                for argument in WRITES[kind]:
+                    expr = block.attributes.get(argument)
+                    if expr is None:
+                        continue
+                    target = _tf_ref(values, block, expr)
+                    if (
+                        target is None
+                        or target[0].labels[0] not in _ENTRA_SECRET_KINDS
+                        or target[1] != "value"
+                    ):
+                        continue
+                    pw_block = target[0]
+                    app_node = _entra_app_for_expr(
+                        values,
+                        pw_block,
+                        pw_block.attributes.get("application_id")
+                        or pw_block.attributes.get("application_object_id")
+                        or pw_block.attributes.get("service_principal_id"),
+                    )
+                    if app_node is None:
+                        continue
+                    app_id = facts.node(app_node)
+                    facts.edge(
+                        Edge(
+                            facts.node(written),
+                            app_id,
+                            "sent-to",
+                            "",
+                            attrs(through=f"terraform.{pw_block.labels[0]}"),
+                        ),
+                        Evidence(
+                            block.rel,
+                            block.line(expr),
+                            READER_RESOURCE,
+                            bounded(f"{kind}.{block.labels[1]}.{argument}"),
+                        ),
+                    )
+                    facts.edge(
+                        Edge(app_id, facts.node(provider("azure-entra")), "on"),
+                        Evidence(
+                            pw_block.rel,
+                            pw_block.line(),
+                            READER_RESOURCE,
+                            bounded(f"{pw_block.labels[0]}.{pw_block.labels[1]}"),
+                        ),
+                    )
+        elif kind == "azuread_application":
+            app_node = _entra_app_node(values, block)
+            body = next((c for c in block.node.named_children if c.type == "body"), None)
+            if body is None:
+                continue
+            for sub in body.named_children:
+                if sub.type != "block" or not sub.named_children:
+                    continue
+                if _text(block, sub.named_children[0]) != "required_resource_access":
+                    continue
+                sub_body = next((c for c in sub.named_children if c.type == "body"), None)
+                if sub_body is None:
+                    continue
+                res_app_expr = next(
+                    (
+                        item.named_children[-1]
+                        for item in sub_body.named_children
+                        if item.type == "attribute"
+                        and _text(block, item.named_children[0]) == "resource_app_id"
+                    ),
+                    None,
+                )
+                res_app_id = values.string(block, res_app_expr) if res_app_expr is not None else ""
+                res_name, res_host = entra.resolve_resource_app(res_app_id or "")
+                for access in sub_body.named_children:
+                    if access.type != "block" or not access.named_children:
+                        continue
+                    if _text(block, access.named_children[0]) != "resource_access":
+                        continue
+                    acc_body = next((c for c in access.named_children if c.type == "body"), None)
+                    if acc_body is None:
+                        continue
+                    id_expr = next(
+                        (
+                            item.named_children[-1]
+                            for item in acc_body.named_children
+                            if item.type == "attribute"
+                            and _text(block, item.named_children[0]) == "id"
+                        ),
+                        None,
+                    )
+                    role_id = values.string(block, id_expr) if id_expr is not None else ""
+                    if not role_id:
+                        continue
+                    perm_name, _ = entra.resolve_graph_role(role_id)
+                    _emit_tf_permission(
+                        facts,
+                        block,
+                        id_expr,
+                        app_node,
+                        "api-access",
+                        res_host or res_name or "entra-resource",
+                        perm_name,
+                        ep_host=res_host,
+                    )
+        elif kind == "azuread_application_api_access":
+            app_node = _entra_app_for_expr(values, block, block.attributes.get("application_id"))
+            if app_node is None:
+                continue
+            api_id = (
+                values.string(block, block.attributes["api_client_id"])
+                if "api_client_id" in block.attributes
+                else ""
+            )
+            res_name, res_host = entra.resolve_resource_app(api_id or "")
+            for attr_name in ("role_ids", "scope_ids"):
+                expr = block.attributes.get(attr_name)
+                if expr is None:
+                    continue
+                for item in _list(_unwrapped(expr)):
+                    if role_id := values.string(block, item):
+                        perm_name, _ = entra.resolve_graph_role(role_id)
+                        _emit_tf_permission(
+                            facts,
+                            block,
+                            item,
+                            app_node,
+                            "api-access",
+                            res_host or res_name or "entra-resource",
+                            perm_name,
+                            ep_host=res_host,
+                        )
+        elif kind == "azuread_app_role_assignment":
+            app_node = _entra_app_for_expr(
+                values, block, block.attributes.get("principal_object_id")
+            )
+            if app_node is None:
+                continue
+            role_expr = block.attributes.get("app_role_id")
+            role_id = values.string(block, role_expr) if role_expr is not None else ""
+            if not role_id:
+                continue
+            perm_name, _ = entra.resolve_graph_role(role_id)
+            res_expr = block.attributes.get("resource_object_id")
+            res_target = _tf_ref(values, block, res_expr) if res_expr is not None else None
+            res_label = (
+                f"{res_target[0].labels[0]}.{res_target[0].labels[1]}"
+                if res_target is not None
+                else (values.string(block, res_expr) if res_expr is not None else "entra-resource")
+            ) or "entra-resource"
+            res_host = "graph.microsoft.com" if perm_name != role_id else ""
+            _emit_tf_permission(
+                facts,
+                block,
+                role_expr,
+                app_node,
+                "app-role",
+                res_label,
+                perm_name,
+                ep_host=res_host,
+            )
+        elif kind == "azurerm_role_assignment":
+            app_node = _entra_app_for_expr(values, block, block.attributes.get("principal_id"))
+            if app_node is None:
+                continue
+            role_expr = block.attributes.get("role_definition_name") or block.attributes.get(
+                "role_definition_id"
+            )
+            raw_role = values.string(block, role_expr) if role_expr is not None else ""
+            if not raw_role:
+                continue
+            role_name = entra.resolve_rbac_role(raw_role)
+            scope_expr = block.attributes.get("scope")
+            scope_target = _tf_ref(values, block, scope_expr) if scope_expr is not None else None
+            scope_str = ""
+            ep_host = ""
+            res_label = ""
+            if scope_target is not None:
+                tb, _ = scope_target
+                tkind = tb.labels[0]
+                tname = (
+                    values.string(tb, tb.attributes["name"]) if "name" in tb.attributes else None
+                ) or tb.labels[1]
+                res_label = f"{tkind}:{tname}"
+                if tkind == "azurerm_key_vault" and AZURE_VAULT.fullmatch(tname):
+                    ep_host = f"{tname.lower()}.vault.azure.net"
+                elif tkind == "azurerm_storage_account":
+                    ep_host = f"{tname.lower()}.blob.core.windows.net"
+                elif tkind == "azurerm_cognitive_account":
+                    ep_host = "cognitiveservices.azure.com"
+                elif tkind == "azurerm_servicebus_namespace":
+                    ep_host = f"{tname.lower()}.servicebus.windows.net"
+            else:
+                scope_str = (
+                    values.string(block, scope_expr) if scope_expr is not None else ""
+                ) or ""
+                ep_host = entra.host_for_arm_scope(scope_str) if scope_str else ""
+                res_label = scope_str
+            _emit_tf_permission(
+                facts,
+                block,
+                role_expr,
+                app_node,
+                "rbac",
+                res_label or "azure-scope",
+                role_name,
+                scope_str=scope_str,
+                ep_host=ep_host,
+            )
+        elif kind == "azurerm_key_vault_access_policy":
+            app_node = _entra_app_for_expr(values, block, block.attributes.get("object_id"))
+            if app_node is None:
+                continue
+            kv_expr = block.attributes.get("key_vault_id")
+            kv_target = _tf_ref(values, block, kv_expr) if kv_expr is not None else None
+            vault_name = ""
+            if kv_target is not None and kv_target[0].labels[0] == "azurerm_key_vault":
+                vault_name = (
+                    values.string(kv_target[0], kv_target[0].attributes["name"])
+                    if "name" in kv_target[0].attributes
+                    else None
+                ) or kv_target[0].labels[1]
+            if not vault_name:
+                continue
+            ep_host = (
+                f"{vault_name.lower()}.vault.azure.net" if AZURE_VAULT.fullmatch(vault_name) else ""
+            )
+            perm_parts: list[str] = []
+            for p_kind, attr_name in (
+                ("secrets", "secret_permissions"),
+                ("keys", "key_permissions"),
+                ("certs", "certificate_permissions"),
+            ):
+                p_expr = block.attributes.get(attr_name)
+                if p_expr is None:
+                    continue
+                perms = sorted(
+                    {
+                        p.lower()
+                        for item in _list(_unwrapped(p_expr))
+                        if (p := values.string(block, item))
+                    }
+                )
+                if perms:
+                    perm_parts.append(f"{p_kind}={','.join(perms)}")
+            if perm_parts:
+                _emit_tf_permission(
+                    facts,
+                    block,
+                    kv_expr,
+                    app_node,
+                    "keyvault-policy",
+                    vault_name.lower(),
+                    ";".join(perm_parts),
+                    ep_host=ep_host,
+                )
 
 
 def _unwrapped(node: Syntax) -> Syntax:

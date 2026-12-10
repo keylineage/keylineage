@@ -20,6 +20,7 @@ from . import (
     __version__,
     aws_probe,
     aws_reads,
+    azure_entra_probe,
     azure_probe,
     clean,
     copyfind,
@@ -68,7 +69,7 @@ from .remote import fetch as remote_fetch
 from .remote import inventory
 from .remote.discover import discover
 from .report import explain, summary
-from .rotate import datadog, fanout, guard, http, kubernetes, recipes
+from .rotate import azure, datadog, fanout, guard, http, kubernetes, recipes
 from .rotate import plan as rotate_plan
 from .rotate import run as rotate_run
 from .scan import AVP_BACKENDS, scan, to_json, validate_jobs
@@ -699,6 +700,12 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
         pause = azure_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         document = azure_probe.probe_azure(run_tool, now, time.sleep, pause, args.max_vaults)
         shown = azure_probe.summary(document)
+    elif args.what == azure_entra_probe.KIND:
+        pause = azure_entra_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
+        document = azure_entra_probe.probe_azure_entra(
+            run_tool, now, time.sleep, pause, args.max_apps
+        )
+        shown = azure_entra_probe.summary(document)
     elif args.what == gcp_probe.KIND:
         pause = gcp_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         document = gcp_probe.probe_gcp(
@@ -1487,6 +1494,18 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
         ]
         if given:
             raise ValueError(f"{given[0]} is {datadog.RECIPE}'s: {args.recipe} takes no {given[0]}")
+    if args.rotate_command == "plan" and args.recipe != azure.APP:
+        given = [
+            option
+            for option, value in (
+                ("--azure-tenant", args.azure_tenant),
+                ("--azure-cloud", args.azure_cloud),
+                ("--check-permissions", args.check_permissions),
+            )
+            if value
+        ]
+        if given:
+            raise ValueError(f"{given[0]} is {azure.APP}'s: {args.recipe} takes no {given[0]}")
     if args.rotate_command == "plan" and args.recipe == kubernetes.RECIPE:
         return _kubernetes_sync(args)
     if args.rotate_command == "plan":
@@ -2373,6 +2392,7 @@ def build_parser() -> argparse.ArgumentParser:
             github_probe.KIND,
             aws_probe.KIND,
             azure_probe.KIND,
+            azure_entra_probe.KIND,
             gcp_probe.KIND,
             vault_audit.KIND,
             aws_reads.KIND,
@@ -2437,6 +2457,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=azure_probe.DEFAULT_MAX_VAULTS,
         help="azure: stop asking after this many vaults",
+    )
+    probe_parser.add_argument(
+        "--max-apps",
+        type=int,
+        default=azure_entra_probe.DEFAULT_MAX_APPS,
+        help="azure-entra: stop asking after this many Entra applications",
     )
     probe_parser.add_argument(
         "--region",
@@ -2646,6 +2672,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="azure-storage-key, azure-ai-key: key1 or key2, the one consumers have today",
     )
     plan_parser.add_argument("--app-id", default="", help="azure-app-secret: the application's id")
+    plan_parser.add_argument(
+        "--azure-tenant",
+        default="",
+        metavar="TENANT_ID",
+        help="azure-app-secret: pin the Entra tenant id (a GUID) checked before any change",
+    )
+    plan_parser.add_argument(
+        "--azure-cloud",
+        default="",
+        metavar="CLOUD",
+        help="azure-app-secret: pin the Azure CLI cloud name (AzureCloud, AzureUSGovernment, AzureChinaCloud, AzureGermanCloud) checked before any change",
+    )
+    plan_parser.add_argument(
+        "--check-permissions",
+        action="store_true",
+        help="azure-app-secret: verify Entra application and service principal readability in Microsoft Graph during check and before apply",
+    )
     plan_parser.add_argument(
         "--project",
         default="",

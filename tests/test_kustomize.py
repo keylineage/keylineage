@@ -860,7 +860,10 @@ def test_a_base_in_one_overlay_leads_to_one_entry_and_is_one_plain_link(tmp_path
 
 
 def test_the_schema_says_a_base_is_named_by_its_overlays_and_diff_says_why_ids_moved():
-    assert SCHEMA >= "1.5"  # 1.5 named a base by its overlays; later schemas keep that
+    assert tuple(int(p) for p in SCHEMA.split(".")) >= (
+        1,
+        5,
+    )  # 1.5 named a base by its overlays; later schemas keep that
     old = {"schema": "1.4", "edges": [], "gaps": []}
     new = {"schema": SCHEMA, "edges": [], "gaps": []}
     assert f"the graphs are of schema 1.4 and {SCHEMA}" in diff(old, new)
