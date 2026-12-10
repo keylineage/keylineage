@@ -2253,13 +2253,10 @@ def _generic_sdk(f: _File, node: ast.Call, scope: _Scope, called: str) -> None:
     root: ast.AST = node.func
     while isinstance(root, ast.Attribute):
         root = root.value
-    if not isinstance(root, ast.Name):
-        return
+    assert isinstance(root, ast.Name)
     if scope.import_of(root.id) is None:
         return
     imported_mod = f.imported.get(root.id, ("", ""))[0] if scope.home(root.id) is f.module else ""
-    if imported_mod.startswith("."):
-        return
     top_pkg = called.split(".", 1)[0]
     if (
         not top_pkg

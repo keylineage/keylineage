@@ -10,7 +10,9 @@ import pytest
 from conftest import edges, node_ids, write_tree
 from test_invariants import check
 
+from keylineage import crossfile
 from keylineage.lines import LineIndex
+from keylineage.model import Facts, GenericSdkCall
 from keylineage.readers import python as python_reader
 from keylineage.readers.python import CLIENTS, HTTP_CALLS, KEY_ATTRIBUTES
 from keylineage.readers.written import bound_name
@@ -1728,6 +1730,88 @@ def test_generic_third_party_sdk_fallback_and_local_module_exclusion(tmp_path):
     ]
     assert edges(document, "value-in-code") == []
     assert document["unresolved"] == []
+
+
+def test_safe_host_and_url_helpers_and_edge_branches(tmp_path):
+    assert not python_reader._is_safe_host("")
+    assert not python_reader._is_safe_host("bad_host.com")
+    assert not python_reader._is_safe_host("abc.com:0")
+    assert not python_reader._is_safe_host("abc.com:99999")
+    assert not python_reader._is_safe_host("abc.com:notaport")
+    assert not python_reader._is_safe_host("localhost")
+    assert not python_reader._is_safe_host(
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklm"
+    )
+    assert python_reader._is_safe_host("10.0.1.5:8080")
+    assert not python_reader._is_safe_host_or_url("https://localhost/v1")
+
+    root = write_tree(
+        tmp_path,
+        {
+            "pkg/__init__.py": "",
+            "app.py": (
+                "import os\n"
+                "import requests\n"
+                "from fastapi import FastAPI\n"
+                "from github import Auth, Github\n"
+                "from gitlab import Gitlab\n"
+                "from pkg.missing_sub import local_fn\n"
+                "\n"
+                "app = FastAPI()\n"
+                "\n"
+                "# Direct os.getenv fallback, non-env Or fallback, secret-named Or fallback, deep chain, BinOp(+) calls\n"
+                'u1 = os.getenv("DEEP_URL", "https://deep.abc.com")\n'
+                "u2 = u1\nu3 = u2\nu4 = u3\nu5 = u4\n"
+                'requests.get(f"{u5}/x", headers={"Authorization": os.environ["K_DEEP"]})\n'
+                'requests.get(os.getenv("DIRECT_URL", "https://direct.abc.com/v1"), headers={"Authorization": os.environ["K_DIR"]})\n'
+                'requests.get(other_url() or "https://or-other.abc.com/v1", headers={"Authorization": os.environ["K_OR1"]})\n'
+                'requests.get(os.environ.get("API_SECRET_URL") or "https://or-secret.abc.com/v1", headers={"Authorization": os.environ["K_OR2"]})\n'
+                'requests.get(get_base() + "/v1", headers={"Authorization": os.environ["K_LEFT"]})\n'
+                'requests.get("https://right.abc.com/" + get_path(), headers={"Authorization": os.environ["K_RIGHT"]})\n'
+                "\n"
+                "# Empty Auth.Token() and overly deep auth chain\n"
+                "Github(auth=Auth.Token())\n"
+                'a0 = Auth.Token(os.environ["K_AUTH_DEEP"])\n'
+                "a1 = a0\na2 = a1\na3 = a2\na4 = a3\na5 = a4\na6 = a5\na7 = a6\na8 = a7\n"
+                "Github(auth=a8)\n"
+                "\n"
+                "# Generic SDK: bare host, invalid bare host, **kwargs, local parent package, and route handler\n"
+                'Gitlab(host="bare.gitlab.example.com", private_token=os.environ["K_BARE"], **extra)\n'
+                'Gitlab(host="not-a-host", private_token=os.environ["K_BADHOST"])\n'
+                'local_fn(api_key=os.environ["K_LOCAL_PKG"])\n'
+                "\n"
+                '@app.get("/sync")\n'
+                "def sync():\n"
+                '    return Gitlab(private_token=os.environ["K_ROUTE"])\n'
+            ),
+        },
+    )
+    document = scan(root)
+    check(document, str(root))
+
+    assert ("env:.:K_DIR", "endpoint:GET:direct.abc.com/v1") in sent(document)
+    assert ("env:.:K_OR1", "endpoint:GET:or-other.abc.com/v1") in sent(document)
+    assert ("env:.:K_OR2", "operation:http:GET($API_SECRET_URL)") in sent(document)
+    assert ("env:.:K_RIGHT", "endpoint:GET:right.abc.com/{}") in sent(document)
+    assert ("env:.:K_BARE", "host:bare.gitlab.example.com") in sent(document)
+    assert ("env:.:K_BADHOST", "provider:gitlab") in sent(document)
+    assert ("env:.:K_ROUTE", "provider:gitlab") in sent(document)
+    assert not any(src == "env:.:K_LOCAL_PKG" for src, _ in sent(document))
+    assert ("route:.:GET:/sync", "provider:gitlab") in [
+        (e["src"], e["dst"]) for e in edges(document, "calls")
+    ]
+    assert "or-secret.abc.com" not in to_json(document)
+
+
+def test_resolve_generic_sdk_skips_empty_slug():
+    facts = Facts()
+    facts.generic_sdk_calls.append(
+        GenericSdkCall(
+            "r", "a.py", 1, "python", "___", "___", "f(token", "env:r:K", "os.environ[K]"
+        )
+    )
+    crossfile.resolve(facts)
+    assert facts.edges == {}
 
 
 def test_azure_entra_client_secret_scopes_authority_and_downstream_client(tmp_path):
