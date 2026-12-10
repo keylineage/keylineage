@@ -4377,6 +4377,12 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("phase5: js dynamic URL drops env name from operation", JS, '        f"{method}(${url_env})"\n        if place is None and (url_env := _url_env_name(f, url[0], url[1]))', '        f"{method}"\n        if place is None and (url_env := _url_env_name(f, url[0], url[1]))'),
     ("phase5: crossfile HttpKeyRef drops dynamic-URL operation fallback", "src/keylineage/crossfile.py", '                if hr.host_name:\n                    target_node = endpoint(hr.method, hr.host_name, hr.path)', '                if True:\n                    target_node = endpoint(hr.method, hr.host_name, hr.path)'),
     ("phase5: crossfile cycle detection drops cached in_cycle error", "src/keylineage/crossfile.py", "            if key in in_cycle:\n                self.errors[key] = CYCLE\n                continue", "            if key in in_cycle:\n                continue"),
+    # Issue #48: naming plan --end-state
+    ("end-state: projected graph omits projected marker", "src/keylineage/naming/end_state.py", '    projected_graph["projected"] = True\n', ""),
+    ("end-state: clean.plan accepts projected graph", "src/keylineage/clean.py", '    if document.get("projected"):\n', "    if False:\n"),
+    ("end-state: guard.refusals accepts projected graph", "src/keylineage/rotate/guard.py", '    if document.get("projected"):\n', "    if False:\n"),
+    ("end-state: cli _load_graph ignores allow_projected=False", "src/keylineage/cli.py", '    if not allow_projected and document.get("projected"):', "    if False:"),
+    ("end-state: cli naming plan --end-state accepts incompatible flags", "src/keylineage/cli.py", "            if (\n                args.entries\n                or args.credential\n                or args.mode is not None\n                or args.scope is not None\n                or args.out\n            ):", "            if False:"),
 ]
 
 

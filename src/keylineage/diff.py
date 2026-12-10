@@ -115,6 +115,17 @@ def diff(old: dict, new: dict) -> str:
         lines.append(
             f"  the graphs are of schema {_show(schemas[0])} and {_show(schemas[1])} (this build writes {SCHEMA}): some changes may be one thing named two ways. Scan both again to compare like with like."
         )
+    if old.get("projected") or new.get("projected"):
+        which = (
+            "both graphs are projections"
+            if old.get("projected") and new.get("projected")
+            else (
+                "the new graph is a projection"
+                if new.get("projected")
+                else "the old graph is a projection"
+            )
+        )
+        lines.append(f"  {which} (naming plan --end-state): twins named in it may not exist yet")
     if opened:
         lines += ["", f"New findings ({len(opened)})"]
         lines += [f"  {_named(gap, False)}: {_show(new_gaps[gap])}" for gap in opened]
