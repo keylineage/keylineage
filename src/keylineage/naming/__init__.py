@@ -1,7 +1,14 @@
 """Standardized key naming: policy validation, compliance checks, AST-safe rename planning, and verified apply/PR."""
 
 from .apply import ApplyResult, PullRequest, apply_plan
-from .check import check_json, check_text, collect_repo_words, evaluate
+from .check import (
+    DERIVED_POLICY_HEADER,
+    check_json,
+    check_text,
+    collect_repo_words,
+    derive_default_policy,
+    evaluate,
+)
 from .plan import (
     MODES,
     SCOPES,
@@ -35,6 +42,7 @@ from .spans import EditSpan, ManualHit, apply_spans
 
 __all__ = (
     "DEFAULT_POLICY_TOML",
+    "DERIVED_POLICY_HEADER",
     "MODES",
     "SCOPES",
     "ApplyResult",
@@ -58,6 +66,7 @@ __all__ = (
     "check_text",
     "collect_repo_words",
     "default_policy",
+    "derive_default_policy",
     "evaluate",
     "load_plan",
     "load_policy",

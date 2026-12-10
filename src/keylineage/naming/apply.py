@@ -18,7 +18,7 @@ from ..remote.fetch import _HARDENING, GitRunner, run_git
 from ..scan import scan
 from ..walk import walk
 from . import entries as entries_module
-from .check import _closures, evaluate
+from .check import DERIVED_POLICY_HEADER, _closures, evaluate
 from .plan import NamingPlan, NamingPlanError, PlannedFile
 from .policy import DEFAULT_POLICY_TOML, load_policy_bytes
 from .spans import apply_spans
@@ -498,7 +498,10 @@ def _pr_body(
         for old_name, hit in manual:
             lines.append(f"- [ ] `{hit.file}:{hit.line}` (`{old_name}`): `{hit.excerpt}`")
     if plan.mode == "introduce":
-        policy_flag = "" if plan.policy_toml == DEFAULT_POLICY_TOML else " --policy naming.toml"
+        is_default = plan.policy_toml == DEFAULT_POLICY_TOML or plan.policy_toml.startswith(
+            DERIVED_POLICY_HEADER
+        )
+        policy_flag = "" if is_default else " --policy naming.toml"
         lines.extend(
             [
                 "",

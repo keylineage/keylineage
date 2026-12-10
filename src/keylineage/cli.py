@@ -521,6 +521,7 @@ def _naming(args: argparse.Namespace) -> int:
                     policy_display=args.policy or "",
                     probe_displays=args.probe,
                     copies_display=args.copies,
+                    derive_default=(args.policy is None),
                 )
             if args.graph_out:
                 with open_to_write(args.graph_out) as handle:
@@ -565,6 +566,7 @@ def _naming(args: argparse.Namespace) -> int:
                     deploys=_deploys(args.deploys),
                     copies=_copies(args.copies),
                     progress=progress,
+                    derive_default=(args.policy is None),
                 )
                 if args.entries
                 else None
@@ -583,6 +585,7 @@ def _naming(args: argparse.Namespace) -> int:
                 progress=progress,
                 rewrite_default_reads=args.rewrite_default_reads,
                 rename_globals=args.rename_globals,
+                derive_default=(args.policy is None),
             )
         if args.out:
             with open_to_write(args.out) as handle:
