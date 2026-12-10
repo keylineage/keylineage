@@ -12,7 +12,7 @@ from conftest import write_tree
 import keylineage.naming.apply as apply_mod
 from keylineage.cli import main
 from keylineage.naming.apply import apply_plan, run_pr_cli
-from keylineage.naming.check import evaluate
+from keylineage.naming.check import DERIVED_POLICY_HEADER, evaluate
 from keylineage.naming.plan import NamingPlanError, build_plan, load_plan, plan_to_json
 from keylineage.naming.policy import DEFAULT_POLICY_TOML, default_policy, load_policy_bytes
 from keylineage.naming.spans import EditSpan
@@ -828,7 +828,7 @@ def test_naming_cli_defaults_to_default_policy_when_omitted(tmp_path, capsys):
         },
     )
 
-    # naming plan without --policy uses default policy and confirms it on stderr
+    # naming plan without --policy derives missing segments from the repo scan and applies end-to-end
     plan_file = tmp_path / "default-plan.json"
     assert main(["naming", "plan", root, "--out", str(plan_file)]) == 0
     captured = capsys.readouterr()
@@ -837,9 +837,11 @@ def test_naming_cli_defaults_to_default_policy_when_omitted(tmp_path, capsys):
         in captured.err
     )
     assert "plan hash:" in captured.out
+    assert "VECTOR_STORE_PC -> PINECONE__DEFAULT__VECTOR_STORE_PC" in captured.out
     saved = load_plan(str(plan_file))
-    assert saved.policy_toml == DEFAULT_POLICY_TOML
-    assert saved.policy_sha256 == default_policy().policy_sha256
+    assert saved.policy_toml.startswith(DERIVED_POLICY_HEADER)
+    assert len(saved.renames) == 1
+    assert saved.renames[0].new_name == "PINECONE__DEFAULT__VECTOR_STORE_PC"
 
     # naming check without --policy uses default policy (text and JSON stdout stays valid)
     assert main(["naming", "check", root]) == 0
@@ -874,14 +876,36 @@ def test_naming_cli_defaults_to_default_policy_when_omitted(tmp_path, capsys):
     assert main(["naming", "plan", root, "--policy", str(tmp_path / "missing.toml")]) == 1
     assert "cannot read naming policy" in capsys.readouterr().err
 
-    # PR body omits --policy naming.toml for plans built with the default policy
-    default_plan = replace(
-        build_plan(
-            root, load_policy_bytes(POLICY_TOML.encode("utf-8")), POLICY_TOML, mode="introduce"
-        ),
-        policy_toml=DEFAULT_POLICY_TOML,
-        policy_sha256=default_policy().policy_sha256,
+    # Apply Phase 1 (introduce) and Phase 2 (retire) without ever writing a naming.toml
+    assert (
+        main(["naming", "apply", str(plan_file), "--approve", saved.digest(), "--root", root]) == 0
     )
-    body = apply_mod._pr_body(default_plan, ".", default_plan.files, [])
-    assert "keylineage naming plan <DIR> --mode retire --out retire-plan.json" in body
-    assert "--policy naming.toml" not in body
+    assert "updated 2 file(s)" in capsys.readouterr().out
+    retire_file = tmp_path / "default-retire.json"
+    assert main(["naming", "plan", root, "--mode", "retire", "--out", str(retire_file)]) == 0
+    capsys.readouterr()
+    retire_plan = load_plan(str(retire_file))
+    assert len(retire_plan.renames) == 1
+    assert retire_plan.renames[0].new_name == "PINECONE__DEFAULT__VECTOR_STORE_PC"
+    assert (
+        main(
+            ["naming", "apply", str(retire_file), "--approve", retire_plan.digest(), "--root", root]
+        )
+        == 0
+    )
+    assert "updated 2 file(s)" in capsys.readouterr().out
+
+    # After both phases, `naming check` without --policy reports 100% compliance
+    assert main(["naming", "check", root]) == 0
+    assert "2 compliant, 0 non-compliant" in capsys.readouterr().out
+
+    # PR body omits --policy naming.toml for both bare default and derived default plans
+    for toml_text in (DEFAULT_POLICY_TOML, saved.policy_toml):
+        default_plan = replace(
+            saved,
+            policy_toml=toml_text,
+            policy_sha256=load_policy_bytes(toml_text.encode("utf-8")).policy_sha256,
+        )
+        body = apply_mod._pr_body(default_plan, ".", default_plan.files, [])
+        assert "keylineage naming plan <DIR> --mode retire --out retire-plan.json" in body
+        assert "--policy naming.toml" not in body

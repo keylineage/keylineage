@@ -27,15 +27,23 @@ from ..walk import (
     walk,
 )
 from .policy import (
+    _CAMEL_A,
+    _CAMEL_B,
+    _NON_ALNUM,
+    MAX_NAME_LENGTH,
     Policy,
     PolicyError,
     Schema,
     assemble,
+    default_policy,
+    load_policy_bytes,
     normalize_segment,
     provider_id_for_segment,
     provider_segment,
     schema_for,
 )
+
+DERIVED_POLICY_HEADER = "# derived from default naming policy\n"
 
 _IN_WORKSPACE = re.compile(r"databricks:\[([^\]]+)\]")
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -846,3 +854,94 @@ def check_json(report: dict) -> str:
         The report as deterministic, canonical JSON text.
     """
     return json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def _safe_segment(raw: str, fallback: str) -> str:
+    """Normalize `raw` into a valid UPPER_SNAKE segment, falling back to `fallback` when empty."""
+    text = _CAMEL_B.sub(r"\1_\2", _CAMEL_A.sub(r"\1_\2", raw.strip()))
+    text = re.sub(r"_+", "_", _NON_ALNUM.sub("_", text).strip("_").upper())
+    if not text:
+        return fallback
+    if text[0].isdigit():
+        text = f"{fallback}_{text}"
+    return text[:64].rstrip("_")
+
+
+def _derive_instance(repository: str) -> str:
+    """Derive a default instance segment from `repository`, falling back to `DEFAULT`."""
+    tail = repository.rsplit("/", 1)[-1] if repository not in ("", ".") else ""
+    return _safe_segment(tail, "DEFAULT")[:32].rstrip("_")
+
+
+def _derive_role(name: str, provider_seg: str, max_len: int) -> str:
+    """Derive a role segment from `name` after stripping its `provider_seg` tokens."""
+    tokens = _safe_segment(name, "KEY").split("_")
+    prov_tokens = provider_seg.split("_")
+    span = len(prov_tokens)
+    for idx in range(len(tokens) - span + 1):
+        if tokens[idx : idx + span] == prov_tokens:
+            tokens = tokens[:idx] + tokens[idx + span :]
+            break
+    return _safe_segment("_".join(tokens), "KEY")[:max_len].rstrip("_")
+
+
+def derive_default_policy(document: dict, include_bound_only: bool = False) -> Policy:
+    """Derive a deterministic naming policy from a scanned graph using the default schema.
+
+    Starts from `default_policy()` (`PROVIDER__INSTANCE__ROLE`, optional `__SUB_CATEGORY`).
+    For every secret env var with a proven provider that is missing required segments, derives
+    `instance` (from repository name, or `DEFAULT`) and `role` (from the existing env var
+    name with its provider tokens stripped), and materializes them into valid, hash-sealed
+    TOML so plans built without `--policy` can be previewed with `--end-state` and verified
+    and applied with `naming apply`.
+
+    Args:
+        document: A scanned keylineage graph.
+        include_bound_only: Whether to include env vars bound in config with no live code read (`retire`).
+
+    Returns:
+        A validated `Policy` whose `raw_toml` encodes the derived providers and key rules.
+    """
+    base = default_policy()
+    report = evaluate(document, base, include_bound_only=include_bound_only)
+    providers: dict[str, str] = {}
+    key_rules: dict[str, tuple[str, str, str]] = {}
+
+    for item in report["items"]:
+        provider = item["provider"]
+        if not provider:
+            continue
+        prov_seg = provider_segment(base, provider)
+        providers[provider] = prov_seg
+        if item["status"] not in ("needs-metadata", "wrong-provider"):
+            continue
+        repo = item["repository"]
+        name = item["name"]
+        fallback_instance = _derive_instance(repo)
+        parts = name.split(base.separator)
+        if item["status"] == "wrong-provider":
+            instance = _safe_segment(parts[1], fallback_instance)[:32].rstrip("_")
+            max_role = MAX_NAME_LENGTH - len(prov_seg) - len(instance) - 4
+            role = _safe_segment(parts[2], "KEY")[:max_role].rstrip("_")
+        else:
+            instance = fallback_instance
+            max_role = MAX_NAME_LENGTH - len(prov_seg) - len(instance) - 4
+            role = _derive_role(name, prov_seg, max_role)
+        key_label = f"{repo}:{name}" if repo not in ("", ".") else name
+        key_rules[key_label] = (provider, instance, role)
+
+    if not providers:
+        return base
+
+    lines = [DERIVED_POLICY_HEADER.rstrip("\n"), "[naming]", "", "[naming.providers]"]
+    for prov_id, prov_seg in sorted(providers.items()):
+        lines.append(f"{json.dumps(prov_id)} = {json.dumps(prov_seg)}")
+    for key_label, (prov_id, instance, role) in sorted(key_rules.items()):
+        lines += [
+            "",
+            f"[naming.keys.{json.dumps(key_label)}]",
+            f"provider = {json.dumps(prov_id)}",
+            f"instance = {json.dumps(instance)}",
+            f"role = {json.dumps(role)}",
+        ]
+    return load_policy_bytes(("\n".join(lines) + "\n").encode("utf-8"))

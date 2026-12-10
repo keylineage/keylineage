@@ -291,6 +291,10 @@ keylineage naming apply names.json --approve HASH --root DIR
 
 `--policy` is optional on `naming check`, `naming plan`, and `naming purgeable`: when omitted,
 keylineage uses the default naming policy (`PROVIDER__INSTANCE__ROLE`, optional `__SUB_CATEGORY`).
+On `naming plan` (including `--end-state`), missing `instance` and `role` segments for keys with
+a proven provider are derived deterministically from the scanned repository (`instance` from the
+repository name or `DEFAULT`, `role` from the existing variable name) and embedded in the plan so
+it can be previewed and applied without writing a `naming.toml`.
 `naming check` always exits 0; it reports and does not fail.
 
 ### When a step that makes a key fails

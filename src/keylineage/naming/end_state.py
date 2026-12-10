@@ -33,7 +33,7 @@ from ..walk import walk
 from . import entries as entries_module
 from . import purge
 from .apply import _check_parsed
-from .check import _closures, collect_repo_words, evaluate
+from .check import _closures, collect_repo_words, derive_default_policy, evaluate
 from .entries import Entry
 from .plan import NamingPlanError, _planned_files
 from .policy import Policy
@@ -645,6 +645,7 @@ def build_end_state(
     policy_display: str = "naming.toml",
     probe_displays: Sequence[str] = (),
     copies_display: str = "",
+    derive_default: bool = False,
 ) -> EndState:
     """Project the end state of all policy renames and standardized twins without modifying any file.
 
@@ -665,6 +666,7 @@ def build_end_state(
         policy_display: Policy path shown in generated step commands.
         probe_displays: Probe paths shown in generated step commands.
         copies_display: Statement of copies path shown in generated step commands.
+        derive_default: Derive missing default-schema segments from the scanned graph instead of requiring a `naming.toml`.
 
     Returns:
         An `EndState` containing the structured report document and the `"projected": True` graph.
@@ -683,6 +685,8 @@ def build_end_state(
         policy.non_secrets,
         progress=progress,
     )
+    if derive_default:
+        policy = derive_default_policy(before_doc)
     progress.stage("checking names")
     extra_words = collect_repo_words(abs_root, exclude)
     report = evaluate(

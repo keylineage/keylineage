@@ -1524,3 +1524,26 @@ def test_end_state_without_policy_uses_default_policy_and_omits_policy_flag_in_s
     assert "using default naming policy:" in captured_text.err
     assert "Steps to get there" in captured_text.out
     assert "--policy" not in captured_text.out
+
+    # End-state without --policy derives missing segments from the repo's scan and projects renames + twins
+    app_root = write_tree(
+        tmp_path / "derived_app",
+        {
+            "app.py": (
+                "import os\n"
+                "from openai import OpenAI\n"
+                'client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])\n'
+            ),
+            "deploy.yaml": SIMPLE_K8S.replace("VECTOR_STORE_PC", "OPENAI_API_KEY"),
+        },
+    )
+    assert main(["naming", "plan", app_root, "--end-state", "--format", "json"]) == 0
+    derived_cap = capfd.readouterr()
+    assert "using default naming policy:" in derived_cap.err
+    derived_doc = json.loads(derived_cap.out)
+    assert derived_doc["summary"]["would_rename"] == 1
+    assert derived_doc["keys"][0]["before"] == "OPENAI_API_KEY"
+    assert derived_doc["keys"][0]["after"] == "OPENAI__DEFAULT__API_KEY"
+    assert derived_doc["diff"]["facts_added"] > 0
+    derived_cmds = [step["command"] for step in derived_doc["steps"] if step["command"]]
+    assert derived_cmds and all("--policy" not in cmd for cmd in derived_cmds)

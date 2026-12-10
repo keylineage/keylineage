@@ -15,7 +15,7 @@ from ..progress import QUIET, Progress
 from ..scan import scan
 from ..walk import repository_of, walk
 from . import entries as entries_module
-from .check import _closures, collect_repo_words, evaluate
+from .check import _closures, collect_repo_words, derive_default_policy, evaluate
 from .entries import PlannedEntry
 from .policy import Policy, load_policy_bytes
 from .spans import EditSpan, ManualHit, apply_spans, collect_key_plan_edits
@@ -247,6 +247,7 @@ def build_plan(
     progress: Progress = QUIET,
     rewrite_default_reads: bool = False,
     rename_globals: bool = False,
+    derive_default: bool = False,
 ) -> NamingPlan:
     """Scan `root`, evaluate naming compliance, collect exact AST/structured spans, and build a deterministic plan.
 
@@ -265,6 +266,7 @@ def build_plan(
         progress: Reports progress as the work runs.
         rewrite_default_reads: Give a Python client that reads the key by its own default the key instead.
         rename_globals: Give a module-level name that holds the key the key's new name, where it is used too.
+        derive_default: Derive missing default-schema segments from the scanned graph instead of requiring a `naming.toml`.
 
     Returns:
         The plan: its renames, its edits, and what needs a person's review.
@@ -284,6 +286,9 @@ def build_plan(
 
     abs_root = os.path.abspath(root)
     document = scan(abs_root, exclude, probes, avp_backend, deploys, copies, progress=progress)
+    if derive_default:
+        policy = derive_default_policy(document, include_bound_only=(mode == "retire"))
+        policy_toml = policy.raw_toml
     progress.stage("checking names")
     extra_words = collect_repo_words(abs_root, exclude)
     report = evaluate(
@@ -451,6 +456,7 @@ def build_entries_plan(
     deploys: Sequence[tuple[str, str]] = (),
     copies: dict | None = None,
     progress: Progress = QUIET,
+    derive_default: bool = False,
 ) -> NamingPlan:
     """Plan the move of every reference to a credential's old store entries to their standardized twins.
 
@@ -468,6 +474,7 @@ def build_entries_plan(
         deploys: The (directory, repository) pairs the operator stated.
         copies: The statement of copies that gives the credential's entries and their twins.
         progress: Reports progress as the work runs.
+        derive_default: Derive proven providers from the scanned graph into the default policy.
 
     Returns:
         The plan: each entry's move, its edits, and what needs a person's review.
@@ -478,6 +485,9 @@ def build_entries_plan(
         )
     abs_root = os.path.abspath(root)
     document = scan(abs_root, exclude, probes, avp_backend, deploys, copies, progress=progress)
+    if derive_default:
+        policy = derive_default_policy(document)
+        policy_toml = policy.raw_toml
     _, _, repositories = walk(abs_root, exclude)
     try:
         pairs, skipped = entries_module.twins(document, credential, policy)
