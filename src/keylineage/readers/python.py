@@ -28,6 +28,7 @@ A file the parser refuses, or nests too deeply to parse, is noted and skipped.
 from __future__ import annotations
 
 import ast
+import ipaddress
 import re
 import string
 import sys
@@ -37,6 +38,7 @@ import warnings
 from .. import sinks
 from ..lines import LineIndex
 from ..model import (
+    _CREDENTIAL_SHAPES,
     PINECONE_HOST,
     PINECONE_INDEX,
     ClientMade,
@@ -44,6 +46,7 @@ from ..model import (
     Edge,
     Evidence,
     Facts,
+    GenericSdkCall,
     HeaderHelperMade,
     HeaderHelperUse,
     HttpKeyRef,
@@ -92,6 +95,8 @@ _AWS_ID = re.compile(r"[A-Za-z0-9/_+=.@:][A-Za-z0-9/_+=.@:-]{0,2047}")
 _PATH = re.compile(r"[A-Za-z0-9_./-]{1,400}")
 _LONE_CR = re.compile(r"\r(?!\n)")
 _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+_DOMAIN_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+_DOMAIN_TLD = re.compile(r"[A-Za-z]{2,24}")
 
 # import path of the callable -> (provider, the parameters that carry the key, its position if it may be positional)
 CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = sinks.clients_for("python")
@@ -111,6 +116,82 @@ _URI_CRED_LITERAL = re.compile(
 )
 # a module attribute that a library reads its key from, when code assigns to it
 KEY_ATTRIBUTES = {"stripe.api_key": "stripe", "openai.api_key": "openai"}
+# PyGithub auth wrappers: symbol -> (credential param name, positional index).
+_PYGITHUB_AUTH_WRAPPERS: dict[str, tuple[str, int]] = {
+    "github.Auth.Token": ("token", 0),
+    "github.Auth.Login": ("password", 1),
+    "github.Auth.AppAuth": ("private_key", 1),
+    "github.Auth.AppInstallationAuth": ("app_auth", 0),
+    "github.Auth.AppUserAuth": ("token", 2),
+}
+# Clients whose explicit `base_url` selects a distinct `host:<hostname>` sink node: symbol -> positional index.
+_HOST_BASE_URL_CLIENTS: dict[str, int] = {
+    "github.Github": 4,
+    "github.MainClass.Github": 4,
+    "github.GithubIntegration": 2,
+}
+# Non-SDK libraries (frameworks, HTTP clients, crypto, testing, validation) skipped by the generic 3rd-party SDK fallback.
+_NON_SDK_PACKAGES = frozenset(
+    {
+        "aiohttp",
+        "attr",
+        "attrs",
+        "backoff",
+        "bcrypt",
+        "cachetools",
+        "click",
+        "cryptography",
+        "django",
+        "dotenv",
+        "factory",
+        "faker",
+        "fastapi",
+        "flask",
+        "httpx",
+        "hypothesis",
+        "itsdangerous",
+        "jinja2",
+        "jwt",
+        "logging",
+        "loguru",
+        "marshmallow",
+        "mock",
+        "numpy",
+        "pandas",
+        "passlib",
+        "pydantic",
+        "pydantic_settings",
+        "pytest",
+        "requests",
+        "scipy",
+        "starlette",
+        "structlog",
+        "tenacity",
+        "toml",
+        "tomli",
+        "torch",
+        "typer",
+        "typing_extensions",
+        "unittest",
+        "urllib3",
+        "werkzeug",
+        "yaml",
+    }
+)
+_GENERIC_KEY_PARAMS = frozenset(
+    {
+        "auth",
+        "token_auth",
+        "private_token",
+        "bearer_token",
+        "oauth_token",
+        "app_token",
+        "bot_token",
+        "webhook_secret",
+        "signing_secret",
+    }
+)
+_GENERIC_HOST_PARAMS = ("base_url", "url", "server", "endpoint", "host")
 # The calls on a Pinecone client that open an index: `Index` and `IndexAsyncio`, and `index` in newer SDKs; the
 # index's name is the first argument and its host the second, or either by keyword ("Target an index", 2026-12-01).
 PINECONE_OPENS = frozenset({"Index", "index", "IndexAsyncio"})
@@ -814,6 +895,90 @@ def _const_str(f: _File, node: ast.expr | None, scope: _Scope, depth: int = 0) -
     return None
 
 
+def _is_safe_host(text: str) -> bool:
+    """Return whether `text` is a plain domain name or IPv4 address (with optional `:port`) and no credentials."""
+    if not text or any(ch in text for ch in "@?#/{} \t\r\n_="):
+        return False
+    host_part, sep, port_part = text.partition(":")
+    if sep and (not port_part.isdigit() or not (1 <= int(port_part) <= 65535)):
+        return False
+    if not host_part or len(host_part) > 253 or "." not in host_part:
+        return False
+    if any(pattern.fullmatch(host_part) for _, pattern in _CREDENTIAL_SHAPES):
+        return False
+    try:
+        ipaddress.IPv4Address(host_part)
+        return True
+    except ValueError:
+        pass
+    labels = host_part.split(".")
+    return all(_DOMAIN_LABEL.fullmatch(label) for label in labels) and bool(
+        _DOMAIN_TLD.fullmatch(labels[-1])
+    )
+
+
+def _is_safe_host_or_url(text: str) -> bool:
+    """Return whether `text` is a safe `http(s)://host[/path]` URL or bare `host[:port][/path]` with no credentials."""
+    if not text or any(ch in text for ch in "@?# \t\r\n"):
+        return False
+    rest = text.split("://", 1)[1] if text.startswith(("https://", "http://")) else text
+    host_part, sep, path_part = rest.partition("/")
+    if not _is_safe_host(host_part):
+        return False
+    if sep:
+        if ":" in path_part or "=" in path_part or not _URL_PATH.fullmatch("/" + path_part):
+            return False
+        if any(
+            pattern.fullmatch(segment)
+            for segment in path_part.split("/")
+            if segment
+            for _, pattern in _CREDENTIAL_SHAPES
+        ):
+            return False
+    return True
+
+
+def _safe_url_fallback(
+    f: _File, node: ast.expr | None, scope: _Scope, depth: int = 0
+) -> str | None:
+    """Extract a safe domain/IP/URL fallback from `os.getenv(k, default)`, `os.environ.get(k, default)`, or `x or default`."""
+    if node is None or depth >= MAX_HOPS:
+        return None
+    if isinstance(node, ast.Name):
+        found_var = scope.find_with_scope(node.id)
+        return (
+            _safe_url_fallback(f, found_var[0], found_var[1], depth + 1)
+            if found_var is not None
+            else None
+        )
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+    ):
+        member = f.member(scope, node.attr)
+        return (
+            _safe_url_fallback(f, member[0], member[1], depth + 1) if member is not None else None
+        )
+    default_expr: ast.expr | None = None
+    if isinstance(node, ast.Call) and f.dotted(node.func) in ("os.getenv", "os.environ.get"):
+        env_key = _text(_argument(node, "key", 0))
+        if env_key is not None and says_key(env_key):
+            return None
+        default_expr = _argument(node, "default", 1)
+    elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and len(node.values) >= 2:
+        first_src = _source(f, node.values[0], scope)
+        if first_src is not None and first_src[1] is not None:
+            env_name = str(dict(first_src[1].attrs).get("name", ""))
+            if env_name and says_key(env_name):
+                return None
+        default_expr = node.values[-1]
+    if default_expr is None:
+        return None
+    default_str = _const_str(f, default_expr, scope)
+    return default_str if default_str is not None and _is_safe_host_or_url(default_str) else None
+
+
 def _url_pieces(
     f: _File, node: ast.expr | None, scope: _Scope, depth: int = 0
 ) -> list[str | tuple[ast.expr, _Scope]] | None:
@@ -835,24 +1000,38 @@ def _url_pieces(
     ):
         member = f.member(scope, node.attr)
         return _url_pieces(f, member[0], member[1], depth + 1) if member is not None else None
+    fallback = _safe_url_fallback(f, node, scope, depth)
+    if fallback is not None:
+        return [fallback]
     pieces: list[str | tuple[ast.expr, _Scope]] = []
 
     def put_dynamic(expr: ast.expr) -> None:
-        named = _const_str(f, expr, scope)
+        named = _const_str(f, expr, scope) or _safe_url_fallback(f, expr, scope)
         in_query = any("?" in p for p in pieces if isinstance(p, str))
         expr_name = (
             expr.id
             if isinstance(expr, ast.Name)
             else (expr.attr if isinstance(expr, ast.Attribute) else "")
         )
-        # Only inline a constant where it starts the URL or is a plain path segment:
-        # never inside a query string, never a secret-named variable, and never a path carrying `:`.
+        prefix = (
+            "".join(p for p in pieces if isinstance(p, str))
+            if all(isinstance(p, str) for p in pieces)
+            else ""
+        )
+        # Only inline a constant where it starts the URL, is a safe host/IP after http(s)://,
+        # or is a plain path segment: never inside a query string, never a secret-named variable,
+        # and never a path carrying `:`.
         if (
             named is not None
             and not in_query
             and not says_key(expr_name)
             and (
                 (not pieces and named.startswith(("https://", "http://")))
+                or (
+                    prefix in ("https://", "http://")
+                    and _is_safe_host_or_url(named)
+                    and not named.startswith(("https://", "http://"))
+                )
                 or (named.startswith("/") and ":" not in named and "?" not in named)
             )
         ):
@@ -1069,10 +1248,65 @@ def _const_key(f: _File, node: ast.expr, scope: _Scope) -> bool:
     return False
 
 
+def _unwrap_auth(f: _File, node: ast.expr, scope: _Scope) -> tuple[ast.expr, _Scope] | None:
+    """Unwrap a PyGithub `github.Auth.*` wrapper (or `.get_installation_auth(...)`) to its credential expr."""
+    cur: ast.expr = node
+    cur_scope = scope
+    for _ in range(MAX_HOPS * 2):
+        if isinstance(cur, ast.Name):
+            found = cur_scope.find_with_scope(cur.id)
+            if found is None:
+                return None
+            cur, cur_scope = found
+            continue
+        if (
+            isinstance(cur, ast.Attribute)
+            and isinstance(cur.value, ast.Name)
+            and cur.value.id == "self"
+        ):
+            member = f.member(cur_scope, cur.attr)
+            if member is None:
+                return None
+            cur, cur_scope = member
+            continue
+        if isinstance(cur, ast.Call):
+            called = f.dotted(cur.func, cur_scope)
+            if called in _PYGITHUB_AUTH_WRAPPERS:
+                param, pos = _PYGITHUB_AUTH_WRAPPERS[called]
+                inner = _argument(cur, param, pos)
+                if inner is None:
+                    return None
+                if called == "github.Auth.AppInstallationAuth":
+                    cur = inner
+                    continue
+                return inner, cur_scope
+            if isinstance(cur.func, ast.Attribute) and cur.func.attr == "get_installation_auth":
+                cur = cur.func.value
+                continue
+        return None
+    return None
+
+
+def _client_host(f: _File, node: ast.Call, scope: _Scope, called: str) -> str:
+    """Return the static `base_url` hostname for a host-scoped client (e.g. PyGithub), else ''."""
+    pos = _HOST_BASE_URL_CLIENTS.get(called)
+    if pos is None:
+        return ""
+    base_url_expr = _argument(node, "base_url", pos)
+    if base_url_expr is None:
+        return ""
+    url_text, _ = _url(f, base_url_expr, scope)
+    place = _place(url_text, None)
+    return place[0] if place is not None else ""
+
+
 def _trace(
     f: _File, key: ast.expr, scope: _Scope, in_header: bool = False
 ) -> tuple[Node, str] | str | None:
     """A key argument as "literal", "empty", the read it leads to with how that is written, or None."""
+    unwrapped = _unwrap_auth(f, key, scope)
+    if unwrapped is not None:
+        key, scope = unwrapped
     literal = _text(key)
     if literal is not None:
         return "literal" if literal else "empty"
@@ -1615,6 +1849,9 @@ def _client(f: _File, node: ast.Call, scope: _Scope, called: str) -> None:
     """A known client being made: its key goes to each call later made on it, or to the provider if none is seen."""
     name, parameters, position = CLIENTS[called]
     short = called.rsplit(".", 1)[-1]
+    host_name = _client_host(f, node, scope, called)
+    sink_node = host(host_name) if host_name else provider(name)
+    sink_label = host_name or name
     uses = f.uses.get(id(node), [])
     keys = [
         (parameter, _argument(node, parameter, position if index == 0 else None))
@@ -1625,31 +1862,38 @@ def _client(f: _File, node: ast.Call, scope: _Scope, called: str) -> None:
     ] = []  # each key a read was traced to: what a call from another file carries
     if all(key is None for _, key in keys):
         given += _by_default(f, node, scope, called, uses)
+    has_password = called in ("github.Github", "github.MainClass.Github") and any(
+        p == "password" and k is not None and not _is_none(k) for p, k in keys
+    )
     for parameter, key in keys:
         if key is None:
             continue
         how = f"{short}({parameter}"
         traced = _trace(f, key, scope)
+        if parameter == "login_or_token" and has_password and traced == "literal":
+            continue
         if isinstance(traced, tuple):
             given.append((f.facts.node(traced[0]), how, READER_KEY, traced[1]))
         if not uses or not isinstance(traced, tuple):
-            sent = _sent(f, node, provider(name), how, key, scope)
+            sent = _sent(f, node, sink_node, how, key, scope)
             if sent is not None:
-                _reaches(f, node, scope, provider(name), None, name, sent)
+                _reaches(f, node, scope, sink_node, None, sink_label, sent)
             continue
         for call, use, use_scope in uses:
-            target = _opened(f, name, call, use, use_scope) or operation(name, call)
+            target = _opened(f, name, call, use, use_scope) or operation(sink_label, call)
             f.facts.edge(
                 Edge(
                     f.facts.node(traced[0]), f.facts.node(target), "sent-to", "", attrs(through=how)
                 ),
                 f.evidence(use, READER_KEY, f"{how}=<{traced[1]}>).{call}"),
             )
-            _reaches(f, use, use_scope, target, provider(name), f"{name} {call}", traced[0].id)
+            _reaches(f, use, use_scope, target, sink_node, f"{sink_label} {call}", traced[0].id)
     if id(node) in f.made:
         # Made at the top of the file under one name: a call another file makes on that name carries the same keys.
         f.facts.clients_made.append(
-            ClientMade(f.repository, f.rel, f.made[id(node)], name, tuple(given))
+            ClientMade(
+                f.repository, f.rel, f.made[id(node)], name, tuple(given), host_name=host_name
+            )
         )
 
 
@@ -1753,6 +1997,78 @@ def _prepared_request(f: _File, arg: ast.expr | None, scope: _Scope) -> _Request
     return f.requests.get(id(made)) if made is not None else None
 
 
+def _generic_sdk(f: _File, node: ast.Call, scope: _Scope, called: str) -> None:
+    """Record a candidate third-party SDK call passing a traced credential read to a credential keyword arg."""
+    if (
+        not called
+        or not node.keywords
+        or called in ALL_SINKS
+        or called in SESSIONS
+        or called in AUTH_WRAPPERS
+        or called in _PYGITHUB_AUTH_WRAPPERS
+        or called in ("urllib.request.Request", "requests.Request")
+    ):
+        return
+    root: ast.AST = node.func
+    while isinstance(root, ast.Attribute):
+        root = root.value
+    if not isinstance(root, ast.Name):
+        return
+    if scope.import_of(root.id) is None:
+        return
+    imported_mod = f.imported.get(root.id, ("", ""))[0] if scope.home(root.id) is f.module else ""
+    if imported_mod.startswith("."):
+        return
+    top_pkg = called.split(".", 1)[0]
+    if (
+        not top_pkg
+        or top_pkg.startswith("_")
+        or top_pkg in sys.stdlib_module_names
+        or top_pkg in _NON_SDK_PACKAGES
+    ):
+        return
+    module_name = imported_mod or top_pkg
+    short = called.rsplit(".", 1)[-1]
+    host_name = ""
+    for host_param in _GENERIC_HOST_PARAMS:
+        host_expr = _argument(node, host_param)
+        if host_expr is None:
+            continue
+        url_text, _ = _url(f, host_expr, scope)
+        place = _place(url_text, None)
+        if place is not None:
+            host_name = place[0]
+            break
+        bare = _const_str(f, host_expr, scope) or _safe_url_fallback(f, host_expr, scope)
+        if bare is not None and _is_safe_host(bare):
+            host_name = bare.split(":", 1)[0].lower()
+            break
+    routes = tuple(_routes_at(f, scope))
+    for kw in node.keywords:
+        if kw.arg is None:
+            continue
+        if not (is_key_param(kw.arg) or kw.arg.lower() in _GENERIC_KEY_PARAMS):
+            continue
+        traced = _follow(f, kw.value, scope)
+        if traced is None or traced[1] is None:
+            continue
+        f.facts.generic_sdk_calls.append(
+            GenericSdkCall(
+                f.repository,
+                f.rel,
+                node.lineno,
+                "python",
+                module_name,
+                top_pkg,
+                f"{short}({kw.arg}",
+                f.facts.node(traced[1]),
+                traced[2],
+                host_name=host_name,
+                routes=routes,
+            )
+        )
+
+
 def _call(f: _File, node: ast.Call, scope: _Scope) -> None:
     found = _source(f, node, scope)
     if found is not None:
@@ -1812,6 +2128,10 @@ def _call(f: _File, node: ast.Call, scope: _Scope) -> None:
                     node.func.attr,
                     session,
                 )
+        elif found is None:
+            _generic_sdk(f, node, scope, called)
+    elif found is None:
+        _generic_sdk(f, node, scope, called)
 
 
 def _read(f: _File, at: ast.AST, scope: _Scope, found: tuple[str, Node | None, str]) -> None:
@@ -3093,6 +3413,11 @@ def _ir_extract_expr(
     """Extract `(sources, symbolic_refs, dynamic)` from an expression without quoting secret values."""
     if depth >= MAX_HOPS * 2 or _is_none(expr):
         return (), (), False
+    unwrapped_auth = _unwrap_auth(f, expr, scope)
+    if unwrapped_auth is not None:
+        return _ir_extract_expr(
+            f, unwrapped_auth[0], unwrapped_auth[1], in_header, conn_string, depth + 1
+        )
     if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
         return _ir_extract_expr(f, expr.values[0], scope, in_header, conn_string, depth + 1)
     if (
@@ -3268,6 +3593,7 @@ def _emit_ir_sinks(
             isinstance(a, ast.Starred) for a in node.args
         )
         stated = tuple(sorted(kw.arg for kw in node.keywords if kw.arg is not None))
+        host_name = _client_host(f, node, scope, called)
         f.facts.ir_sink_calls.append(
             SinkCall(
                 f.repository,
@@ -3281,6 +3607,7 @@ def _emit_ir_sinks(
                 exported_as,
                 has_star,
                 stated,
+                host_name=host_name,
             )
         )
     return factory_sinks

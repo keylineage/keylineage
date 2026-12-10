@@ -238,6 +238,36 @@ direct_client = true
 
 [[sink]]
 language = "python"
+symbol = "github.Github"
+provider = "github"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["login_or_token", "auth", "password", "jwt", "app_auth"]
+credential_positions = [0]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "github.MainClass.Github"
+provider = "github"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["login_or_token", "auth", "password", "jwt", "app_auth"]
+credential_positions = [0]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "github.GithubIntegration"
+provider = "github"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["private_key", "auth"]
+credential_positions = [1]
+direct_client = true
+
+[[sink]]
+language = "python"
 symbol = "langchain_openai.ChatOpenAI"
 provider = "openai"
 kind = "client-ctor"

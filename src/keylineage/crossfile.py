@@ -44,9 +44,10 @@ object, `import package.module` with no `as`, and CommonJS `module.exports`.
 from __future__ import annotations
 
 import posixpath
+import re
 from collections import defaultdict
 
-from . import sinks
+from . import providers, sinks
 from .model import (
     ClientMade,
     ClientUse,
@@ -292,16 +293,18 @@ def _join(facts: Facts, use: ClientUse, client: ClientMade, call: tuple[str, ...
     """One call, made on a client another file makes: each key the client was given goes to the operation the call names."""
     reader_key, reader_route = READERS[use.language]
     named = ".".join(call)
-    target = operation(client.provider, named)
+    sink_label = client.host_name or client.provider
+    part_of = host(client.host_name) if client.host_name else provider(client.provider)
+    target = operation(sink_label, named)
     for key, how, reader, written in client.keys:
         said = f"{how}=<{written}>).{named}" if written else f"{how}.{named}"
         facts.edge(
             Edge(key, facts.node(target), "sent-to", "", attrs(through=how, made_in=client.file)),
             Evidence(use.file, use.line, reader, bounded(said)),
         )
-        shown = bounded(f"{client.provider} {named}")
+        shown = bounded(f"{sink_label} {named}")
         facts.edge(
-            Edge(target.id, facts.node(provider(client.provider)), "on"),
+            Edge(target.id, facts.node(part_of), "on"),
             Evidence(use.file, use.line, reader_key, shown),
         )
         for served, via in use.routes:
@@ -338,6 +341,7 @@ def resolve(facts: Facts) -> None:
     _resolve_sessions(facts, tree)
     _resolve_header_helpers(facts, tree)
     _resolve_ir(facts, tree)
+    _resolve_generic_sdk_calls(facts, tree)
 
 
 def _session_use_key(use: SessionUse) -> tuple[object, ...]:
@@ -1095,16 +1099,19 @@ class _FixpointSolver:
                     continue
                 op_name = _format_operation(sink.operation_style, mc.subscripts, mc.chain)
                 used_sinks.add(sc_key)
-                target_node = operation(sink.provider, op_name)
-                prov_node = provider(sink.provider)
-                shown = f"{sink.provider} {op_name}"
+                sink_label = sc_found.host_name or sink.provider
+                part_of_node = (
+                    host(sc_found.host_name) if sc_found.host_name else provider(sink.provider)
+                )
+                target_node = operation(sink_label, op_name)
+                shown = f"{sink_label} {op_name}"
                 for how, src in resolved_keys.get(sc_key, ()):
                     self._emit_to_target(
                         mc.file,
                         mc.line,
                         mc.language,
                         target_node,
-                        prov_node,
+                        part_of_node,
                         shown,
                         how,
                         src,
@@ -1122,15 +1129,16 @@ class _FixpointSolver:
                 )
             if sc_key in used_sinks and sink.operation_style != "none":
                 continue
-            prov_node = provider(sink.provider)
+            sink_node = host(sc.host_name) if sc.host_name else provider(sink.provider)
+            sink_label = sc.host_name or sink.provider
             for how, src in resolved_keys.get(sc_key, ()):
                 self._emit_to_target(
                     sc.file,
                     sc.line,
                     sc.language,
-                    prov_node,
+                    sink_node,
                     None,
-                    sink.provider,
+                    sink_label,
                     how,
                     src,
                     sc.file,
@@ -1178,6 +1186,38 @@ class _FixpointSolver:
                 self.facts.unresolved.add(
                     Unresolved(hr.file, hr.line, reader_key, err, bounded(f"{hr.how}=...)"))
                 )
+
+
+def _resolve_generic_sdk_calls(facts: Facts, tree: _Tree) -> None:
+    """Resolve candidate uncataloged third-party SDK calls, skipping any local repository modules."""
+    for call in sorted(set(facts.generic_sdk_calls)):
+        if tree.modules(call.repository, call.file, call.module):
+            continue
+        if call.package != call.module and tree.modules(call.repository, call.file, call.package):
+            continue
+        slug = providers.package_provider(call.package) or re.sub(
+            r"[^a-z0-9-]+", "-", call.package.lower()
+        ).strip("-")
+        if not slug or not re.fullmatch(r"[a-z0-9-]+", slug):
+            continue
+        reader_key, reader_route = READERS[call.language]
+        target = host(call.host_name) if call.host_name else provider(slug)
+        shown = bounded(call.host_name or slug)
+        facts.edge(
+            Edge(call.key_id, facts.node(target), "sent-to", "", attrs(through=bounded(call.how))),
+            Evidence(call.file, call.line, reader_key, bounded(f"{call.how}=<{call.written}>)")),
+        )
+        for served, via in call.routes:
+            facts.edge(
+                Edge(
+                    facts.node(served),
+                    target.id,
+                    "calls",
+                    "",
+                    attrs(how=via, key=call.key_id),
+                ),
+                Evidence(call.file, call.line, reader_route, shown),
+            )
 
 
 def _resolve_ir(facts: Facts, tree: _Tree) -> None:
