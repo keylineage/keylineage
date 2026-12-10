@@ -14,8 +14,9 @@ takes the base in), so a change between them can be a rename; the diff says so f
 from __future__ import annotations
 
 from .audit import BROKEN, DEAD, NOT_KNOWN
-from .model import SCHEMA
-from .report import _show
+from .link import RECORD_READERS
+from .model import MARKER_KEY, SCHEMA, bounded, scrubbed
+from .report import _show, files_read
 
 # what a change is told by: the facts that say something reads, fills, binds or sends a secret
 FACTS = (
@@ -141,10 +142,151 @@ def diff(old: dict, new: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def overlay(old: dict, new: dict) -> dict:
+    """Structured diff data between `old` and `new` for the interactive UI diff overlay.
+
+    Compares nodes by id, edges by `(kind, src, dst)`, facts by `FACTS`, and findings by
+    `(kind, node, name, repository)` so the HTML page can highlight additions, render removed
+    ghost nodes/edges from `old`, and list opened/closed findings.
+
+    Args:
+        old: The earlier (base) graph document.
+        new: The later (head) graph document.
+
+    Returns:
+        Structured diff payload with summary counts, added/removed nodes and edges, and
+        opened/closed findings.
+    """
+    old_nodes = {str(n.get("id", "")): n for n in old.get("nodes", [])}
+    new_nodes = {str(n.get("id", "")): n for n in new.get("nodes", [])}
+    added_nodes = sorted(new_nodes.keys() - old_nodes.keys())
+    removed_node_ids = sorted(old_nodes.keys() - new_nodes.keys())
+    removed_nodes = [old_nodes[node_id] for node_id in removed_node_ids]
+
+    def edge_map(document: dict) -> dict[tuple[str, str, str], dict]:
+        found: dict[tuple[str, str, str], dict] = {}
+        for edge in document.get("edges", []):
+            key = (str(edge.get("kind", "")), str(edge.get("src", "")), str(edge.get("dst", "")))
+            found.setdefault(key, edge)
+        return found
+
+    old_edges = edge_map(old)
+    new_edges = edge_map(new)
+    added_edge_keys = sorted(new_edges.keys() - old_edges.keys())
+    removed_edge_keys = sorted(old_edges.keys() - new_edges.keys())
+    added_edges = [[kind, src, dst] for kind, src, dst in added_edge_keys]
+    removed_edges = [old_edges[key] for key in removed_edge_keys]
+
+    old_facts, new_facts = _facts(old), _facts(new)
+    old_gaps, new_gaps = _gaps(old), _gaps(new)
+    rank = ["broken", "dead", "not known", "other"]
+    opened_keys = sorted(
+        new_gaps.keys() - old_gaps.keys(),
+        key=lambda found: (rank.index(_group(found[0])), found),
+    )
+    closed_keys = sorted(
+        old_gaps.keys() - new_gaps.keys(),
+        key=lambda found: (rank.index(_group(found[0])), found),
+    )
+    opened_findings = [
+        {
+            "group": _group(gap[0]),
+            "kind": gap[0],
+            "node": gap[1],
+            "name": gap[2],
+            "repository": gap[3],
+            "detail": new_gaps[gap],
+        }
+        for gap in opened_keys
+    ]
+    closed_findings = [
+        {
+            "group": _group(gap[0]),
+            "kind": gap[0],
+            "node": gap[1],
+            "name": gap[2],
+            "repository": gap[3],
+            "detail": old_gaps[gap],
+        }
+        for gap in closed_keys
+    ]
+
+    changed: set[str] = set(added_nodes) | set(removed_node_ids)
+    for _, src, dst in (*added_edge_keys, *removed_edge_keys):
+        changed.add(src)
+        changed.add(dst)
+    for finding_item in (*opened_findings, *closed_findings):
+        if finding_item["node"]:
+            changed.add(finding_item["node"])
+
+    schemas = (str(old.get("schema", "")), str(new.get("schema", "")))
+    schema_mismatch = (
+        f"Base graph schema {schemas[0]} differs from head graph schema {schemas[1]} "
+        f"(this build writes {SCHEMA}): some changes may be one thing named two ways."
+        if schemas[0] != schemas[1]
+        else ""
+    )
+    return {
+        "summary": {
+            "facts_added": len(new_facts - old_facts),
+            "facts_removed": len(old_facts - new_facts),
+            "nodes_added": len(added_nodes),
+            "nodes_removed": len(removed_nodes),
+            "edges_added": len(added_edges),
+            "edges_removed": len(removed_edges),
+            "findings_opened": len(opened_findings),
+            "findings_closed": len(closed_findings),
+            "files_old": files_read(old),
+            "files_new": files_read(new),
+            "schema_mismatch": schema_mismatch,
+        },
+        "base_repositories": sorted(
+            str(repo) for repo in old.get("repositories", []) if isinstance(repo, str)
+        ),
+        "added_nodes": added_nodes,
+        "removed_nodes": removed_nodes,
+        "added_edges": added_edges,
+        "removed_edges": removed_edges,
+        "opened_findings": opened_findings,
+        "closed_findings": closed_findings,
+        "changed_nodes": sorted(changed),
+    }
+
+
 def _code(text: object) -> str:
     """Text as one Markdown code span in a table cell: nothing in it is a link, a mention or a column."""
     shown = _show(text).replace("`", "'").replace("|", "/").replace("\n", " ")
     return f"`{shown}`" if shown else ""
+
+
+def _gap_places(
+    document: dict, gap: Gap, limit: int | None = MAX_PLACES, *, exclude_records: bool = False
+) -> list[tuple[str, int]]:
+    """Where a finding is written as `(file, line)` pairs, a binding's own place first."""
+    _kind, node, name, _repository = gap
+    found: list[tuple[int, str, int]] = []
+    for edge in document.get("edges", []):
+        if node not in (edge.get("src"), edge.get("dst")):
+            continue
+        own = 0 if name and edge.get("name") == name else 1
+        for e in edge.get("evidence", []):
+            if not isinstance(e, dict) or not isinstance(e.get("file"), str):
+                continue
+            if exclude_records and e.get("reader") in RECORD_READERS:
+                continue
+            line_no = e.get("line")
+            line = (
+                line_no
+                if isinstance(line_no, int) and not isinstance(line_no, bool) and line_no > 0
+                else 0
+            )
+            found.append((own, str(e["file"]), line))
+    seen: list[tuple[str, int]] = []
+    for _, file, line in sorted(found):
+        pair = (file, line)
+        if pair not in seen:
+            seen.append(pair)
+    return seen if limit is None else seen[:limit]
 
 
 def places(document: dict, gap: Gap, limit: int = MAX_PLACES) -> list[str]:
@@ -158,22 +300,60 @@ def places(document: dict, gap: Gap, limit: int = MAX_PLACES) -> list[str]:
     Returns:
         Where the finding is written, as text lines; a binding's own place comes first.
     """
-    _kind, node, name, _repository = gap
-    found: list[tuple[int, str, int]] = []
-    for edge in document.get("edges", []):
-        if node not in (edge.get("src"), edge.get("dst")):
-            continue
-        own = 0 if name and edge.get("name") == name else 1
-        for e in edge.get("evidence", []):
-            if isinstance(e, dict) and isinstance(e.get("file"), str):
-                line_no = e.get("line")
-                found.append((own, str(e["file"]), line_no if isinstance(line_no, int) else 0))
-    seen: list[str] = []
-    for _, file, line in sorted(found):
-        place = f"{file}:{line}" if line else file
-        if place not in seen:
-            seen.append(place)
-    return seen[:limit]
+    return [f"{file}:{line}" if line else file for file, line in _gap_places(document, gap, limit)]
+
+
+def pr_findings(old: dict, new: dict, kinds: tuple[str, ...] = PR_KINDS, base: str = "") -> dict:
+    """Structured pull-request findings introduced between `old` and `new` for `kinds`.
+
+    Args:
+        old: The earlier (base) graph document.
+        new: The later (head) graph document.
+        kinds: The kinds of finding to report.
+        base: Optional base revision identifier recorded in the output.
+
+    Returns:
+        A structured `pr-check` document with counts and per-finding locations.
+    """
+    old_gaps, new_gaps = _gaps(old), _gaps(new)
+    opened = sorted(gap for gap in new_gaps.keys() - old_gaps.keys() if gap[0] in kinds)
+    rest = [gap for gap in new_gaps.keys() - old_gaps.keys() if gap[0] not in kinds]
+    broken = sum(1 for gap in rest if _group(gap[0]) == "broken")
+    node_kinds = {
+        str(n.get("id", "")): str(n.get("kind", ""))
+        for n in new.get("nodes", [])
+        if isinstance(n, dict)
+    }
+    items = []
+    for gap in opened:
+        kind, node, name, repository = gap
+        group = _group(kind)
+        items.append(
+            {
+                "group": group.replace(" ", "-"),
+                "kind": kind,
+                "severity": "error" if group == "broken" else "warning",
+                "node": bounded(node),
+                "node_kind": node_kinds.get(node, ""),
+                "name": bounded(name),
+                "repository": bounded(repository),
+                "detail": scrubbed(bounded(new_gaps[gap])),
+                "places": [
+                    {"file": file, "line": line}
+                    for file, line in _gap_places(new, gap, limit=None, exclude_records=True)
+                ],
+            }
+        )
+    return {
+        MARKER_KEY: "pr-check",
+        "schema": "1.0",
+        "base": bounded(base),
+        "kinds": list(kinds),
+        "count": len(items),
+        "other_broken": broken,
+        "other_findings": len(rest) - broken,
+        "findings": items,
+    }
 
 
 def comment(old: dict, new: dict, kinds: tuple[str, ...] = PR_KINDS) -> tuple[str, int]:

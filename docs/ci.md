@@ -6,8 +6,10 @@ them, and writes a comment with each finding and where it is written. A GitHub A
 template run it for you.
 
 ```sh
-keylineage pr-check --base origin/main                   # from a checkout on the change's branch
-keylineage pr-check --base "$BASE_SHA" --out comment.md  # write the comment as well
+keylineage pr-check --base origin/main                                    # from a checkout on the change's branch
+keylineage pr-check --base "$BASE_SHA" --out comment.md                   # write the comment as well
+keylineage pr-check --base "$BASE_SHA" --format sarif --out results.sarif # SARIF 2.1.0 for GitHub Code Scanning
+keylineage pr-check --base "$BASE_SHA" --format json --out findings.json  # structured JSON
 ```
 
 ## What it reports
@@ -76,6 +78,48 @@ jobs:
 | `fail` | `"true"` | Fail the job when the change makes a finding. `"false"` keeps it green. |
 | `github-token` | `github.token` | The token the comment is posted with. It needs `pull-requests: write`. |
 | `comment-author` | `github-actions[bot]` | The login whose earlier comment is updated. |
+| `sarif` | `"false"` | Also write a SARIF 2.1.0 report (`sarif-file` output) for GitHub Code Scanning. |
+
+To surface findings directly inline in GitHub pull request diffs and the repository's **Security -> Code scanning** tab, enable `sarif: "true"` and upload the SARIF file with `github/codeql-action/upload-sarif`:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+jobs:
+  keylineage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: keylineage
+        uses: keylineage/keylineage/ci/github@v0.2.1
+        with:
+          sarif: "true"
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && steps.keylineage.outputs.sarif-file != ''
+        with:
+          sarif_file: ${{ steps.keylineage.outputs.sarif-file }}
+```
+
+## Compliance & security exports
+
+For full-repository Code Scanning, DefectDojo, SIEM / OpenTelemetry pipelines, and SOC2 / ISO 27001 evidence packages:
+
+```sh
+# Full repository audit as SARIF 2.1.0, structured JSON, spreadsheet-safe CSV, or OTLP/JSON
+keylineage audit . --format sarif --out keylineage.sarif
+keylineage audit . --format json  --out audit-evidence.json
+keylineage audit . --format csv   --out audit-evidence.csv
+keylineage audit . --format otel  --out audit-otel.json
+
+# Rotation and dead-secret cleanup evidence from hash-verified plans and execution logs
+keylineage rotate evidence ./plans/ --since 2026-01-01 --until 2026-03-31 --format csv --out q1-rotations.csv
+keylineage clean  evidence ./plans/ --since 2026-01-01 --until 2026-03-31 --format json --out q1-cleanups.json
+keylineage rotate evidence ./plans/ --format otel --out rotations-otel.json
+```
 
 The action installs keylineage from its own checkout, so it needs nothing published. It keeps one
 comment per pull request, updated on each push, and posts none when there is nothing to say. Only a

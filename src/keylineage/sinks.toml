@@ -477,6 +477,86 @@ credential_positions = [0]
 
 [[sink]]
 language = "python"
+symbol = "azure.identity.ClientSecretCredential"
+provider = "azure-entra"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["client_secret"]
+credential_positions = [2]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "azure.identity.aio.ClientSecretCredential"
+provider = "azure-entra"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["client_secret"]
+credential_positions = [2]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "azure.identity.ClientCertificateCredential"
+provider = "azure-entra"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["password", "certificate_data"]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "azure.identity.aio.ClientCertificateCredential"
+provider = "azure-entra"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["password", "certificate_data"]
+direct_client = true
+
+[[sink]]
+language = "python"
+symbol = "azure.identity.EnvironmentCredential"
+provider = "azure-entra"
+kind = "client-ctor"
+layer = "cloud-saas"
+defaults = [
+  { env = "AZURE_CLIENT_SECRET" },
+  { env = "AZURE_CLIENT_CERTIFICATE_PASSWORD" },
+  { env = "AZURE_PASSWORD" },
+]
+
+[[sink]]
+language = "python"
+symbol = "azure.identity.aio.EnvironmentCredential"
+provider = "azure-entra"
+kind = "client-ctor"
+layer = "cloud-saas"
+defaults = [
+  { env = "AZURE_CLIENT_SECRET" },
+  { env = "AZURE_CLIENT_CERTIFICATE_PASSWORD" },
+  { env = "AZURE_PASSWORD" },
+]
+
+[[sink]]
+language = "python"
+symbol = "azure.identity.WorkloadIdentityCredential"
+provider = "azure-entra"
+kind = "client-ctor"
+layer = "cloud-saas"
+defaults = [{ env = "AZURE_FEDERATED_TOKEN_FILE", unless = ["token_file_path"] }]
+
+[[sink]]
+language = "python"
+symbol = "msal.ConfidentialClientApplication"
+provider = "azure-entra"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["client_credential"]
+credential_positions = [1]
+direct_client = true
+
+[[sink]]
+language = "python"
 symbol = "google.cloud.storage.Client"
 provider = "gcp"
 kind = "client-ctor"
@@ -1292,6 +1372,54 @@ provider = "azure-servicebus"
 kind = "client-ctor"
 layer = "broker-rpc"
 credential_positions = [0]
+
+[[sink]]
+language = "javascript"
+symbol = "@azure/identity:ClientSecretCredential"
+provider = "azure-entra"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["clientSecret"]
+credential_positions = [2]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@azure/identity:ClientCertificateCredential"
+provider = "azure-entra"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["certificatePassword"]
+direct_client = true
+
+[[sink]]
+language = "javascript"
+symbol = "@azure/identity:EnvironmentCredential"
+provider = "azure-entra"
+kind = "client-ctor"
+layer = "cloud-saas"
+defaults = [
+  { env = "AZURE_CLIENT_SECRET" },
+  { env = "AZURE_CLIENT_CERTIFICATE_PASSWORD" },
+  { env = "AZURE_PASSWORD" },
+]
+
+[[sink]]
+language = "javascript"
+symbol = "@azure/identity:WorkloadIdentityCredential"
+provider = "azure-entra"
+kind = "client-ctor"
+layer = "cloud-saas"
+defaults = [{ env = "AZURE_FEDERATED_TOKEN_FILE", unless = ["tokenFilePath"] }]
+
+[[sink]]
+language = "javascript"
+symbol = "@azure/msal-node:ConfidentialClientApplication"
+provider = "azure-entra"
+kind = "client-ctor"
+layer = "cloud-saas"
+credential_params = ["clientSecret"]
+direct_client = true
 
 [[sink]]
 language = "javascript"

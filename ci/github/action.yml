@@ -34,10 +34,16 @@ inputs:
   comment-author:
     description: The login the token comments as, whose comment alone is updated (github-actions[bot] for the default token).
     default: github-actions[bot]
+  sarif:
+    description: Whether to also write a SARIF 2.1.0 report for GitHub Code Scanning ("true" or "false").
+    default: "false"
 outputs:
   findings:
     description: '"1" when the change makes a finding of the kinds asked, else "0".'
     value: ${{ steps.check.outputs.findings }}
+  sarif-file:
+    description: Path to the generated SARIF 2.1.0 file when sarif is "true", else empty.
+    value: ${{ steps.sarif.outputs.file }}
 runs:
   using: composite
   steps:
@@ -67,6 +73,22 @@ runs:
         if [ "$status" -gt 1 ]; then exit "$status"; fi
         cat "$OUT" >> "$GITHUB_STEP_SUMMARY"
         echo "findings=$status" >> "$GITHUB_OUTPUT"
+    - name: Write SARIF report
+      if: inputs.sarif == 'true'
+      id: sarif
+      shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha }}
+        KINDS: ${{ inputs.kinds }}
+        SARIF: ${{ runner.temp }}/keylineage.sarif
+      run: |
+        set -u
+        set -- --base "$BASE" --format sarif --out "$SARIF"
+        for kind in $KINDS; do set -- "$@" --kind "$kind"; done
+        status=0
+        keylineage pr-check "$@" > /dev/null || status=$?
+        if [ "$status" -gt 1 ]; then exit "$status"; fi
+        echo "file=$SARIF" >> "$GITHUB_OUTPUT"
     - name: Comment on the pull request
       if: inputs.comment == 'true'
       shell: bash

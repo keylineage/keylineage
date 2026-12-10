@@ -22,9 +22,10 @@ from __future__ import annotations
 
 import posixpath
 
+from . import __version__
 from .copies import TAG
 from .link import CONSUMES, FILLS, NON_UNREAD_NOTES, RECORD_READERS, serves
-from .model import SCHEMA, says_key
+from .model import MARKER_KEY, SCHEMA, says_key, scrubbed
 from .naming.check import secret_proof
 from .providers import vendor_key, vendor_not_key
 from .report import MAX_PLACES, _Index, _show
@@ -180,6 +181,10 @@ NOT_KNOWN = (
         "Called with a key, and served by a route that reads none here: a check in middleware is not read (`--serves`)",
     ),
     ("set-in-file", "Read by code, and set in a file that names no store"),
+    (
+        "entra-broad-permission",
+        "Entra ID identity holds broad or privileged permissions (RBAC or Graph)",
+    ),
     ("file-not-read", "Stored or bound, and a file that may reference it was not read"),
     (
         "organisation-not-named",
@@ -302,7 +307,9 @@ def _owners(
 def _at(place: dict) -> tuple[str, int]:
     """The file and line of one piece of evidence, whatever a saved graph put there."""
     line = place.get("line")
-    return str(place.get("file", "")), line if isinstance(line, int) else 0
+    return str(place.get("file", "")), line if isinstance(line, int) and not isinstance(
+        line, bool
+    ) else 0
 
 
 def _for(file: str, own: str, deploys: tuple[tuple[str, str], ...]) -> tuple[str, ...]:
@@ -605,19 +612,83 @@ class _Uses:
         return False
 
 
-def findings(document: dict, repository: str = "", include_non_secrets: bool = False) -> dict:
-    """The audit as data: its summary line, what it rests on, its groups with a line for each finding, and what is in use.
+def _finding_places(
+    index: _Index,
+    gap: dict,
+    repositories: frozenset[str],
+    deploys: tuple[tuple[str, str], ...] = (),
+) -> list[dict[str, object]]:
+    """Repository source locations for a gap, excluding probe and statement records."""
+    direct_file = gap.get("file")
+    if isinstance(direct_file, str) and direct_file:
+        direct_line = gap.get("line")
+        line = (
+            direct_line
+            if isinstance(direct_line, int)
+            and not isinstance(direct_line, bool)
+            and direct_line > 0
+            else 0
+        )
+        return [{"file": direct_file, "line": line}]
+    name, repository, node = (
+        str(gap.get("name", "")),
+        str(gap.get("repository", "")),
+        str(gap.get("node", "")),
+    )
+    code = tuple(str(one) for one in gap.get("code") or ())
+    found = sorted(
+        {
+            _at(e)
+            for edge in [*index.into.get(node, []), *index.out.get(node, [])]
+            if not name or edge.get("name") == name
+            for e in edge.get("evidence", [])
+            if not _from_a_record(e)
+            and _at(e)[0]
+            and (
+                not repository
+                or (
+                    repository_of(_at(e)[0], repositories) == repository
+                    and (not code or _for(_at(e)[0], repository, deploys) == code)
+                )
+            )
+        }
+    )
+    if not found and gap.get("kind") == "file-not-read" and isinstance(gap.get("files"), list):
+        found = [(f, 0) for f in gap["files"] if isinstance(f, str) and f]
+    elif (
+        not found
+        and gap.get("kind") == "kustomization-not-applied"
+        and isinstance(gap.get("kustomization"), str)
+        and gap["kustomization"]
+    ):
+        found = [(gap["kustomization"], 0)]
+    return [{"file": file, "line": line} for file, line in found]
 
-    Each finding keeps the id of the node it is about, so a page can link to it. `audit` prints this.
 
-    Args:
-        document: A graph document, as `scan` writes it.
-        repository: Only the findings about this repository, as the graph names it; empty for all.
-        include_non_secrets: Whether non-secret configuration in secret stores is listed in the usual groups.
+def _node_places(
+    index: _Index, node_id: str, repositories: frozenset[str], repository: str
+) -> list[dict[str, object]]:
+    """Repository source locations referencing a store node or any of its fields."""
+    related = [
+        node_id,
+        *(e.get("src", "") for e in index.into.get(node_id, []) if e.get("kind") == "in-secret"),
+    ]
+    found = sorted(
+        {
+            _at(e)
+            for related_id in related
+            for edge in [*index.into.get(related_id, []), *index.out.get(related_id, [])]
+            for e in edge.get("evidence", [])
+            if not _from_a_record(e)
+            and _at(e)[0]
+            and (not repository or repository_of(_at(e)[0], repositories) == repository)
+        }
+    )
+    return [{"file": file, "line": line} for file, line in found]
 
-    Returns:
-        The audit as a plain document: the summary, what it rests on, its groups, and what is in use.
-    """
+
+def _analyze(document: dict, repository: str = "", include_non_secrets: bool = False) -> dict:
+    """Shared audit analysis powering both text (`findings`) and structured (`structured`) views."""
     index = _Index(document)
     repositories = frozenset(str(name) for name in document.get("repositories", []))
     if repository and repository not in (repositories or {"."}):
@@ -640,6 +711,7 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
         str(gap.get("node", "")) for gap in document.get("gaps", []) if gap.get("kind") in _NOT_HELD
     }
     config_in_secrets: list[dict[str, str]] = []
+    config_records: list[dict[str, object]] = []
     for n in sorted(document.get("nodes", []), key=lambda x: str(x.get("id", ""))):
         nid = str(n.get("id", ""))
         if nid not in non_secret_ids or nid in not_held:
@@ -651,6 +723,14 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
             {
                 "node": nid,
                 "line": f"  {_show(nid)}   stored in {where}, looks like non-secret config",
+            }
+        )
+        config_records.append(
+            {
+                "node": nid,
+                "node_kind": str(n.get("kind", "")),
+                "detail": f"stored in {where}, looks like non-secret config",
+                "places": _node_places(index, nid, repositories, repository),
             }
         )
     gaps = [
@@ -670,8 +750,11 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
     ]
     uses = _Uses(document, index, repositories)
     in_use: list[dict[str, str]] = []
+    in_use_records: list[dict[str, object]] = []
     only_dead: list[dict[str, str]] = []
+    only_dead_records: list[dict[str, object]] = []
     shared_only_dead: list[dict[str, str]] = []  # an organisation's: never a dead candidate
+    shared_only_dead_records: list[dict[str, object]] = []
     elsewhere: set[str] = set()  # in use, by a repository other than the one asked about
     for node in entries:
         # A field of a listed secret is counted with that secret, and what a store does not have is not counted.
@@ -706,6 +789,7 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
         aws_listed = node.get("kind") == "aws-secretsmanager" and any(
             e.get("kind") == "in-store" for e in index.out.get(node["id"], [])
         )
+        retrieved = accessed if accessed else ("never" if aws_listed else "")
         when = f"   last written {_show(written)}" if written else ""
         retrieved_note = (
             f"   last retrieved {_show(accessed)}"
@@ -721,14 +805,27 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
             used_by = (
                 f"{_count(len(users), 'repository', 'repositories')} ({names})" if users else names
             )
-            several_bindings = (
-                "   one of several bindings" if uses.multi_bound(node["id"], repository) else ""
-            )
-            given = GIVEN_TO.get(str(told.get("visibility", "")), "") if shared else ""
+            multi = uses.multi_bound(node["id"], repository)
+            several_bindings = "   one of several bindings" if multi else ""
+            visibility = str(told.get("visibility", "")) if shared else ""
+            given = GIVEN_TO.get(visibility, "") if shared else ""
             in_use.append(
                 {
                     "node": node["id"],
                     "line": f"  {_show(node['id'])}   {used_by}, {_count(len(live), 'place', 'places')}{several_bindings}{'   ' + given if given else ''}{when}",
+                }
+            )
+            in_use_records.append(
+                {
+                    "node": _show(node["id"]),
+                    "node_kind": str(node.get("kind", "")),
+                    "repositories": users,
+                    "runtime": runtime,
+                    "places_count": len(live),
+                    "multi_bound": multi,
+                    "written": _show(written) if written else "",
+                    "retrieved": _show(retrieved) if retrieved else "",
+                    "visibility": visibility,
                 }
             )
         elif used_anywhere:
@@ -736,12 +833,31 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
         if not live and dead and not used_anywhere:
             # Unused by this repository and in use by another is not unused.
             through = ", ".join(sorted({_show(place[2]) for place in dead}))
-            (shared_only_dead if shared else only_dead).append(
-                {
-                    "node": node["id"],
-                    "line": f"    {_show(node['id'])}   through {through}{when}{retrieved_note}",
-                }
-            )
+            dead_places = [
+                {"file": f, "line": ln}
+                for f, ln in sorted(
+                    {(place[0], place[1]) for place in dead if not place[3] and place[0]}
+                )
+            ]
+            item = {
+                "node": node["id"],
+                "line": f"    {_show(node['id'])}   through {through}{when}{retrieved_note}",
+            }
+            record: dict[str, object] = {
+                "node": _show(node["id"]),
+                "node_kind": str(node.get("kind", "")),
+                "detail": f"referenced only through unused {through}",
+                "places": dead_places,
+                "written": _show(written) if written else "",
+                "retrieved": _show(retrieved) if retrieved else "",
+                "visibility": str(told.get("visibility", "")) if shared else "",
+            }
+            if shared:
+                shared_only_dead.append(item)
+                shared_only_dead_records.append(record)
+            else:
+                only_dead.append(item)
+                only_dead_records.append(record)
 
     def count(kinds: tuple[tuple[str, ...], ...]) -> int:
         wanted = {kind[0] for kind in kinds}
@@ -752,9 +868,12 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
         if repository
         else _count(len(repositories) or 1, "repository", "repositories")
     )
+    dead_total = count(DEAD) + len(only_dead)
+    broken_total = count(BROKEN)
+    not_known_total = count(NOT_KNOWN) + len(shared_only_dead)
     summary = (
-        f"keylineage audit: {scope}; {_count(len(in_use), 'store entry', 'store entries')} in use, {_count(count(DEAD) + len(only_dead), 'dead candidate', 'dead candidates')}, "
-        f"{_count(count(BROKEN), 'broken reference', 'broken references')}, {count(NOT_KNOWN) + len(shared_only_dead)} not known"
+        f"keylineage audit: {scope}; {_count(len(in_use), 'store entry', 'store entries')} in use, {_count(dead_total, 'dead candidate', 'dead candidates')}, "
+        f"{_count(broken_total, 'broken reference', 'broken references')}, {not_known_total} not known"
     )
     rests_on: list[str] = []
     if _earlier(document.get("schema")):
@@ -819,6 +938,64 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
         )
 
     proof, configuration = secret_proof(document)
+    return {
+        "index": index,
+        "repositories": repositories,
+        "several": several,
+        "deploys": deploys,
+        "gaps": gaps,
+        "in_use": in_use,
+        "in_use_records": in_use_records,
+        "only_dead": only_dead,
+        "only_dead_records": only_dead_records,
+        "shared_only_dead": shared_only_dead,
+        "shared_only_dead_records": shared_only_dead_records,
+        "elsewhere": elsewhere,
+        "summary": summary,
+        "rests_on": rests_on,
+        "proof": proof,
+        "configuration": configuration,
+        "config_in_secrets": config_in_secrets,
+        "config_records": config_records,
+        "counts": {
+            "in_use": len(in_use),
+            "dead": dead_total,
+            "broken": broken_total,
+            "not_known": not_known_total,
+            "config_in_secrets": len(config_in_secrets),
+        },
+        "copies": _copies(index, gaps, in_use, only_dead, repository, elsewhere),
+    }
+
+
+def findings(document: dict, repository: str = "", include_non_secrets: bool = False) -> dict:
+    """The audit as data: its summary line, what it rests on, its groups with a line for each finding, and what is in use.
+
+    Each finding keeps the id of the node it is about, so a page can link to it. `audit` prints this.
+
+    Args:
+        document: A graph document, as `scan` writes it.
+        repository: Only the findings about this repository, as the graph names it; empty for all.
+        include_non_secrets: Whether non-secret configuration in secret stores is listed in the usual groups.
+
+    Returns:
+        The audit as a plain document: the summary, what it rests on, its groups, and what is in use.
+    """
+    data = _analyze(document, repository, include_non_secrets)
+    index = data["index"]
+    repositories = data["repositories"]
+    several = data["several"]
+    deploys = data["deploys"]
+    gaps = data["gaps"]
+    only_dead = data["only_dead"]
+    shared_only_dead = data["shared_only_dead"]
+    proof = data["proof"]
+    configuration = data["configuration"]
+
+    def count(kinds: tuple[tuple[str, ...], ...]) -> int:
+        wanted = {kind[0] for kind in kinds}
+        return sum(1 for gap in gaps if gap.get("kind") in wanted)
+
     groups: list[dict] = []
     for title, kinds in (
         ("Dead candidates", DEAD),
@@ -894,12 +1071,165 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
             )
         groups.append({"title": title, "total": total, "sections": sections})
     return {
-        "summary": summary,
-        "rests_on": rests_on,
+        "summary": data["summary"],
+        "rests_on": data["rests_on"],
         "groups": groups,
-        "in_use": in_use,
-        "copies": _copies(index, gaps, in_use, only_dead, repository, elsewhere),
-        "config_in_secrets": config_in_secrets,
+        "in_use": data["in_use"],
+        "copies": data["copies"],
+        "config_in_secrets": data["config_in_secrets"],
+    }
+
+
+def structured(document: dict, repository: str = "", include_non_secrets: bool = False) -> dict:
+    """Structured compliance-friendly audit document for JSON, CSV, SARIF, and OTel exports.
+
+    Args:
+        document: A graph document, as `scan` writes it.
+        repository: Only the findings about this repository, as the graph names it; empty for all.
+        include_non_secrets: Whether non-secret configuration in secret stores is listed in the usual groups.
+
+    Returns:
+        Structured audit document containing counts, probes, findings with source locations,
+        in-use store entries, and credential copy inventories.
+    """
+    data = _analyze(document, repository, include_non_secrets)
+    index = data["index"]
+    repositories = data["repositories"]
+    deploys = data["deploys"]
+    gaps = data["gaps"]
+    proof = data["proof"]
+    configuration = data["configuration"]
+
+    records: list[dict[str, object]] = []
+    for group_slug, default_severity, kinds in (
+        ("broken", "error", BROKEN),
+        ("dead", "warning", DEAD),
+        ("not-known", "note", NOT_KNOWN),
+    ):
+        for kind, heading, *_caveat in kinds:
+            found = [gap for gap in gaps if gap.get("kind") == kind]
+            for gap in found:
+                node_id = str(gap.get("node", ""))
+                node_kind = str(index.nodes.get(node_id, {}).get("kind", ""))
+                rank = _rank(index, gap, proof, configuration) if kind in RANKED else ""
+                severity = "warning" if rank == "key" else default_severity
+                detail = scrubbed(_show(gap.get("detail") or heading))
+                records.append(
+                    {
+                        "group": group_slug,
+                        "kind": kind,
+                        "severity": severity,
+                        "node": _show(node_id),
+                        "node_kind": node_kind,
+                        "name": _show(gap["name"]) if gap.get("name") else "",
+                        "repository": _repository(index, gap, repositories),
+                        "rank": rank,
+                        "detail": detail,
+                        "places": _finding_places(index, gap, repositories, deploys),
+                        "written": _show(gap["written"]) if gap.get("written") else "",
+                        "retrieved": _show(gap["retrieved"]) if gap.get("retrieved") else "",
+                        "state": _show(gap["state"]) if gap.get("state") else "",
+                        "visibility": _show(gap["visibility"]) if gap.get("visibility") else "",
+                    }
+                )
+        if group_slug == "dead":
+            for rec in data["only_dead_records"]:
+                records.append(
+                    {
+                        "group": "dead",
+                        "kind": "only-dead",
+                        "severity": "warning",
+                        "node": rec["node"],
+                        "node_kind": rec["node_kind"],
+                        "name": "",
+                        "repository": repository,
+                        "rank": "",
+                        "detail": rec["detail"],
+                        "places": rec["places"],
+                        "written": rec["written"],
+                        "retrieved": rec["retrieved"],
+                        "state": "",
+                        "visibility": "",
+                    }
+                )
+        if group_slug == "not-known":
+            for rec in data["shared_only_dead_records"]:
+                records.append(
+                    {
+                        "group": "not-known",
+                        "kind": "organisation-only-dead",
+                        "severity": "note",
+                        "node": rec["node"],
+                        "node_kind": rec["node_kind"],
+                        "name": "",
+                        "repository": repository,
+                        "rank": "",
+                        "detail": rec["detail"],
+                        "places": rec["places"],
+                        "written": rec["written"],
+                        "retrieved": rec["retrieved"],
+                        "state": "",
+                        "visibility": rec["visibility"],
+                    }
+                )
+    for rec in data["config_records"]:
+        records.append(
+            {
+                "group": "config-in-secrets",
+                "kind": "config-in-secrets",
+                "severity": "note",
+                "node": _show(rec["node"]),
+                "node_kind": rec["node_kind"],
+                "name": "",
+                "repository": repository,
+                "rank": "",
+                "detail": rec["detail"],
+                "places": rec["places"],
+                "written": "",
+                "retrieved": "",
+                "state": "",
+                "visibility": "",
+            }
+        )
+
+    copies_clean = [
+        {
+            "credential": _show(cred["node"].removeprefix("credential:")),
+            "node": _show(cred["node"]),
+            "items": [
+                {
+                    "node": _show(item["node"]),
+                    "state": item["state"],
+                    "where": [_show(w) for w in item["where"]],
+                }
+                for item in cred["items"]
+            ],
+        }
+        for cred in data["copies"]
+    ]
+    return {
+        MARKER_KEY: "audit",
+        "schema": "1.0",
+        "graph_schema": str(document.get("schema", "")),
+        "tool": {"name": "keylineage", "version": __version__},
+        "scope": repository or "all",
+        "repositories": sorted(repositories) if repositories else ["."],
+        "summary": data["summary"],
+        "rests_on": [line.strip() for line in data["rests_on"]],
+        "probes": [
+            {
+                "kind": _show(probe.get("kind", "")),
+                "of": _show(probe.get("of", "")),
+                "as": _show(probe.get("as", "")) if probe.get("as") else "",
+                "finished_at": _show(probe.get("finished_at", "")),
+                "complete": probe.get("complete") is True,
+            }
+            for probe in document.get("probes", [])
+        ],
+        "counts": data["counts"] | {"copies": len(copies_clean)},
+        "findings": records,
+        "in_use": data["in_use_records"],
+        "copies": copies_clean,
     }
 
 

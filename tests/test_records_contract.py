@@ -108,6 +108,16 @@ def tree(tmp_path_factory) -> str:
         if document["kind"] == "github-actions-secrets":
             workflow += [e["name"] for r in document["repositories"] for e in r["secrets"]]
     (root / "refs.yaml").write_text("".join(f'r{i}: "{x}"\n' for i, x in enumerate(named)))
+    (root / "entra.py").write_text(
+        "import os\n"
+        "from azure.identity import ClientSecretCredential\n"
+        "cred = ClientSecretCredential(\n"
+        '    "44444444-5555-6666-7777-888888888888",\n'
+        '    "11111111-2222-3333-4444-555555555555",\n'
+        '    os.environ["AZURE_CLIENT_SECRET"],\n'
+        ")\n"
+        'cred.get_token("https://graph.microsoft.com/.default")\n'
+    )
     (root / ".github" / "workflows").mkdir(parents=True)
     steps = "".join(f"          E{i}: ${{{{ secrets.{n} }}}}\n" for i, n in enumerate(workflow))
     (root / ".github" / "workflows" / "ci.yml").write_text(

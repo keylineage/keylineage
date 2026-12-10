@@ -55,6 +55,11 @@ ID_GRAMMAR = {
         r"operation:[a-z0-9.-]+:[A-Za-z_][A-Za-z0-9_.]*(?:\(\$[A-Za-z_][A-Za-z0-9_]*\))?"
     ),
     "pinecone-index": re.compile(r"pinecone-index:(?:name:)?[a-z0-9.-]+"),
+    "entra-app": re.compile(r"entra-app:[A-Za-z0-9_.-]+"),
+    "azure-scope": re.compile(r"azure-scope:[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]+"),
+    "azure-permission": re.compile(
+        r"azure-permission:(?:rbac|app-role|api-access|keyvault-policy):.+"
+    ),
     "route": re.compile(r"route:.+:(?:[A-Z]+|\*):/[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]*"),
     "avp": re.compile(rf"avp:{_REMOTE}#[A-Za-z0-9_.@-]+"),
     "k8s-secret": re.compile(r"k8s-secret:.+:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(?:#[A-Za-z0-9._-]+)?"),

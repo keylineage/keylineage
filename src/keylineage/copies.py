@@ -32,6 +32,7 @@ import re
 import tomllib
 from collections.abc import Iterable
 
+from .entra import ENTRA_HOST_PROVIDERS
 from .model import bounded, open_regular, unshown
 
 TAG = "keylineage-credential"
@@ -65,8 +66,13 @@ _HOST_PROVIDERS = (
 )
 
 
+_EXACT_HOST_PROVIDERS = dict(ENTRA_HOST_PROVIDERS)
+
+
 def _provider_of_host(host: str) -> str:
     lower = host.lower().rstrip(".")
+    if lower in _EXACT_HOST_PROVIDERS:
+        return _EXACT_HOST_PROVIDERS[lower]
     for suffix, provider in _HOST_PROVIDERS:
         if lower == suffix or lower.endswith(f".{suffix}"):
             return provider

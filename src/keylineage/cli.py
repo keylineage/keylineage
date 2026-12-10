@@ -20,9 +20,11 @@ from . import (
     __version__,
     aws_probe,
     aws_reads,
+    azure_entra_probe,
     azure_probe,
     clean,
     copyfind,
+    evidence,
     gcp_probe,
     github_probe,
     naming,
@@ -30,6 +32,7 @@ from . import (
     probes,
     rendered,
     samekey,
+    sarif,
     settings,
     suggest,
     tools,
@@ -66,7 +69,7 @@ from .remote import fetch as remote_fetch
 from .remote import inventory
 from .remote.discover import discover
 from .report import explain, summary
-from .rotate import datadog, fanout, guard, http, kubernetes, recipes
+from .rotate import azure, datadog, fanout, guard, http, kubernetes, recipes
 from .rotate import plan as rotate_plan
 from .rotate import run as rotate_run
 from .scan import AVP_BACKENDS, scan, to_json, validate_jobs
@@ -74,6 +77,8 @@ from .ui import page as ui_page
 from .walk import Root
 
 INCOMPLETE = 3
+AUDIT_FORMATS = ("text", "json", "sarif", "csv", "otel")
+EVIDENCE_FORMATS = ("json", "csv", "otel")
 
 MAX_GRAPH_BYTES = 256 * 1024 * 1024
 # Why a run's log cannot be opened, said plainly: what is at its place is not a file to append to.
@@ -397,6 +402,7 @@ def _pr_check(args: argparse.Namespace) -> int:
                 [probes.load(path) for path in args.probe],
                 addresses=_addresses(args.address),
                 progress=progress,
+                output_format=args.format,
             )
         if args.out:
             with open_to_write(args.out) as handle:
@@ -694,6 +700,12 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
         pause = azure_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         document = azure_probe.probe_azure(run_tool, now, time.sleep, pause, args.max_vaults)
         shown = azure_probe.summary(document)
+    elif args.what == azure_entra_probe.KIND:
+        pause = azure_entra_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
+        document = azure_entra_probe.probe_azure_entra(
+            run_tool, now, time.sleep, pause, args.max_apps
+        )
+        shown = azure_entra_probe.summary(document)
     elif args.what == gcp_probe.KIND:
         pause = gcp_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         document = gcp_probe.probe_gcp(
@@ -1449,7 +1461,27 @@ def _write_whole(files: list[tuple[str, str]]) -> None:
 
 
 def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
-    """Make a rotation plan, check it, or run it once its hash is approved."""
+    """Make a rotation plan, check it, run it once its hash is approved, or export compliance evidence."""
+    if args.rotate_command == "evidence":
+        doc = evidence.collect_plan_evidence(
+            args.source,
+            category="cleanup" if cleanup else "rotation",
+            since=args.since,
+            until=args.until,
+            include_checks=args.include_checks,
+        )
+        if args.format == "csv":
+            exported = evidence.evidence_csv(doc)
+        elif args.format == "otel":
+            exported = evidence.evidence_otel(doc)
+        else:
+            exported = evidence.evidence_json(doc)
+        if args.out:
+            with open_to_write(args.out) as handle:
+                handle.write(exported)
+        else:
+            sys.stdout.write(exported)
+        return 0
     if args.rotate_command == "plan" and args.recipe != datadog.RECIPE:
         given = [
             option
@@ -1462,6 +1494,18 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
         ]
         if given:
             raise ValueError(f"{given[0]} is {datadog.RECIPE}'s: {args.recipe} takes no {given[0]}")
+    if args.rotate_command == "plan" and args.recipe != azure.APP:
+        given = [
+            option
+            for option, value in (
+                ("--azure-tenant", args.azure_tenant),
+                ("--azure-cloud", args.azure_cloud),
+                ("--check-permissions", args.check_permissions),
+            )
+            if value
+        ]
+        if given:
+            raise ValueError(f"{given[0]} is {azure.APP}'s: {args.recipe} takes no {given[0]}")
     if args.rotate_command == "plan" and args.recipe == kubernetes.RECIPE:
         return _kubernetes_sync(args)
     if args.rotate_command == "plan":
@@ -1622,6 +1666,16 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
 def _view(args: argparse.Namespace, document: dict) -> str | None:
     """What a command makes of a graph, as text; None when `explain` finds no such node."""
     if args.command == "audit":
+        if args.format == "sarif":
+            return sarif.dumps(
+                sarif.audit_sarif(document, args.repository, args.include_non_secrets)
+            )
+        if args.format == "json":
+            return evidence.audit_json(document, args.repository, args.include_non_secrets)
+        if args.format == "csv":
+            return evidence.audit_csv(document, args.repository, args.include_non_secrets)
+        if args.format == "otel":
+            return evidence.audit_otel(document, args.repository, args.include_non_secrets)
         return audit(document, args.repository, args.include_non_secrets)
     if args.command == "who-uses":
         entry = whouses.resolve(document, args.entry)
@@ -1630,8 +1684,53 @@ def _view(args: argparse.Namespace, document: dict) -> str | None:
         return markdown(document, args.title)
     if args.command == "ui":
         loaded_policy = naming.load_policy(args.policy) if args.policy else None
-        return ui_page(document, args.title, loaded_policy, args.policy or "naming.toml")
+        base_document = _load_graph(args.diff) if args.diff else None
+        return ui_page(
+            document,
+            args.title,
+            loaded_policy,
+            args.policy or "naming.toml",
+            base=base_document,
+        )
     return explain(document, args.name)
+
+
+def _add_evidence_parser(subparsers: argparse._SubParsersAction, help_text: str) -> None:
+    """Attach the shared `evidence` subcommand parser to `rotate` and `clean`."""
+    ev_parser = subparsers.add_parser("evidence", help=help_text)
+    ev_parser.add_argument(
+        "source",
+        help="a plan JSON file, or a directory containing plan JSON files and their .log files",
+    )
+    ev_parser.add_argument(
+        "--format",
+        default="json",
+        choices=EVIDENCE_FORMATS,
+        help="output format: structured JSON, compliance CSV, or OpenTelemetry OTLP/JSON (default: %(default)s)",
+    )
+    ev_parser.add_argument(
+        "--out",
+        default="",
+        metavar="FILE",
+        help="write the evidence export to FILE instead of printing it",
+    )
+    ev_parser.add_argument(
+        "--since",
+        default="",
+        metavar="DATE",
+        help="only include runs executed on or after this date (YYYY-MM-DD)",
+    )
+    ev_parser.add_argument(
+        "--until",
+        default="",
+        metavar="DATE",
+        help="only include runs executed on or before this date (YYYY-MM-DD)",
+    )
+    ev_parser.add_argument(
+        "--include-checks",
+        action="store_true",
+        help="include dry-run check executions alongside apply runs",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1832,7 +1931,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="a kind of finding to report; may be repeated (default: all three)",
     )
     check_parser.add_argument(
-        "--out", default="", metavar="FILE", help="also write the comment to FILE"
+        "--format",
+        default="markdown",
+        choices=prcheck.FORMATS,
+        help="output format: markdown PR comment, SARIF 2.1.0 for GitHub Code Scanning, or structured JSON (default: %(default)s)",
+    )
+    check_parser.add_argument(
+        "--out", default="", metavar="FILE", help="also write the output to FILE"
     )
     check_parser.add_argument(
         "--probe",
@@ -1865,6 +1970,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-non-secrets",
         action="store_true",
         help="include non-secret config entries stored in secret stores in normal audit sections",
+    )
+    audit_parser.add_argument(
+        "--format",
+        default="text",
+        choices=AUDIT_FORMATS,
+        help="output format: human text, structured JSON, SARIF 2.1.0, compliance CSV, or OpenTelemetry OTLP/JSON (default: %(default)s)",
+    )
+    audit_parser.add_argument(
+        "--out",
+        default="",
+        metavar="FILE",
+        help="write the output to FILE instead of printing it",
     )
     audit_parser.add_argument(
         "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
@@ -2018,6 +2135,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="NAME",
         help="treat this store entry or environment name as non-secret configuration; may be repeated",
+    )
+    ui_parser.add_argument(
+        "--diff",
+        default="",
+        metavar="BASE",
+        help="an earlier graph saved by `scan --json` to diff against `source` and overlay changes in the page (e.g. `keylineage ui --diff base.json head.json --out diff.html`)",
     )
     ui_parser.add_argument(
         "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
@@ -2269,6 +2392,7 @@ def build_parser() -> argparse.ArgumentParser:
             github_probe.KIND,
             aws_probe.KIND,
             azure_probe.KIND,
+            azure_entra_probe.KIND,
             gcp_probe.KIND,
             vault_audit.KIND,
             aws_reads.KIND,
@@ -2333,6 +2457,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=azure_probe.DEFAULT_MAX_VAULTS,
         help="azure: stop asking after this many vaults",
+    )
+    probe_parser.add_argument(
+        "--max-apps",
+        type=int,
+        default=azure_entra_probe.DEFAULT_MAX_APPS,
+        help="azure-entra: stop asking after this many Entra applications",
     )
     probe_parser.add_argument(
         "--region",
@@ -2467,6 +2597,10 @@ def build_parser() -> argparse.ArgumentParser:
                 metavar="HASH",
                 help="the plan hash that `clean plan` printed",
             )
+    _add_evidence_parser(
+        clean_commands,
+        "export structured JSON, CSV, or OpenTelemetry compliance evidence from dead-secret cleanup plans and logs",
+    )
     rotate_parser = commands.add_parser(
         "rotate", help="plan, check and run the replacement of a credential"
     )
@@ -2538,6 +2672,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="azure-storage-key, azure-ai-key: key1 or key2, the one consumers have today",
     )
     plan_parser.add_argument("--app-id", default="", help="azure-app-secret: the application's id")
+    plan_parser.add_argument(
+        "--azure-tenant",
+        default="",
+        metavar="TENANT_ID",
+        help="azure-app-secret: pin the Entra tenant id (a GUID) checked before any change",
+    )
+    plan_parser.add_argument(
+        "--azure-cloud",
+        default="",
+        metavar="CLOUD",
+        help="azure-app-secret: pin the Azure CLI cloud name (AzureCloud, AzureUSGovernment, AzureChinaCloud, AzureGermanCloud) checked before any change",
+    )
+    plan_parser.add_argument(
+        "--check-permissions",
+        action="store_true",
+        help="azure-app-secret: verify Entra application and service principal readability in Microsoft Graph during check and before apply",
+    )
     plan_parser.add_argument(
         "--project",
         default="",
@@ -2703,6 +2854,10 @@ def build_parser() -> argparse.ArgumentParser:
     apply_parser.add_argument(
         "--approve", required=True, metavar="HASH", help="the plan hash that `rotate plan` printed"
     )
+    _add_evidence_parser(
+        rotate_commands,
+        "export structured JSON, CSV, or OpenTelemetry compliance evidence from rotation plans and logs",
+    )
 
     return parser
 
@@ -2810,12 +2965,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             made = _view(args, document)
             # What is printed for a person names a render by the file given on this run. A page or a chart is kept and
             # passed on: it names no file of this run, and is the same bytes as one made from the saved graph.
-            if made is not None and args.command not in ("ui", "diagram"):
+            if (
+                made is not None
+                and args.command not in ("ui", "diagram")
+                and not (args.command == "audit" and args.format != "text")
+            ):
                 made = rendered.shown(made, renders)
         if made is None:
             sys.stderr.write(f"keylineage: no node id contains {args.name!r}\n")
             return 1
-        if args.command in ("diagram", "ui") and args.out:
+        if args.command in ("audit", "diagram", "ui") and args.out:
             with open_to_write(args.out) as handle:
                 handle.write(made)
         else:

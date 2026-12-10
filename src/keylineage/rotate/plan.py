@@ -99,6 +99,9 @@ QUIET: dict[str, tuple[tuple[str, ...], ...]] = {
     ),
     "az": (
         ("account", "show"),
+        ("cloud", "show"),
+        ("ad", "app", "show"),
+        ("ad", "sp", "show"),
         ("ad", "app", "credential", "list"),
         ("ad", "app", "credential", "delete"),
         ("keyvault", "secret", "list"),
@@ -140,6 +143,7 @@ _AZ_LOUD = (
     ("keys", "regenerate"),
     ("secret", "delete"),
     ("credential", "list"),
+    ("app", "show"),
 )
 # Of an app's credentials, Graph gives the first characters of each secret (`hint`): a list keeps only their ids, or
 # their number, by the display name or ids keylineage gives them (`_BY_DISPLAY_NAME`, a find's count).
@@ -717,6 +721,8 @@ def _az_loud(path: tuple[str, ...], rest: tuple[str, ...]) -> str | None:
         )
     options = dict(zip(rest[::2], rest[1::2], strict=True))
     query = options.get("--query", "")
+    if path[-2:] == ("app", "show"):
+        return None if query == "appId" else f"with --query {bounded(query) or '(none)'}"
     if path[-2:] == ("credential", "list"):  # it keeps only the credentials' ids, or their number
         return (
             None

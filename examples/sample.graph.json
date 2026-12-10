@@ -2591,7 +2591,7 @@
   "notes": [],
   "probes": [],
   "repositories": [],
-  "schema": "1.9",
+  "schema": "1.10",
   "stated": {
     "avp_backend": "",
     "deploys": []

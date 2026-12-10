@@ -18,11 +18,14 @@ import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 
-from .diff import PR_KINDS, comment
+from . import sarif
+from .diff import PR_KINDS, comment, pr_findings
 from .model import bounded
 from .progress import QUIET, Progress
 from .remote.fetch import _HARDENING, run_git
-from .scan import scan
+from .scan import scan, to_json
+
+FORMATS = ("markdown", "sarif", "json")
 
 # What git is given here: fetch.py's hardening, no submodule followed, nothing smudged, nothing asked for (the second
 # audit of 2026-11-29, S3). A pull request's files can set no hook or config, but a clone's own config could.
@@ -47,8 +50,9 @@ def check(
     git: Git = run_git,
     addresses: Sequence[tuple[str, str]] = (),
     progress: Progress = QUIET,
+    output_format: str = "markdown",
 ) -> tuple[str, int]:
-    """The comment for a change from `base` to the tree at `root`, and how many findings of `kinds` it makes.
+    """The report for a change from `base` to the tree at `root`, and how many findings of `kinds` it makes.
 
     `probes` are probe records already loaded, joined to both trees alike: what a store holds is the
     same for the base and the head, and only with one is a reference to an entry it lacks `not-in-store`.
@@ -61,10 +65,15 @@ def check(
         git: Runs one git command.
         addresses: The (directory, repository) pairs stating which repository a directory is.
         progress: Reports progress as the work runs.
+        output_format: Output format: `"markdown"`, `"sarif"`, or `"json"`.
 
     Returns:
-        The comment for the change, and how many findings of `kinds` it makes.
+        The formatted report for the change, and how many findings of `kinds` it makes.
     """
+    if output_format not in FORMATS:
+        raise CheckError(
+            f"{bounded(output_format)!r} is not a supported pr-check format: {', '.join(FORMATS)}"
+        )
     if not REVISION.fullmatch(base) or ".." in base:
         raise CheckError(f"{bounded(base)!r} is not a commit or a branch name")
     unknown = sorted(set(kinds) - set(PR_KINDS))
@@ -139,4 +148,10 @@ def check(
     with progress.within("change"):
         new = scan(root, probes=probes, addresses=addresses, progress=progress)
     progress.stage("comparing the two")
+    if output_format == "sarif":
+        doc, count = sarif.pr_check_sarif(old, new, tuple(kinds), base=base)
+        return sarif.dumps(doc), count
+    if output_format == "json":
+        report = pr_findings(old, new, tuple(kinds), base=base)
+        return to_json(report), int(report["count"])
     return comment(old, new, tuple(kinds))
