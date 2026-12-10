@@ -414,12 +414,23 @@ def _pr_check(args: argparse.Namespace) -> int:
     return 1 if found else 0
 
 
+def _naming_policy(path: str | None) -> naming.Policy:
+    """Load `path`, or return the default naming policy and confirm it on stderr."""
+    if path is not None:
+        return naming.load_policy(path)
+    policy = naming.default_policy()
+    schema = policy.separator.join(s.upper() for s in policy.default_schema.segments)
+    optional = ", ".join(f"{policy.separator}{s.upper()}" for s in policy.default_schema.optional)
+    sys.stderr.write(f"keylineage: using default naming policy: {schema} (optional {optional})\n")
+    return policy
+
+
 def _naming(args: argparse.Namespace) -> int:
     """Check naming compliance, build a deterministic rename plan, or apply an approved plan."""
     if args.naming_command == "check":
-        policy = naming.load_policy(args.policy)
         with Progress(sys.stderr) as progress:
             if os.path.isdir(args.source):
+                policy = _naming_policy(args.policy)
                 loaded = [probes.load(path) for path in args.probe]
                 document = scan(
                     args.source,
@@ -438,6 +449,7 @@ def _naming(args: argparse.Namespace) -> int:
                     raise ValueError(ALREADY_MADE)
                 if args.exclude:
                     raise ValueError(NOT_LEFT_OUT)
+                policy = _naming_policy(args.policy)
                 progress.stage("reading the graph")
                 document = _load_graph(args.source)
                 words = None
@@ -452,7 +464,7 @@ def _naming(args: argparse.Namespace) -> int:
     if args.naming_command == "purgeable":
         if not os.path.isdir(args.root):
             raise ValueError(f"{args.root} is not a directory")
-        policy = naming.load_policy(args.policy)
+        policy = _naming_policy(args.policy)
         loaded = [probes.load(path) for path in args.probe]
         with Progress(sys.stderr) as progress:
             document = scan(
@@ -489,7 +501,7 @@ def _naming(args: argparse.Namespace) -> int:
                 raise ValueError(
                     "--end-state shows the projected end state and writes no plan: --entries, --credential, --mode, --scope and --out do not apply"
                 )
-            policy = naming.load_policy(args.policy)
+            policy = _naming_policy(args.policy)
             loaded = [probes.load(path) for path in args.probe]
             with Progress(sys.stderr) as progress:
                 projected = end_state.build_end_state(
@@ -506,7 +518,7 @@ def _naming(args: argparse.Namespace) -> int:
                     rewrite_default_reads=args.rewrite_default_reads,
                     rename_globals=args.rename_globals,
                     root_display=args.root,
-                    policy_display=args.policy,
+                    policy_display=args.policy or "",
                     probe_displays=args.probe,
                     copies_display=args.copies,
                 )
@@ -538,7 +550,7 @@ def _naming(args: argparse.Namespace) -> int:
             )
         mode = args.mode or "introduce"
         scope = args.scope or "all"
-        policy = naming.load_policy(args.policy)
+        policy = _naming_policy(args.policy)
         loaded = [probes.load(path) for path in args.probe]
         with Progress(sys.stderr) as progress:
             plan = (
@@ -2167,13 +2179,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     naming_commands = naming_parser.add_subparsers(dest="naming_command", required=True)
     naming_check = naming_commands.add_parser(
-        "check", help="check env-var names against naming.toml; changes nothing"
+        "check",
+        help="check env-var names against a naming policy (or the default); changes nothing",
     )
     naming_check.add_argument(
         "source", help="a directory to scan, or a graph saved by `scan --json`"
     )
     naming_check.add_argument(
-        "--policy", required=True, metavar="FILE", help="naming policy (TOML)"
+        "--policy",
+        default=None,
+        metavar="FILE",
+        help="naming policy (TOML); uses the default policy if not given",
     )
     naming_check.add_argument(
         "--repository", default="", metavar="NAME", help="only this one repository"
@@ -2214,7 +2230,12 @@ def build_parser() -> argparse.ArgumentParser:
         "plan", help="build a deterministic, hash-approved rename plan; changes nothing"
     )
     naming_plan.add_argument("root", help="the directory to scan and plan edits for")
-    naming_plan.add_argument("--policy", required=True, metavar="FILE", help="naming policy (TOML)")
+    naming_plan.add_argument(
+        "--policy",
+        default=None,
+        metavar="FILE",
+        help="naming policy (TOML); uses the default policy if not given",
+    )
     naming_plan.add_argument(
         "--name",
         action="append",
@@ -2291,7 +2312,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     naming_purgeable.add_argument("root", help="the directory to scan")
     naming_purgeable.add_argument(
-        "--policy", required=True, metavar="FILE", help="naming policy (TOML)"
+        "--policy",
+        default=None,
+        metavar="FILE",
+        help="naming policy (TOML); uses the default policy if not given",
     )
     naming_purgeable.add_argument("--copies", required=True, metavar="FILE", help=HELP_COPIES)
     naming_purgeable.add_argument(

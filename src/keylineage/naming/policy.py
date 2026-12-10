@@ -27,6 +27,7 @@ RECIPE_SEPARATOR = "__"
 MAX_NAME_LENGTH = 128
 VALID_SEPARATORS = ("__", "_")
 VALID_CASES = ("upper",)
+DEFAULT_POLICY_TOML = "[naming]\n"
 
 _FIELD_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _SEGMENT = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
@@ -415,6 +416,15 @@ def load_policy_bytes(raw: bytes) -> Policy:
         raw_toml=decoded,
         non_secrets=non_secrets,
     )
+
+
+def default_policy() -> Policy:
+    """Return the built-in default naming policy (equivalent to an empty `[naming]` table).
+
+    Returns:
+        The default policy: `__` separator, `upper` case, and `[provider, instance, role]` with optional `sub_category`.
+    """
+    return load_policy_bytes(DEFAULT_POLICY_TOML.encode("utf-8"))
 
 
 def load_policy(path: str) -> Policy:

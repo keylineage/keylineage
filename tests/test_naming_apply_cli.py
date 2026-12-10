@@ -14,7 +14,7 @@ from keylineage.cli import main
 from keylineage.naming.apply import apply_plan, run_pr_cli
 from keylineage.naming.check import evaluate
 from keylineage.naming.plan import NamingPlanError, build_plan, load_plan, plan_to_json
-from keylineage.naming.policy import load_policy_bytes
+from keylineage.naming.policy import DEFAULT_POLICY_TOML, default_policy, load_policy_bytes
 from keylineage.naming.spans import EditSpan
 from keylineage.scan import scan
 from keylineage.ui import data as ui_data
@@ -817,3 +817,71 @@ def test_apply_verification_gates_and_pr_cli_helpers(tmp_path, monkeypatch):
     monkeypatch.setattr("keylineage.naming.apply_plan", lambda *a, **kw: res_pr)
     assert main(["naming", "apply", str(plan_json), "--approve", p_pr.digest(), "--pr"]) == 0
     monkeypatch.undo()
+
+
+def test_naming_cli_defaults_to_default_policy_when_omitted(tmp_path, capsys):
+    root = write_tree(
+        tmp_path / "default_proj",
+        {
+            "k8s.yaml": K8S_MANIFEST,
+            "app.py": APP_PY + 'ok = os.environ["OPENAI__PROD__SEARCH"]\n',
+        },
+    )
+
+    # naming plan without --policy uses default policy and confirms it on stderr
+    plan_file = tmp_path / "default-plan.json"
+    assert main(["naming", "plan", root, "--out", str(plan_file)]) == 0
+    captured = capsys.readouterr()
+    assert (
+        "using default naming policy: PROVIDER__INSTANCE__ROLE (optional __SUB_CATEGORY)"
+        in captured.err
+    )
+    assert "plan hash:" in captured.out
+    saved = load_plan(str(plan_file))
+    assert saved.policy_toml == DEFAULT_POLICY_TOML
+    assert saved.policy_sha256 == default_policy().policy_sha256
+
+    # naming check without --policy uses default policy (text and JSON stdout stays valid)
+    assert main(["naming", "check", root]) == 0
+    captured = capsys.readouterr()
+    assert "using default naming policy:" in captured.err
+    assert "1 compliant, 1 non-compliant" in captured.out
+
+    assert main(["naming", "check", root, "--format", "json"]) == 0
+    captured = capsys.readouterr()
+    assert "using default naming policy:" in captured.err
+    checked = json.loads(captured.out)
+    assert checked["policy_sha256"] == default_policy().policy_sha256
+    assert checked["counts"]["compliant"] == 1
+
+    # Saved graph with naming check without --policy uses default policy
+    graph_path = tmp_path / "default-graph.json"
+    assert main(["scan", root, "--json", str(graph_path)]) == 0
+    capsys.readouterr()
+    assert main(["naming", "check", str(graph_path)]) == 0
+    captured = capsys.readouterr()
+    assert "using default naming policy:" in captured.err
+    assert "1 compliant, 1 non-compliant" in captured.out
+
+    # Incompatible flags on a saved graph fail before printing the default-policy notice
+    assert main(["naming", "check", str(graph_path), "--probe", str(graph_path)]) == 1
+    bad_err = capsys.readouterr().err
+    assert "using default naming policy:" not in bad_err and bad_err
+
+    # Explicit empty or missing --policy path still fails cleanly (no silent fallback)
+    assert main(["naming", "plan", root, "--policy", ""]) == 1
+    assert "cannot read naming policy" in capsys.readouterr().err
+    assert main(["naming", "plan", root, "--policy", str(tmp_path / "missing.toml")]) == 1
+    assert "cannot read naming policy" in capsys.readouterr().err
+
+    # PR body omits --policy naming.toml for plans built with the default policy
+    default_plan = replace(
+        build_plan(
+            root, load_policy_bytes(POLICY_TOML.encode("utf-8")), POLICY_TOML, mode="introduce"
+        ),
+        policy_toml=DEFAULT_POLICY_TOML,
+        policy_sha256=default_policy().policy_sha256,
+    )
+    body = apply_mod._pr_body(default_plan, ".", default_plan.files, [])
+    assert "keylineage naming plan <DIR> --mode retire --out retire-plan.json" in body
+    assert "--policy naming.toml" not in body

@@ -20,7 +20,7 @@ from ..walk import walk
 from . import entries as entries_module
 from .check import _closures, evaluate
 from .plan import NamingPlan, NamingPlanError, PlannedFile
-from .policy import load_policy_bytes
+from .policy import DEFAULT_POLICY_TOML, load_policy_bytes
 from .spans import apply_spans
 
 CliRunner = Callable[[Sequence[str], str], tuple[int, str, str]]
@@ -498,13 +498,14 @@ def _pr_body(
         for old_name, hit in manual:
             lines.append(f"- [ ] `{hit.file}:{hit.line}` (`{old_name}`): `{hit.excerpt}`")
     if plan.mode == "introduce":
+        policy_flag = "" if plan.policy_toml == DEFAULT_POLICY_TOML else " --policy naming.toml"
         lines.extend(
             [
                 "",
                 "### Next Step (Phase 2 Retire)",
                 "After deploying this change and confirming `keylineage audit` reports zero code reads on the old name(s), run:",
                 "```sh",
-                "keylineage naming plan <DIR> --policy naming.toml --mode retire --out retire-plan.json",
+                f"keylineage naming plan <DIR>{policy_flag} --mode retire --out retire-plan.json",
                 "```",
             ]
         )

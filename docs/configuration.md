@@ -284,11 +284,13 @@ role = "admin"
   checks the hash and the scan of the edited tree before writing anything.
 
 ```sh
-keylineage naming check DIR --policy naming.toml
-keylineage naming plan DIR --policy naming.toml --out names.json
+keylineage naming check DIR [--policy naming.toml]
+keylineage naming plan DIR [--policy naming.toml] --out names.json
 keylineage naming apply names.json --approve HASH --root DIR
 ```
 
+`--policy` is optional on `naming check`, `naming plan`, and `naming purgeable`: when omitted,
+keylineage uses the default naming policy (`PROVIDER__INSTANCE__ROLE`, optional `__SUB_CATEGORY`).
 `naming check` always exits 0; it reports and does not fail.
 
 ### When a step that makes a key fails
