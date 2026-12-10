@@ -9,6 +9,8 @@ from keylineage.audit import audit
 from keylineage.diff import diff
 from keylineage.readers import terraform
 from keylineage.scan import scan
+from keylineage.whouses import lists as whouses_lists
+from keylineage.whouses import who_uses
 
 READS = """
 data "aws_secretsmanager_secret_version" "db" {
@@ -502,3 +504,269 @@ def test_what_a_module_starts_to_manage_and_to_copy_is_said_by_the_diff(tmp_path
     added = diff(old, new).split("Added")[1]
     assert "  file:main.tf  manages  gh-secret:app:DB\n" in added
     assert "  gh-secret:app:DB  copied-from  aws-sm:prod/db\n" in added
+
+
+def test_terraform_entra_permissions_rbac_and_who_uses_linkage(tmp_path):
+    tf = """
+resource "azuread_application" "svc" {
+  display_name = "billing-svc"
+  required_resource_access {
+    resource_app_id = "00000003-0000-0000-c000-000000000000"
+    resource_access {
+      id   = "df021288-bdef-4463-88db-98f22de89214"
+      type = "Role"
+    }
+  }
+}
+
+resource "azuread_service_principal" "svc" {
+  client_id = azuread_application.svc.client_id
+}
+
+resource "azuread_application_password" "svc" {
+  application_id = azuread_application.svc.id
+}
+
+resource "azurerm_key_vault" "prod" {
+  name = "prod-kv"
+}
+
+resource "azurerm_key_vault_secret" "svc_secret" {
+  name         = "billing-client-secret"
+  value        = azuread_application_password.svc.value
+  key_vault_id = azurerm_key_vault.prod.id
+}
+
+resource "azurerm_role_assignment" "kv_reader" {
+  scope                = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/prod-kv"
+  role_definition_name = "Key Vault Secrets User"
+  principal_id         = azuread_service_principal.svc.object_id
+}
+
+resource "azurerm_key_vault_access_policy" "legacy" {
+  key_vault_id       = azurerm_key_vault.prod.id
+  object_id          = azuread_service_principal.svc.object_id
+  secret_permissions = ["Get", "List"]
+}
+"""
+    document = scan(write_tree(tmp_path / "t", {"main.tf": tf}))
+    edges = {(e["src"], e["kind"], e["dst"]) for e in document["edges"]}
+    assert ("azure-kv:prod-kv/billing-client-secret", "sent-to", "entra-app:tf.svc") in edges
+    assert (
+        "entra-app:tf.svc",
+        "allows",
+        "azure-permission:api-access:graph.microsoft.com:User.Read.All",
+    ) in edges
+    assert (
+        "azure-permission:api-access:graph.microsoft.com:User.Read.All",
+        "allows",
+        "host:graph.microsoft.com",
+    ) in edges
+    assert (
+        "entra-app:tf.svc",
+        "allows",
+        "azure-permission:rbac:/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/prod-kv:Key Vault Secrets User",
+    ) in edges
+    assert (
+        "azure-permission:rbac:/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/prod-kv:Key Vault Secrets User",
+        "allows",
+        "host:prod-kv.vault.azure.net",
+    ) in edges
+
+    text = "\n".join(whouses_lists(who_uses(document, "azure-kv:prod-kv/billing-client-secret")))
+    assert "sent to  entra-app:tf.svc" in text
+    assert "allows  azure-permission:api-access:graph.microsoft.com:User.Read.All" in text
+    assert "allows  host:prod-kv.vault.azure.net" in text
+
+
+def test_terraform_entra_all_resource_shapes_and_edge_cases(tmp_path):
+    tf = """
+locals {
+  app_ref = azuread_application.svc.id
+  plain   = "not-a-ref"
+  loop_a  = local.loop_b
+  loop_b  = local.loop_a
+}
+
+resource "azuread_application" "empty" {}
+
+resource "azuread_application" "svc" {
+  display_name = "edge-svc"
+  web {}
+  required_resource_access {}
+  required_resource_access {
+    resource_app_id = "00000003-0000-0000-c000-000000000000"
+    other {}
+    resource_access {}
+    resource_access {
+      type = "Role"
+    }
+  }
+}
+
+resource "azuread_service_principal" "literal_guid" {
+  client_id = "11111111-1111-1111-1111-111111111111"
+}
+
+resource "azuread_service_principal" "non_guid" {
+  client_id = "not-a-guid"
+}
+
+resource "azurerm_role_assignment" "non_guid_ref" {
+  scope                = azurerm_resource_group.rg.id
+  role_definition_name = "Reader"
+  principal_id         = azuread_service_principal.non_guid.object_id
+}
+
+resource "azuread_service_principal" "graph_sp" {
+  client_id = "00000003-0000-0000-c000-000000000000"
+}
+
+resource "azuread_application_password" "orphan" {}
+
+resource "azurerm_key_vault" "kv" {
+  name = "edge-kv"
+}
+
+resource "azurerm_storage_account" "st" {
+  name = "edgestorage"
+}
+
+resource "azurerm_cognitive_account" "ai" {
+  name = "edge-ai"
+}
+
+resource "azurerm_servicebus_namespace" "sb" {
+  name = "edge-sb"
+}
+
+resource "azurerm_resource_group" "rg" {
+  name = "edge-rg"
+}
+
+resource "azurerm_key_vault_secret" "orphan_sec" {
+  name         = "orphan"
+  value        = azuread_application_password.orphan.value
+  key_vault_id = azurerm_key_vault.kv.id
+}
+
+resource "azuread_application_api_access" "ok" {
+  application_id = local.app_ref
+  api_client_id  = "00000003-0000-0000-c000-000000000000"
+  role_ids       = ["df021288-bdef-4463-88db-98f22de89214", ""]
+}
+
+resource "azuread_application_api_access" "missing_app" {
+  api_client_id = "00000003-0000-0000-c000-000000000000"
+  scope_ids     = ["df021288-bdef-4463-88db-98f22de89214"]
+}
+
+resource "azuread_app_role_assignment" "known_graph" {
+  principal_object_id = azuread_service_principal.literal_guid.object_id
+  resource_object_id  = azuread_service_principal.graph_sp.object_id
+  app_role_id         = "1bfefb4e-e0b5-418b-a88f-73c46d2cc8e9"
+}
+
+resource "azuread_app_role_assignment" "custom_role" {
+  principal_object_id = "22222222-2222-2222-2222-222222222222"
+  resource_object_id  = "custom-api"
+  app_role_id         = "99999999-9999-9999-9999-999999999999"
+}
+
+resource "azuread_app_role_assignment" "no_principal" {
+  app_role_id = "1bfefb4e-e0b5-418b-a88f-73c46d2cc8e9"
+}
+
+resource "azuread_app_role_assignment" "no_role" {
+  principal_object_id = local.plain
+}
+
+resource "azuread_app_role_assignment" "empty_role" {
+  principal_object_id = "22222222-2222-2222-2222-222222222222"
+}
+
+resource "azurerm_role_assignment" "kv_ref" {
+  scope                = azurerm_key_vault.kv.id
+  role_definition_name = "Key Vault Secrets User"
+  principal_id         = azuread_service_principal.literal_guid.object_id
+}
+
+resource "azurerm_role_assignment" "st_ref" {
+  scope                = azurerm_storage_account.st.id
+  role_definition_name = "Storage Blob Data Reader"
+  principal_id         = azuread_service_principal.literal_guid.object_id
+}
+
+resource "azurerm_role_assignment" "ai_ref" {
+  scope                = azurerm_cognitive_account.ai.id
+  role_definition_name = "Cognitive Services OpenAI User"
+  principal_id         = azuread_service_principal.literal_guid.object_id
+}
+
+resource "azurerm_role_assignment" "sb_ref" {
+  scope                = azurerm_servicebus_namespace.sb.id
+  role_definition_name = "Azure Service Bus Data Receiver"
+  principal_id         = azuread_service_principal.literal_guid.object_id
+}
+
+resource "azurerm_role_assignment" "rg_ref" {
+  scope                = azurerm_resource_group.rg.id
+  role_definition_name = "Reader"
+  principal_id         = azuread_service_principal.literal_guid.object_id
+}
+
+resource "azurerm_role_assignment" "no_principal" {
+  scope                = azurerm_key_vault.kv.id
+  role_definition_name = "Reader"
+  principal_id         = local.loop_a
+}
+
+resource "azurerm_role_assignment" "no_role" {
+  scope        = azurerm_key_vault.kv.id
+  principal_id = "22222222-2222-2222-2222-222222222222"
+}
+
+resource "azurerm_key_vault_access_policy" "no_obj" {
+  key_vault_id       = azurerm_key_vault.kv.id
+  secret_permissions = ["Get"]
+}
+
+resource "azurerm_key_vault_access_policy" "bad_vault" {
+  key_vault_id       = azurerm_storage_account.st.id
+  object_id          = "22222222-2222-2222-2222-222222222222"
+  secret_permissions = ["Get"]
+}
+
+resource "azurerm_key_vault_access_policy" "empty_perms" {
+  key_vault_id       = azurerm_key_vault.kv.id
+  object_id          = "22222222-2222-2222-2222-222222222222"
+  secret_permissions = []
+}
+"""
+    document = scan(write_tree(tmp_path / "edge", {"main.tf": tf}))
+    edges = {(e["src"], e["kind"], e["dst"]) for e in document["edges"]}
+    assert (
+        "entra-app:tf.svc",
+        "allows",
+        "azure-permission:api-access:graph.microsoft.com:User.Read.All",
+    ) in edges
+    assert (
+        "entra-app:11111111-1111-1111-1111-111111111111",
+        "allows",
+        "azure-permission:app-role:azuread_service_principal.graph_sp:Application.ReadWrite.All",
+    ) in edges
+    assert (
+        "azure-permission:rbac:azurerm_storage_account:edgestorage:Storage Blob Data Reader",
+        "allows",
+        "host:edgestorage.blob.core.windows.net",
+    ) in edges
+    assert (
+        "azure-permission:rbac:azurerm_cognitive_account:edge-ai:Cognitive Services OpenAI User",
+        "allows",
+        "host:cognitiveservices.azure.com",
+    ) in edges
+    assert (
+        "azure-permission:rbac:azurerm_servicebus_namespace:edge-sb:Azure Service Bus Data Receiver",
+        "allows",
+        "host:edge-sb.servicebus.windows.net",
+    ) in edges

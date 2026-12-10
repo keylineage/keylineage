@@ -59,6 +59,9 @@ def _azure_app_secret(phase: str, o: Mapping[str, object]) -> Plan:
         _stores(o),
         _text(o, "new_key"),
         years if isinstance(years, int) else 1,
+        _text(o, "azure_tenant"),
+        _text(o, "azure_cloud"),
+        bool(o.get("check_permissions")),
     )
 
 

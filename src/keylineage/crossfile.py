@@ -46,7 +46,7 @@ from __future__ import annotations
 import posixpath
 from collections import defaultdict
 
-from . import sinks
+from . import entra, sinks
 from .model import (
     ClientMade,
     ClientUse,
@@ -56,6 +56,7 @@ from .model import (
     HeaderHelperMade,
     IrBinding,
     IrSource,
+    Node,
     SessionCallForm,
     SessionKey,
     SessionMade,
@@ -63,6 +64,7 @@ from .model import (
     SinkCall,
     Unresolved,
     attrs,
+    azure_scope,
     bounded,
     file_node,
 )
@@ -292,23 +294,46 @@ def _join(facts: Facts, use: ClientUse, client: ClientMade, call: tuple[str, ...
     """One call, made on a client another file makes: each key the client was given goes to the operation the call names."""
     reader_key, reader_route = READERS[use.language]
     named = ".".join(call)
-    target = operation(client.provider, named)
-    for key, how, reader, written in client.keys:
-        said = f"{how}=<{written}>).{named}" if written else f"{how}.{named}"
-        facts.edge(
-            Edge(key, facts.node(target), "sent-to", "", attrs(through=how, made_in=client.file)),
-            Evidence(use.file, use.line, reader, bounded(said)),
-        )
-        shown = bounded(f"{client.provider} {named}")
-        facts.edge(
-            Edge(target.id, facts.node(provider(client.provider)), "on"),
-            Evidence(use.file, use.line, reader_key, shown),
-        )
-        for served, via in use.routes:
+    targets: list[tuple[Node, str, str]] = []
+    if client.provider == "azure-entra" and use.scopes:
+        for raw_scope in use.scopes:
+            if parsed := entra.parse_scope(raw_scope):
+                scope_str, resource, scope_host = parsed
+                targets.append(
+                    (azure_scope(scope_str, resource, scope_host), scope_host, scope_str)
+                )
+    if not targets:
+        targets.append((operation(client.provider, named), "", ""))
+    for target, scope_host, scope_str in targets:
+        for key, how, reader, written in client.keys:
+            said = f"{how}=<{written}>).{named}" if written else f"{how}.{named}"
             facts.edge(
-                Edge(facts.node(served), target.id, "calls", "", attrs(how=via, key=key)),
-                Evidence(use.file, use.line, reader_route, shown),
+                Edge(
+                    key, facts.node(target), "sent-to", "", attrs(through=how, made_in=client.file)
+                ),
+                Evidence(use.file, use.line, reader, bounded(said)),
             )
+            shown = bounded(f"{client.provider} {scope_str or named}")
+            facts.edge(
+                Edge(target.id, facts.node(provider(client.provider)), "on"),
+                Evidence(use.file, use.line, reader_key, shown),
+            )
+            if scope_host:
+                facts.edge(
+                    Edge(
+                        target.id,
+                        facts.node(host(scope_host)),
+                        "allows",
+                        "",
+                        attrs(scope=scope_str),
+                    ),
+                    Evidence(use.file, use.line, reader_key, bounded(scope_str)),
+                )
+            for served, via in use.routes:
+                facts.edge(
+                    Edge(facts.node(served), target.id, "calls", "", attrs(how=via, key=key)),
+                    Evidence(use.file, use.line, reader_route, shown),
+                )
 
 
 def resolve(facts: Facts) -> None:

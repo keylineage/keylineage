@@ -156,13 +156,31 @@ def summary(document: dict) -> str:
                     f"      {_show(edge.get('kind', '')):6} {_show(edge['dst'])}{carried}{via}   {_places(edge)}"
                 )
 
-    called = [n for n in nodes if n.get("kind") in ("endpoint", "operation", "pinecone-index")]
+    called = [
+        n
+        for n in nodes
+        if n.get("kind") in ("endpoint", "operation", "pinecone-index", "azure-scope")
+    ]
     if called:
         lines += ["", "Endpoints and the keys sent to each"]
         for node in called:
             lines.append(f"  {_show(node['id'])}")
             for edge in index.into.get(node["id"], []):
-                if edge.get("kind") in ("sent-to", "value-in-code"):
+                if edge.get("kind") in ("sent-to", "value-in-code", "allows"):
+                    lines.append(
+                        f"      {_show(edge['kind']):13} <-  {_show(edge['src'])}   {_places(edge)}"
+                    )
+
+    entra_nodes = [n for n in nodes if n.get("kind") in ("entra-app", "azure-permission")]
+    if entra_nodes:
+        lines += ["", "Entra ID identities and permissions"]
+        for node in entra_nodes:
+            lines.append(f"  {_show(node['id'])}")
+            for edge in index.out.get(node["id"], []):
+                if edge.get("kind") == "allows":
+                    lines.append(f"      allows        ->  {_show(edge['dst'])}   {_places(edge)}")
+            for edge in index.into.get(node["id"], []):
+                if edge.get("kind") in ("sent-to", "allows"):
                     lines.append(
                         f"      {_show(edge['kind']):13} <-  {_show(edge['src'])}   {_places(edge)}"
                     )

@@ -116,7 +116,7 @@ def test_graphs_of_two_schemas_are_said_to_be_so_since_one_thing_may_be_named_tw
         ],
     }
     assert (
-        "\n  the graphs are of schema 1.1 and 1.9 (this build writes 1.9): some changes may be one thing named two ways."
+        "\n  the graphs are of schema 1.1 and 1.9 (this build writes 1.10): some changes may be one thing named two ways."
         in diff(old, new)
     )
     assert "schema" not in diff(new, new) and diff(new, new).endswith("  nothing changed\n")
