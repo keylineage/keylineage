@@ -374,6 +374,15 @@ _TOKEN_RESPONSE_KEYS = frozenset(
 )
 # where a call's body is given, by keyword: a form, or JSON
 BODIES = ("data", "json")
+# where `requests` takes these arguments when they are written without their names, by the call's name
+_POSITIONS: dict[str, dict[str, int]] = {
+    "get": {"params": 1},
+    "post": {"data": 1, "json": 2},
+    "put": {"data": 1},
+    "patch": {"data": 1},
+    "request": {"params": 2, "data": 3, "headers": 4},
+    "Request": {"headers": 2, "data": 4, "params": 5},
+}
 # what makes a group of routes, and the argument that puts a path in front of each
 ROUTERS = {"APIRouter": "prefix", "Blueprint": "url_prefix"}
 DEPENDS = ("Depends", "Security")
@@ -557,11 +566,23 @@ class _Scope:
             if name in scope.bound:
                 val = scope.bound[name]
                 return (val, scope) if val is not None else None
-            # Skip class bodies and enclosing functions: only the module's own names are looked at next.
+            # Skip class bodies and enclosing functions: only the module's own names are looked at next,
+            # unless an enclosing function binds the name, which hides the module's.
+            if scope.shadowed_by_enclosing_function(name):
+                return None
             while scope.parent is not None and scope.parent.parent is not None:
                 scope = scope.parent
             scope = scope.parent
         return None
+
+    def shadowed_by_enclosing_function(self, name: str) -> bool:
+        """Whether a function between here and the module binds `name`, hiding the module's own."""
+        scope = self.parent
+        while scope is not None and scope.parent is not None:
+            if scope.owner is not None and name in scope.bound:
+                return True
+            scope = scope.parent
+        return False
 
     def import_of(self, name: str) -> str | None:
         """Resolve `name` as an import in lexical scope, returning None if shadowed by a non-import binding."""
@@ -668,6 +689,11 @@ class _File:
             str, ast.expr
         ] = {}  # by function at the top of the file: what it says it returns
         self.module = _Scope(None)  # the scope of the top of the file
+        # traced candidate sets already agreed on, by candidates, depth and path: names bound many times
+        self.agreed: dict[
+            tuple[tuple[tuple[int, int], ...], int, frozenset[tuple[int, str]]],
+            list[tuple[str, Node | None, str]],
+        ] = {}
         # by the call a name at the top of the file is given, once: that name, which another file may import
         self.made: dict[int, str] = {}
         # each name the top of the file imports, once: the module as written (its dots kept), and the name there
@@ -975,19 +1001,25 @@ def _agree_all(
     """Return traced reads only when every candidate resolves to the exact same non-empty set of reads."""
     if not candidates:
         return []
+    key = (tuple((id(expr), id(expr_scope)) for expr, expr_scope in candidates), depth, seen)
+    if key in f.agreed:
+        return list(f.agreed[key])
     first_results: list[tuple[str, Node | None, str]] | None = None
     first_ids: frozenset[str] | None = None
     for expr, expr_scope in candidates:
         res = _follow_all(f, expr, expr_scope, depth, seen)
         ids = frozenset(r[1].id for r in res if r[1] is not None)
         if not ids:
+            f.agreed[key] = []
             return []
         if first_ids is None:
             first_ids = ids
             first_results = res
         elif ids != first_ids:
+            f.agreed[key] = []
             return []
-    return first_results or []
+    f.agreed[key] = first_results or []
+    return list(f.agreed[key])
 
 
 def _follow_all(
@@ -1063,6 +1095,8 @@ def _follow_all(
             return _follow_all(
                 f, found_var[0], found_var[1], depth + 1, seen | {marker}, var_hops + 1
             )
+        if node.id not in scope.bound and scope.shadowed_by_enclosing_function(node.id):
+            return []
         owner = scope if node.id in scope.bound else f.module
         owner_marker = (id(owner), f"multi:{node.id}")
         if owner_marker in seen:
@@ -1888,17 +1922,27 @@ def _body_keys(
     return found
 
 
+def _positions(call: ast.Call) -> dict[str, int]:
+    func = call.func
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+    return _POSITIONS.get(name, {})
+
+
+def _header_argument(call: ast.Call) -> ast.expr | None:
+    return _argument(call, "headers", _positions(call).get("headers"))
+
+
 def _keys_in(f: _File, call: ast.Call, scope: _Scope) -> list[tuple[str, ast.expr, _Scope]]:
     """The keys one call carries itself: in `headers`, `params`, body (`data=`, `json=`), and `auth=`."""
     at_line = getattr(call, "lineno", None)
     found: list[tuple[str, ast.expr, _Scope]] = []
-    for name, value, value_scope in _dict_items(
-        f, _argument(call, "headers"), scope, at_line=at_line
-    ):
+    positions = _positions(call)
+    for name, value, value_scope in _dict_items(f, _header_argument(call), scope, at_line=at_line):
         if is_key_header(name):
             found.append((f"headers[{name}]", value, value_scope))
     for argument in ("params", *BODIES):
-        found.extend(_body_keys(f, argument, _argument(call, argument), scope, at_line))
+        written = _argument(call, argument, positions.get(argument))
+        found.extend(_body_keys(f, argument, written, scope, at_line))
     found.extend(_auth_keys(f, _argument(call, "auth"), scope))
     return found
 
@@ -2098,7 +2142,7 @@ def _record_session_use(
             method = method_text if _METHOD.fullmatch(method_text) else "*"
         at_line = getattr(node, "lineno", 1)
         url_text, in_query = _url(f, _argument(node, "url", 1 if by_argument else 0), scope)
-        headers_expr = _argument(node, "headers")
+        headers_expr = _header_argument(node)
         opaque_headers = not _dict_resolved(f, headers_expr, scope, at_line=at_line)
         opaque_auth = _opaque_auth(f, node, scope)
         form = SessionCallForm(
@@ -2142,7 +2186,7 @@ def _http(
         session.keys_at(at_line, scope) if session else ([], False, False)
     )
     carried = [*sess_keys, *_keys_in(f, node, scope)]
-    headers_expr = _argument(node, "headers")
+    headers_expr = _header_argument(node)
     opaque_headers = sess_op_h or not _dict_resolved(f, headers_expr, scope, at_line=at_line)
     opaque_auth = sess_op_a or _opaque_auth(f, node, scope)
     _http_emit(
@@ -2161,8 +2205,20 @@ def _http(
     )
 
 
-def _scope_strings(f: _File, expr: ast.expr, scope: _Scope) -> tuple[list[str], bool]:
-    """Resolve literal Entra OAuth scope strings from a string, sequence, or single-bound variable."""
+_MAX_HOPS = 50
+"""How far a name or an expression is followed through other expressions before it is called unresolved."""
+
+
+def _scope_strings(
+    f: _File, expr: ast.expr, scope: _Scope, hops: int = 0
+) -> tuple[list[str], bool]:
+    """Resolve literal Entra OAuth scope strings from a string, sequence, or single-bound variable.
+
+    A chain of bindings or nested sequences longer than `_MAX_HOPS` (`x = [x]`, `x = [y]; y = [x]`)
+    is left unresolved instead of followed without end.
+    """
+    if hops > _MAX_HOPS:
+        return [], True
     if isinstance(expr, ast.Name):
         found = scope.find_with_scope(expr.id)
         if found is None:
@@ -2172,7 +2228,7 @@ def _scope_strings(f: _File, expr: ast.expr, scope: _Scope) -> tuple[list[str], 
         items: list[str] = []
         opaque = False
         for elt in expr.elts:
-            sub, sub_opaque = _scope_strings(f, elt, scope)
+            sub, sub_opaque = _scope_strings(f, elt, scope, hops + 1)
             items.extend(sub)
             opaque = opaque or sub_opaque
         return items, opaque
@@ -2964,7 +3020,7 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                 _argument(node, "url", 1),
                 scope,
                 _keys_in(f, node, scope),
-                opaque_headers=not _dict_resolved(f, _argument(node, "headers"), scope),
+                opaque_headers=not _dict_resolved(f, _header_argument(node), scope),
                 opaque_auth=_opaque_auth(f, node, scope),
             )
         elif called in _ENTRA_TOKEN_PROVIDERS:
@@ -3821,19 +3877,22 @@ def _depends_expr(f: _File, node: ast.AST | None) -> ast.expr | None:
 
 def _expr_name(expr: ast.expr) -> str:
     """Best-effort identifier name of `expr` for secret/non-secret classification in composite strings."""
+    while isinstance(expr, ast.Call):
+        expr = expr.func
     if isinstance(expr, ast.Name):
         return expr.id
     if isinstance(expr, ast.Attribute):
         return expr.attr
     if isinstance(expr, ast.Subscript):
         return _text(expr.slice) or ""
-    if isinstance(expr, ast.Call):
-        return _expr_name(expr.func)
     return ""
 
 
-def _flatten_string_expr(expr: ast.expr) -> list[str | ast.expr] | None:
-    """Flatten an f-string, `+` concat, `.format()`, or `%` expression into literal and dynamic pieces."""
+def _flatten_string_expr(expr: ast.expr, depth: int = 0) -> list[str | ast.expr] | None:
+    """Flatten an f-string, `+` concat, `.format()`, or `%` expression into literal and dynamic pieces.
+
+    A `+` chain nested deeper than `_MAX_HOPS` is not flattened.
+    """
     if isinstance(expr, ast.JoinedStr):
         pieces: list[str | ast.expr] = []
         for part in expr.values:
@@ -3843,15 +3902,19 @@ def _flatten_string_expr(expr: ast.expr) -> list[str | ast.expr] | None:
                 pieces.append(txt)
         return pieces
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        if depth > _MAX_HOPS:
+            return None
         left_lit = _text(expr.left)
         right_lit = _text(expr.right)
         left_flat = (
-            [left_lit] if left_lit is not None else (_flatten_string_expr(expr.left) or [expr.left])
+            [left_lit]
+            if left_lit is not None
+            else (_flatten_string_expr(expr.left, depth + 1) or [expr.left])
         )
         right_flat = (
             [right_lit]
             if right_lit is not None
-            else (_flatten_string_expr(expr.right) or [expr.right])
+            else (_flatten_string_expr(expr.right, depth + 1) or [expr.right])
         )
         combined = [*left_flat, *right_flat]
         return combined if any(isinstance(p, str) for p in combined) else None
