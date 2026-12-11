@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from conftest import write_tree
@@ -115,3 +116,25 @@ def test_a_graph_of_another_schema_is_refused(tmp_path: Path, capsys):
 
     assert main(["explain", str(graph), "x"]) == 1
     assert "schema" in capsys.readouterr().err
+
+
+def test_closed_stdout_pipe_exits_quietly(tmp_path: Path) -> None:
+    """`keylineage ... | head -0` ends with the SIGPIPE status and no error line or traceback."""
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    root = write_tree(tmp_path / "repo", {"app.py": "import os\nKEY = os.environ['API_KEY']\n"})
+    reader, writer = os.pipe()
+    os.close(reader)  # nothing reads: the first write to stdout raises BrokenPipeError
+    try:
+        done = subprocess.run(
+            [sys.executable, "-m", "keylineage", "audit", root],
+            stdout=writer,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=120,
+        )
+    finally:
+        os.close(writer)
+    assert done.stderr == b""
+    assert done.returncode == 141

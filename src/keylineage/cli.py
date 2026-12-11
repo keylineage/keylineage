@@ -77,6 +77,7 @@ from .ui import page as ui_page
 from .walk import Root
 
 INCOMPLETE = 3
+BROKEN_PIPE = 141
 AUDIT_FORMATS = ("text", "json", "sarif", "csv", "otel")
 EVIDENCE_FORMATS = ("json", "csv", "otel")
 
@@ -2896,8 +2897,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         argv: Optional argument sequence; defaults to `sys.argv[1:]`.
 
     Returns:
-        Process exit code (`0` on success, `INCOMPLETE` for partial probes, non-zero on error).
+        Process exit code (`0` on success, `INCOMPLETE` for partial probes, non-zero on error). A closed
+        standard-output pipe (`keylineage ... | head`) ends quietly with `141`, as a process killed by SIGPIPE does.
     """
+    try:
+        code = _main(argv)
+        sys.stdout.flush()
+        return code
+    except BrokenPipeError:
+        # Point stdout at the null device so the flush at interpreter exit cannot fail again (exit 120).
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return BROKEN_PIPE
+
+
+def _main(argv: Sequence[str] | None) -> int:
     args = build_parser().parse_args(argv)
     try:
         validate_jobs(getattr(args, "jobs", None))
@@ -3007,6 +3020,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             sys.stdout.write(made)
         return 0
+    except BrokenPipeError:
+        raise
     except (OSError, ValueError, remote_api.RemoteError) as err:
         sys.stderr.write(f"keylineage: {err}\n")
         return 1
