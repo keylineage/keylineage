@@ -1376,3 +1376,22 @@ def test_a_reference_deeper_than_the_probe_goes_is_not_asked_and_so_not_called_a
         ("not-in-store", VAULT_MAX_DEPTH + 2),
         ("not-probed", VAULT_MAX_DEPTH + 3),
     ]
+
+
+def test_nothing_is_called_dead_through_an_entry_set_aside_as_config(tmp_path):
+    es = (
+        "apiVersion: external-secrets.io/v1beta1\nkind: ExternalSecret\n"
+        "metadata: {name: cfg, namespace: prod}\n"
+        "spec:\n  secretStoreRef: {name: vault, kind: SecretStore}\n  target: {name: cfg}\n  data:\n"
+        "    - secretKey: AWS_REGION\n      remoteRef: {key: prod/payments-credentials}\n"
+        "    - secretKey: LOG_LEVEL\n      remoteRef: {key: prod/stripe, property: api_key}\n"
+    )
+    document = scan(write_tree(tmp_path, {"deploy/store.yaml": STORE, "deploy/es.yaml": es}))
+
+    text = audit(document)
+    # The two keys are listed as config, so the entries behind them are not "referenced only by one of the above".
+    assert "Config in secrets (2)" in text
+    assert "Dead candidates" not in text and "through" not in text
+    # With the keys counted as secrets, they are dead candidates and the entries are dead through them.
+    shown = audit(document, include_non_secrets=True)
+    assert "prod/stripe#api_key   through k8s-secret:deploy:prod/cfg#LOG_LEVEL" in shown
