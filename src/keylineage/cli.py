@@ -166,9 +166,18 @@ def _load_graph(path: str, *, allow_projected: bool = True) -> dict:
         evidence = item.get("evidence", [])
         if not isinstance(evidence, list) or not all(isinstance(place, dict) for place in evidence):
             raise ValueError("the graph file's evidence is not as keylineage writes it")
-    records("gaps", ("kind", "node"))
+        if not all(isinstance(place.get("reader", ""), str) for place in evidence):
+            raise ValueError("the graph file's evidence is not as keylineage writes it")
+    gaps = records("gaps", ("kind", "node"))
+    if not all(
+        isinstance(gap.get("code") or [], list) and isinstance(gap.get("visibility", ""), str)
+        for gap in gaps
+    ):
+        raise ValueError("the graph file's gaps are not as keylineage writes them")
     for key in ("unresolved", "notes", "probes"):
         records(key, ())
+    if not all(isinstance(note.get("kind", ""), str) for note in document.get("notes", [])):
+        raise ValueError("the graph file's notes are not as keylineage writes them")
     if not isinstance(document.get("files", {}), dict):
         raise ValueError("the graph file's files are not as keylineage writes them")
     repositories = document.get("repositories", [])
@@ -179,6 +188,10 @@ def _load_graph(path: str, *, allow_projected: bool = True) -> dict:
     stated = document.get("stated", {})
     deploys = stated.get("deploys", []) if isinstance(stated, dict) else None
     if not isinstance(deploys, list) or not all(isinstance(pair, dict) for pair in deploys):
+        raise ValueError("the graph file's stated links are not as keylineage writes them")
+    same_key = stated.get("same_key") or {}
+    reads = same_key.get("reads") or [] if isinstance(same_key, dict) else None
+    if not isinstance(reads, list) or not all(isinstance(item, dict) for item in reads):
         raise ValueError("the graph file's stated links are not as keylineage writes them")
     return document
 
