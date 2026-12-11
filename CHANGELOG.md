@@ -40,6 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **README**: a screenshot of the `ui` page (PR #76).
 
 ### Fixed
+- **A closed standard-output pipe** (`cli.py`): `keylineage audit TREE | head -1` ends quietly with exit status 141 (as for a process killed by SIGPIPE) instead of printing an error line and exiting 1, or a `BrokenPipeError` traceback and exiting 120.
 - **Python reader: constructor overrides** (`readers/python.py`): a `@dataclass` or settings instance built with arguments (`Config(password=os.environ["PROD_PW"])`) is no longer treated as holding the class default for the fields those arguments may set. The field is left unresolved instead of resolving to the wrong name.
 
 ## [0.2.1] - 2026-12-08
