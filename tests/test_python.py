@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import time
 import warnings
 from pathlib import Path
@@ -318,6 +319,41 @@ def test_a_name_is_looked_for_in_its_own_function_and_then_in_the_module_only(tm
     # class body is not followed: that is further than this reader goes, and it says so.
     assert sent(document) == [("env:.:MODULE_KEY", "provider:openai")]
     assert [u["line"] for u in document["unresolved"]] == [21, 22]
+
+
+def test_a_name_bound_in_an_enclosing_function_is_not_taken_for_the_module_constant(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        from openai import OpenAI
+
+        KEY = os.environ["MODULE_KEY"]
+
+
+        def outer(KEY):
+            def inner():
+                return OpenAI(api_key=KEY)
+
+
+        def outer2():
+            KEY = os.environ["LOCAL_KEY"]
+
+            def inner():
+                return OpenAI(api_key=KEY)
+
+            return lambda: OpenAI(api_key=KEY)
+
+
+        def outer3(KEY):
+            class Holder:
+                def method(self):
+                    return OpenAI(api_key=KEY)
+        """,
+    )
+
+    assert sent(document) == []
+    assert [u["line"] for u in document["unresolved"]] == [9, 16, 18, 24]
 
 
 def test_a_key_that_cannot_be_followed_to_one_read_is_unresolved_never_guessed(tmp_path):
@@ -1985,3 +2021,26 @@ def test_the_name_of_an_expression_is_found_through_calls():
         return python_reader._expr_name(python_reader.ast.parse(code, mode="eval").body)
 
     assert [name("a"), name("a.b()()"), name("a['k']()"), name("1")] == ["a", "b", "k", ""]
+
+
+def test_a_chain_of_names_bound_many_times_is_traced_in_linear_work(tmp_path, monkeypatch):
+    names = "abcdefg"
+    lines = ["import os", "from openai import OpenAI", 'a = os.environ["KEY"]']
+    for previous, name in itertools.pairwise(names):
+        lines += [f"{name} = {previous}"] * 10
+    lines.append(f"client = OpenAI(api_key={names[-1]})")
+    (tmp_path / "app.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    calls = 0
+    original = python_reader._follow_all
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(python_reader, "_follow_all", counting)
+    document = scan(str(tmp_path))
+
+    assert node_ids(document, "env") == ["env:.:KEY"]
+    assert calls < 1000, f"{calls} traces"
