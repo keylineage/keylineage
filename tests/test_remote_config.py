@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -196,3 +197,11 @@ def test_author_emails_are_read_sorted_and_without_repeats():
         == 10
     )
     assert parse(source(kind="gitlab", host="gitlab.com", author_emails=[]))[0].author_emails == ()
+
+
+def test_a_fifo_is_refused_as_a_sources_file_not_waited_on(tmp_path: Path):
+    fifo = tmp_path / "fifo.toml"
+    os.mkfifo(fifo)
+
+    with pytest.raises(ConfigError, match="not a regular file"):
+        load(str(fifo))
