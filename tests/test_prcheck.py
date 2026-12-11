@@ -97,6 +97,32 @@ def test_a_change_is_said_by_the_findings_it_makes_each_with_where_it_is_written
     assert git(root, "worktree", "list").count("\n") == 0
 
 
+def test_a_base_that_moved_on_since_the_branch_left_it_is_not_the_changes_to_answer_for(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q")
+    commit(
+        root,
+        {
+            "app.py": "import os\nos.environ['GONE']\n",
+            "docs.md": "one\n",
+        },
+        "base",
+    )
+    git(root, "branch", "-m", "main")
+    git(root, "switch", "-q", "-c", "topic")
+    commit(root, {"docs.md": "two\n"}, "docs only")
+    git(root, "switch", "-q", "main")
+    commit(root, {"app.py": "import os\n"}, "main drops the read")
+    git(root, "switch", "-q", "topic")
+
+    # The branch changed only a docs file: the read main later dropped is not a finding of the branch.
+    text, found = prcheck.check(str(root), "main")
+    assert found == 0
+    assert "GONE" not in text
+    assert prcheck.check(str(root), git(root, "merge-base", "main", "HEAD"))[1] == 0
+
+
 def test_only_the_kinds_asked_are_reported_and_a_change_that_makes_none_says_so(change):
     root, base = change
     text, found = prcheck.check(str(root), base, kinds=("no-binding-read",))
