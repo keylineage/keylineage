@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - a value followed from a store read through variable copies, pipelines, `jq` and `base64`, `read`, `export` and `$GITHUB_ENV` to where it is sent.
 
 ### Fixed
+- **`audit --format otel` is byte-identical across runs** (`evidence.py`): the log records carried the wall clock, so two runs on the same graph differed. They now carry time `0` (unset in OTLP) unless a timestamp is given.
 - **`probe aws-secrets`**: a missing `aws` now gives the same answer as a missing `az`, `gcloud`, `vault`, `databricks` or `gh`: the record is written with the problem "is not installed or cannot be run" and the exit code is 3, where the endpoint check ran first and refused with exit 1 and no record.
 - **`probe vault-audit`**: `--out` naming the same file as `--log` (by the same path, a second name or a link) is refused, where the record overwrote the audit log it had read.
 - **`repos list` and `repos fetch`**: `gh` and `glab` run in `/` like every other tool, with the paths in their environment made absolute first, and not in the folder keylineage was started in, as `docs/security.md` says.
@@ -53,6 +54,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **README**: a screenshot of the `ui` page (PR #76).
 
 ### Fixed
+- **Kustomize `helmCharts` and `helmChartInflationGenerator`** (`readers/kustomize.py`): a kustomization that inflates a Helm chart is now an unapplied source, like `patches` or `generators`, so a Secret only the chart's workloads read is reported as `kustomization-not-applied` and not as a dead candidate.
+- **JavaScript reader: a header built from several reads** (`readers/javascript.py`): when a header value combined more than one environment read (a template with two substitutions, or parts joined with `+`), only the first read was recorded as sent to the endpoint. Every read in the header is now recorded.
+- A graph file with a wrong-typed value (a gap's `code` or `visibility`, an evidence item's `reader`, a note's `kind`, or `stated.same_key`) is refused with `the graph file's ... are not as keylineage writes them` and exit 1, not a traceback, in `audit`, `who-uses` and `ui`.
+- **`audit --repository`** (`audit.py`): the repository names listed in the unknown-repository error are shown with control characters removed, as the name given is.
+- **Cross-file Python sinks**: a credential passed to a non-direct sink (for example `redis.Redis(password=config.MISSING)`) that resolves to no binding is now reported as unresolved, as it already was for a direct client, instead of vanishing.
+- **Python reader, smaller wrong results:** a parameter named `os` is no longer read as the `os` module; `@app.route(..., methods=NAME)` with methods that are not written out is listed as unresolved instead of recorded as `GET`; `socket.create_connection(("host", 5432))` and a positional config such as `Producer({"bootstrap.servers": ...})` with no secret entry are no longer listed as unresolved.
 - **A lone UTF-16 surrogate in a name aborts the scan** (`model.py`): a `\ud83d` escape in a JSON or YAML string (a task definition's secret name, for one) left a character that cannot be written as UTF-8, and the scan stopped with an encoding error. `bounded()` now replaces it with U+FFFD.
 - **A templated `secretKeyRef` no longer leaves its Secret key and store entry reported dead**: a workload env whose Secret name or key is templated may read any key it could name, so the key is reported under "Not known" (`file-not-read`) instead of `no-consumer-read`.
 - **Python reader: a header built from several reads** (`readers/python.py`): when a header value combined more than one environment read (a base64-encoded `id:secret`, or parts joined with `+` or `.format`), only the first read was recorded as sent to the endpoint. Every read in the header is now recorded.
@@ -90,6 +97,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **UI improvements** (`ui.py`, `examples/sample.ui.html`, issue #52, PR #64, PR #72): filtered non-secret configuration env vars and store entries from the default UI view, scoped the "Show non-secrets" toggle to selected repositories while distinguishing Config entries, placed templated config files to the left of Stores, improved column ordering, added type-only rotation recipes, and refined URL/host filtering and clean pathing.
 
 ### Fixed
+- **Terraform modules in a local source cycle**: modules that only call each other (`a` calls `../b`, `b` calls `../a`) were all dropped without a word. They are now read, and the call that closes the cycle is listed as unresolved.
+- **`clean bindings`**: removals that together would empty a list's key (every item under one `env:`) are no longer patched, leaving `env: null`; they are listed as not patched.
+- **`diff` and a second binding**: two edges of one kind between the same ends that carry different names (a second env var from the same Secret key) are now two facts, so adding or removing one is reported instead of "nothing changed".
+- **`read-not-used` false flags** (`deadcode.py`): a value is no longer listed as dead when it is used through a Python `global` or `nonlocal` name, a JavaScript/TypeScript shorthand property (`{ token }`), a Rust inline format argument (`{token}`), or a shell `VAR=value command` prefix. Go, Java, Python class bodies and `globals()` lookups, and shell `source`, `set -a` and arrays are not yet covered.
+- **`audit`**: a store entry is no longer listed as "Referenced only by one of the above" when the only thing it is dead through is a key listed under "Config in secrets".
 - **Python settings `model_config`**: a call that is not `SettingsConfigDict`, `ConfigDict` or `dict` (for example `make_config()`) is no longer read as an empty config; the class is reported as not written out instead of reading unprefixed names.
 - **Kubernetes reader, YAML null**: `namespace: null`, `secretName: null` and `name: null` (or `~`) are read as not written, no longer as a namespace or Secret named "null"; a quoted `"null"` is still a name.
 - **`clean bindings` patch for a file with no final newline**: the patch now carries the `\ No newline at end of file` marker, so `git apply` accepts it instead of reporting a corrupt patch.

@@ -290,9 +290,6 @@ def items(node: yaml.Node | None) -> list[yaml.Node]:
     return list(unique.values())
 
 
-_NULL_TAG = "tag:yaml.org,2002:null"
-
-
 def scalar(node: yaml.Node | None) -> str:
     """A scalar's text as written, or the empty string when there is none or it is a YAML null.
 

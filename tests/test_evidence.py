@@ -499,6 +499,34 @@ def test_evidence_validation_and_security_guards(tmp_path: Path, monkeypatch, ca
     assert any("log is larger than" in s for s in ev_big_log["skipped"])
 
 
+def test_audit_otel_is_deterministic_without_a_timestamp(monkeypatch):
+    monkeypatch.setattr(evidence, "_now_utc", lambda: pytest.fail("wall clock read"))
+    document = {
+        MARKER_KEY: "graph",
+        "schema": SCHEMA,
+        "repositories": ["."],
+        "files": {"read": 1},
+        "nodes": [{"id": "aws-sm:prod/dead", "kind": "aws-secretsmanager", "attrs": {}}],
+        "edges": [],
+        "gaps": [
+            {
+                "kind": "no-reference-read",
+                "node": "aws-sm:prod/dead",
+                "written": "2025-11-01T00:00:00Z",
+                "retrieved": "never",
+                "detail": "stored and never referenced",
+            }
+        ],
+    }
+    first = evidence.audit_otel(document)
+    assert first == evidence.audit_otel(document)
+    records = json.loads(first)["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+    assert records
+    assert {r["timeUnixNano"] for r in records} == {"0"}
+    stamped = evidence.audit_otel(document, generated_at="2026-03-01T00:00:00Z")
+    assert "1772323200000000000" in stamped
+
+
 def test_evidence_otel_handles_empty_targets_and_planned_record():
     rot = _rotation_plan(inputs=())
     ev_doc = {

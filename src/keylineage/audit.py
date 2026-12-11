@@ -693,7 +693,7 @@ def _analyze(document: dict, repository: str = "", include_non_secrets: bool = F
     repositories = frozenset(str(name) for name in document.get("repositories", []))
     if repository and repository not in (repositories or {"."}):
         raise ValueError(
-            f"{_show(repository)!r} is not a repository of this graph; they are: {', '.join(sorted(repositories)) or '.'}"
+            f"{_show(repository)!r} is not a repository of this graph; they are: {', '.join(_show(name) for name in sorted(repositories)) or '.'}"
         )
     several = len(repositories) > 1 and not repository
     deploys = _stated(document)
@@ -763,6 +763,8 @@ def _analyze(document: dict, repository: str = "", include_non_secrets: bool = F
         ):
             continue
         live, dead = uses.of(node["id"])
+        # An entry set aside as config is not listed, so nothing is called dead through it.
+        dead = {place for place in dead if place[2] not in non_secret_ids}
         used_anywhere = bool(live)
         told = node.get("attrs") or {}
         # An organisation's secret, one entry for all its repositories: those not read may use it.
