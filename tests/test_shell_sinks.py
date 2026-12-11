@@ -263,3 +263,23 @@ docker login ghcr.io -u bot -p "${F:-${G:-${H:-${I:-${J:-$(cat t)}}}}}"
         ("H", "host:ghcr.io", "docker login (-p)"),
     ]
     assert unresolved(facts) == []
+
+
+def test_a_positional_or_array_parameter_in_a_credential_position_is_unresolved_not_a_literal():
+    script = (
+        'curl -H "Authorization: Bearer $1" https://api.example.com/fn\n'
+        'docker login ghcr.io -u x -p "$1"\n'
+        'mysql -p"$2" -h db.example.com\n'
+        'curl -u "admin:${PASSWORDS[0]}" https://api.example.com/arr\n'
+        'curl -H "X-Api-Key: $*" https://api.example.com/star\n'
+    )
+    facts = read(script)
+    assert not [edge for edge in facts.edges if edge.kind == "value-in-code"]
+    assert sent(facts) == []
+    assert unresolved(facts) == [
+        (1, "the key is held in a variable the script makes", "curl -H authorization $1"),
+        (2, "the key is held in a variable the script makes", "docker login (-p) $1"),
+        (3, "the key is held in a variable the script makes", "mysql (-p) $2"),
+        (4, "the key is held in a variable the script makes", "curl -u ${PASSWORDS[0]}"),
+        (5, "the key is held in a variable the script makes", "curl -H x-api-key $*"),
+    ]
