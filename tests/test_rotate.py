@@ -13,9 +13,11 @@ import os
 import os as system
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
+import threading
 import time as clock
 from dataclasses import replace
 from pathlib import Path
@@ -154,6 +156,79 @@ def test_introduce_puts_the_new_key_in_every_store_and_never_shows_its_secret(aw
         assert SECRET not in text
     assert all(SECRET not in " ".join(call) for call in aws.calls())
     assert all("file:///dev/stdin" in call for call in aws.calls() if call[1] == "put-secret-value")
+
+
+def _cut_short_on_the_third_step(monkeypatch, how) -> None:
+    real = rotate_run.run_pipeline
+    seen: list[int] = []
+
+    def run(*args, **kwargs):
+        seen.append(1)
+        if len(seen) == 3:
+            how()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(rotate_run, "run_pipeline", run)
+
+
+def _interrupt() -> None:
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        _interrupt,
+        lambda: os.kill(os.getpid(), signal.SIGTERM),
+        lambda: os.kill(os.getpid(), signal.SIGHUP),
+    ],
+    ids=["sigint", "sigterm", "sighup"],
+)
+def test_a_run_cut_short_still_logs_and_reports_the_steps_that_finished(
+    aws, tmp_path, capfd, monkeypatch, how
+):
+    path, plan_hash, _ = make_plan(tmp_path, capfd, *INTRODUCE)
+    before = signal.getsignal(signal.SIGTERM)
+    _cut_short_on_the_third_step(monkeypatch, how)
+
+    assert main(["rotate", "apply", path, "--approve", plan_hash]) == 130
+    captured = capfd.readouterr()
+
+    assert captured.out.startswith("ok       who [read]")
+    assert "interrupted" in captured.err
+    lines = [json.loads(line) for line in Path(path + ".log").read_text().splitlines()]
+    assert [line["step"] for line in lines] == ["who", "only-the-old-key"]
+    assert all(line["status"] == "ok" for line in lines)
+    assert SECRET not in captured.out + captured.err + Path(path + ".log").read_text()
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_a_run_ended_by_an_uncaught_error_still_logs_the_steps_that_finished(
+    aws, tmp_path, capfd, monkeypatch
+):
+    path, plan_hash, _ = make_plan(tmp_path, capfd, *INTRODUCE)
+
+    def boom() -> None:
+        raise RuntimeError("boom")
+
+    _cut_short_on_the_third_step(monkeypatch, boom)
+
+    with pytest.raises(RuntimeError):
+        main(["rotate", "apply", path, "--approve", plan_hash])
+
+    lines = [json.loads(line) for line in Path(path + ".log").read_text().splitlines()]
+    assert [line["step"] for line in lines] == ["who", "only-the-old-key"]
+
+
+def test_a_run_off_the_main_thread_still_runs(aws, tmp_path, capfd):
+    path, plan_hash, _ = make_plan(tmp_path, capfd, *INTRODUCE)
+    codes: list[int] = []
+    worker = threading.Thread(
+        target=lambda: codes.append(main(["rotate", "apply", path, "--approve", plan_hash]))
+    )
+    worker.start()
+    worker.join()
+    assert codes == [0]
 
 
 def test_nothing_runs_without_the_plans_own_hash(aws, tmp_path, capfd):

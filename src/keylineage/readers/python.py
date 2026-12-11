@@ -90,6 +90,7 @@ READER_DEFAULT = "python.default-read"
 MAX_HOPS = 4
 MAX_DOTTED = 12
 MAX_NESTED = 3  # how many models deep the names under a nested delimiter are written out
+_MAX_HOPS = 50  # how far a name or an expression is followed through other expressions before it is called unresolved
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,255}")
 _PLAIN = re.compile(r"[A-Za-z0-9_.@-]{1,128}")
@@ -374,6 +375,15 @@ _TOKEN_RESPONSE_KEYS = frozenset(
 )
 # where a call's body is given, by keyword: a form, or JSON
 BODIES = ("data", "json")
+# where `requests` takes these arguments when they are written without their names, by the call's name
+_POSITIONS: dict[str, dict[str, int]] = {
+    "get": {"params": 1},
+    "post": {"data": 1, "json": 2},
+    "put": {"data": 1},
+    "patch": {"data": 1},
+    "request": {"params": 2, "data": 3, "headers": 4},
+    "Request": {"headers": 2, "data": 4, "params": 5},
+}
 # what makes a group of routes, and the argument that puts a path in front of each
 ROUTERS = {"APIRouter": "prefix", "Blueprint": "url_prefix"}
 DEPENDS = ("Depends", "Security")
@@ -557,11 +567,23 @@ class _Scope:
             if name in scope.bound:
                 val = scope.bound[name]
                 return (val, scope) if val is not None else None
-            # Skip class bodies and enclosing functions: only the module's own names are looked at next.
+            # Skip class bodies and enclosing functions: only the module's own names are looked at next,
+            # unless an enclosing function binds the name, which hides the module's.
+            if scope.shadowed_by_enclosing_function(name):
+                return None
             while scope.parent is not None and scope.parent.parent is not None:
                 scope = scope.parent
             scope = scope.parent
         return None
+
+    def shadowed_by_enclosing_function(self, name: str) -> bool:
+        """Whether a function between here and the module binds `name`, hiding the module's own."""
+        scope = self.parent
+        while scope is not None and scope.parent is not None:
+            if scope.owner is not None and name in scope.bound:
+                return True
+            scope = scope.parent
+        return False
 
     def import_of(self, name: str) -> str | None:
         """Resolve `name` as an import in lexical scope, returning None if shadowed by a non-import binding."""
@@ -668,6 +690,11 @@ class _File:
             str, ast.expr
         ] = {}  # by function at the top of the file: what it says it returns
         self.module = _Scope(None)  # the scope of the top of the file
+        # traced candidate sets already agreed on, by candidates, depth and path: names bound many times
+        self.agreed: dict[
+            tuple[tuple[tuple[int, int], ...], int, frozenset[tuple[int, str]]],
+            list[tuple[str, Node | None, str]],
+        ] = {}
         # by the call a name at the top of the file is given, once: that name, which another file may import
         self.made: dict[int, str] = {}
         # each name the top of the file imports, once: the module as written (its dots kept), and the name there
@@ -975,19 +1002,25 @@ def _agree_all(
     """Return traced reads only when every candidate resolves to the exact same non-empty set of reads."""
     if not candidates:
         return []
+    key = (tuple((id(expr), id(expr_scope)) for expr, expr_scope in candidates), depth, seen)
+    if key in f.agreed:
+        return list(f.agreed[key])
     first_results: list[tuple[str, Node | None, str]] | None = None
     first_ids: frozenset[str] | None = None
     for expr, expr_scope in candidates:
         res = _follow_all(f, expr, expr_scope, depth, seen)
         ids = frozenset(r[1].id for r in res if r[1] is not None)
         if not ids:
+            f.agreed[key] = []
             return []
         if first_ids is None:
             first_ids = ids
             first_results = res
         elif ids != first_ids:
+            f.agreed[key] = []
             return []
-    return first_results or []
+    f.agreed[key] = first_results or []
+    return list(f.agreed[key])
 
 
 def _follow_all(
@@ -1063,6 +1096,8 @@ def _follow_all(
             return _follow_all(
                 f, found_var[0], found_var[1], depth + 1, seen | {marker}, var_hops + 1
             )
+        if node.id not in scope.bound and scope.shadowed_by_enclosing_function(node.id):
+            return []
         owner = scope if node.id in scope.bound else f.module
         owner_marker = (id(owner), f"multi:{node.id}")
         if owner_marker in seen:
@@ -1086,7 +1121,7 @@ def _follow_all(
             if member is not None:
                 return _follow_all(f, member[0], member[1], depth + 1, seen, var_hops + 1)
         # `settings.field`: the one name that field of a settings class of this file is read from.
-        model = _instance(f, node.value, scope)
+        model = _instance(f, node.value, scope, node.attr)
         reads = model.reads.get(node.attr, []) if model is not None else []
         return (
             [("read", reads[0], f"{model.name}.{node.attr}")]
@@ -1154,9 +1189,7 @@ def _in_header_all(
     collected: list[tuple[str, Node | None, str]] = []
     for part in candidates:
         inner = _in_header_all(f, part, scope, depth + 1, seen)
-        if inner:
-            collected.extend(inner)
-            break
+        collected.extend(inner)
     return _dedupe_reads(collected)
 
 
@@ -1424,10 +1457,21 @@ def _url_pieces(
         rel_pieces = _url_pieces(f, _argument(node, "url", 1), scope, depth + 1)
         if base_str is not None and rel_pieces is not None:
             head_str = rel_pieces[0] if isinstance(rel_pieces[0], str) else ""
-            joined = urllib.parse.urljoin(base_str, head_str)
+            try:
+                joined = urllib.parse.urljoin(base_str, head_str)
+            except ValueError:
+                return None
             rest = rel_pieces[1:] if isinstance(rel_pieces[0], str) else rel_pieces
             return [joined, *rest]
     return None
+
+
+def _hostname(text: str) -> str:
+    """The host of a URL literal, or "" when the literal is not a parseable URL."""
+    try:
+        return urllib.parse.urlparse(text).hostname or ""
+    except ValueError:
+        return ""
 
 
 def _url(
@@ -1879,17 +1923,27 @@ def _body_keys(
     return found
 
 
+def _positions(call: ast.Call) -> dict[str, int]:
+    func = call.func
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+    return _POSITIONS.get(name, {})
+
+
+def _header_argument(call: ast.Call) -> ast.expr | None:
+    return _argument(call, "headers", _positions(call).get("headers"))
+
+
 def _keys_in(f: _File, call: ast.Call, scope: _Scope) -> list[tuple[str, ast.expr, _Scope]]:
     """The keys one call carries itself: in `headers`, `params`, body (`data=`, `json=`), and `auth=`."""
     at_line = getattr(call, "lineno", None)
     found: list[tuple[str, ast.expr, _Scope]] = []
-    for name, value, value_scope in _dict_items(
-        f, _argument(call, "headers"), scope, at_line=at_line
-    ):
+    positions = _positions(call)
+    for name, value, value_scope in _dict_items(f, _header_argument(call), scope, at_line=at_line):
         if is_key_header(name):
             found.append((f"headers[{name}]", value, value_scope))
     for argument in ("params", *BODIES):
-        found.extend(_body_keys(f, argument, _argument(call, argument), scope, at_line))
+        written = _argument(call, argument, positions.get(argument))
+        found.extend(_body_keys(f, argument, written, scope, at_line))
     found.extend(_auth_keys(f, _argument(call, "auth"), scope))
     return found
 
@@ -2089,7 +2143,7 @@ def _record_session_use(
             method = method_text if _METHOD.fullmatch(method_text) else "*"
         at_line = getattr(node, "lineno", 1)
         url_text, in_query = _url(f, _argument(node, "url", 1 if by_argument else 0), scope)
-        headers_expr = _argument(node, "headers")
+        headers_expr = _header_argument(node)
         opaque_headers = not _dict_resolved(f, headers_expr, scope, at_line=at_line)
         opaque_auth = _opaque_auth(f, node, scope)
         form = SessionCallForm(
@@ -2133,7 +2187,7 @@ def _http(
         session.keys_at(at_line, scope) if session else ([], False, False)
     )
     carried = [*sess_keys, *_keys_in(f, node, scope)]
-    headers_expr = _argument(node, "headers")
+    headers_expr = _header_argument(node)
     opaque_headers = sess_op_h or not _dict_resolved(f, headers_expr, scope, at_line=at_line)
     opaque_auth = sess_op_a or _opaque_auth(f, node, scope)
     _http_emit(
@@ -2152,8 +2206,16 @@ def _http(
     )
 
 
-def _scope_strings(f: _File, expr: ast.expr, scope: _Scope) -> tuple[list[str], bool]:
-    """Resolve literal Entra OAuth scope strings from a string, sequence, or single-bound variable."""
+def _scope_strings(
+    f: _File, expr: ast.expr, scope: _Scope, hops: int = 0
+) -> tuple[list[str], bool]:
+    """Resolve literal Entra OAuth scope strings from a string, sequence, or single-bound variable.
+
+    A chain of bindings or nested sequences longer than `_MAX_HOPS` (`x = [x]`, `x = [y]; y = [x]`)
+    is left unresolved instead of followed without end.
+    """
+    if hops > _MAX_HOPS:
+        return [], True
     if isinstance(expr, ast.Name):
         found = scope.find_with_scope(expr.id)
         if found is None:
@@ -2163,7 +2225,7 @@ def _scope_strings(f: _File, expr: ast.expr, scope: _Scope) -> tuple[list[str], 
         items: list[str] = []
         opaque = False
         for elt in expr.elts:
-            sub, sub_opaque = _scope_strings(f, elt, scope)
+            sub, sub_opaque = _scope_strings(f, elt, scope, hops + 1)
             items.extend(sub)
             opaque = opaque or sub_opaque
         return items, opaque
@@ -2231,7 +2293,7 @@ def _emit_entra_context(
     if isinstance(auth_expr, ast.Name):
         auth_expr = scope.find(auth_expr.id)
     if auth_text := _text(auth_expr):
-        auth_host = (urllib.parse.urlparse(auth_text).hostname or "").lower()
+        auth_host = _hostname(auth_text).lower()
         if auth_host and _HOST.fullmatch(auth_host):
             auth_node = host(auth_host)
             f.facts.edge(
@@ -2955,7 +3017,7 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                 _argument(node, "url", 1),
                 scope,
                 _keys_in(f, node, scope),
-                opaque_headers=not _dict_resolved(f, _argument(node, "headers"), scope),
+                opaque_headers=not _dict_resolved(f, _header_argument(node), scope),
                 opaque_auth=_opaque_auth(f, node, scope),
             )
         elif called in _ENTRA_TOKEN_PROVIDERS:
@@ -3029,7 +3091,7 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                         ep_expr = scope.find(ep_expr.id)
                     if ep_text := _text(ep_expr):
                         ep_host = (
-                            urllib.parse.urlparse(ep_text).hostname or ep_text
+                            _hostname(ep_text) or ep_text
                             if "://" in ep_text
                             else ep_text.split("/", 1)[0]
                         ).lower()
@@ -3546,14 +3608,22 @@ def _read_settings(f: _File) -> None:
                 _nested(f, at, shown, names, field.annotation, naming[5], any_case, naming[6])
 
 
-def _instance(f: _File, node: ast.expr, scope: _Scope) -> _Model | None:
+def _overrides(call: ast.Call, field: str) -> bool:
+    """Whether constructor arguments may replace the default of `field` (keyword, positional, or `**`)."""
+    return bool(call.args) or any(kw.arg in (None, field) for kw in call.keywords)
+
+
+def _instance(f: _File, node: ast.expr, scope: _Scope, field: str | None = None) -> _Model | None:
     """Resolve the pydantic `_Model` that `node` instantiates or is typed as.
 
     Follows direct constructor calls, annotated helper functions, single-assignment locals,
-    and annotated parameters within `MAX_HOPS`.
+    and annotated parameters within `MAX_HOPS`. With `field`, a constructor call that may
+    override that field resolves to nothing.
     """
     for _ in range(MAX_HOPS):
         if isinstance(node, ast.Call):
+            if field is not None and _overrides(node, field):
+                return None
             name = (
                 node.func.id
                 if isinstance(node.func, ast.Name) and scope.home(node.func.id).parent is None
@@ -3804,19 +3874,22 @@ def _depends_expr(f: _File, node: ast.AST | None) -> ast.expr | None:
 
 def _expr_name(expr: ast.expr) -> str:
     """Best-effort identifier name of `expr` for secret/non-secret classification in composite strings."""
+    while isinstance(expr, ast.Call):
+        expr = expr.func
     if isinstance(expr, ast.Name):
         return expr.id
     if isinstance(expr, ast.Attribute):
         return expr.attr
     if isinstance(expr, ast.Subscript):
         return _text(expr.slice) or ""
-    if isinstance(expr, ast.Call):
-        return _expr_name(expr.func)
     return ""
 
 
-def _flatten_string_expr(expr: ast.expr) -> list[str | ast.expr] | None:
-    """Flatten an f-string, `+` concat, `.format()`, or `%` expression into literal and dynamic pieces."""
+def _flatten_string_expr(expr: ast.expr, depth: int = 0) -> list[str | ast.expr] | None:
+    """Flatten an f-string, `+` concat, `.format()`, or `%` expression into literal and dynamic pieces.
+
+    A `+` chain nested deeper than `_MAX_HOPS` is not flattened.
+    """
     if isinstance(expr, ast.JoinedStr):
         pieces: list[str | ast.expr] = []
         for part in expr.values:
@@ -3826,15 +3899,19 @@ def _flatten_string_expr(expr: ast.expr) -> list[str | ast.expr] | None:
                 pieces.append(txt)
         return pieces
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        if depth > _MAX_HOPS:
+            return None
         left_lit = _text(expr.left)
         right_lit = _text(expr.right)
         left_flat = (
-            [left_lit] if left_lit is not None else (_flatten_string_expr(expr.left) or [expr.left])
+            [left_lit]
+            if left_lit is not None
+            else (_flatten_string_expr(expr.left, depth + 1) or [expr.left])
         )
         right_flat = (
             [right_lit]
             if right_lit is not None
-            else (_flatten_string_expr(expr.right) or [expr.right])
+            else (_flatten_string_expr(expr.right, depth + 1) or [expr.right])
         )
         combined = [*left_flat, *right_flat]
         return combined if any(isinstance(p, str) for p in combined) else None
@@ -4357,16 +4434,19 @@ def _emit_ir_bindings(
     for model in f.models.values():
         if not model.version:
             continue
-        owners: list[str] = [model.name]
-        for var_name, var_expr in sorted(module.bound.items()):
-            if var_expr is not None and _instance(f, var_expr, module) is model:
-                owners.append(var_name)
-        for fn_name, ret_ann in sorted(f.returns.items()):
-            if _model_in(f, ret_ann) is model:
-                owners.append(fn_name)
+        fn_owners = [fn for fn, ann in sorted(f.returns.items()) if _model_in(f, ann) is model]
         for field_name, reads in sorted(model.reads.items()):
             if len(reads) != 1:
                 continue
+            owners = [
+                model.name,
+                *(
+                    var_name
+                    for var_name, var_expr in sorted(module.bound.items())
+                    if var_expr is not None and _instance(f, var_expr, module, field_name) is model
+                ),
+                *fn_owners,
+            ]
             ir_sources = (
                 IrSource(
                     "read",
@@ -4430,6 +4510,8 @@ def _emit_ir_bindings(
             and var_expr.func.id in dataclasses_found
         ):
             for fname, fline, srcs, refs, is_comp in dataclasses_found[var_expr.func.id]:
+                if _overrides(var_expr, fname):
+                    continue
                 _append_binding(f, f"{var_name}.{fname}", fline, srcs, refs, is_comp)
     # 4. Subscript assignments: `app.config["REDIS_URL"] = ...`, `cfg["mongo"] = uri`.
     for node, scope in visited:

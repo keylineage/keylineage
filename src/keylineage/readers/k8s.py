@@ -290,16 +290,22 @@ def items(node: yaml.Node | None) -> list[yaml.Node]:
     return list(unique.values())
 
 
+_NULL_TAG = "tag:yaml.org,2002:null"
+
+
 def scalar(node: yaml.Node | None) -> str:
-    """A scalar's text as written, or the empty string when there is none.
+    """A scalar's text as written, or the empty string when there is none or it is a YAML null.
 
     Args:
         node: A YAML node, or None.
 
     Returns:
-        The scalar's text as written, or an empty string when there is none.
+        The scalar's text as written, or an empty string when there is none or it is a YAML null
+        (`null`, `~`), which is not written; a quoted "null" is text.
     """
-    return node.value if isinstance(node, yaml.ScalarNode) else ""
+    if not isinstance(node, yaml.ScalarNode) or node.tag == _NULL_TAG:
+        return ""
+    return node.value
 
 
 # --- The reader ------------------------------------------------------------------------------

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import posixpath
+import re
 from typing import Any
 from urllib.parse import quote
 
@@ -25,6 +26,7 @@ HELP_URI = (
     "https://github.com/keylineage/keylineage/blob/main/docs/troubleshooting.md#every-kind-by-group"
 )
 
+_RENDERED_SUFFIX = re.compile(r" \(rendered [^()]*\)$")
 _SECURITY_SEVERITY: dict[str, str] = {
     "key-in-file": "8.5",
     "retired-credential": "7.5",
@@ -134,14 +136,14 @@ def _rule_descriptor(rule_id: str, group: str) -> dict[str, Any]:
 
 def _normalize_uri(path: str) -> str:
     """Normalize and RFC 3986 percent-encode a repository-relative path for SARIF `artifactLocation.uri`."""
-    cleaned = path.split(" (", 1)[0].replace("\\", "/").strip()
+    cleaned = _RENDERED_SUFFIX.sub("", path).strip()
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     cleaned = cleaned.lstrip("/")
     if not cleaned:
         return ""
     norm = posixpath.normpath(cleaned)
-    if norm in (".", "") or norm.startswith(".."):
+    if norm in (".", "", "..") or norm.startswith("../"):
         return ""
     return quote(norm, safe="/-._~")
 
