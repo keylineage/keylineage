@@ -53,6 +53,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **README**: a screenshot of the `ui` page (PR #76).
 
 ### Fixed
+- **A lone UTF-16 surrogate in a name aborts the scan** (`model.py`): a `\ud83d` escape in a JSON or YAML string (a task definition's secret name, for one) left a character that cannot be written as UTF-8, and the scan stopped with an encoding error. `bounded()` now replaces it with U+FFFD.
+- **A templated `secretKeyRef` no longer leaves its Secret key and store entry reported dead**: a workload env whose Secret name or key is templated may read any key it could name, so the key is reported under "Not known" (`file-not-read`) instead of `no-consumer-read`.
 - **Python reader: a header built from several reads** (`readers/python.py`): when a header value combined more than one environment read (a base64-encoded `id:secret`, or parts joined with `+` or `.format`), only the first read was recorded as sent to the endpoint. Every read in the header is now recorded.
 - **A closed standard-output pipe** (`cli.py`): `keylineage audit TREE | head -1` ends quietly with exit status 141 (as for a process killed by SIGPIPE) instead of printing an error line and exiting 1, or a `BrokenPipeError` traceback and exiting 120.
 - **Python reader: constructor overrides** (`readers/python.py`): a `@dataclass` or settings instance built with arguments (`Config(password=os.environ["PROD_PW"])`) is no longer treated as holding the class default for the fields those arguments may set. The field is left unresolved instead of resolving to the wrong name.
@@ -64,6 +66,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Python import resolution across files** (`crossfile.py`): a package (`clients/__init__.py`) is now taken before a module file of the same name (`clients.py`), as Python does. An absolute import that more than one folder above the importing file could answer is no longer joined to the nearest one; it is left unresolved.
 - **A folder of another language no longer hides a Python SDK** (`crossfile.py`): a folder named like an SDK that holds only non-Python files (for example `web/hubspot/index.ts`) was taken for a local Python package, so the SDK call lost its `sent-to` edge. Only folders holding Python files count as modules.
 - **`from . import module` in a file at the repository root** (`crossfile.py`): the module's clients are now joined; the lookup used to be for `/module.py`.
+- **Python reader: constructor overrides** (`readers/python.py`): a `@dataclass` or settings instance built with arguments (`Config(password=os.environ["PROD_PW"])`) is no longer treated as holding the class default for the fields those arguments may set. The field is left unresolved instead of resolving to the wrong name.
 
 ## [0.2.1] - 2026-12-08
 
@@ -87,6 +90,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **UI improvements** (`ui.py`, `examples/sample.ui.html`, issue #52, PR #64, PR #72): filtered non-secret configuration env vars and store entries from the default UI view, scoped the "Show non-secrets" toggle to selected repositories while distinguishing Config entries, placed templated config files to the left of Stores, improved column ordering, added type-only rotation recipes, and refined URL/host filtering and clean pathing.
 
 ### Fixed
+- **Python settings `model_config`**: a call that is not `SettingsConfigDict`, `ConfigDict` or `dict` (for example `make_config()`) is no longer read as an empty config; the class is reported as not written out instead of reading unprefixed names.
 - **Kubernetes reader, YAML null**: `namespace: null`, `secretName: null` and `name: null` (or `~`) are read as not written, no longer as a namespace or Secret named "null"; a quoted `"null"` is still a name.
 - **`clean bindings` patch for a file with no final newline**: the patch now carries the `\ No newline at end of file` marker, so `git apply` accepts it instead of reporting a corrupt patch.
 - **SARIF locations for legal paths** (`sarif.py`): a path such as `app (copy)/main.py`, `..hidden/main.py` or one with a backslash in its name now keeps its own file in `artifactLocation.uri`; only a trailing ` (rendered ...)` note is removed.

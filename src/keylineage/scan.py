@@ -958,6 +958,7 @@ def _merge_facts(target: Facts, source: Facts) -> None:
         for key, cm_values in entries.items():
             dst_cm.setdefault(key, set()).update(cm_values)
     target.k8s_configmap_refs.extend(source.k8s_configmap_refs)
+    target.k8s_secret_uncertain.extend(source.k8s_secret_uncertain)
     target.template_links.extend(source.template_links)
     for repository, providers in source.summon_providers.items():
         target.summon_providers.setdefault(repository, set()).update(providers)
