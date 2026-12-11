@@ -29,7 +29,7 @@ from datetime import datetime
 from .aws_probe import when
 from .copies import label
 from .model import MARKER_KEY, bounded, read_json, texts
-from .probe import MAX_OUTPUT_BYTES, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
+from .probe import MAX_OUTPUT_BYTES, NO_ANSWER, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
 
 KIND = "azure-keyvault"
 DEFAULT_PAUSE_SECONDS = 1.0
@@ -150,6 +150,11 @@ def probe_azure(
         record["asked_at"], record["command"] = _stamp(now()), list(command)
         code, output, error = run(command)
         record["exit_code"] = code
+        if code in NO_ANSWER:
+            record["said"] = _said(error, code)
+            if (problem := not_run("az", code, error)) not in document["problems"]:
+                document["problems"].append(problem)
+            return None
         if code != 0:
             record["outcome"], record["said"] = "not-listed", _said(error, code)
             if any(word.lower() in error.lower() for word in _SLOW_DOWN):  # in any case (L8)
