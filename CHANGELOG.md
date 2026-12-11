@@ -48,6 +48,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`rotate apply`**: a run cut short by an interrupt, a hangup, a termination or an uncaught error now writes a log line for each step that had finished, and an interrupt prints the report of those steps and exits 130. Before, the log stayed empty until every step had ended, so the record of a key already made was lost.
 - **Shell reader**: a `wget --user` or `--http-user` name is no longer reported as a key; only `--password` and `--http-password` are.
 - **`scan`**: a file or directory name that is not valid UTF-8 (a Latin-1 name on Linux) is noted as `name-not-utf-8` and skipped, where its lone surrogates reached the graph and made the write fail after the output file had been emptied.
+- **`scan -j`**: a worker process that dies (the OOM killer, a `kill`) now ends the command with a one-line error and exit 1, where it printed a `BrokenProcessPool` traceback.
 
 ### Changed
 - **`--policy` is optional on `naming check`, `naming plan` and `naming purgeable`** (PR #83): without it the built-in default policy is used (`PROVIDER__INSTANCE__ROLE`, with an optional `__SUB_CATEGORY`), and stderr says so. A `--policy` path that does not exist is still an error.

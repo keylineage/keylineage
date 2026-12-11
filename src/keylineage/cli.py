@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import dataclasses
 import errno
@@ -80,6 +81,7 @@ from .walk import Root
 
 INCOMPLETE = 3
 BROKEN_PIPE = 141
+WORKER_DIED = "a worker process ended abruptly (killed, or out of memory); run again, or with -j 1"
 AUDIT_FORMATS = ("text", "json", "sarif", "csv", "otel")
 EVIDENCE_FORMATS = ("json", "csv", "otel")
 
@@ -3144,6 +3146,9 @@ def _main(argv: Sequence[str] | None) -> int:
         return 0
     except BrokenPipeError:
         raise
+    except concurrent.futures.BrokenExecutor:
+        sys.stderr.write(f"keylineage: {WORKER_DIED}\n")
+        return 1
     except (OSError, ValueError, remote_api.RemoteError) as err:
         sys.stderr.write(f"keylineage: {err}\n")
         return 1
