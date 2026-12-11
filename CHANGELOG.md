@@ -39,6 +39,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`naming plan` without `--policy` derives the missing segments** (`naming/check.py`, PR #85): for a key whose provider is proven, `instance` comes from the repository's name (or `DEFAULT`) and `role` from the existing variable name. The derived rules are written into the plan under its hash, so the plan can be previewed with `--end-state`, applied, and retired without a `naming.toml`.
 - **README**: a screenshot of the `ui` page (PR #76).
 
+### Fixed
+- **Python reader, smaller wrong results:** a parameter named `os` is no longer read as the `os` module; `@app.route(..., methods=NAME)` with methods that are not written out is listed as unresolved instead of recorded as `GET`; `socket.create_connection(("host", 5432))` and a positional config such as `Producer({"bootstrap.servers": ...})` with no secret entry are no longer listed as unresolved.
+
 ## [0.2.1] - 2026-12-08
 
 ### Added
