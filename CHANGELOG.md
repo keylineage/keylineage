@@ -87,6 +87,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **UI improvements** (`ui.py`, `examples/sample.ui.html`, issue #52, PR #64, PR #72): filtered non-secret configuration env vars and store entries from the default UI view, scoped the "Show non-secrets" toggle to selected repositories while distinguishing Config entries, placed templated config files to the left of Stores, improved column ordering, added type-only rotation recipes, and refined URL/host filtering and clean pathing.
 
 ### Fixed
+- **Kubernetes reader, YAML null**: `namespace: null`, `secretName: null` and `name: null` (or `~`) are read as not written, no longer as a namespace or Secret named "null"; a quoted `"null"` is still a name.
 - **`clean bindings` patch for a file with no final newline**: the patch now carries the `\ No newline at end of file` marker, so `git apply` accepts it instead of reporting a corrupt patch.
 - **SARIF locations for legal paths** (`sarif.py`): a path such as `app (copy)/main.py`, `..hidden/main.py` or one with a backslash in its name now keeps its own file in `artifactLocation.uri`; only a trailing ` (rendered ...)` note is removed.
 - **Python reader: names bound many times** (`readers/python.py`): a name assigned many times, passed down a chain of such names, was traced once per path, so the time grew as a power of the repeat count (a 73-line file took over 30 seconds). Each set of bindings is now traced once per path to it.
