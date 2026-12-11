@@ -180,8 +180,9 @@ class _Tree:
             for module, other in self.facts.handed_on.get((repository, file), {}).get(name, ()):
                 return self.find(repository, file, "python", module, other, call, hops - 1)
         # Not an attribute of the module: its submodule of that name, as the import statement tries next.
-        sub = self.made.get((repository, f"{path}/{name}.py"), {}) | self.made.get(
-            (repository, f"{path}/{name}/__init__.py"), {}
+        inner = posixpath.join(path, name)
+        sub = self.made.get((repository, f"{inner}.py"), {}) | self.made.get(
+            (repository, f"{inner}/__init__.py"), {}
         )
         return (sub[call[0]], call[1:]) if name and call and call[0] in sub else None
 

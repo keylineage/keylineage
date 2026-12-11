@@ -689,6 +689,11 @@ class _File:
             str, ast.expr
         ] = {}  # by function at the top of the file: what it says it returns
         self.module = _Scope(None)  # the scope of the top of the file
+        # traced candidate sets already agreed on, by candidates, depth and path: names bound many times
+        self.agreed: dict[
+            tuple[tuple[tuple[int, int], ...], int, frozenset[tuple[int, str]]],
+            list[tuple[str, Node | None, str]],
+        ] = {}
         # by the call a name at the top of the file is given, once: that name, which another file may import
         self.made: dict[int, str] = {}
         # each name the top of the file imports, once: the module as written (its dots kept), and the name there
@@ -996,19 +1001,25 @@ def _agree_all(
     """Return traced reads only when every candidate resolves to the exact same non-empty set of reads."""
     if not candidates:
         return []
+    key = (tuple((id(expr), id(expr_scope)) for expr, expr_scope in candidates), depth, seen)
+    if key in f.agreed:
+        return list(f.agreed[key])
     first_results: list[tuple[str, Node | None, str]] | None = None
     first_ids: frozenset[str] | None = None
     for expr, expr_scope in candidates:
         res = _follow_all(f, expr, expr_scope, depth, seen)
         ids = frozenset(r[1].id for r in res if r[1] is not None)
         if not ids:
+            f.agreed[key] = []
             return []
         if first_ids is None:
             first_ids = ids
             first_results = res
         elif ids != first_ids:
+            f.agreed[key] = []
             return []
-    return first_results or []
+    f.agreed[key] = first_results or []
+    return list(f.agreed[key])
 
 
 def _follow_all(
