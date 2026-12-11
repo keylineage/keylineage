@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - a value followed from a store read through variable copies, pipelines, `jq` and `base64`, `read`, `export` and `$GITHUB_ENV` to where it is sent.
 
 ### Fixed
+- **Go, Rust, Java and C/C++ readers: a note where the depth limit cuts a file short** (`readers/go.py`, `rust.py`, `java.py`, `cpp.py`): code nested deeper than 256 levels is still not read, but the file now gets its `*-partly-parsed` note ("nested deeper than 256 levels; what is below that was not read"), where the reads below were dropped with no note.
 - **Buildkite reader: `plugins:` written as a mapping** (`readers/buildkite.py`): a step's `plugins:` as one mapping of plugin to settings was dropped without a note; it is now read like the list form, so the `seek-oss/aws-sm` plugin's `env:` binds its variables.
 - **Shell reader: a positional or array parameter in a credential position** (`readers/shell.py`): `$1`, `$*` and `${ARR[0]}` as a header, a login password or a `-p` value were reported as a literal key (`value-in-code`). They are now unresolved, "held in a variable the script makes".
 - **A name the probe set aside is no longer called absent from the AWS, Azure Key Vault and Databricks stores** (`link.py`): a reference to a name the probe set aside as not plain (one starting with `-`, say) was reported `not-in-store` against a listing that said so. A reference whose own name is not plain, against a listing that set names aside, is now `not-probed`, as the Google and GitHub joins already say.

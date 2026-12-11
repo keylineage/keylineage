@@ -420,7 +420,16 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
     work: list[tuple[Syntax, int]] = [(root, 0)]
     while work:
         node, depth = work.pop()
-        if depth > MAX_DEPTH or (
+        if depth > MAX_DEPTH:
+            facts.notes.add(
+                Note(
+                    rel,
+                    "rust-partly-parsed",
+                    f"nested deeper than {MAX_DEPTH} levels; what is below that was not read",
+                )
+            )
+            continue
+        if (
             node.has_error
             and node.type != "source_file"
             and node.type in ("call_expression", "macro_invocation")
