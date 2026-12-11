@@ -90,6 +90,7 @@ READER_DEFAULT = "python.default-read"
 MAX_HOPS = 4
 MAX_DOTTED = 12
 MAX_NESTED = 3  # how many models deep the names under a nested delimiter are written out
+_MAX_HOPS = 50  # how far a name or an expression is followed through other expressions before it is called unresolved
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,255}")
 _PLAIN = re.compile(r"[A-Za-z0-9_.@-]{1,128}")
@@ -2203,10 +2204,6 @@ def _http(
         opaque_auth=opaque_auth,
         headers_expr=headers_expr,
     )
-
-
-_MAX_HOPS = 50
-"""How far a name or an expression is followed through other expressions before it is called unresolved."""
 
 
 def _scope_strings(
