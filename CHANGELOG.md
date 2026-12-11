@@ -39,6 +39,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`naming plan` without `--policy` derives the missing segments** (`naming/check.py`, PR #85): for a key whose provider is proven, `instance` comes from the repository's name (or `DEFAULT`) and `role` from the existing variable name. The derived rules are written into the plan under its hash, so the plan can be previewed with `--end-state`, applied, and retired without a `naming.toml`.
 - **README**: a screenshot of the `ui` page (PR #76).
 
+### Fixed
+- **A templated `secretKeyRef` no longer leaves its Secret key and store entry reported dead**: a workload env whose Secret name or key is templated may read any key it could name, so the key is reported under "Not known" (`file-not-read`) instead of `no-consumer-read`.
+
 ## [0.2.1] - 2026-12-08
 
 ### Added

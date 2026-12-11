@@ -359,6 +359,39 @@ def test_unparsed_k8s_template_downgrades_no_consumer_read_and_prevents_only_dea
     assert "0 dead candidates" in audit(doc)
 
 
+@pytest.mark.parametrize(
+    "reference",
+    [
+        'name: api-secrets\n                  key: "{{ .Values.key }}"',
+        'name: "{{ .Values.secret }}"\n                  key: K',
+    ],
+)
+def test_templated_secret_key_ref_leaves_the_key_and_its_store_entry_not_known(
+    tmp_path: Path, reference: str
+):
+    manifest = (
+        "apiVersion: external-secrets.io/v1beta1\nkind: ExternalSecret\nmetadata:\n  name: s\n"
+        "spec:\n  secretStoreRef:\n    name: aws\n    kind: ClusterSecretStore\n"
+        "  target:\n    name: api-secrets\n  data:\n    - secretKey: K\n      remoteRef:\n        key: prod/k\n"
+        "---\napiVersion: external-secrets.io/v1beta1\nkind: ClusterSecretStore\nmetadata:\n  name: aws\n"
+        "spec:\n  provider:\n    aws:\n      service: SecretsManager\n      region: us-east-1\n"
+        "---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  template:\n"
+        "    spec:\n      containers:\n        - name: c\n          env:\n            - name: E\n"
+        "              valueFrom:\n                secretKeyRef:\n"
+        f"                  {reference}\n"
+    )
+    doc = scan(write_tree(tmp_path, {"all.yaml": manifest}), probes=[_aws_probe("prod/k")])
+
+    assert [g for g in doc["gaps"] if g["kind"] == "no-consumer-read"] == []
+    assert any(
+        g["kind"] == "file-not-read"
+        and g["was"] == "no-consumer-read"
+        and g["files"] == ["all.yaml"]
+        for g in doc["gaps"]
+    )
+    assert "0 dead candidates" in audit(doc)
+
+
 def test_terraform_buildkite_run_not_read_and_walk_note_scopes(tmp_path: Path):
     # 1. Broken Terraform in a separate infra repo downgrades BOTH cloud stores AND api's GitHub Actions secrets
     tf_root = write_tree(

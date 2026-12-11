@@ -656,6 +656,14 @@ def _workload(c: _Context, obj: yaml.Node, kind: str, namespace: str, name: str)
                         "a name here is templated or missing",
                         f"{env_name} <- {secret_name}#{secret_key}",
                     )
+                    c.facts.k8s_secret_uncertain.append(
+                        (
+                            c.unit,
+                            namespace,
+                            secret_name if _NAME.fullmatch(secret_name) else "",
+                            c.rel,
+                        )
+                    )
                     continue
                 c.edge(
                     consumer,
