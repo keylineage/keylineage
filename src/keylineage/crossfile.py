@@ -105,7 +105,7 @@ class _Tree:
         self.files: dict[str, set[str]] = defaultdict(set)
         self.folders: dict[str, set[str]] = defaultdict(
             set
-        )  # each folder that holds a file read, at any depth
+        )  # each folder that holds a Python file, at any depth
         # By repository and a module's last name: each place a Python module of that name is, with no extension.
         self.modules_named: dict[tuple[str, str], set[str]] = defaultdict(set)
         for repository, rel in facts.file_words:
@@ -113,7 +113,7 @@ class _Tree:
             folder = posixpath.dirname(rel)
             if rel.endswith(".py") and posixpath.basename(rel) != "__init__.py":
                 self.modules_named[(repository, posixpath.basename(rel)[:-3])].add(rel[:-3])
-            while folder and folder not in self.folders[repository]:
+            while rel.endswith(".py") and folder and folder not in self.folders[repository]:
                 self.folders[repository].add(folder)
                 self.modules_named[(repository, posixpath.basename(folder))].add(folder)
                 folder = posixpath.dirname(folder)
@@ -180,8 +180,9 @@ class _Tree:
             for module, other in self.facts.handed_on.get((repository, file), {}).get(name, ()):
                 return self.find(repository, file, "python", module, other, call, hops - 1)
         # Not an attribute of the module: its submodule of that name, as the import statement tries next.
-        sub = self.made.get((repository, f"{path}/{name}.py"), {}) | self.made.get(
-            (repository, f"{path}/{name}/__init__.py"), {}
+        inner = posixpath.join(path, name)
+        sub = self.made.get((repository, f"{inner}.py"), {}) | self.made.get(
+            (repository, f"{inner}/__init__.py"), {}
         )
         return (sub[call[0]], call[1:]) if name and call and call[0] in sub else None
 

@@ -177,6 +177,12 @@ PYTHON = [
         "app/clients.py",
     ),
     (
+        "a module beside a file at the root",
+        "chat.py",
+        "from . import clients\nclients." + CALL,
+        "clients.py",
+    ),
+    (
         "a module of a package, in full",
         "app/chat.py",
         "from app import clients\nclients." + CALL,
@@ -1173,3 +1179,14 @@ def test_a_name_that_two_folders_above_the_file_answer_to_joins_nothing(tmp_path
     document = scan(write_tree(tmp_path, files))
 
     assert [told for _, _, _, told in sent(document) if "made_in" in told] == []
+
+
+def test_a_folder_of_another_language_named_like_the_sdk_does_not_shadow_it(tmp_path):
+    files = {
+        "src/app.py": 'import os\n\nimport hubspot\n\nhubspot.Client.create(access_token=os.environ["HUBSPOT_TOKEN"])\n',
+        "web/integrations/hubspot/index.ts": "export const x = 1;\n",
+    }
+    document = scan(write_tree(tmp_path, files))
+    assert [e["src"] for e in edges(document, "sent-to", "provider:hubspot")] == [
+        "env:.:HUBSPOT_TOKEN"
+    ]
