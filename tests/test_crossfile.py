@@ -177,6 +177,12 @@ PYTHON = [
         "app/clients.py",
     ),
     (
+        "a module beside a file at the root",
+        "chat.py",
+        "from . import clients\nclients." + CALL,
+        "clients.py",
+    ),
+    (
         "a module of a package, in full",
         "app/chat.py",
         "from app import clients\nclients." + CALL,
