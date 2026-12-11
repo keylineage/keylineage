@@ -1507,7 +1507,11 @@ def _unset_keys(plan: Plan) -> list[str]:
 
 
 def execute(
-    plan: Plan, reads_only: bool, run: Runner = run_pipeline, progress: Progress = QUIET
+    plan: Plan,
+    reads_only: bool,
+    run: Runner = run_pipeline,
+    progress: Progress = QUIET,
+    results: list[StepResult] | None = None,
 ) -> list[StepResult]:
     """Run the plan's steps in order. A check (`reads_only`) runs the read steps and changes nothing.
 
@@ -1520,6 +1524,8 @@ def execute(
         reads_only: Whether this is a check: only the read steps run, and nothing changes.
         run: Runs one step's pipeline and returns whether it succeeded, its output, and the detail of any failure.
         progress: Reports progress as the work runs.
+        results: A list the results are added to as each step ends, so that a caller whose run is cut short
+            (an interrupt, an uncaught error) still holds what the finished steps did; a new list when None.
 
     Returns:
         The result of each step that ran, or was skipped.
@@ -1551,7 +1557,7 @@ def execute(
     # may be filled in as hangs on it (`_shape`), and a later read of the same name takes it with its own.
     takers: dict[str, str] = {}
     captured: dict[str, str] = {}
-    results: list[StepResult] = []
+    results = [] if results is None else results
     past_a_change = False
     for step in progress.track("running steps", plan.steps, lambda step: step.id):
         if reads_only and step.effect != "read":

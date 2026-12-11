@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import errno
 import hashlib
@@ -10,10 +11,11 @@ import json
 import os
 import posixpath
 import secrets
+import signal
 import stat
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 
 from . import (
@@ -82,6 +84,40 @@ AUDIT_FORMATS = ("text", "json", "sarif", "csv", "otel")
 EVIDENCE_FORMATS = ("json", "csv", "otel")
 
 MAX_GRAPH_BYTES = 256 * 1024 * 1024
+
+# The kinds of probe that take each option, by its name in the parsed arguments: any other kind is refused one.
+_ALL_ASKED = (
+    probe_module.KIND,
+    vault_probe.KIND,
+    github_probe.KIND,
+    aws_probe.KIND,
+    azure_probe.KIND,
+    azure_entra_probe.KIND,
+    gcp_probe.KIND,
+    aws_reads.KIND,
+)
+_PROBE_OPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "pause": ("--pause", _ALL_ASKED),
+    "workspace": ("--workspace", (probe_module.KIND,)),
+    "max_scopes": ("--max-scopes", (probe_module.KIND,)),
+    "server": ("--server", (vault_probe.KIND,)),
+    "mount": ("--mount", (vault_probe.KIND,)),
+    "metadata": ("--metadata", (vault_probe.KIND,)),
+    "max_requests": ("--max-requests", (vault_probe.KIND, github_probe.KIND)),
+    "host": ("--host", (github_probe.KIND,)),
+    "profile": ("--profile", (probe_module.KIND, aws_probe.KIND, aws_reads.KIND)),
+    "max_vaults": ("--max-vaults", (azure_probe.KIND,)),
+    "max_apps": ("--max-apps", (azure_entra_probe.KIND,)),
+    "region": ("--region", (aws_probe.KIND, aws_reads.KIND)),
+    "all_regions": ("--all-regions", (aws_probe.KIND, aws_reads.KIND)),
+    "days": ("--days", (aws_reads.KIND,)),
+    "max_events": ("--max-events", (aws_reads.KIND,)),
+    "log": ("--log", (vault_audit.KIND,)),
+    "project": ("--project", (gcp_probe.KIND,)),
+    "location": ("--location", (gcp_probe.KIND,)),
+    "repository": ("--repository", (github_probe.KIND,)),
+    "inventory": ("--inventory", (github_probe.KIND,)),
+}
 # Why a run's log cannot be opened, said plainly: what is at its place is not a file to append to.
 NOT_A_LOG = {
     errno.ELOOP: "it is a link, which is not followed",
@@ -634,8 +670,38 @@ def _aws_profile(args: argparse.Namespace) -> tuple[str, str]:
     return "default", "default"
 
 
+def _own_options(args: argparse.Namespace) -> None:
+    """Refuse an option the kind of probe asked for does not take, as `rotate plan` does, before anything is asked."""
+    for dest, (flag, kinds) in _PROBE_OPTIONS.items():
+        if getattr(args, dest) != args.probe_defaults[dest] and args.what not in kinds:
+            raise ValueError(
+                f"{flag} is not an option of probe {args.what}; it is for {', '.join(kinds)}"
+            )
+    if args.all_regions and args.region:
+        raise ValueError("--region and --all-regions are two ways to name the regions: give one")
+    if args.what == vault_audit.KIND and args.log and _same_file(args.log, args.out):
+        raise ValueError(
+            "--out names the same file as --log: the record would overwrite the log it reads"
+        )
+
+
+def _same_file(first: str, second: str) -> bool:
+    """Whether two paths name one file (a link or a second name for it too); false when either is not there."""
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
 def _probe(args: argparse.Namespace) -> int:
     """Ask a store what it holds that this login can see, slowly, and write down every answer."""
+    _own_options(args)
+    if (
+        args.what != vault_audit.KIND
+    ):  # a log is read, not asked: and its record may be written over the log's name
+        _can_write(
+            args.out
+        )  # before the first request: a record that cannot be written is not worth asking for
     with Progress(sys.stderr) as progress:
         if args.what == vault_audit.KIND:  # a log is read: no tool is run
             progress.stage("reading the log")
@@ -648,6 +714,14 @@ def _probe(args: argparse.Namespace) -> int:
     return 0 if document["complete"] else INCOMPLETE
 
 
+def _can_write(path: str) -> None:
+    """Refuse a file that cannot be written as `open_to_write` would open it, without emptying it."""
+    descriptor = os.open(
+        path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), 0o644
+    )
+    os.close(descriptor)
+
+
 def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str, ...]) -> None:
     """Refuse an aws probe before its first aws command where this shell or the profile names an endpoint.
 
@@ -657,13 +731,20 @@ def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str,
     if not aws_probe.PROFILE.fullmatch(profile) or profile.startswith("-"):
         raise ValueError("profile must be a plain profile name")
 
+    missing = False
+
     def ask(asked: str, setting: str) -> tuple[int | None, str, str]:
+        nonlocal missing
         code, out, error = run_tool(http.aws_setting(asked, setting))
+        missing = (
+            missing or code in probe_module.NO_ANSWER[1:]
+        )  # aws is not there, or was not started
         first = next(iter(error.strip().splitlines()), "")
         return code, out.decode("utf-8", "replace").strip(), bounded(first) or f"exit code {code}"
 
     refused = http.aws_place_refusal([profile], ask, os.environ, services)
-    if refused:
+    # No aws command runs where aws is missing: the probe says so itself, in its record, as every other tool's does.
+    if refused and not missing:
         raise ValueError(refused)
 
 
@@ -1662,21 +1743,59 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
     # Where the plan sends each value it makes or copies: what a person approving a plan handed to them reads.
     for where in rotate_plan.destinations(plan):
         sys.stderr.write(f"keylineage: writes the value to: {_NOT_SHOWN.sub(' ', where)}\n")
-    with logged as handle:
-        with Progress(sys.stderr) as progress:
-            results = rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress)
+    results: list[rotate_run.StepResult] = []
+    with logged as handle, _as_interrupt():
+        try:
+            with Progress(sys.stderr) as progress:
+                rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress, results)
+            interrupted = False
+        except BaseException as stopped:
+            # A run cut short, or ended by an error nobody caught, still leaves a line for each step that finished.
+            interrupted = isinstance(stopped, KeyboardInterrupt)
+            if not interrupted:
+                handle.write(_log_of(plan, results, reads_only))
+                raise
         sys.stdout.write(rotate_run.render(plan, results))
-        handle.write(
-            rotate_run.log_lines(
-                plan,
-                results,
-                reads_only,
-                datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                secrets.token_hex(8),
-            )
+        handle.write(_log_of(plan, results, reads_only))
+    if interrupted:
+        sys.stderr.write(
+            f"keylineage: interrupted: the steps that finished are shown and logged to {log}; "
+            "the step that was running may have changed something: check before running again\n"
         )
+        return 130
     sys.stderr.write(f"keylineage: logged to {log}\n")
     return 0 if rotate_run.succeeded(results, reads_only) else 1
+
+
+def _log_of(plan: rotate_plan.Plan, results: list[rotate_run.StepResult], reads_only: bool) -> str:
+    """The log lines of the steps that ended, stamped now, with an id of this run."""
+    return rotate_run.log_lines(
+        plan,
+        results,
+        reads_only,
+        datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        secrets.token_hex(8),
+    )
+
+
+@contextlib.contextmanager
+def _as_interrupt() -> Iterator[None]:
+    """For a run, a hangup or a termination is an interrupt, so that the run's log and report are still written."""
+
+    def stop(number: int, frame: object) -> None:
+        raise KeyboardInterrupt
+
+    before = {}
+    try:
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            before[number] = signal.signal(number, stop)
+    except ValueError:  # not the main thread: signals are not ours to take
+        pass
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 def _view(args: argparse.Namespace, document: dict) -> str | None:
@@ -2543,6 +2662,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="FILE",
         help="github: every repository of this host in an inventory `keylineage repos fetch` wrote",
+    )
+    probe_parser.set_defaults(
+        probe_defaults={dest: probe_parser.get_default(dest) for dest in _PROBE_OPTIONS}
     )
 
     clean_parser = commands.add_parser(
