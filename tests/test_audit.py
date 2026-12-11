@@ -1012,6 +1012,14 @@ def test_a_repository_the_graph_does_not_have_is_an_error_from_the_command_too(t
     assert main(["audit", root, "--repository", "."]) == 0
 
 
+def test_the_unknown_repository_error_shows_the_graphs_repository_names_without_control_characters():
+    document = {"repositories": ["svc-a\x1b[2J\r", "svc-b"]}
+    with pytest.raises(ValueError) as error:
+        audit(document, "nope")
+    assert "\x1b" not in str(error.value) and "\r" not in str(error.value)
+    assert "svc-b" in str(error.value)
+
+
 WHOLE_SECRET = """
 apiVersion: external-secrets.io/v1beta1
 kind: ExternalSecret
