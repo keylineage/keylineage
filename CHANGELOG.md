@@ -44,6 +44,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Python reader: constructor overrides** (`readers/python.py`): a `@dataclass` or settings instance built with arguments (`Config(password=os.environ["PROD_PW"])`) is no longer treated as holding the class default for the fields those arguments may set. The field is left unresolved instead of resolving to the wrong name.
 - **Python reader: a malformed URL literal no longer aborts the scan** (`readers/python.py`): an `authority=` or `vault_url=` literal such as `"https://[bad"`, or a `urllib.parse.urljoin` call on one, raised `Invalid IPv6 URL` and stopped the whole scan. The call is now left unresolved and the rest of the tree is scanned.
 - **`who-uses` and the `ui` blast radius, without a probe**: a whole store entry (`aws-sm:prod/db`) now includes the consumers of its fields (`aws-sm:prod/db#password`) even when no probe joined them, so its answer no longer changes with the probe.
+- **Python reader**: a very long `+` chain, a very long chain of calls, or scopes that refer to themselves (`scopes = [scopes]`, or `x = [y]` with `y = [x]`) no longer end the scan with a `RecursionError`. The `+` chain and scope lookups stop after 50 steps and are treated as unresolved; the call chain is read without recursion.
+- **Python reader:** a name bound in an enclosing function (a parameter or a local) is no longer resolved to a module-level name of the same spelling from a closure, lambda or class defined inside it. The key is reported as unresolved instead of being joined to the wrong environment variable.
+- **Python reader**: `headers`, `params`, `data` and `json` written by position (for example `requests.post(url, {...})`, `requests.get(url, {...})`, `Session().request(method, url, params, data, headers)`) are now read like the keyword form instead of being ignored.
+- **Python import resolution across files** (`crossfile.py`): a package (`clients/__init__.py`) is now taken before a module file of the same name (`clients.py`), as Python does. An absolute import that more than one folder above the importing file could answer is no longer joined to the nearest one; it is left unresolved.
+- **A folder of another language no longer hides a Python SDK** (`crossfile.py`): a folder named like an SDK that holds only non-Python files (for example `web/hubspot/index.ts`) was taken for a local Python package, so the SDK call lost its `sent-to` edge. Only folders holding Python files count as modules.
+- **`from . import module` in a file at the repository root** (`crossfile.py`): the module's clients are now joined; the lookup used to be for `/module.py`.
 
 ## [0.2.1] - 2026-12-08
 
@@ -68,6 +74,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **SARIF locations for legal paths** (`sarif.py`): a path such as `app (copy)/main.py`, `..hidden/main.py` or one with a backslash in its name now keeps its own file in `artifactLocation.uri`; only a trailing ` (rendered ...)` note is removed.
+- **Python reader: names bound many times** (`readers/python.py`): a name assigned many times, passed down a chain of such names, was traced once per path, so the time grew as a power of the repeat count (a 73-line file took over 30 seconds). Each set of bindings is now traced once per path to it.
 - **Google Secret Manager under `--link-names`**: `gcp-sm` stores no longer receive an `aws-sm` twin under `rotate plan --link-names`.
 - **Non-secret classification**: preserved real credentials (names ending in URL/URI/DSN/WEBHOOK/ENDPOINT/HOST/CONNECTION_STRING, `[naming.keys]` entries, `*_PASSWORD`, `NODE_ENV`/`APP_ENV`, and `synced-from` copies) from being hidden as non-secret configuration.
 

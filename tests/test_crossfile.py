@@ -177,6 +177,12 @@ PYTHON = [
         "app/clients.py",
     ),
     (
+        "a module beside a file at the root",
+        "chat.py",
+        "from . import clients\nclients." + CALL,
+        "clients.py",
+    ),
+    (
         "a module of a package, in full",
         "app/chat.py",
         "from app import clients\nclients." + CALL,
@@ -1152,3 +1158,35 @@ def test_crossfile_entra_credential_propagates_token_scopes_and_handles_api_scop
     )
     crossfile._join(facts, use_obj, client_obj, ("get_token",))
     assert any(e.dst == "operation:azure-entra:get_token" for e in facts.edges)
+
+
+def test_a_package_is_imported_in_place_of_a_module_file_of_its_name(tmp_path):
+    files = {
+        "app/clients.py": CLIENTS_PY,
+        "app/clients/__init__.py": CLIENTS_PY,
+        "app/chat.py": "from app.clients import client\n" + CALL,
+    }
+
+    use(tmp_path, files, "app/chat.py", 2, "app/clients/__init__.py")
+
+
+def test_a_name_that_two_folders_above_the_file_answer_to_joins_nothing(tmp_path):
+    files = {
+        "clients.py": CLIENTS_PY,
+        "app/api/clients.py": CLIENTS_PY,
+        "app/api/routes.py": "from clients import client\n" + CALL,
+    }
+    document = scan(write_tree(tmp_path, files))
+
+    assert [told for _, _, _, told in sent(document) if "made_in" in told] == []
+
+
+def test_a_folder_of_another_language_named_like_the_sdk_does_not_shadow_it(tmp_path):
+    files = {
+        "src/app.py": 'import os\n\nimport hubspot\n\nhubspot.Client.create(access_token=os.environ["HUBSPOT_TOKEN"])\n',
+        "web/integrations/hubspot/index.ts": "export const x = 1;\n",
+    }
+    document = scan(write_tree(tmp_path, files))
+    assert [e["src"] for e in edges(document, "sent-to", "provider:hubspot")] == [
+        "env:.:HUBSPOT_TOKEN"
+    ]
