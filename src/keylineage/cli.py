@@ -638,6 +638,12 @@ def _aws_profile(args: argparse.Namespace) -> tuple[str, str]:
 
 def _probe(args: argparse.Namespace) -> int:
     """Ask a store what it holds that this login can see, slowly, and write down every answer."""
+    if (
+        args.what != vault_audit.KIND
+    ):  # a log is read, not asked: and its record may be written over the log's name
+        _can_write(
+            args.out
+        )  # before the first request: a record that cannot be written is not worth asking for
     with Progress(sys.stderr) as progress:
         if args.what == vault_audit.KIND:  # a log is read: no tool is run
             progress.stage("reading the log")
@@ -648,6 +654,14 @@ def _probe(args: argparse.Namespace) -> int:
         handle.write(to_json(document))
     sys.stdout.write(shown)
     return 0 if document["complete"] else INCOMPLETE
+
+
+def _can_write(path: str) -> None:
+    """Refuse a file that cannot be written as `open_to_write` would open it, without emptying it."""
+    descriptor = os.open(
+        path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), 0o644
+    )
+    os.close(descriptor)
 
 
 def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str, ...]) -> None:
