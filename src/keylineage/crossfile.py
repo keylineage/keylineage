@@ -1024,7 +1024,7 @@ class _FixpointSolver:
                     keys.append((how, item))
             elif err:
                 errors.append((err, f"{how}=...)"))
-            elif arg.dynamic or any(s.kind == "computed" for s in arg.sources):
+            elif arg.dynamic or arg.refs or any(s.kind == "computed" for s in arg.sources):
                 errors.append(
                     ("the key passed here is computed or comes from further away", f"{how}=...)")
                 )

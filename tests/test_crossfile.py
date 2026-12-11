@@ -1152,3 +1152,19 @@ def test_crossfile_entra_credential_propagates_token_scopes_and_handles_api_scop
     )
     crossfile._join(facts, use_obj, client_obj, ("get_token",))
     assert any(e.dst == "operation:azure-entra:get_token" for e in facts.edges)
+
+
+@pytest.mark.parametrize("credential", ["NOT_THERE", "config.MISSING", "DB_PASSWORD"])
+def test_a_key_of_a_non_direct_sink_that_no_import_resolves_is_unresolved(tmp_path, credential):
+    files = {
+        "app/config.py": "DB_PASSWORD = make_password()\n",
+        "app/main.py": (
+            "import redis\nfrom app import config\nfrom app.config import DB_PASSWORD\n\n"
+            f"redis.Redis(password={credential})\n"
+        ),
+    }
+    document = scan(write_tree(tmp_path, files))
+
+    assert [(u["file"], u["reason"]) for u in document["unresolved"]] == [
+        ("app/main.py", "the key passed here is computed or comes from further away")
+    ]
