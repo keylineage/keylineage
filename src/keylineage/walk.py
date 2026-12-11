@@ -307,6 +307,15 @@ def _plain_name(name: str) -> bool:
     return all(ord(c) >= 32 and ord(c) != 127 for c in name)
 
 
+def _utf8_name(name: str) -> bool:
+    """Whether a name can be written as UTF-8: a file name that is not valid UTF-8 reaches Python with lone surrogates."""
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _agent_worktrees(rel: str) -> bool:
     """Whether a directory is where Claude Code keeps its worktrees: `.claude/worktrees`, at any depth.
 
@@ -386,6 +395,9 @@ def walk(
                 continue
             if not _plain_name(entry.name):
                 notes.append(Note(bounded(rel), "name-has-control-characters"))
+                continue
+            if not _utf8_name(entry.name):
+                notes.append(Note(bounded(rel), "name-not-utf-8"))
                 continue
             if entry.is_symlink():
                 if not _in_agent_skills(rel):
