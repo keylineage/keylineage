@@ -104,23 +104,6 @@ jobs:
           sarif_file: ${{ steps.keylineage.outputs.sarif-file }}
 ```
 
-## Compliance & security exports
-
-For full-repository Code Scanning, DefectDojo, SIEM / OpenTelemetry pipelines, and SOC2 / ISO 27001 evidence packages:
-
-```sh
-# Full repository audit as SARIF 2.1.0, structured JSON, spreadsheet-safe CSV, or OTLP/JSON
-keylineage audit . --format sarif --out keylineage.sarif
-keylineage audit . --format json  --out audit-evidence.json
-keylineage audit . --format csv   --out audit-evidence.csv
-keylineage audit . --format otel  --out audit-otel.json
-
-# Rotation and dead-secret cleanup evidence from hash-verified plans and execution logs
-keylineage rotate evidence ./plans/ --since 2026-01-01 --until 2026-03-31 --format csv --out q1-rotations.csv
-keylineage clean  evidence ./plans/ --since 2026-01-01 --until 2026-03-31 --format json --out q1-cleanups.json
-keylineage rotate evidence ./plans/ --format otel --out rotations-otel.json
-```
-
 The action installs keylineage from its own checkout, so it needs nothing published. It keeps one
 comment per pull request, updated on each push, and posts none when there is nothing to say. Only a
 comment by `comment-author` is updated: anyone may write the first line of the comment, so no one
@@ -156,6 +139,23 @@ is updated only when its author is the token's own user, over every page of note
 
 **Status.** As for GitHub, the template is checked for syntax but has not been run on a GitLab
 runner yet.
+
+## Compliance and security exports
+
+For full-repository Code Scanning, DefectDojo, SIEM / OpenTelemetry pipelines, and SOC2 / ISO 27001 evidence packages:
+
+```sh
+# Full repository audit as SARIF 2.1.0, structured JSON, spreadsheet-safe CSV, or OTLP/JSON
+keylineage audit . --format sarif --out keylineage.sarif
+keylineage audit . --format json  --out audit-evidence.json
+keylineage audit . --format csv   --out audit-evidence.csv
+keylineage audit . --format otel  --out audit-otel.json
+
+# Rotation and dead-secret cleanup evidence from hash-verified plans and execution logs
+keylineage rotate evidence ./plans/ --since 2026-01-01 --until 2026-03-31 --format csv --out q1-rotations.csv
+keylineage clean  evidence ./plans/ --since 2026-01-01 --until 2026-03-31 --format json --out q1-cleanups.json
+keylineage rotate evidence ./plans/ --format otel --out rotations-otel.json
+```
 
 ## Security
 

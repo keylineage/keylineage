@@ -6,6 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **`naming plan --end-state`** (`naming/end_state.py`, issue #48, PR #77): a read-only preview of a whole rename before it starts. It shows each environment variable before and after `introduce` and `retire`, the standardized twin of each Vault field and Databricks key, what would not change and why, and the old entries `naming purgeable` would then list. The edits are applied to a temporary copy, which is scanned into a graph marked `"projected": true` (`--graph-out FILE`) and compared with the tree by `diff`. No file is changed, no vendor tool runs, and no plan or hash is written. `--format {text,json}`.
+- **Microsoft Entra ID permissions** (PR #78): graph schema 1.10 adds `entra-app`, `azure-scope` and `azure-permission` nodes.
+  - The Python and JavaScript/TypeScript readers follow scopes and authorities through the Azure identity clients (`azure-entra` sinks in `sinks.toml`).
+  - The Terraform reader reads `azuread_*` applications, service principals and passwords, Graph API permissions, `azurerm_role_assignment` and `azurerm_key_vault_access_policy`, and links a stored secret to its application and what that application may do.
+  - `keylineage probe azure-entra` lists app registrations, credential expiry dates, Graph app-role assignments and Azure role assignments, bounded by `--max-apps`. It reads no secret text and no hint.
+  - The audit reports `entra-broad-permission`, and `who-uses` follows an application through its permissions to the hosts they allow.
+  - `rotate plan azure-app-secret` takes `--azure-cloud`, `--azure-tenant` and `--check-permissions`, and refuses an ambient `AZURE_AUTHORITY_HOST` that would redirect the sign-in endpoint.
+- **Investigation tools on the `ui` page** (`ui.py`, `diff.py`, PR #79):
+  - A **Path filter** (`From` / `To`, or `a -> b` in the search box, with `*` and `?`) narrows the page to the paths between two nodes; **Path from here** and **Path to here** start one from the selected node.
+  - **Simulate delete** and **Simulate rotate** highlight what a change to the selected node would reach, by repository, workload, route, file and destination. Rotating includes the sibling copies of a credential; deleting reports them as kept.
+  - `keylineage ui --diff BASE HEAD --out FILE` overlays what was added and removed since an earlier graph, with the findings opened and closed.
+  - Each selected node lists the `explain`, `who-uses`, `clean plan` or `clean bindings`, `rotate plan` and `naming plan` commands for it, shell-quoted, to copy.
+- **SARIF, OpenTelemetry and evidence exports** (`sarif.py`, `evidence.py`, PR #80):
+  - `keylineage audit --format {text,json,sarif,csv,otel} [--out FILE]`: SARIF 2.1.0 for GitHub Code Scanning and other SARIF readers, structured JSON, CSV that neutralizes spreadsheet formulas, and OTLP/JSON log records.
+  - `keylineage pr-check --format {markdown,sarif,json} [--out FILE]`.
+  - `keylineage rotate evidence` and `keylineage clean evidence` (`--format {json,csv,otel}`, `--since`, `--until`, `--include-checks`): what was planned and what ran, read from plans whose hash is checked and from their logs.
+  - The GitHub Action takes `sarif: "true"` and gives the report's path as its `sarif-file` output.
+- **PyGithub, safe URL constants and a generic SDK fallback in the Python reader** (`readers/python.py`, `crossfile.py`, `sinks.toml`, `providers.py`, PR #81):
+  - `github.Github` and `github.GithubIntegration` are sinks, through the PyGithub v2 `Auth.*` wrappers. A static `base_url` gives a `host:` node of its own; without one the key is sent to `provider:github`.
+  - A constant host or URL after `http://` or `https://`, and a safe default in `os.getenv(k, default)` or `x or default`, is inlined into the endpoint. Anything with userinfo, a query, a fragment, a secret-named variable or the shape of a credential is not.
+  - A traced credential passed to a credential-named argument of an uncataloged third-party package is recorded as sent to that package's provider, once the package is shown not to be a module of the repository.
+- **Minted tokens and async sessions in the Python reader** (`readers/python.py`, PR #82): a token taken from an HTTP response (`resp.json()["access_token"]` and the like) is traced back to the credentials that requested it, through module-level caches, helpers and retry paths; the OAuth `code` body parameter is read where the body carries OAuth markers; and `httpx.AsyncClient` sessions made in a `@classmethod`, a `@staticmethod` or a lazy initializer are followed.
+- **Outbound credential use in shell** (`readers/shell.py`, PR #84), in `.sh` and `.bash` files and GitHub Actions `run:` blocks:
+  - registry logins (`docker`, `podman`, `nerdctl`, `buildah`, `skopeo`, `oras`, `helm registry login`, `crane auth login`), with the credential on standard input, in a here-string or here-document, or after `-p`;
+  - tool logins and HTTP (`gh auth login`, `glab auth login`, `vault login`, `cargo login`, `twine upload`, `npm config set //HOST/:_authToken`, `az login`, `kubectl --token`, `redis-cli -a`, `mysql -p`, `wget`, HTTPie), credentials inside a URL, and credential variables set before a command (`PGPASSWORD`, `GH_TOKEN`, `VAULT_TOKEN`, ...);
+  - a value followed from a store read through variable copies, pipelines, `jq` and `base64`, `read`, `export` and `$GITHUB_ENV` to where it is sent.
+
+### Changed
+- **`--policy` is optional on `naming check`, `naming plan` and `naming purgeable`** (PR #83): without it the built-in default policy is used (`PROVIDER__INSTANCE__ROLE`, with an optional `__SUB_CATEGORY`), and stderr says so. A `--policy` path that does not exist is still an error.
+- **`naming plan` without `--policy` derives the missing segments** (`naming/check.py`, PR #85): for a key whose provider is proven, `instance` comes from the repository's name (or `DEFAULT`) and `role` from the existing variable name. The derived rules are written into the plan under its hash, so the plan can be previewed with `--end-state`, applied, and retired without a `naming.toml`.
+- **README**: a screenshot of the `ui` page (PR #76).
+
 ## [0.2.1] - 2026-12-08
 
 ### Added
