@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 from conftest import write_tree
 
-from keylineage.cli import main
+from keylineage import cli
+from keylineage.cli import BROKEN_PIPE, main
 from keylineage.model import SCHEMA
 from keylineage.scan import scan, to_json
 
@@ -115,3 +119,48 @@ def test_a_graph_of_another_schema_is_refused(tmp_path: Path, capsys):
 
     assert main(["explain", str(graph), "x"]) == 1
     assert "schema" in capsys.readouterr().err
+
+
+def test_closed_stdout_pipe_exits_quietly(tmp_path: Path) -> None:
+    """`keylineage ... | head -0` ends with the SIGPIPE status and no error line or traceback."""
+    root = write_tree(tmp_path / "repo", {"app.py": "import os\nKEY = os.environ['API_KEY']\n"})
+    reader, writer = os.pipe()
+    os.close(reader)  # nothing reads: the first write to stdout raises BrokenPipeError
+    try:
+        done = subprocess.run(
+            [sys.executable, "-m", "keylineage", "audit", root],
+            stdout=writer,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=120,
+        )
+    finally:
+        os.close(writer)
+    assert done.stderr == b""
+    assert done.returncode == 141
+
+
+class _ClosedPipe:
+    """A standard output whose reader has gone: the first write raises, as a closed pipe does."""
+
+    def write(self, text: str) -> int:
+        raise BrokenPipeError
+
+    def flush(self) -> None:
+        raise BrokenPipeError
+
+    def fileno(self) -> int:
+        return 1
+
+
+def test_a_closed_stdout_pipe_in_process_ends_with_the_sigpipe_status_and_points_stdout_at_null(
+    tmp_path: Path, monkeypatch
+) -> None:
+    redirected: list[tuple[int, int]] = []
+    monkeypatch.setattr(cli.os, "open", lambda path, flags: 99)
+    monkeypatch.setattr(cli.os, "dup2", lambda source, target: redirected.append((source, target)))
+    monkeypatch.setattr(cli.sys, "stdout", _ClosedPipe())
+    root = write_tree(tmp_path / "repo", {"app.py": "import os\nKEY = os.environ['API_KEY']\n"})
+
+    assert main(["audit", root]) == BROKEN_PIPE
+    assert redirected == [(99, 1)]
