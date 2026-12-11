@@ -732,13 +732,20 @@ def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str,
     if not aws_probe.PROFILE.fullmatch(profile) or profile.startswith("-"):
         raise ValueError("profile must be a plain profile name")
 
+    missing = False
+
     def ask(asked: str, setting: str) -> tuple[int | None, str, str]:
+        nonlocal missing
         code, out, error = run_tool(http.aws_setting(asked, setting))
+        missing = (
+            missing or code in probe_module.NO_ANSWER[1:]
+        )  # aws is not there, or was not started
         first = next(iter(error.strip().splitlines()), "")
         return code, out.decode("utf-8", "replace").strip(), bounded(first) or f"exit code {code}"
 
     refused = http.aws_place_refusal([profile], ask, os.environ, services)
-    if refused:
+    # No aws command runs where aws is missing: the probe says so itself, in its record, as every other tool's does.
+    if refused and not missing:
         raise ValueError(refused)
 
 
