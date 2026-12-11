@@ -1086,7 +1086,7 @@ def _follow_all(
             if member is not None:
                 return _follow_all(f, member[0], member[1], depth + 1, seen, var_hops + 1)
         # `settings.field`: the one name that field of a settings class of this file is read from.
-        model = _instance(f, node.value, scope)
+        model = _instance(f, node.value, scope, node.attr)
         reads = model.reads.get(node.attr, []) if model is not None else []
         return (
             [("read", reads[0], f"{model.name}.{node.attr}")]
@@ -3546,14 +3546,22 @@ def _read_settings(f: _File) -> None:
                 _nested(f, at, shown, names, field.annotation, naming[5], any_case, naming[6])
 
 
-def _instance(f: _File, node: ast.expr, scope: _Scope) -> _Model | None:
+def _overrides(call: ast.Call, field: str) -> bool:
+    """Whether constructor arguments may replace the default of `field` (keyword, positional, or `**`)."""
+    return bool(call.args) or any(kw.arg in (None, field) for kw in call.keywords)
+
+
+def _instance(f: _File, node: ast.expr, scope: _Scope, field: str | None = None) -> _Model | None:
     """Resolve the pydantic `_Model` that `node` instantiates or is typed as.
 
     Follows direct constructor calls, annotated helper functions, single-assignment locals,
-    and annotated parameters within `MAX_HOPS`.
+    and annotated parameters within `MAX_HOPS`. With `field`, a constructor call that may
+    override that field resolves to nothing.
     """
     for _ in range(MAX_HOPS):
         if isinstance(node, ast.Call):
+            if field is not None and _overrides(node, field):
+                return None
             name = (
                 node.func.id
                 if isinstance(node.func, ast.Name) and scope.home(node.func.id).parent is None
@@ -4368,16 +4376,19 @@ def _emit_ir_bindings(
     for model in f.models.values():
         if not model.version:
             continue
-        owners: list[str] = [model.name]
-        for var_name, var_expr in sorted(module.bound.items()):
-            if var_expr is not None and _instance(f, var_expr, module) is model:
-                owners.append(var_name)
-        for fn_name, ret_ann in sorted(f.returns.items()):
-            if _model_in(f, ret_ann) is model:
-                owners.append(fn_name)
+        fn_owners = [fn for fn, ann in sorted(f.returns.items()) if _model_in(f, ann) is model]
         for field_name, reads in sorted(model.reads.items()):
             if len(reads) != 1:
                 continue
+            owners = [
+                model.name,
+                *(
+                    var_name
+                    for var_name, var_expr in sorted(module.bound.items())
+                    if var_expr is not None and _instance(f, var_expr, module, field_name) is model
+                ),
+                *fn_owners,
+            ]
             ir_sources = (
                 IrSource(
                     "read",
@@ -4441,6 +4452,8 @@ def _emit_ir_bindings(
             and var_expr.func.id in dataclasses_found
         ):
             for fname, fline, srcs, refs, is_comp in dataclasses_found[var_expr.func.id]:
+                if _overrides(var_expr, fname):
+                    continue
                 _append_binding(f, f"{var_name}.{fname}", fline, srcs, refs, is_comp)
     # 4. Subscript assignments: `app.config["REDIS_URL"] = ...`, `cfg["mongo"] = uri`.
     for node, scope in visited:
