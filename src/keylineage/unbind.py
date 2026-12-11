@@ -128,6 +128,15 @@ def _parsed(text: str) -> list | None:
         return None
 
 
+def _nulls(node: object) -> int:
+    """How many keys of a parsed document hold nothing (`key:` alone), at any depth."""
+    if isinstance(node, dict):
+        return sum(value is None or _nulls(value) for value in node.values())
+    if isinstance(node, list):
+        return sum(_nulls(item) for item in node)
+    return 0
+
+
 def _removal(text: str, line: int, name: str, kind: str) -> tuple[int, int] | str:
     """The 0-based lines [start, end) that remove one binding of `name` written at `line`, or why none can."""
     lines = text.splitlines(keepends=True)
@@ -242,6 +251,7 @@ def patch(root: str, document: dict, names: Sequence[str] = ()) -> tuple[str, li
     for rel, removals in sorted(by_file.items()):
         lines = texts[rel].splitlines(keepends=True)
         gone: set[int] = set()
+        taken: list[tuple[int, str, str]] = []
         for start, end, name, node in sorted(removals):
             if gone & set(range(start, end)):
                 refused.append(
@@ -249,9 +259,17 @@ def patch(root: str, document: dict, names: Sequence[str] = ()) -> tuple[str, li
                 )
                 continue
             gone |= set(range(start, end))
-            header.append(f"  {rel}:{start + 1}  {name}  ({node})")
-        # Each removal was checked alone, and none overlaps another: together they remove those bindings and nothing else.
+            taken.append((start, name, node))
+        # Each removal was checked alone, and none overlaps another: but together they may empty a list's key.
         kept = [line for number, line in enumerate(lines) if number not in gone]
+        before, after = _parsed(texts[rel]), _parsed("".join(kept))
+        if after is None or _nulls(after) > _nulls(before):
+            refused.extend(
+                f"{rel}:{start + 1} {name} ({node}): not patched: together the removals in the file leave a key empty"
+                for start, name, node in taken
+            )
+            continue
+        header.extend(f"  {rel}:{start + 1}  {name}  ({node})" for start, name, node in taken)
         diffs.append("".join(difflib.unified_diff(lines, kept, f"a/{rel}", f"b/{rel}")))
     text = "\n".join(header) + "\n\n" + "".join(diffs) if diffs else ""
     return text, [bounded(line) for line in refused]
