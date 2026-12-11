@@ -41,6 +41,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - A graph file with a wrong-typed value (a gap's `code` or `visibility`, an evidence item's `reader`, a note's `kind`, or `stated.same_key`) is refused with `the graph file's ... are not as keylineage writes them` and exit 1, not a traceback, in `audit`, `who-uses` and `ui`.
+- **Python reader: constructor overrides** (`readers/python.py`): a `@dataclass` or settings instance built with arguments (`Config(password=os.environ["PROD_PW"])`) is no longer treated as holding the class default for the fields those arguments may set. The field is left unresolved instead of resolving to the wrong name.
 
 ## [0.2.1] - 2026-12-08
 
@@ -64,6 +65,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **UI improvements** (`ui.py`, `examples/sample.ui.html`, issue #52, PR #64, PR #72): filtered non-secret configuration env vars and store entries from the default UI view, scoped the "Show non-secrets" toggle to selected repositories while distinguishing Config entries, placed templated config files to the left of Stores, improved column ordering, added type-only rotation recipes, and refined URL/host filtering and clean pathing.
 
 ### Fixed
+- **SARIF locations for legal paths** (`sarif.py`): a path such as `app (copy)/main.py`, `..hidden/main.py` or one with a backslash in its name now keeps its own file in `artifactLocation.uri`; only a trailing ` (rendered ...)` note is removed.
 - **Google Secret Manager under `--link-names`**: `gcp-sm` stores no longer receive an `aws-sm` twin under `rotate plan --link-names`.
 - **Non-secret classification**: preserved real credentials (names ending in URL/URI/DSN/WEBHOOK/ENDPOINT/HOST/CONNECTION_STRING, `[naming.keys]` entries, `*_PASSWORD`, `NODE_ENV`/`APP_ENV`, and `synced-from` copies) from being hidden as non-secret configuration.
 

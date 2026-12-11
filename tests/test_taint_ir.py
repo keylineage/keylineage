@@ -233,6 +233,37 @@ def test_dataclass_django_flask_dict_storage_and_wrapper_config_patterns(tmp_pat
     assert not any(src == "env:.:DJANGO_DB_HOST" for src, _ in sent_pairs)
 
 
+def test_dataclass_and_settings_instances_built_with_overrides_do_not_hold_the_defaults(tmp_path):
+    code = (
+        "import os\n"
+        "import redis\n"
+        "from dataclasses import dataclass\n"
+        "from pydantic_settings import BaseSettings\n\n"
+        "@dataclass\n"
+        "class Config:\n"
+        '    password: str = os.environ.get("DEFAULT_PW", "")\n\n'
+        "class Settings(BaseSettings):\n"
+        "    redis_password: str = ''\n\n"
+        'prod_cfg = Config(password=os.environ["PROD_PW"])\n'
+        'positional = Config(os.environ["POS_PW"])\n'
+        "plain = Config()\n"
+        'override = Settings(redis_password=os.environ["OVERRIDE_PW"])\n'
+        "default = Settings()\n"
+        "redis.Redis(password=prod_cfg.password).get('a')\n"
+        "redis.Redis(password=positional.password).set('b', 1)\n"
+        "redis.Redis(password=plain.password).ping()\n"
+        "redis.Redis(password=override.redis_password).delete('d')\n"
+        "redis.Redis(password=default.redis_password).incr('e')\n"
+    )
+    document = scan(write_tree(tmp_path, {"app.py": code}))
+
+    # Only the instances built without overrides hold the class defaults.
+    assert _sent(document) == [
+        ("env:.:DEFAULT_PW", "operation:redis:ping"),
+        ("env:.:REDIS_PASSWORD", "operation:redis:incr"),
+    ]
+
+
 def test_composite_connection_strings_propagate_password_not_host_or_user(tmp_path):
     files = {
         "app/env_vars.py": (
