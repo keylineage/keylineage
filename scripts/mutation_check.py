@@ -1371,6 +1371,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('cli: vault-audit asks vault', CLI, '        document = vault_audit.read_log(args.log, now())', '        document = vault_probe.probe_vault(args.server, probe_module.run_tool, now, time.sleep, args.mount, 0, 10, False)'),
     ('cli: vault-audit needs no log', CLI, '        if not args.log:\n            raise ValueError("vault-audit reads the log', '        if False:\n            raise ValueError("vault-audit reads the log'),
     ('unbind: a comment is a line of the item', UNBIND, '    return not line.strip() or line.lstrip().startswith("#")', '    return not line.strip()'),
+    ('unbind: a last line with no newline is marked', UNBIND, 'line if line.endswith("\\n") else f"{line}', 'line if True else f"{line}'),
     ('unbind: a flow item is no item', UNBIND, '        if line.lstrip().startswith("- ") or line.strip() == "-":', '        if line.lstrip().startswith("- ") and "{" not in line:'),
     ('unbind: the item ends at its first line', UNBIND, '                while end < len(lines) and (_blank(lines[end]) or _indent(lines[end]) > column):\n                    end += 1', '                pass'),
     ('unbind: trailing blank lines are removed too', UNBIND, '                while end > start + 1 and _blank(lines[end - 1]):\n                    end -= 1', '                pass'),
