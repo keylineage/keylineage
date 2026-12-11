@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import errno
 import hashlib
@@ -10,10 +11,11 @@ import json
 import os
 import posixpath
 import secrets
+import signal
 import stat
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 
 from . import (
@@ -1662,21 +1664,59 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
     # Where the plan sends each value it makes or copies: what a person approving a plan handed to them reads.
     for where in rotate_plan.destinations(plan):
         sys.stderr.write(f"keylineage: writes the value to: {_NOT_SHOWN.sub(' ', where)}\n")
-    with logged as handle:
-        with Progress(sys.stderr) as progress:
-            results = rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress)
+    results: list[rotate_run.StepResult] = []
+    with logged as handle, _as_interrupt():
+        try:
+            with Progress(sys.stderr) as progress:
+                rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress, results)
+            interrupted = False
+        except BaseException as stopped:
+            # A run cut short, or ended by an error nobody caught, still leaves a line for each step that finished.
+            interrupted = isinstance(stopped, KeyboardInterrupt)
+            if not interrupted:
+                handle.write(_log_of(plan, results, reads_only))
+                raise
         sys.stdout.write(rotate_run.render(plan, results))
-        handle.write(
-            rotate_run.log_lines(
-                plan,
-                results,
-                reads_only,
-                datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                secrets.token_hex(8),
-            )
+        handle.write(_log_of(plan, results, reads_only))
+    if interrupted:
+        sys.stderr.write(
+            f"keylineage: interrupted: the steps that finished are shown and logged to {log}; "
+            "the step that was running may have changed something: check before running again\n"
         )
+        return 130
     sys.stderr.write(f"keylineage: logged to {log}\n")
     return 0 if rotate_run.succeeded(results, reads_only) else 1
+
+
+def _log_of(plan: rotate_plan.Plan, results: list[rotate_run.StepResult], reads_only: bool) -> str:
+    """The log lines of the steps that ended, stamped now, with an id of this run."""
+    return rotate_run.log_lines(
+        plan,
+        results,
+        reads_only,
+        datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        secrets.token_hex(8),
+    )
+
+
+@contextlib.contextmanager
+def _as_interrupt() -> Iterator[None]:
+    """For a run, a hangup or a termination is an interrupt, so that the run's log and report are still written."""
+
+    def stop(number: int, frame: object) -> None:
+        raise KeyboardInterrupt
+
+    before = {}
+    try:
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            before[number] = signal.signal(number, stop)
+    except ValueError:  # not the main thread: signals are not ours to take
+        pass
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 def _view(args: argparse.Namespace, document: dict) -> str | None:

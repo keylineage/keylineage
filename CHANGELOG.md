@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - a value followed from a store read through variable copies, pipelines, `jq` and `base64`, `read`, `export` and `$GITHUB_ENV` to where it is sent.
 
 ### Fixed
+- **`rotate apply`**: a run cut short by an interrupt, a hangup, a termination or an uncaught error now writes a log line for each step that had finished, and an interrupt prints the report of those steps and exits 130. Before, the log stayed empty until every step had ended, so the record of a key already made was lost.
 - **Shell reader**: a `wget --user` or `--http-user` name is no longer reported as a key; only `--password` and `--http-password` are.
 
 ### Changed
