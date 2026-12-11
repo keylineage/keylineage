@@ -39,6 +39,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`naming plan` without `--policy` derives the missing segments** (`naming/check.py`, PR #85): for a key whose provider is proven, `instance` comes from the repository's name (or `DEFAULT`) and `role` from the existing variable name. The derived rules are written into the plan under its hash, so the plan can be previewed with `--end-state`, applied, and retired without a `naming.toml`.
 - **README**: a screenshot of the `ui` page (PR #76).
 
+### Fixed
+- **Python reader: constructor overrides** (`readers/python.py`): a `@dataclass` or settings instance built with arguments (`Config(password=os.environ["PROD_PW"])`) is no longer treated as holding the class default for the fields those arguments may set. The field is left unresolved instead of resolving to the wrong name.
+
 ## [0.2.1] - 2026-12-08
 
 ### Added
@@ -62,6 +65,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **`audit`**: a store entry is no longer listed as "Referenced only by one of the above" when the only thing it is dead through is a key listed under "Config in secrets".
+- **SARIF locations for legal paths** (`sarif.py`): a path such as `app (copy)/main.py`, `..hidden/main.py` or one with a backslash in its name now keeps its own file in `artifactLocation.uri`; only a trailing ` (rendered ...)` note is removed.
 - **Google Secret Manager under `--link-names`**: `gcp-sm` stores no longer receive an `aws-sm` twin under `rotate plan --link-names`.
 - **Non-secret classification**: preserved real credentials (names ending in URL/URI/DSN/WEBHOOK/ENDPOINT/HOST/CONNECTION_STRING, `[naming.keys]` entries, `*_PASSWORD`, `NODE_ENV`/`APP_ENV`, and `synced-from` copies) from being hidden as non-secret configuration.
 
