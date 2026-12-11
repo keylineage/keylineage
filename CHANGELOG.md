@@ -49,6 +49,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Python reader**: `headers`, `params`, `data` and `json` written by position (for example `requests.post(url, {...})`, `requests.get(url, {...})`, `Session().request(method, url, params, data, headers)`) are now read like the keyword form instead of being ignored.
 - **Python import resolution across files** (`crossfile.py`): a package (`clients/__init__.py`) is now taken before a module file of the same name (`clients.py`), as Python does. An absolute import that more than one folder above the importing file could answer is no longer joined to the nearest one; it is left unresolved.
 - **A folder of another language no longer hides a Python SDK** (`crossfile.py`): a folder named like an SDK that holds only non-Python files (for example `web/hubspot/index.ts`) was taken for a local Python package, so the SDK call lost its `sent-to` edge. Only folders holding Python files count as modules.
+- **`from . import module` in a file at the repository root** (`crossfile.py`): the module's clients are now joined; the lookup used to be for `/module.py`.
 
 ## [0.2.1] - 2026-12-08
 
