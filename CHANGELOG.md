@@ -68,6 +68,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **SARIF locations for legal paths** (`sarif.py`): a path such as `app (copy)/main.py`, `..hidden/main.py` or one with a backslash in its name now keeps its own file in `artifactLocation.uri`; only a trailing ` (rendered ...)` note is removed.
 - **Google Secret Manager under `--link-names`**: `gcp-sm` stores no longer receive an `aws-sm` twin under `rotate plan --link-names`.
 - **Non-secret classification**: preserved real credentials (names ending in URL/URI/DSN/WEBHOOK/ENDPOINT/HOST/CONNECTION_STRING, `[naming.keys]` entries, `*_PASSWORD`, `NODE_ENV`/`APP_ENV`, and `synced-from` copies) from being hidden as non-secret configuration.
+- **`tools`**: a version line holding only control whitespace (such as `\x1c`) no longer raises an `IndexError`; the tool is shown with no version.
 
 ## [0.2.0] - 2026-12-06
 
