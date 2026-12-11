@@ -791,9 +791,11 @@ def _source(f: _File, node: ast.expr, scope: _Scope) -> tuple[str, Node | None, 
         return "read", env(f.repository, name), f"os.environ[{name}]"
     if not isinstance(node, ast.Call):
         return None
-    called = f.dotted(node.func, scope)
+    # Resolved by its imports alone: a client held in a name (`client.secrets.kv...`) is still the client's call.
+    called = f.dotted(node.func)
     method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
-    if called in ("os.getenv", "os.environ.get"):
+    # Only the environment must not be taken from a name that shadows `os` (a parameter named `os`).
+    if called in ("os.getenv", "os.environ.get") and f.dotted(node.func, scope) == called:
         name = _text(_argument(node, "key", 0))
         if name is None or not _ENV_NAME.fullmatch(name):
             return "computed", None, f"{called}(...)"
