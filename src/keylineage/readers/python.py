@@ -557,11 +557,23 @@ class _Scope:
             if name in scope.bound:
                 val = scope.bound[name]
                 return (val, scope) if val is not None else None
-            # Skip class bodies and enclosing functions: only the module's own names are looked at next.
+            # Skip class bodies and enclosing functions: only the module's own names are looked at next,
+            # unless an enclosing function binds the name, which hides the module's.
+            if scope.shadowed_by_enclosing_function(name):
+                return None
             while scope.parent is not None and scope.parent.parent is not None:
                 scope = scope.parent
             scope = scope.parent
         return None
+
+    def shadowed_by_enclosing_function(self, name: str) -> bool:
+        """Whether a function between here and the module binds `name`, hiding the module's own."""
+        scope = self.parent
+        while scope is not None and scope.parent is not None:
+            if scope.owner is not None and name in scope.bound:
+                return True
+            scope = scope.parent
+        return False
 
     def import_of(self, name: str) -> str | None:
         """Resolve `name` as an import in lexical scope, returning None if shadowed by a non-import binding."""
@@ -1063,6 +1075,8 @@ def _follow_all(
             return _follow_all(
                 f, found_var[0], found_var[1], depth + 1, seen | {marker}, var_hops + 1
             )
+        if node.id not in scope.bound and scope.shadowed_by_enclosing_function(node.id):
+            return []
         owner = scope if node.id in scope.bound else f.module
         owner_marker = (id(owner), f"multi:{node.id}")
         if owner_marker in seen:

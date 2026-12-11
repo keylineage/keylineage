@@ -320,6 +320,41 @@ def test_a_name_is_looked_for_in_its_own_function_and_then_in_the_module_only(tm
     assert [u["line"] for u in document["unresolved"]] == [21, 22]
 
 
+def test_a_name_bound_in_an_enclosing_function_is_not_taken_for_the_module_constant(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        from openai import OpenAI
+
+        KEY = os.environ["MODULE_KEY"]
+
+
+        def outer(KEY):
+            def inner():
+                return OpenAI(api_key=KEY)
+
+
+        def outer2():
+            KEY = os.environ["LOCAL_KEY"]
+
+            def inner():
+                return OpenAI(api_key=KEY)
+
+            return lambda: OpenAI(api_key=KEY)
+
+
+        def outer3(KEY):
+            class Holder:
+                def method(self):
+                    return OpenAI(api_key=KEY)
+        """,
+    )
+
+    assert sent(document) == []
+    assert [u["line"] for u in document["unresolved"]] == [9, 16, 18, 24]
+
+
 def test_a_key_that_cannot_be_followed_to_one_read_is_unresolved_never_guessed(tmp_path):
     document = scanned(
         tmp_path,

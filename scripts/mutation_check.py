@@ -272,6 +272,8 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("python: Python's own line count is used", PY, 'ast.parse(_LONE_CR.sub(" ", text))', "ast.parse(text)"),
     ("python: an import under another name is not followed", PY, "        return \".\".join([self.imports.get(node.id, node.id), *reversed(parts)])", "        return \".\".join([node.id, *reversed(parts)])"),
     ("python: an enclosing function's name is followed", PY, "            while scope.parent is not None and scope.parent.parent is not None:\n                scope = scope.parent\n", ""),
+    ("python: a name bound in an enclosing function falls through to the module's", PY, "            if scope.shadowed_by_enclosing_function(name):\n                return None\n", ""),
+    ("python: a shadowed name is looked up as the module's at the fallback", PY, "        if node.id not in scope.bound and scope.shadowed_by_enclosing_function(node.id):\n            return []\n", ""),
     ("bind: a lower-case key binds its name", W, 'r"[ \\t]*(?:-[ \\t]+)?[\\"\']?(?P<name>[A-Z][A-Z0-9_]{1,127})', 'r"[ \\t]*(?:-[ \\t]+)?[\\"\']?(?P<name>[A-Za-z][A-Za-z0-9_]{1,127})'),
     ("bind: a reference inside a longer value binds its name", W, "    return before[\"name\"] if before and _BOUND_AFTER.fullmatch(text, end, line_end) else \"\"", "    return before[\"name\"] if before else \"\""),
     ("bind: a name bound to two places is joined to one", L, '        if len(targets) == 1 and not suppressed_units:\n            ((target, bound_evidence),) = targets.items()', '        if targets:\n            target, bound_evidence = sorted(targets.items())[0]'),
