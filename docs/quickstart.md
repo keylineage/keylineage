@@ -85,6 +85,9 @@ Open `sample.html` in a browser. It loads nothing from the network. The panel on
 on the audit; click a box to light up everything it leads to and everything that leads to it, and
 type in the search box to find a name.
 
+With a box selected, **Path from here** and **Path to here** narrow the page to the paths between
+two nodes, and **Simulate delete** or **Simulate rotate** shows what that change would reach.
+
 ## 4. Save the graph and compare
 
 ```sh
@@ -95,7 +98,11 @@ keylineage diff before.json after.json
 ```
 
 A graph is deterministic: the same tree gives the same bytes wherever it is checked out, so
-`diff` shows only what changed in the code or the deployment.
+`diff` shows only what changed in the code or the deployment. To see the same change on the page:
+
+```sh
+keylineage ui --diff before.json after.json --out changes.html
+```
 
 ## 5. Use your own repository
 

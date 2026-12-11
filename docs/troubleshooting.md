@@ -11,8 +11,8 @@ Each command states its own result in its exit code. The codes below are the one
 |---|---|---|
 | `0` | Done, and nothing to report beyond the output. | all |
 | `1` | An error (a path that is not a directory, a missing file, an ambiguous name), **or** a finding. | errors: most commands. Findings: `pr-check` (a change adds one). Differences: `copies verify` (one copy holds another value). Not ready: `tools --for` |
-| `2` | A usage error (an unknown flag), or the check could not be made. | argument errors: all. `pr-check` and `copies verify` when the check cannot run |
-| `3` | Incomplete: a probe or a fetch was stopped before it finished, so part of the answer is missing. | `probe`, `repos`, `copies verify` (one copy could not be compared) |
+| `2` | A usage error (an unknown flag), or the check could not be made. | argument errors: all. `pr-check`, `copies verify`, `copies find` and `classify` when the check cannot run (for these, an error is `2`, never `1`) |
+| `3` | Incomplete: a probe or a fetch was stopped before it finished, so part of the answer is missing. | `probe`, `repos`, `copies verify` and `copies find` (one copy could not be compared), `classify` (one entry could not be classified) |
 
 Two things to remember:
 

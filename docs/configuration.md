@@ -277,9 +277,10 @@ role = "admin"
   a Kubernetes Secret binds it, or a credential is sent with it. A name that only says it holds a key
   (`ADMIN_API_KEY`) is `not-proven` and is not renamed. `[naming.keys]` can state the rest.
 - **Nothing is guessed.** The provider comes from where the graph proves the name is sent, or from
-  this file. The rest comes from `[naming.keys]`. The one provider known without being declared is
-  Pinecone, which `rotate plan pinecone-api-key` names its keys after: a name it gives, and the
-  standardized twins `--link-names` writes, are compliant under any policy, the default included.
+  this file. The rest comes from `[naming.keys]`. Four providers are known without being declared:
+  Datadog, LangSmith, OpenAI and Pinecone, the ones whose rotation recipes name the keys they make
+  (`rotate plan --name`, `--link-names`). Under the `__` separator, a name such a recipe gives, and
+  the standardized twins `--link-names` writes, are compliant under any policy, the default included.
 - **Plans are exact and checked.** `naming plan` writes the edits and their hash; `naming apply`
   checks the hash and the scan of the edited tree before writing anything.
 
