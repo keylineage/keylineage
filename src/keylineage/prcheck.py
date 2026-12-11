@@ -85,10 +85,31 @@ def check(
     code, prefix, _ = git([*HARDENING, "-C", root, "rev-parse", "--show-prefix"], ENV, None)
     prefix = prefix.strip() if code == 0 else ""
     progress.stage("checking out the base")
+
+    def fork_point(ref: str) -> str:
+        """Where the change left `ref`: what the base has gained since is not the change's to answer for.
+
+        Falls back to `ref` itself when no common ancestor can be found (a shallow clone, unrelated histories).
+        """
+        found_code, found, _ = git(
+            [*HARDENING, "-C", root, "merge-base", f"{ref}^{{commit}}", "HEAD"], ENV, None
+        )
+        found = found.strip()
+        return found if found_code == 0 and re.fullmatch(r"[0-9a-f]{40,64}", found) else ref
+
     with tempfile.TemporaryDirectory() as scratch:
         tree = os.path.join(scratch, "base")
         code, _, said = git(
-            [*HARDENING, "-C", root, "worktree", "add", "--detach", tree, f"{base}^{{commit}}"],
+            [
+                *HARDENING,
+                "-C",
+                root,
+                "worktree",
+                "add",
+                "--detach",
+                tree,
+                f"{fork_point(base)}^{{commit}}",
+            ],
             ENV,
             None,
         )
@@ -122,7 +143,7 @@ def check(
                     "add",
                     "--detach",
                     tree,
-                    f"{BASE_REF if fetched else base}^{{commit}}",
+                    f"{fork_point(BASE_REF if fetched else base)}^{{commit}}",
                 ],
                 ENV,
                 None,

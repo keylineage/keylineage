@@ -1,8 +1,8 @@
 """What changed between two graphs: what is new, what is gone, and what became broken, dead or fixed.
 
 Both graphs are documents `keylineage scan --json` wrote, read as they are; nothing is scanned again.
-A fact is the same in both when its kind and its ends are the same: where it was read (file and
-line) may move without the fact changing, so evidence is not compared. Gaps are compared by their
+A fact is the same in both when its kind, its ends and the name it carries are the same: where it was
+read (file and line) may move without the fact changing, so evidence is not compared. Gaps are compared by their
 kind, the node they are about, and, for a binding, the name it binds and the repository it is in:
 one entry can be bound under several names.
 
@@ -51,9 +51,14 @@ MAX_ROWS = 50
 MAX_PLACES = 3
 
 
-def _facts(document: dict) -> set[tuple[str, str, str]]:
+def _facts(document: dict) -> set[tuple[str, str, str, str]]:
     return {
-        (str(e.get("kind", "")), str(e.get("src", "")), str(e.get("dst", "")))
+        (
+            str(e.get("kind", "")),
+            str(e.get("src", "")),
+            str(e.get("dst", "")),
+            str(e.get("name", "")),
+        )
         for e in document.get("edges", [])
         if e.get("kind") in FACTS
     }
@@ -133,10 +138,17 @@ def diff(old: dict, new: dict) -> str:
     if closed:
         lines += ["", f"Findings gone ({len(closed)})"]
         lines += [f"  {_named(gap, True)}" for gap in closed]
+    names: dict[tuple[str, str, str], set[str]] = {}
+    for kind, src, dst, name in old_facts | new_facts:
+        names.setdefault((kind, src, dst), set()).add(name)
     for title, found in (("Added", added), ("Removed", removed)):
         if found:
             lines += ["", f"{title} ({len(found)})"]
-            lines += [f"  {_show(src)}  {_show(kind)}  {_show(dst)}" for kind, src, dst in found]
+            lines += [
+                f"  {_show(src)}  {_show(kind)}  {_show(dst)}"
+                + (f" as {_show(name)}" if len(names[kind, src, dst]) > 1 else "")
+                for kind, src, dst, name in found
+            ]
     if not (opened or closed or added or removed):
         lines.append("  nothing changed")
     return "\n".join(lines) + "\n"

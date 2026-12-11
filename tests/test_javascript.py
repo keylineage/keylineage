@@ -2780,6 +2780,20 @@ def test_a_header_made_by_adding_is_looked_through_as_far_as_the_bound(tmp_path)
     ]
 
 
+def test_a_header_built_from_two_reads_records_both(tmp_path):
+    document = scanned(
+        tmp_path,
+        "fetch('https://api.example.com/a', { headers: { 'X-Api-Key': `${process.env.KEY_ID}:${process.env.KEY_SECRET}` } });\n"
+        "fetch('https://api.example.com/b', { headers: { Authorization: 'Basic ' + process.env.BASIC_USER + ':' + process.env.BASIC_PASS } });\n",
+    )
+    assert sent(document) == [
+        ("env:.:BASIC_PASS", "endpoint:GET:api.example.com/b"),
+        ("env:.:BASIC_USER", "endpoint:GET:api.example.com/b"),
+        ("env:.:KEY_ID", "endpoint:GET:api.example.com/a"),
+        ("env:.:KEY_SECRET", "endpoint:GET:api.example.com/a"),
+    ]
+
+
 def test_a_url_made_by_adding_is_read_as_far_as_the_bound(tmp_path):
     def call(operands: int) -> str:
         added = " + ".join(['"https://api.example.com"', *['"/a"'] * (operands - 1)])

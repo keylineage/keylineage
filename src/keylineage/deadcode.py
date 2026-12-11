@@ -131,7 +131,10 @@ def _text(raw: bytes, node: Syntax | None) -> str:
 
 
 def _count_ident(
-    raw: bytes, root: Syntax, name: str, types: tuple[str, ...] = ("identifier",)
+    raw: bytes,
+    root: Syntax,
+    name: str,
+    types: tuple[str, ...] = ("identifier", "shorthand_property_identifier"),
 ) -> int:
     target = name.encode("utf-8")
     return sum(
@@ -352,6 +355,10 @@ def _analyze_python(rel: str, text: str, repository: str, facts: Facts) -> None:
         fn_loads = {
             n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
         }
+        # `global` / `nonlocal` names are shared with other scopes, so this function cannot tell if they are read
+        for n in ast.walk(node):
+            if isinstance(n, (ast.Global, ast.Nonlocal)):
+                fn_loads.update(n.names)
         for child in ast.walk(node):
             t_node: ast.AST | None = None
             v_node: ast.AST | None = None
@@ -552,6 +559,15 @@ def _analyze_js(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
 # --- Rust ------------------------------------------------------------------------------------
 
 
+def _rust_inline_format_use(raw: bytes, root: Syntax, name: str) -> bool:
+    """Whether a string literal under ``root`` names ``name`` as an inline format argument."""
+    pattern = re.compile(rb"(?<!\{)\{" + re.escape(name.encode("utf-8")) + rb"(?::[^{}]*)?\}")
+    return any(
+        n.type == "string_literal" and pattern.search(raw[n.start_byte : n.end_byte])
+        for n in _ts_walk(root)
+    )
+
+
 def _rust_secret_read(raw: bytes, node: Syntax) -> str | None:
     if node.type == "call_expression":
         fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
@@ -597,7 +613,10 @@ def _analyze_rust(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                         )
                         if env_name:
                             var = raw[pat.start_byte : pat.end_byte].decode("utf-8", "replace")
-                            if var == "_" or _count_ident(raw, node, var) <= 1:
+                            if var == "_" or (
+                                _count_ident(raw, node, var) <= 1
+                                and not _rust_inline_format_use(raw, node, var)
+                            ):
                                 facts.dead_reads.append(
                                     DeadRead(
                                         repository,
@@ -921,7 +940,8 @@ def _analyze_shell(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
 
     for node in _ts_walk(root):
         if node.type == "variable_assignment":
-            if node.parent is not None and node.parent.type == "declaration_command":
+            # `declare`/`export` and `VAR=value cmd` (the value goes to the command's environment)
+            if node.parent is not None and node.parent.type in ("declaration_command", "command"):
                 continue
             lhs, rhs = node.child_by_field_name("name"), node.child_by_field_name("value")
             if lhs is not None and rhs is not None:
