@@ -680,6 +680,18 @@ def _own_options(args: argparse.Namespace) -> None:
             )
     if args.all_regions and args.region:
         raise ValueError("--region and --all-regions are two ways to name the regions: give one")
+    if args.what == vault_audit.KIND and args.log and _same_file(args.log, args.out):
+        raise ValueError(
+            "--out names the same file as --log: the record would overwrite the log it reads"
+        )
+
+
+def _same_file(first: str, second: str) -> bool:
+    """Whether two paths name one file (a link or a second name for it too); false when either is not there."""
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
 
 
 def _probe(args: argparse.Namespace) -> int:

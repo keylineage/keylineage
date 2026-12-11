@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - a value followed from a store read through variable copies, pipelines, `jq` and `base64`, `read`, `export` and `$GITHUB_ENV` to where it is sent.
 
 ### Fixed
+- **`probe vault-audit`**: `--out` naming the same file as `--log` (by the same path, a second name or a link) is refused, where the record overwrote the audit log it had read.
 - **`repos list` and `repos fetch`**: `gh` and `glab` run in `/` like every other tool, with the paths in their environment made absolute first, and not in the folder keylineage was started in, as `docs/security.md` says.
 - **`repos list` and `repos fetch`**: a sources file that is a FIFO or another file that is not a regular file is refused, like every other input, instead of blocking forever.
 - **`probe`**: an option that belongs to another kind of probe (`--region` on `vault-audit` or `gcp-secrets`, `--profile` on `vault-audit`, `--location` on `vault-kv`, and so on) is refused before anything is asked, where it was accepted and ignored; `--region` together with `--all-regions` is refused too.
