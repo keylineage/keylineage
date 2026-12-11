@@ -47,6 +47,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Python reader**: a very long `+` chain, a very long chain of calls, or scopes that refer to themselves (`scopes = [scopes]`, or `x = [y]` with `y = [x]`) no longer end the scan with a `RecursionError`. The `+` chain and scope lookups stop after 50 steps and are treated as unresolved; the call chain is read without recursion.
 - **Python reader:** a name bound in an enclosing function (a parameter or a local) is no longer resolved to a module-level name of the same spelling from a closure, lambda or class defined inside it. The key is reported as unresolved instead of being joined to the wrong environment variable.
 - **Python reader**: `headers`, `params`, `data` and `json` written by position (for example `requests.post(url, {...})`, `requests.get(url, {...})`, `Session().request(method, url, params, data, headers)`) are now read like the keyword form instead of being ignored.
+- **Python import resolution across files** (`crossfile.py`): a package (`clients/__init__.py`) is now taken before a module file of the same name (`clients.py`), as Python does. An absolute import that more than one folder above the importing file could answer is no longer joined to the nearest one; it is left unresolved.
 
 ## [0.2.1] - 2026-12-08
 
