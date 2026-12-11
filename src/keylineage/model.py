@@ -56,6 +56,9 @@ _NOT_SHOWN = re.compile(
     "]"
 )
 
+# A lone UTF-16 surrogate, which a `\ud83d` escape in a JSON or YAML string yields and which cannot be written as UTF-8.
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
 
 # What text quoted from a file never carries: a URL's user and password, a URL's query (a SAS
 # token's `sig=`), and what follows a word that names a secret (`token=...`, `password: ...`; not
@@ -369,7 +372,7 @@ def bounded(text: str) -> str:
     Returns:
         The text on one line, without control characters, at most `MAX_TEXT` long.
     """
-    text = _NOT_SHOWN.sub(" ", text)
+    text = _SURROGATE.sub("\ufffd", _NOT_SHOWN.sub(" ", text))
     return text if len(text) <= MAX_TEXT else text[: MAX_TEXT - 1] + "…"
 
 
