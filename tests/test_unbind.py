@@ -219,6 +219,12 @@ def test_the_command_writes_the_patch_and_says_what_it_left(tmp_path, capsys):
         ),
         # A comment after the item, about the next one, stays with the next one.
         ("env:\n  - name: K\n    # about L\n  - name: L\n", 2, "-  - name: K\n     # about L\n"),
+        # An indentless list (`- name:` at the column of `env:`), the first item dead and another after it: only the item goes.
+        (
+            "c:\n  env:\n  - name: K\n    value: x\n  - name: L\n    value: y\n",
+            3,
+            "-  - name: K\n-    value: x\n",
+        ),
         # Blank lines after the only item, then the next key: the item and its `env:` go, the key stays.
         ("c:\n  env:\n    - name: K\n\n  image: x\n", 3, "-  env:\n-    - name: K\n"),
     ],
@@ -227,6 +233,12 @@ def test_an_item_is_found_past_comments_and_blank_lines(tmp_path, text, line, re
     root = write_tree(tmp_path / "t", {"a.yaml": text})
     patch, refused = unbind.patch(root, document(("a.yaml", "K", line, "env")))
     assert refused == [] and removed in patch
+
+
+def test_the_only_item_of_an_indentless_list_goes_with_its_key(tmp_path):
+    root = write_tree(tmp_path / "t", {"a.yaml": "c:\n  env:\n  - name: K\n  image: x\n"})
+    patch, refused = unbind.patch(root, document(("a.yaml", "K", 3, "env")))
+    assert refused == [] and "-  env:\n-  - name: K\n" in patch
 
 
 @pytest.mark.parametrize(
