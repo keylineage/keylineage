@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - a value followed from a store read through variable copies, pipelines, `jq` and `base64`, `read`, `export` and `$GITHUB_ENV` to where it is sent.
 
 ### Fixed
+- **`probe`**: an option that belongs to another kind of probe (`--region` on `vault-audit` or `gcp-secrets`, `--profile` on `vault-audit`, `--location` on `vault-kv`, and so on) is refused before anything is asked, where it was accepted and ignored; `--region` together with `--all-regions` is refused too.
 - **Probes** (`aws`, `azure`, `gcp`, `github`, `vault-kv`, `databricks-secret-scopes`): a request the tool never answered (a timeout, a tool that cannot be run) is now a problem of the probe, so the record is not complete and the exit code is 3, and the listing is joined as not asked. Before, it was recorded as `not-listed` with `complete: true`, and the audit said that the login could not list.
 - **`probe --out`**: a record file that cannot be written is refused before the first request, not after the whole probe has run and its answers are lost. The file is not emptied by the check.
 - **`pr-check --base`**: the base is now compared at the point where the change left it (the merge-base with `HEAD`), so what the base has dropped or added since the branch point is no longer counted as the change's own. When no common ancestor can be found (a shallow clone), the base itself is used, as before.

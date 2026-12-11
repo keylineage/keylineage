@@ -636,8 +636,55 @@ def _aws_profile(args: argparse.Namespace) -> tuple[str, str]:
     return "default", "default"
 
 
+# The kinds of probe that take each option, by its name in the parsed arguments: any other kind is refused one.
+_ALL_ASKED = (
+    probe_module.KIND,
+    vault_probe.KIND,
+    github_probe.KIND,
+    aws_probe.KIND,
+    azure_probe.KIND,
+    azure_entra_probe.KIND,
+    gcp_probe.KIND,
+    aws_reads.KIND,
+)
+_PROBE_OPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "pause": ("--pause", _ALL_ASKED),
+    "workspace": ("--workspace", (probe_module.KIND,)),
+    "max_scopes": ("--max-scopes", (probe_module.KIND,)),
+    "server": ("--server", (vault_probe.KIND,)),
+    "mount": ("--mount", (vault_probe.KIND,)),
+    "metadata": ("--metadata", (vault_probe.KIND,)),
+    "max_requests": ("--max-requests", (vault_probe.KIND, github_probe.KIND)),
+    "host": ("--host", (github_probe.KIND,)),
+    "profile": ("--profile", (probe_module.KIND, aws_probe.KIND, aws_reads.KIND)),
+    "max_vaults": ("--max-vaults", (azure_probe.KIND,)),
+    "max_apps": ("--max-apps", (azure_entra_probe.KIND,)),
+    "region": ("--region", (aws_probe.KIND, aws_reads.KIND)),
+    "all_regions": ("--all-regions", (aws_probe.KIND, aws_reads.KIND)),
+    "days": ("--days", (aws_reads.KIND,)),
+    "max_events": ("--max-events", (aws_reads.KIND,)),
+    "log": ("--log", (vault_audit.KIND,)),
+    "project": ("--project", (gcp_probe.KIND,)),
+    "location": ("--location", (gcp_probe.KIND,)),
+    "repository": ("--repository", (github_probe.KIND,)),
+    "inventory": ("--inventory", (github_probe.KIND,)),
+}
+
+
+def _own_options(args: argparse.Namespace) -> None:
+    """Refuse an option the kind of probe asked for does not take, as `rotate plan` does, before anything is asked."""
+    for dest, (flag, kinds) in _PROBE_OPTIONS.items():
+        if getattr(args, dest) != args.probe_defaults[dest] and args.what not in kinds:
+            raise ValueError(
+                f"{flag} is not an option of probe {args.what}; it is for {', '.join(kinds)}"
+            )
+    if args.all_regions and args.region:
+        raise ValueError("--region and --all-regions are two ways to name the regions: give one")
+
+
 def _probe(args: argparse.Namespace) -> int:
     """Ask a store what it holds that this login can see, slowly, and write down every answer."""
+    _own_options(args)
     if (
         args.what != vault_audit.KIND
     ):  # a log is read, not asked: and its record may be written over the log's name
@@ -2597,6 +2644,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="FILE",
         help="github: every repository of this host in an inventory `keylineage repos fetch` wrote",
+    )
+    probe_parser.set_defaults(
+        probe_defaults={dest: probe_parser.get_default(dest) for dest in _PROBE_OPTIONS}
     )
 
     clean_parser = commands.add_parser(
