@@ -256,3 +256,25 @@ def test_a_name_the_code_holds_in_another_form_is_not_known_and_never_removed(tm
     assert ("bound-not-read", "UNUSED") in [(g["kind"], g.get("name")) for g in document["gaps"]]
     text, _ = unbind.patch(root, document)
     assert "UNUSED" not in text and "FLOW" in text
+
+
+def test_a_file_with_no_final_newline_gives_a_patch_git_apply_accepts(tmp_path):
+    tree = {
+        "app.py": "import os\nos.environ['KEPT']\n",
+        "cfg/a.yaml": 'OTHER: 1\nDB_ALPHA: "{{resolve:secretsmanager:prod/a}}"',
+        "cfg/b.yaml": 'DB_BETA: "{{resolve:secretsmanager:prod/b}}"\nKEPT: 1',
+        "cfg/c.yaml": 'DB_GAMMA: "{{resolve:secretsmanager:prod/c}}"',
+    }
+    root = write_tree(tmp_path / "t", tree)
+    text, refused = unbind.patch(root, scan(root))
+    assert refused == []
+    assert text.count("\\ No newline at end of file\n") == 3
+    subprocess.run(["git", "init", "-q", root], check=True)
+    (Path(root) / "change.patch").write_text(text)
+    subprocess.run(
+        ["git", "-C", root, "apply", "--check", "change.patch"], check=True, capture_output=True
+    )
+    subprocess.run(["git", "-C", root, "apply", "change.patch"], check=True, capture_output=True)
+    assert (Path(root) / "cfg/a.yaml").read_text() == "OTHER: 1\n"
+    assert (Path(root) / "cfg/b.yaml").read_text() == "KEPT: 1"
+    assert (Path(root) / "cfg/c.yaml").read_text() == ""

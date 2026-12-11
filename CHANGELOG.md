@@ -34,6 +34,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - tool logins and HTTP (`gh auth login`, `glab auth login`, `vault login`, `cargo login`, `twine upload`, `npm config set //HOST/:_authToken`, `az login`, `kubectl --token`, `redis-cli -a`, `mysql -p`, `wget`, HTTPie), credentials inside a URL, and credential variables set before a command (`PGPASSWORD`, `GH_TOKEN`, `VAULT_TOKEN`, ...);
   - a value followed from a store read through variable copies, pipelines, `jq` and `base64`, `read`, `export` and `$GITHUB_ENV` to where it is sent.
 
+### Fixed
+- **Shell reader**: a `wget --user` or `--http-user` name is no longer reported as a key; only `--password` and `--http-password` are.
+
 ### Changed
 - **`--policy` is optional on `naming check`, `naming plan` and `naming purgeable`** (PR #83): without it the built-in default policy is used (`PROVIDER__INSTANCE__ROLE`, with an optional `__SUB_CATEGORY`), and stderr says so. A `--policy` path that does not exist is still an error.
 - **`naming plan` without `--policy` derives the missing segments** (`naming/check.py`, PR #85): for a key whose provider is proven, `instance` comes from the repository's name (or `DEFAULT`) and `role` from the existing variable name. The derived rules are written into the plan under its hash, so the plan can be previewed with `--end-state`, applied, and retired without a `naming.toml`.
@@ -41,6 +44,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Python reader: a header built from several reads** (`readers/python.py`): when a header value combined more than one environment read (a base64-encoded `id:secret`, or parts joined with `+` or `.format`), only the first read was recorded as sent to the endpoint. Every read in the header is now recorded.
+- **A closed standard-output pipe** (`cli.py`): `keylineage audit TREE | head -1` ends quietly with exit status 141 (as for a process killed by SIGPIPE) instead of printing an error line and exiting 1, or a `BrokenPipeError` traceback and exiting 120.
 - **Python reader: constructor overrides** (`readers/python.py`): a `@dataclass` or settings instance built with arguments (`Config(password=os.environ["PROD_PW"])`) is no longer treated as holding the class default for the fields those arguments may set. The field is left unresolved instead of resolving to the wrong name.
 - **Python reader: a malformed URL literal no longer aborts the scan** (`readers/python.py`): an `authority=` or `vault_url=` literal such as `"https://[bad"`, or a `urllib.parse.urljoin` call on one, raised `Invalid IPv6 URL` and stopped the whole scan. The call is now left unresolved and the rest of the tree is scanned.
 - **`who-uses` and the `ui` blast radius, without a probe**: a whole store entry (`aws-sm:prod/db`) now includes the consumers of its fields (`aws-sm:prod/db#password`) even when no probe joined them, so its answer no longer changes with the probe.
@@ -73,10 +77,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **UI improvements** (`ui.py`, `examples/sample.ui.html`, issue #52, PR #64, PR #72): filtered non-secret configuration env vars and store entries from the default UI view, scoped the "Show non-secrets" toggle to selected repositories while distinguishing Config entries, placed templated config files to the left of Stores, improved column ordering, added type-only rotation recipes, and refined URL/host filtering and clean pathing.
 
 ### Fixed
+- **`clean bindings` patch for a file with no final newline**: the patch now carries the `\ No newline at end of file` marker, so `git apply` accepts it instead of reporting a corrupt patch.
 - **SARIF locations for legal paths** (`sarif.py`): a path such as `app (copy)/main.py`, `..hidden/main.py` or one with a backslash in its name now keeps its own file in `artifactLocation.uri`; only a trailing ` (rendered ...)` note is removed.
 - **Python reader: names bound many times** (`readers/python.py`): a name assigned many times, passed down a chain of such names, was traced once per path, so the time grew as a power of the repeat count (a 73-line file took over 30 seconds). Each set of bindings is now traced once per path to it.
 - **Google Secret Manager under `--link-names`**: `gcp-sm` stores no longer receive an `aws-sm` twin under `rotate plan --link-names`.
 - **Non-secret classification**: preserved real credentials (names ending in URL/URI/DSN/WEBHOOK/ENDPOINT/HOST/CONNECTION_STRING, `[naming.keys]` entries, `*_PASSWORD`, `NODE_ENV`/`APP_ENV`, and `synced-from` copies) from being hidden as non-secret configuration.
+- **`tools`**: a version line holding only control whitespace (such as `\x1c`) no longer raises an `IndexError`; the tool is shown with no version.
 
 ## [0.2.0] - 2026-12-06
 
