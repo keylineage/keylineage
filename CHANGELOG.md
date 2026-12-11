@@ -34,6 +34,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - tool logins and HTTP (`gh auth login`, `glab auth login`, `vault login`, `cargo login`, `twine upload`, `npm config set //HOST/:_authToken`, `az login`, `kubectl --token`, `redis-cli -a`, `mysql -p`, `wget`, HTTPie), credentials inside a URL, and credential variables set before a command (`PGPASSWORD`, `GH_TOKEN`, `VAULT_TOKEN`, ...);
   - a value followed from a store read through variable copies, pipelines, `jq` and `base64`, `read`, `export` and `$GITHUB_ENV` to where it is sent.
 
+### Fixed
+- **`audit --format otel` is byte-identical across runs** (`evidence.py`): the log records carried the wall clock, so two runs on the same graph differed. They now carry time `0` (unset in OTLP) unless a timestamp is given.
+
 ### Changed
 - **`--policy` is optional on `naming check`, `naming plan` and `naming purgeable`** (PR #83): without it the built-in default policy is used (`PROVIDER__INSTANCE__ROLE`, with an optional `__SUB_CATEGORY`), and stderr says so. A `--policy` path that does not exist is still an error.
 - **`naming plan` without `--policy` derives the missing segments** (`naming/check.py`, PR #85): for a key whose provider is proven, `instance` comes from the repository's name (or `DEFAULT`) and `role` from the existing variable name. The derived rules are written into the plan under its hash, so the plan can be previewed with `--end-state`, applied, and retired without a `naming.toml`.
