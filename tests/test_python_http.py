@@ -630,3 +630,34 @@ class LazyAsyncClient:
     assert ("env:.:A_GH_TOKEN", "endpoint:GET:api.github.com/repos/org/repo") in pairs
     assert ("env:.:LAZY_GH_TOKEN", "endpoint:GET:api.github.com/user") in pairs
     assert document["unresolved"] == []
+
+
+def test_python_header_built_from_two_reads_records_both(tmp_path: Path):
+    root = write_tree(
+        tmp_path,
+        {
+            "app.py": """\
+import base64
+import os
+import requests
+
+URL = "https://api.example.com/v1/x"
+
+def basic():
+    tok = base64.b64encode(f"{os.environ['CLIENT_ID']}:{os.environ['CLIENT_SECRET']}".encode())
+    requests.get(URL, headers={"Authorization": b"Basic " + tok})
+
+def plus():
+    tok = os.environ["TENANT"] + ":" + os.environ["TENANT_SECRET"]
+    requests.get(URL, headers={"Authorization": "Basic " + tok})
+
+def fmt():
+    tok = "{}:{}".format(os.environ["F_ID"], os.environ["F_SECRET"])
+    requests.get(URL, headers={"Authorization": "Basic " + tok})
+""",
+        },
+    )
+    pairs = sent(scan(root))
+    dst = "endpoint:GET:api.example.com/v1/x"
+    for name in ("CLIENT_ID", "CLIENT_SECRET", "TENANT", "TENANT_SECRET", "F_ID", "F_SECRET"):
+        assert (f"env:.:{name}", dst) in pairs

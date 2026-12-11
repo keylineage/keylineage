@@ -313,3 +313,40 @@ def test_a_namespace_that_is_not_plain_and_paths_past_the_bound_are_not_kept(tmp
     )
     assert [s["path"] for s in document["secrets"]] == ["data/b"]
     assert document["problems"] == ["more than 1 paths were read; the rest are not kept"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "flag"),
+    [
+        (["vault-audit", "--log", "a.log", "--region", "us-east-1"], "--region"),
+        (["vault-audit", "--log", "a.log", "--profile", "prod"], "--profile"),
+        (["vault-audit", "--log", "a.log", "--pause", "5"], "--pause"),
+        (["gcp-secrets", "--region", "europe-west1"], "--region"),
+        (["vault-kv", "--location", "l"], "--location"),
+        (["aws-secrets", "--max-requests", "5"], "--max-requests"),
+        (["github-actions-secrets", "--mount", "m"], "--mount"),
+    ],
+)
+def test_an_option_of_another_kind_is_refused_before_anything_is_asked(tmp_path, capfd, argv, flag):
+    out = tmp_path / "x.json"
+    assert main(["probe", *argv, "--out", str(out)]) == 1
+    assert f"{flag} is not an option of probe {argv[0]}" in capfd.readouterr().err
+    assert not out.exists()
+
+
+def test_region_and_all_regions_are_not_given_together(tmp_path, capfd):
+    argv = ["probe", "aws-secrets", "--region", "us-east-1", "--all-regions"]
+    assert main([*argv, "--out", str(tmp_path / "x.json")]) == 1
+    assert "give one" in capfd.readouterr().err
+
+
+def test_a_record_is_never_written_over_the_log_it_reads(tmp_path, capfd):
+    log = tmp_path / "audit.log"
+    log.write_text('{"type": "response"}\n')
+    link = tmp_path / "again.log"
+    link.hardlink_to(log)
+
+    for out in (log, link, tmp_path / "." / "audit.log"):
+        assert main(["probe", "vault-audit", "--log", str(log), "--out", str(out)]) == 1
+        assert "names the same file as --log" in capfd.readouterr().err
+        assert log.read_text() == '{"type": "response"}\n'
