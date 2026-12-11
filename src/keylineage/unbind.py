@@ -252,6 +252,12 @@ def patch(root: str, document: dict, names: Sequence[str] = ()) -> tuple[str, li
             header.append(f"  {rel}:{start + 1}  {name}  ({node})")
         # Each removal was checked alone, and none overlaps another: together they remove those bindings and nothing else.
         kept = [line for number, line in enumerate(lines) if number not in gone]
-        diffs.append("".join(difflib.unified_diff(lines, kept, f"a/{rel}", f"b/{rel}")))
+        # A last line with no newline gets the marker `git apply` needs, or the next header is glued onto it.
+        diffs.append(
+            "".join(
+                line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
+                for line in difflib.unified_diff(lines, kept, f"a/{rel}", f"b/{rel}")
+            )
+        )
     text = "\n".join(header) + "\n\n" + "".join(diffs) if diffs else ""
     return text, [bounded(line) for line in refused]
