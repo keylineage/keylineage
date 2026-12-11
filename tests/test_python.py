@@ -1946,3 +1946,42 @@ def test_azure_entra_token_provider_default_cred_and_edge_cases(tmp_path):
         "env:.:AZURE_CLIENT_SECRET",
         "azure-scope:https://management.azure.com/.default",
     ) in sent_pairs
+
+
+# --- Expressions that nest or refer to themselves without end -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import os\nX = 'a' + " + " + ".join(["y"] * 1000) + "\nk = os.environ['KEY']\n",
+        "import os\nX = 'a' + f" + "()" * 1000 + "\nk = os.environ['KEY']\n",
+        "import os\nX = 'a' + (" + "f()" + " + y" * 400 + ")\nk = os.environ['KEY']\n",
+        "import os\nfrom azure.identity import ClientSecretCredential\n"
+        "cred = ClientSecretCredential(tenant_id='11111111-1111-1111-1111-111111111111',"
+        " client_id='22222222-2222-2222-2222-222222222222', client_secret=os.environ['S'])\n"
+        "scopes = [scopes]\ncred.get_token(scopes)\n",
+        "import os\nfrom azure.identity import ClientSecretCredential\n"
+        "cred = ClientSecretCredential(tenant_id='11111111-1111-1111-1111-111111111111',"
+        " client_id='22222222-2222-2222-2222-222222222222', client_secret=os.environ['S'])\n"
+        "x = [y]\ny = [x]\ncred.get_token(x)\n",
+    ],
+)
+def test_expressions_without_a_bottom_do_not_stop_the_scan(tmp_path, code):
+    (tmp_path / "app.py").write_text(code, encoding="utf-8")
+    document = scan(str(tmp_path))
+
+    assert document["nodes"] is not None
+
+
+def test_a_long_concatenation_is_still_flattened_below_the_limit():
+    tree = python_reader.ast.parse("'a' + b + c + d", mode="eval").body
+    pieces = python_reader._flatten_string_expr(tree)
+    assert pieces is not None and pieces[0] == "a" and len(pieces) == 4
+
+
+def test_the_name_of_an_expression_is_found_through_calls():
+    def name(code: str) -> str:
+        return python_reader._expr_name(python_reader.ast.parse(code, mode="eval").body)
+
+    assert [name("a"), name("a.b()()"), name("a['k']()"), name("1")] == ["a", "b", "k", ""]
