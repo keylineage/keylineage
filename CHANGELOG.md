@@ -52,6 +52,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Roots**: a loose file (outside any repository) that two unnamed roots both hold is refused, naming the roots, as a repository two roots give already was. Before, the file was read from the last root only and the other was dropped without a word.
 - **`scan`**: `--json` naming the same file as a `--probe` record (or `--copies` file), by the same path, a second name or a link, is refused before anything is read, where the graph replaced the record.
 - **`link`**: with two AWS probes or two Vault probes, a `keylineage-credential` tag now lands on the entry as it is named in the graph (`aws-sm:[ACCOUNT/REGION]NAME`, `vault:[SERVER][MOUNT]PATH`). Before, the `copy-of` edge started at an id that is not a node, and the audit counted the credential's real copies as seen by no probe.
+- **`link`**: with two AWS probes, a secret referenced by its full ARN is placed in the account the ARN names, and no longer gets an `account-not-stated` gap saying nothing says which account it reads.
 
 ### Changed
 - **`--policy` is optional on `naming check`, `naming plan` and `naming purgeable`** (PR #83): without it the built-in default policy is used (`PROVIDER__INSTANCE__ROLE`, with an optional `__SUB_CATEGORY`), and stderr says so. A `--policy` path that does not exist is still an error.

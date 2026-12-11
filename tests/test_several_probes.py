@@ -127,6 +127,17 @@ def test_a_credential_tag_lands_on_the_scoped_entry_with_two_vault_servers(tmp_p
     assert len(copies) == 2 and set(copies) <= ids
 
 
+def test_a_reference_by_full_arn_names_its_account(tmp_path):
+    arn = entry("old/forgotten", DEV)["arn"]
+    files = {"app.py": READ.format(arn)}
+    document = scan(tree(tmp_path, files), probes=[aws(PROD), aws(DEV, "old/forgotten")])
+
+    assert not any(
+        kind == "account-not-stated" for _, found in gaps(document).items() for kind, _ in found
+    )
+    assert joined(document, f"aws-sm:{arn}") == [f"aws-sm:[{DEV}/us-east-1]old/forgotten"]
+
+
 def test_held_in_one_account_and_not_the_other_is_not_known_never_dead_or_broken(tmp_path):
     document = scan(tree(tmp_path), probes=[aws(PROD, "app/db"), aws(DEV)])
     ((kind, detail),) = gaps(document)["aws-sm:app/db"]

@@ -1363,6 +1363,19 @@ def _apply_several(
             }
             if found:  # an account no probe is of places it nowhere: every probe says what it has
                 by_account[edge.dst] |= found
+    placed: set[str] = set()  # references whose own text names the account
+    if kind == "aws-secrets":
+        # A reference written as the secret's full ARN names its account, as a read CloudTrail saw does.
+        for node in references:
+            arn = _SECRET_ARN.fullmatch(str(dict(node.attrs).get("secret_id", "")))
+            found = {
+                at
+                for at, probe in enumerate(probes)
+                if arn is not None and str(probe.get("account", "")) == arn[2]
+            }
+            if found:
+                by_account[node.id] |= found
+                placed.add(node.id)
     for node in references:
         means: dict[int, bool] = dict.fromkeys(by_account.get(node.id, set()), True)
         # A reference placed by nothing at all (no file, no account) means every probe of its kind.
@@ -1377,7 +1390,8 @@ def _apply_several(
                 None,
             )
             if which is None:
-                means |= {at: means.get(at, False) for at in range(len(probes))}
+                if node.id not in placed:
+                    means |= {at: means.get(at, False) for at in range(len(probes))}
             else:
                 means[which] = True
         meant[node.id] = means
