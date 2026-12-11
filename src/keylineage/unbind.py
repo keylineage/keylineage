@@ -75,7 +75,11 @@ def _parent(lines: list[str], start: int, end: int) -> tuple[int, int]:
     after = end
     while after < len(lines) and _blank(lines[after]):
         after += 1
-    if after < len(lines) and _indent(lines[after]) > column:
+    if after < len(lines) and (
+        _indent(lines[after]) > column
+        # An indentless list (`- name:` at the key's own column): a next item at that column is another child.
+        or (_indent(lines[after]) == column and lines[after].lstrip().startswith("-"))
+    ):
         return start, end  # another child follows
     return above, end
 
@@ -126,6 +130,15 @@ def _parsed(text: str) -> list | None:
         return list(yaml.safe_load_all(text)) or [None]
     except yaml.YAMLError:
         return None
+
+
+def _nulls(node: object) -> int:
+    """How many keys of a parsed document hold nothing (`key:` alone), at any depth."""
+    if isinstance(node, dict):
+        return sum(value is None or _nulls(value) for value in node.values())
+    if isinstance(node, list):
+        return sum(_nulls(item) for item in node)
+    return 0
 
 
 def _removal(text: str, line: int, name: str, kind: str) -> tuple[int, int] | str:
@@ -242,6 +255,7 @@ def patch(root: str, document: dict, names: Sequence[str] = ()) -> tuple[str, li
     for rel, removals in sorted(by_file.items()):
         lines = texts[rel].splitlines(keepends=True)
         gone: set[int] = set()
+        taken: list[tuple[int, str, str]] = []
         for start, end, name, node in sorted(removals):
             if gone & set(range(start, end)):
                 refused.append(
@@ -249,9 +263,23 @@ def patch(root: str, document: dict, names: Sequence[str] = ()) -> tuple[str, li
                 )
                 continue
             gone |= set(range(start, end))
-            header.append(f"  {rel}:{start + 1}  {name}  ({node})")
-        # Each removal was checked alone, and none overlaps another: together they remove those bindings and nothing else.
+            taken.append((start, name, node))
+        # Each removal was checked alone, and none overlaps another: but together they may empty a list's key.
         kept = [line for number, line in enumerate(lines) if number not in gone]
-        diffs.append("".join(difflib.unified_diff(lines, kept, f"a/{rel}", f"b/{rel}")))
+        before, after = _parsed(texts[rel]), _parsed("".join(kept))
+        if after is None or _nulls(after) > _nulls(before):
+            refused.extend(
+                f"{rel}:{start + 1} {name} ({node}): not patched: together the removals in the file leave a key empty"
+                for start, name, node in taken
+            )
+            continue
+        header.extend(f"  {rel}:{start + 1}  {name}  ({node})" for start, name, node in taken)
+        # A last line with no newline gets the marker `git apply` needs, or the next header is glued onto it.
+        diffs.append(
+            "".join(
+                line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
+                for line in difflib.unified_diff(lines, kept, f"a/{rel}", f"b/{rel}")
+            )
+        )
     text = "\n".join(header) + "\n\n" + "".join(diffs) if diffs else ""
     return text, [bounded(line) for line in refused]

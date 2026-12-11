@@ -22,7 +22,7 @@ It reports three kinds of finding, and `--kind` narrows the list (it may be repe
 | `not-in-store` | A reference names a store entry that the store, as a `--probe` record shows, does not hold. Needs a probe. |
 | `bound-not-named` | A binding that nothing names: a variable a workload or workflow sets to a store entry, which no code reads. |
 
-A finding is one the change *makes*. One that the base already had is not reported. Each kind is
+A finding is one the change *makes*. One that the base already had is not reported. The base is read at the point where the change left it (the merge-base of `--base` and `HEAD`), so what the base has changed since is not counted against the change; when no common ancestor is found, as in a shallow clone, `--base` itself is read. Each kind is
 filed as the audit files it: `no-binding-read` under not known, `not-in-store` under broken
 references, `bound-not-named` under dead candidates.
 The comment also says when the change adds other broken references than these three kinds.

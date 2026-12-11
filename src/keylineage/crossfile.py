@@ -15,7 +15,7 @@ the client's key to the operation it names, and a route of ours that makes the c
   import starts at the package of the file that makes it: "One leading dot means the current
   package where the module making the import exists. Two dots means up one package level." An
   absolute import is searched for on `sys.path`, which no file states: so it is looked for under
-  each folder above the importing file, nearest first, and failing that anywhere in the
+  each folder above the importing file, and failing that anywhere in the
   repository, and it is resolved only where one module answers. `from package import name`
   takes an attribute of the package, and otherwise its submodule: "check if the imported module
   has an attribute by that name; if not, attempt to import a submodule with that name".
@@ -105,7 +105,7 @@ class _Tree:
         self.files: dict[str, set[str]] = defaultdict(set)
         self.folders: dict[str, set[str]] = defaultdict(
             set
-        )  # each folder that holds a file read, at any depth
+        )  # each folder that holds a Python file, at any depth
         # By repository and a module's last name: each place a Python module of that name is, with no extension.
         self.modules_named: dict[tuple[str, str], set[str]] = defaultdict(set)
         for repository, rel in facts.file_words:
@@ -113,7 +113,7 @@ class _Tree:
             folder = posixpath.dirname(rel)
             if rel.endswith(".py") and posixpath.basename(rel) != "__init__.py":
                 self.modules_named[(repository, posixpath.basename(rel)[:-3])].add(rel[:-3])
-            while folder and folder not in self.folders[repository]:
+            while rel.endswith(".py") and folder and folder not in self.folders[repository]:
                 self.folders[repository].add(folder)
                 self.modules_named[(repository, posixpath.basename(folder))].add(folder)
                 folder = posixpath.dirname(folder)
@@ -142,15 +142,19 @@ class _Tree:
                     return []  # above the tree: no file of it
                 folder = posixpath.dirname(folder)
             return [posixpath.join(folder, path) if path else folder]
-        # Under each folder above the importing file, nearest first: what `sys.path` most often holds. Only the
-        # repository's own files are looked among, so a folder above the repository holds none of them.
+        # Under each folder above the importing file: what `sys.path` may hold, which no file states (the folder
+        # of a script, or the one `python -m` is run from). Where more than one answers, it is not one module. Only
+        # the repository's own files are looked among, so a folder above the repository holds none of them.
+        above = []
         while True:
             found = posixpath.join(folder, path)
             if self.is_module(repository, found):
-                return [found]
+                above.append(found)
             if not folder:
                 break
             folder = posixpath.dirname(folder)
+        if above:
+            return above
         # Nowhere above the file: each module of that name in the repository, a file or a folder.
         named = self.modules_named.get((repository, posixpath.basename(path)), ())
         return sorted(found for found in named if found.endswith(f"/{path}"))
@@ -166,7 +170,8 @@ class _Tree:
         self, repository: str, path: str, name: str, call: tuple[str, ...], hops: int
     ) -> Found | str | None:
         """What a name imported from a Python module is: a client the module makes, one it hands on, or one a submodule makes."""
-        for file in (f"{path}.py", f"{path}/__init__.py"):
+        # A package is found before a module file of its name.
+        for file in (f"{path}/__init__.py", f"{path}.py"):
             made = self.made.get((repository, file), {})
             if name in made:
                 return made[name], call
@@ -175,8 +180,9 @@ class _Tree:
             for module, other in self.facts.handed_on.get((repository, file), {}).get(name, ()):
                 return self.find(repository, file, "python", module, other, call, hops - 1)
         # Not an attribute of the module: its submodule of that name, as the import statement tries next.
-        sub = self.made.get((repository, f"{path}/{name}.py"), {}) | self.made.get(
-            (repository, f"{path}/{name}/__init__.py"), {}
+        inner = posixpath.join(path, name)
+        sub = self.made.get((repository, f"{inner}.py"), {}) | self.made.get(
+            (repository, f"{inner}/__init__.py"), {}
         )
         return (sub[call[0]], call[1:]) if name and call and call[0] in sub else None
 
@@ -1024,7 +1030,7 @@ class _FixpointSolver:
                     keys.append((how, item))
             elif err:
                 errors.append((err, f"{how}=...)"))
-            elif arg.dynamic or any(s.kind == "computed" for s in arg.sources):
+            elif arg.dynamic or arg.refs or any(s.kind == "computed" for s in arg.sources):
                 errors.append(
                     ("the key passed here is computed or comes from further away", f"{how}=...)")
                 )

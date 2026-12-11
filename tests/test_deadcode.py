@@ -536,3 +536,53 @@ def test_audit_reports_read_not_used_under_dead_candidates_and_clean_plan_refuse
         PlanError, match="still referenced by dead code or an unused workflow binding"
     ):
         plan(document, ["aws-secret:prod/old"])
+
+
+# --- Constructs where the value is used outside the plain identifier count --------------------
+
+
+@pytest.mark.parametrize(
+    ("rel", "code"),
+    [
+        (
+            "app.py",
+            "import os\n\ndef init():\n    global API_TOKEN\n    API_TOKEN = os.environ['API_TOKEN']\n",
+        ),
+        (
+            "app.py",
+            "import os\n\ndef outer():\n    token = os.environ['API_TOKEN']\n"
+            "    def inner():\n        nonlocal token\n        token = 'x'\n    return inner\n",
+        ),
+        (
+            "app.js",
+            "const apiKey = process.env.STRIPE_API_KEY;\nmodule.exports = { apiKey };\n",
+        ),
+        (
+            "app.ts",
+            "export function run() {\n  const token = process.env.API_TOKEN;\n"
+            "  return makeClient({ token });\n}\n",
+        ),
+        (
+            "main.rs",
+            'pub fn run() {\n    let api_token = std::env::var("API_TOKEN").unwrap();\n'
+            '    println!("Bearer {api_token:>4}");\n}\n',
+        ),
+        ("run.sh", 'PGPASSWORD="$DB_PASSWORD" psql -c "select 1"\n'),
+    ],
+)
+def test_a_value_used_by_global_shorthand_inline_format_or_command_prefix_is_not_dead(
+    rel: str, code: str
+):
+    facts = Facts()
+    deadcode.analyze_file(rel, code, ".", facts)
+    assert facts.dead_reads == []
+
+
+def test_an_unused_rust_local_is_still_dead_when_a_format_string_only_escapes_its_braces():
+    code = (
+        'pub fn run() {\n    let api_token = std::env::var("API_TOKEN").unwrap();\n'
+        '    println!("{{api_token}}");\n}\n'
+    )
+    facts = Facts()
+    deadcode.analyze_file("main.rs", code, ".", facts)
+    assert [d.detail for d in facts.dead_reads] == ["assigned to unused local variable api_token"]

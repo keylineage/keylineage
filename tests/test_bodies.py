@@ -633,3 +633,39 @@ def exercise_edges(param_dict, cond, dyn_env, p1, p2):
     assert ("A_DUP_SECRET", "endpoint:GET:api.github.com/u3") in pairs
     assert ("A_UNINIT_GLOBAL", "endpoint:GET:api.github.com/u4") in pairs
     assert ("A_METHOD_SECRET", "endpoint:GET:api.github.com/method") in pairs
+
+
+@pytest.mark.parametrize(
+    ("call", "through"),
+    [
+        (
+            'requests.post(URL, {"client_secret": os.environ["OAUTH_SECRET"]})',
+            "requests.post(data[client_secret]",
+        ),
+        (
+            'requests.get(URL, {"client_secret": os.environ["OAUTH_SECRET"]})',
+            "requests.get(params[client_secret]",
+        ),
+        (
+            'requests.post(URL, None, {"client_secret": os.environ["OAUTH_SECRET"]})',
+            "requests.post(json[client_secret]",
+        ),
+        (
+            'requests.request("POST", URL, None, {"client_secret": os.environ["OAUTH_SECRET"]})',
+            "requests.request(data[client_secret]",
+        ),
+    ],
+)
+def test_python_reads_a_key_in_a_body_written_by_position(tmp_path, call, through):
+    code = f'import os\nimport requests\nURL = "{TOKEN_URL}"\n{call}\n'
+    document = scanned(tmp_path, code, "app.py")
+    assert [s[2] for s in sent(document)] == [through]
+
+
+def test_python_reads_a_header_written_by_position(tmp_path):
+    code = (
+        "import os\nimport requests\n"
+        f'requests.Session().request("GET", "{TOKEN_URL}", None, None, {{"Authorization": os.environ["HC_TOKEN"]}})\n'
+    )
+    document = scanned(tmp_path, code, "app.py")
+    assert [s[2] for s in sent(document)] == ["requests.Session().request(headers[Authorization]"]
