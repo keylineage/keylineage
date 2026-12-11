@@ -1909,7 +1909,7 @@ def _wget(script: _Script, command: Syntax, bindings: _Bindings) -> None:
                 given.append(
                     (f"wget --header {header}", val, said.split(":", 1)[1] if ":" in said else "")
                 )
-        elif flag in ("--http-password", "--password", "--http-user", "--user") and val is not None:
+        elif flag in ("--http-password", "--password") and val is not None:
             given.append((f"wget {flag}", val, said))
         elif flag == "--method" and val is not None:
             method = said.upper() if said.isalpha() else ""
