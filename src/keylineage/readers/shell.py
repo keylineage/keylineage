@@ -821,7 +821,7 @@ def _cmd_sub_sources(cmd_sub: Syntax) -> tuple[list[str], list[Node]]:
     inner = cmd_sub.named_children[0]
     first = inner.named_children[0] if inner.type == "pipeline" and inner.named_children else inner
     redirects = _redirect_nodes(first)
-    if first.type == "redirected_statement" and first.child_by_field_name("body") is not None:
+    if first.type == "redirected_statement":
         body = first.child_by_field_name("body")
         if body is None:
             return [], []
@@ -917,9 +917,7 @@ class _Bindings:
                     continue
                 seen.add(dep)
                 if dep not in self.made:
-                    node = env(repository, dep)
-                    if node not in found:
-                        found.append(node)
+                    found.append(env(repository, dep))
                 else:
                     work.append((dep, depth + 1))
         return found
@@ -946,10 +944,7 @@ class _Bindings:
 
     def resolve_store_nodes(self, value: Syntax) -> list[Node]:
         """Resolve any store `Node`s flowing into `value` (directly or via script variables)."""
-        found: list[Node] = []
-        for entry in _embedded_store_entries(value):
-            if entry not in found:
-                found.append(entry)
+        found = _embedded_store_entries(value)
         for exp in _direct_expansions(value):
             var_name, kind = _name_of(exp)
             if var_name and kind != "computed":
@@ -1069,8 +1064,6 @@ def _collect_bindings(root: Syntax, made: set[str]) -> _Bindings:
                 if targets:
                     vnodes, stdin_store, penv = _stdin_sources(node)
                     for tgt in targets:
-                        if tgt not in made:
-                            continue
                         if stdin_store is not None:
                             store_deps.setdefault(tgt, set()).add(stdin_store)
                         if penv is not None and penv != tgt and penv not in SHELL_OWN:
@@ -1135,7 +1128,7 @@ def _stdin_sources(command: Syntax) -> tuple[list[Syntax], Node | None, str | No
     stages = parent.named_children
     try:
         idx = stages.index(command)
-    except ValueError:
+    except ValueError:  # pragma: no cover - a pipeline's stage is always one of its children
         return [], None, None
     j = idx - 1
     while j >= 0:
@@ -1191,7 +1184,7 @@ def _stdin_sources(command: Syntax) -> tuple[list[Syntax], Node | None, str | No
             j -= 1
             continue
         return [], None, None
-    return [], None, None
+    return [], None, None  # pragma: no cover - `j` never goes below 0 inside the loop
 
 
 def _emit_key_send(
@@ -1827,7 +1820,7 @@ def _cli_sink(script: _Script, command: Syntax, bindings: _Bindings) -> None:
                 )
         return
 
-    if tool == "mysql":
+    if tool == "mysql":  # pragma: no branch - the last of the tools `_CLI_SINKS` names
         pass_args = []
         db_host = ""
         idx = 0
@@ -2075,7 +2068,7 @@ def _url_creds(script: _Script, command: Syntax, bindings: _Bindings) -> None:
         scheme_offset = raw_full.find("://") + 3
         auth_end = scheme_offset + len(authority)
         at_pos = raw_full.rfind("@", scheme_offset, auth_end)
-        if at_pos == -1:
+        if at_pos == -1:  # pragma: no cover - the authority held an `@`, so it is in range
             continue
         colon_pos = raw_full.find(":", scheme_offset, at_pos)
         cred_start = (colon_pos + 1) if colon_pos != -1 else scheme_offset
@@ -2702,22 +2695,14 @@ def _exported(script: _Script, declaration: Syntax, bindings: _Bindings) -> None
             )
 
 
-def _bound_store_entry(value: Syntax | None) -> Node | None:
-    """If `value` is `$(store-tool ...)` (optionally quoted, redirected, or piped), return its single store entry."""
-    if value is None:
-        return None
-    if (
-        value.type == "string"
-        and len(value.named_children) == 1
-        and value.named_children[0].type == "command_substitution"
-    ):
-        value = value.named_children[0]
-    if value.type != "command_substitution" or len(value.named_children) != 1:
+def _bound_store_entry(value: Syntax) -> Node | None:
+    """If the command substitution `value` is `$(store-tool ...)` (optionally redirected or piped), return its single store entry."""
+    if len(value.named_children) != 1:
         return None
     inner = value.named_children[0]
     if inner.type == "pipeline" and inner.named_children:
         inner = inner.named_children[0]
-    if inner.type == "redirected_statement" and inner.child_by_field_name("body") is not None:
+    if inner.type == "redirected_statement":
         body = inner.child_by_field_name("body")
         if body is None:
             return None
@@ -2849,7 +2834,9 @@ def _read_tree(script: _Script, data: bytes) -> None:
                 _store_read(script, node)
             if cmd_name not in ("echo", "printf"):
                 _url_creds(script, node, bindings)
-            if node.child_by_field_name("name") is not None:
+            if (
+                node.child_by_field_name("name") is not None
+            ):  # pragma: no branch - a command is named
                 _cmd_env_sinks(script, node, bindings)
                 _assigned(script, node, "for one command:", bindings)
         if node.type == "declaration_command":
