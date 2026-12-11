@@ -84,6 +84,40 @@ AUDIT_FORMATS = ("text", "json", "sarif", "csv", "otel")
 EVIDENCE_FORMATS = ("json", "csv", "otel")
 
 MAX_GRAPH_BYTES = 256 * 1024 * 1024
+
+# The kinds of probe that take each option, by its name in the parsed arguments: any other kind is refused one.
+_ALL_ASKED = (
+    probe_module.KIND,
+    vault_probe.KIND,
+    github_probe.KIND,
+    aws_probe.KIND,
+    azure_probe.KIND,
+    azure_entra_probe.KIND,
+    gcp_probe.KIND,
+    aws_reads.KIND,
+)
+_PROBE_OPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "pause": ("--pause", _ALL_ASKED),
+    "workspace": ("--workspace", (probe_module.KIND,)),
+    "max_scopes": ("--max-scopes", (probe_module.KIND,)),
+    "server": ("--server", (vault_probe.KIND,)),
+    "mount": ("--mount", (vault_probe.KIND,)),
+    "metadata": ("--metadata", (vault_probe.KIND,)),
+    "max_requests": ("--max-requests", (vault_probe.KIND, github_probe.KIND)),
+    "host": ("--host", (github_probe.KIND,)),
+    "profile": ("--profile", (probe_module.KIND, aws_probe.KIND, aws_reads.KIND)),
+    "max_vaults": ("--max-vaults", (azure_probe.KIND,)),
+    "max_apps": ("--max-apps", (azure_entra_probe.KIND,)),
+    "region": ("--region", (aws_probe.KIND, aws_reads.KIND)),
+    "all_regions": ("--all-regions", (aws_probe.KIND, aws_reads.KIND)),
+    "days": ("--days", (aws_reads.KIND,)),
+    "max_events": ("--max-events", (aws_reads.KIND,)),
+    "log": ("--log", (vault_audit.KIND,)),
+    "project": ("--project", (gcp_probe.KIND,)),
+    "location": ("--location", (gcp_probe.KIND,)),
+    "repository": ("--repository", (github_probe.KIND,)),
+    "inventory": ("--inventory", (github_probe.KIND,)),
+}
 # Why a run's log cannot be opened, said plainly: what is at its place is not a file to append to.
 NOT_A_LOG = {
     errno.ELOOP: "it is a link, which is not followed",
@@ -634,41 +668,6 @@ def _aws_profile(args: argparse.Namespace) -> tuple[str, str]:
     if os.environ.get("AWS_PROFILE"):
         return os.environ["AWS_PROFILE"], "AWS_PROFILE"
     return "default", "default"
-
-
-# The kinds of probe that take each option, by its name in the parsed arguments: any other kind is refused one.
-_ALL_ASKED = (
-    probe_module.KIND,
-    vault_probe.KIND,
-    github_probe.KIND,
-    aws_probe.KIND,
-    azure_probe.KIND,
-    azure_entra_probe.KIND,
-    gcp_probe.KIND,
-    aws_reads.KIND,
-)
-_PROBE_OPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "pause": ("--pause", _ALL_ASKED),
-    "workspace": ("--workspace", (probe_module.KIND,)),
-    "max_scopes": ("--max-scopes", (probe_module.KIND,)),
-    "server": ("--server", (vault_probe.KIND,)),
-    "mount": ("--mount", (vault_probe.KIND,)),
-    "metadata": ("--metadata", (vault_probe.KIND,)),
-    "max_requests": ("--max-requests", (vault_probe.KIND, github_probe.KIND)),
-    "host": ("--host", (github_probe.KIND,)),
-    "profile": ("--profile", (probe_module.KIND, aws_probe.KIND, aws_reads.KIND)),
-    "max_vaults": ("--max-vaults", (azure_probe.KIND,)),
-    "max_apps": ("--max-apps", (azure_entra_probe.KIND,)),
-    "region": ("--region", (aws_probe.KIND, aws_reads.KIND)),
-    "all_regions": ("--all-regions", (aws_probe.KIND, aws_reads.KIND)),
-    "days": ("--days", (aws_reads.KIND,)),
-    "max_events": ("--max-events", (aws_reads.KIND,)),
-    "log": ("--log", (vault_audit.KIND,)),
-    "project": ("--project", (gcp_probe.KIND,)),
-    "location": ("--location", (gcp_probe.KIND,)),
-    "repository": ("--repository", (github_probe.KIND,)),
-    "inventory": ("--inventory", (github_probe.KIND,)),
-}
 
 
 def _own_options(args: argparse.Namespace) -> None:
