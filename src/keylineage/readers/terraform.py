@@ -1357,7 +1357,7 @@ def _read(
             continue
         for key, instance in _instances(values, block)[0]:  # each instance writes its own entry
             values.instance = instance
-            written = _Entry(values, block, repository).node()
+            written = _Entry(values, block, repository, repositories).node()
             for argument in WRITES[block.labels[0]]:
                 expression = block.attributes.get(argument)
                 for source in (
@@ -1374,7 +1374,7 @@ def _read(
                             bounded(f"{block.labels[0]}.{block.labels[1]}{key}.{argument}"),
                         ),
                     )
-    _azure_entra(values, module, repository, facts)
+    _azure_entra(values, module, repository, facts, repositories)
 
 
 def _tf_ref(values: _Values, block: _Block, expression: Syntax) -> tuple[_Block, str] | None:
@@ -1466,7 +1466,13 @@ def _emit_tf_permission(
         )
 
 
-def _azure_entra(values: _Values, module: _Module, repository: str, facts: Facts) -> None:
+def _azure_entra(
+    values: _Values,
+    module: _Module,
+    repository: str,
+    facts: Facts,
+    repositories: tuple[str, ...],
+) -> None:
     """Extract Entra app secrets stored in TF, Entra Graph/API permissions, and Azure RBAC roles."""
     for block in module.blocks:
         if block.kind != "resource" or len(block.labels) != 2:
@@ -1475,7 +1481,7 @@ def _azure_entra(values: _Values, module: _Module, repository: str, facts: Facts
         if kind in WRITES:
             for _, instance in _instances(values, block)[0]:
                 values.instance = instance
-                written = _Entry(values, block, repository).node()
+                written = _Entry(values, block, repository, repositories).node()
                 if written is None:
                     continue
                 for argument in WRITES[kind]:

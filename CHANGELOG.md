@@ -53,6 +53,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`scan`**: `--json` naming the same file as a `--probe` record (or `--copies` file), by the same path, a second name or a link, is refused before anything is read, where the graph replaced the record.
 - **`link`**: with two AWS probes or two Vault probes, a `keylineage-credential` tag now lands on the entry as it is named in the graph (`aws-sm:[ACCOUNT/REGION]NAME`, `vault:[SERVER][MOUNT]PATH`). Before, the `copy-of` edge started at an id that is not a node, and the audit counted the credential's real copies as seen by no probe.
 - **`link`**: with two AWS probes, a secret referenced by its full ARN is placed in the account the ARN names, and no longer gets an `account-not-stated` gap saying nothing says which account it reads.
+- **Terraform reader**: the `copied-from` edge of a GitHub Actions secret (and of an Entra application secret) written for a repository the scan also holds starts at the same id as the `manages` edge (`gh-secret:repos/app:NAME`), where it started at an id that is not a node.
 
 ### Changed
 - **`--policy` is optional on `naming check`, `naming plan` and `naming purgeable`** (PR #83): without it the built-in default policy is used (`PROVIDER__INSTANCE__ROLE`, with an optional `__SUB_CATEGORY`), and stderr says so. A `--policy` path that does not exist is still an error.

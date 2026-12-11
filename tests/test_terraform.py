@@ -770,3 +770,32 @@ resource "azurerm_key_vault_access_policy" "empty_perms" {
         "allows",
         "host:edge-sb.servicebus.windows.net",
     ) in edges
+
+
+def test_a_github_secret_for_a_scanned_repository_has_one_id_on_both_edges(tmp_path):
+    made = (
+        'resource "github_actions_secret" "s" {\n  repository = "app"\n  secret_name = "DB_PASSWORD"\n'
+        "  plaintext_value = data.aws_secretsmanager_secret_version.db.secret_string\n}\n"
+    )
+    document = scan(
+        write_tree(
+            tmp_path / "tree",
+            {
+                "repos/app/.git/HEAD": "",
+                "repos/app/app.py": "x = 1\n",
+                "repos/infra/.git/HEAD": "",
+                "repos/infra/main.tf": READS + made,
+                "repos/infra/locals.tf": LOCALS,
+            },
+        )
+    )
+
+    ids = {node["id"] for node in document["nodes"]}
+    (copy,) = [
+        e
+        for e in document["edges"]
+        if e["kind"] == "copied-from" and e["src"].startswith("gh-secret:")
+    ]
+    (manages,) = [e for e in document["edges"] if e["dst"].startswith("gh-secret:")]
+    assert copy["src"] == manages["dst"] == "gh-secret:repos/app:DB_PASSWORD"
+    assert copy["src"] in ids
