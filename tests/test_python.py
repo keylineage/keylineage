@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import time
 import warnings
 from pathlib import Path
@@ -2020,3 +2021,26 @@ def test_the_name_of_an_expression_is_found_through_calls():
         return python_reader._expr_name(python_reader.ast.parse(code, mode="eval").body)
 
     assert [name("a"), name("a.b()()"), name("a['k']()"), name("1")] == ["a", "b", "k", ""]
+
+
+def test_a_chain_of_names_bound_many_times_is_traced_in_linear_work(tmp_path, monkeypatch):
+    names = "abcdefg"
+    lines = ["import os", "from openai import OpenAI", 'a = os.environ["KEY"]']
+    for previous, name in itertools.pairwise(names):
+        lines += [f"{name} = {previous}"] * 10
+    lines.append(f"client = OpenAI(api_key={names[-1]})")
+    (tmp_path / "app.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    calls = 0
+    original = python_reader._follow_all
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(python_reader, "_follow_all", counting)
+    document = scan(str(tmp_path))
+
+    assert node_ids(document, "env") == ["env:.:KEY"]
+    assert calls < 1000, f"{calls} traces"
