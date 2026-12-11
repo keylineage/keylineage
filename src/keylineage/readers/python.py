@@ -374,6 +374,15 @@ _TOKEN_RESPONSE_KEYS = frozenset(
 )
 # where a call's body is given, by keyword: a form, or JSON
 BODIES = ("data", "json")
+# where `requests` takes these arguments when they are written without their names, by the call's name
+_POSITIONS: dict[str, dict[str, int]] = {
+    "get": {"params": 1},
+    "post": {"data": 1, "json": 2},
+    "put": {"data": 1},
+    "patch": {"data": 1},
+    "request": {"params": 2, "data": 3, "headers": 4},
+    "Request": {"headers": 2, "data": 4, "params": 5},
+}
 # what makes a group of routes, and the argument that puts a path in front of each
 ROUTERS = {"APIRouter": "prefix", "Blueprint": "url_prefix"}
 DEPENDS = ("Depends", "Security")
@@ -1902,17 +1911,27 @@ def _body_keys(
     return found
 
 
+def _positions(call: ast.Call) -> dict[str, int]:
+    func = call.func
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+    return _POSITIONS.get(name, {})
+
+
+def _header_argument(call: ast.Call) -> ast.expr | None:
+    return _argument(call, "headers", _positions(call).get("headers"))
+
+
 def _keys_in(f: _File, call: ast.Call, scope: _Scope) -> list[tuple[str, ast.expr, _Scope]]:
     """The keys one call carries itself: in `headers`, `params`, body (`data=`, `json=`), and `auth=`."""
     at_line = getattr(call, "lineno", None)
     found: list[tuple[str, ast.expr, _Scope]] = []
-    for name, value, value_scope in _dict_items(
-        f, _argument(call, "headers"), scope, at_line=at_line
-    ):
+    positions = _positions(call)
+    for name, value, value_scope in _dict_items(f, _header_argument(call), scope, at_line=at_line):
         if is_key_header(name):
             found.append((f"headers[{name}]", value, value_scope))
     for argument in ("params", *BODIES):
-        found.extend(_body_keys(f, argument, _argument(call, argument), scope, at_line))
+        written = _argument(call, argument, positions.get(argument))
+        found.extend(_body_keys(f, argument, written, scope, at_line))
     found.extend(_auth_keys(f, _argument(call, "auth"), scope))
     return found
 
@@ -2112,7 +2131,7 @@ def _record_session_use(
             method = method_text if _METHOD.fullmatch(method_text) else "*"
         at_line = getattr(node, "lineno", 1)
         url_text, in_query = _url(f, _argument(node, "url", 1 if by_argument else 0), scope)
-        headers_expr = _argument(node, "headers")
+        headers_expr = _header_argument(node)
         opaque_headers = not _dict_resolved(f, headers_expr, scope, at_line=at_line)
         opaque_auth = _opaque_auth(f, node, scope)
         form = SessionCallForm(
@@ -2156,7 +2175,7 @@ def _http(
         session.keys_at(at_line, scope) if session else ([], False, False)
     )
     carried = [*sess_keys, *_keys_in(f, node, scope)]
-    headers_expr = _argument(node, "headers")
+    headers_expr = _header_argument(node)
     opaque_headers = sess_op_h or not _dict_resolved(f, headers_expr, scope, at_line=at_line)
     opaque_auth = sess_op_a or _opaque_auth(f, node, scope)
     _http_emit(
@@ -2990,7 +3009,7 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                 _argument(node, "url", 1),
                 scope,
                 _keys_in(f, node, scope),
-                opaque_headers=not _dict_resolved(f, _argument(node, "headers"), scope),
+                opaque_headers=not _dict_resolved(f, _header_argument(node), scope),
                 opaque_auth=_opaque_auth(f, node, scope),
             )
         elif called in _ENTRA_TOKEN_PROVIDERS:
