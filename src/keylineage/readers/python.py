@@ -91,6 +91,8 @@ MAX_HOPS = 4
 MAX_DOTTED = 12
 MAX_NESTED = 3  # how many models deep the names under a nested delimiter are written out
 _MAX_HOPS = 50  # how far a name or an expression is followed through other expressions before it is called unresolved
+# What a `model_config` may be called as, to be read from its keywords: any other call is not written out.
+CONFIG_MAKERS = frozenset({"SettingsConfigDict", "ConfigDict", "dict"})
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,255}")
 _PLAIN = re.compile(r"[A-Za-z0-9_.@-]{1,128}")
@@ -3273,10 +3275,6 @@ class _Model:
 
 def _is_none(node: ast.AST | None) -> bool:
     return isinstance(node, ast.Constant) and node.value is None
-
-
-# What a `model_config` may be called as, to be read from its keywords: any other call is not written out.
-CONFIG_MAKERS = frozenset({"SettingsConfigDict", "ConfigDict", "dict"})
 
 
 def _stated(value: ast.expr | None) -> dict[str, object] | None:

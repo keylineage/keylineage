@@ -618,6 +618,7 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
             ("u1", "ns1", "cm-shared"): {"K_SHARED": {("repo1", "literal", "domain", ev1)}},
         },
         k8s_configmap_refs=[("repo1", "u1", "ns1", "cm1", "key", "k1", "ENV1", ev1)],
+        k8s_secret_uncertain=[("u1", "ns1", "s1", "a.yml")],
         template_links=[
             TemplateLink(
                 "vault-agent", "a.hcl", 1, "repo1", "a.ctmpl", "/out/a", "", "", "", "", "line"
@@ -691,6 +692,7 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
             ("u2", "ns2", "cm2"): {"K2": {("repo2", "empty", "", ev2)}},
         },
         k8s_configmap_refs=[("repo2", "u2", "ns2", "cm2", "from", "", "PRE_", ev2)],
+        k8s_secret_uncertain=[("u2", "ns2", "s2", "b.yml")],
         template_links=[
             TemplateLink("nomad", "b.nomad", 2, "repo2", "b.tmpl", "/out/b", "", "", "", "", "line")
         ],
@@ -752,6 +754,10 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
     assert [g.package for g in target.generic_sdk_calls] == ["gitlab", "jira"]
     assert [r.directory for r in target.terraform_runs] == ["infra1", "infra2"]
     assert [r[3] for r in target.k8s_configmap_refs] == ["cm1", "cm2"]
+    assert target.k8s_secret_uncertain == [
+        ("u1", "ns1", "s1", "a.yml"),
+        ("u2", "ns2", "s2", "b.yml"),
+    ]
     assert [t.source for t in target.template_links] == ["a.ctmpl", "b.tmpl"]
     assert target.summon_providers == {"repo1": {"vault", "conjur"}, "repo2": {"aws-secrets"}}
     assert [s.env_name for s in target.summon_vars] == ["V1", "V2"]
