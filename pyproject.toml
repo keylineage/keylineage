@@ -93,6 +93,8 @@ packages = ["src/keylineage"]
 
 [tool.hatch.build.targets.sdist]
 only-include = [
+    ".github/workflows",
+    ".pre-commit-config.yaml",
     "CHANGELOG.md",
     "CLA.md",
     "CONTRIBUTING.md",
@@ -109,12 +111,15 @@ only-include = [
     "docs/security.md",
     "docs/troubleshooting.md",
     "docs/releasing.md",
+    "ci",
     "examples",
     "pyproject.toml",
+    "scripts/gen_cli_docs.py",
     "scripts/homebrew_formula.py",
     "scripts/mutation_check.py",
     "src/keylineage",
     "tests",
+    "uv.lock",
 ]
 
 [tool.pytest.ini_options]
