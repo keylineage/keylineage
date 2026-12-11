@@ -1415,7 +1415,10 @@ def _entra_app_node(values: _Values, block: _Block, depth: int = 0) -> Node:
             raw_id = values.string(block, block.attributes[attr_name])
             if raw_id and _AZ_GUID.fullmatch(raw_id):
                 return entra_app(raw_id, display_name)
-    return entra_app(f"tf.{block.labels[1]}", display_name or block.labels[1])
+    # By the module's directory too: `this` is the usual label, and two modules each have one.
+    directory = posixpath.dirname(block.rel)
+    label = f"{directory}/{block.labels[1]}" if directory else block.labels[1]
+    return entra_app(f"tf.{label}", display_name or block.labels[1])
 
 
 def _entra_app_for_expr(values: _Values, block: _Block, expr: Syntax | None) -> Node | None:

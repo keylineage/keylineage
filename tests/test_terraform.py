@@ -799,3 +799,30 @@ def test_a_github_secret_for_a_scanned_repository_has_one_id_on_both_edges(tmp_p
     (manages,) = [e for e in document["edges"] if e["dst"].startswith("gh-secret:")]
     assert copy["src"] == manages["dst"] == "gh-secret:repos/app:DB_PASSWORD"
     assert copy["src"] in ids
+
+
+def test_entra_applications_of_two_modules_with_one_label_are_two_nodes(tmp_path):
+    def module(name: str, scope: str) -> str:
+        return (
+            'resource "azuread_application" "this" {\n'
+            f'  display_name = "{name}"\n'
+            "  required_resource_access {\n"
+            '    resource_app_id = "00000003-0000-0000-c000-000000000000"\n'
+            f'    resource_access {{\n      id = "{scope}"\n      type = "Role"\n    }}\n'
+            "  }\n}\n"
+        )
+
+    document = scan(
+        write_tree(
+            tmp_path / "t",
+            {
+                "billing/main.tf": module("billing", "19dbc75e-c2e2-444c-a770-ec69d8559fc7"),
+                "web/main.tf": module("web", "df021288-bdef-4463-88db-98f22de89214"),
+            },
+        )
+    )
+
+    apps = {
+        n["id"]: n["attrs"]["display_name"] for n in document["nodes"] if n["kind"] == "entra-app"
+    }
+    assert apps == {"entra-app:tf.billing/this": "billing", "entra-app:tf.web/this": "web"}
