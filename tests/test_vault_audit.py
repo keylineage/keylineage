@@ -338,3 +338,15 @@ def test_region_and_all_regions_are_not_given_together(tmp_path, capfd):
     argv = ["probe", "aws-secrets", "--region", "us-east-1", "--all-regions"]
     assert main([*argv, "--out", str(tmp_path / "x.json")]) == 1
     assert "give one" in capfd.readouterr().err
+
+
+def test_a_record_is_never_written_over_the_log_it_reads(tmp_path, capfd):
+    log = tmp_path / "audit.log"
+    log.write_text('{"type": "response"}\n')
+    link = tmp_path / "again.log"
+    link.hardlink_to(log)
+
+    for out in (log, link, tmp_path / "." / "audit.log"):
+        assert main(["probe", "vault-audit", "--log", str(log), "--out", str(out)]) == 1
+        assert "names the same file as --log" in capfd.readouterr().err
+        assert log.read_text() == '{"type": "response"}\n'
