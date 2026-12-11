@@ -1935,3 +1935,16 @@ def test_azure_entra_token_provider_default_cred_and_edge_cases(tmp_path):
         "env:.:AZURE_CLIENT_SECRET",
         "azure-scope:https://management.azure.com/.default",
     ) in sent_pairs
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'import socket\nsocket.create_connection(("db.example.com", 5432))\n',
+        'from confluent_kafka import Producer\nProducer({"bootstrap.servers": "k.example.com:9092"})\n',
+    ],
+)
+def test_a_plain_connection_with_no_key_in_it_is_not_listed_as_unresolved(tmp_path, code):
+    document = scanned(tmp_path, code)
+
+    assert unresolved(document) == []

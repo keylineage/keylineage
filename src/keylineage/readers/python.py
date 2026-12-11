@@ -4141,6 +4141,17 @@ def _sink_arg_exprs(
             if matched:
                 extracted.append((param, matched[0]))
                 continue
+            if dict_entries:
+                # A written config with no such entry passes no key: nothing is guessed or listed.
+                continue
+        if (
+            isinstance(arg_expr, ast.Tuple | ast.List)
+            and len(arg_expr.elts) == 2
+            and isinstance(arg_expr.elts[1], ast.Constant)
+            and not isinstance(arg_expr.elts[1].value, str)
+        ):
+            # `("host", 5432)`: a port or a None is not a key.
+            continue
         if isinstance(arg_expr, ast.Tuple | ast.List) and len(arg_expr.elts) == 2:
             # Handle `(user, password)` auth tuples (e.g. Neo4j `auth=(u, p)`, Elasticsearch `basic_auth=(u, p)`).
             extracted.append((param, arg_expr.elts[1]))
