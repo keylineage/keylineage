@@ -358,6 +358,26 @@ def test_a_tool_is_run_without_a_prompt_and_with_nothing_to_read(fake_tool):
     assert (out / "stdin").read_text() == "end of input\n"
 
 
+def test_a_tool_runs_in_the_root_folder_not_the_one_keylineage_was_started_in(
+    fake_tool, tmp_path, monkeypatch
+):
+    out = fake_tool(
+        'pwd > "$OUT/cwd"; echo "$GH_CONFIG_DIR" > "$OUT/config"; printf "HTTP/2.0 200 OK\\r\\n\\r\\n[]"'
+    )
+    started = tmp_path / "started"
+    started.mkdir()
+    monkeypatch.chdir(started)
+    monkeypatch.setenv("OUT", str(out))
+    monkeypatch.setenv("GH_CONFIG_DIR", "relative/gh")
+
+    assert run_cli(["gh", "api", "user"])[0] == 0
+
+    assert (out / "cwd").read_text().strip() == "/"
+    assert (
+        out / "config"
+    ).read_text().strip() == f"{started}/relative/gh"  # still the folder it was given against
+
+
 def test_a_tool_cannot_read_what_this_process_could(fake_tool):
     """Standard input is closed to the tool even when this process has something waiting on its own."""
     out = fake_tool(

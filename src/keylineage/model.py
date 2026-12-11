@@ -56,6 +56,9 @@ _NOT_SHOWN = re.compile(
     "]"
 )
 
+# A lone UTF-16 surrogate, which a `\ud83d` escape in a JSON or YAML string yields and which cannot be written as UTF-8.
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
 
 # What text quoted from a file never carries: a URL's user and password, a URL's query (a SAS
 # token's `sig=`), and what follows a word that names a secret (`token=...`, `password: ...`; not
@@ -369,7 +372,7 @@ def bounded(text: str) -> str:
     Returns:
         The text on one line, without control characters, at most `MAX_TEXT` long.
     """
-    text = _NOT_SHOWN.sub(" ", text)
+    text = _SURROGATE.sub("\ufffd", _NOT_SHOWN.sub(" ", text))
     return text if len(text) <= MAX_TEXT else text[: MAX_TEXT - 1] + "…"
 
 
@@ -1186,6 +1189,9 @@ class Facts:
     k8s_configmap_refs: list[tuple[str, str, str, str, str, str, str, Evidence]] = field(
         default_factory=list
     )
+    # Workload Secret references whose name or key is templated or missing: (unit, namespace, name,
+    # file), where name is "" when the Secret itself is not known (any Secret of the namespace).
+    k8s_secret_uncertain: list[tuple[str, str, str, str]] = field(default_factory=list)
     # Vault Agent and Nomad cross-file `template { source = "..." }` references.
     template_links: list[TemplateLink] = field(default_factory=list)
     # Summon provider hints (`summon -p <provider>`, `SUMMON_PROVIDER=...`) per repository, and deferred `!var` items.

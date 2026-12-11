@@ -62,6 +62,8 @@ A few specifics:
 
 ## Examples
 
+An option that belongs to another kind of probe is refused, not ignored: `--region` on `gcp-secrets` (which takes `--location`) is an error, and so is `--region` together with `--all-regions`.
+
 ```sh
 # AWS: the profile in AWS_PROFILE, else default; its region, or several
 keylineage probe aws-secrets --profile prod --region us-east-1 --region eu-west-1 --out aws.json
