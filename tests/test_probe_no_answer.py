@@ -117,3 +117,54 @@ def test_a_listing_that_timed_out_is_a_problem_and_not_a_refusal(make):
     assert document["problems"] == list(dict.fromkeys(document["problems"]))
     outcomes = _outcomes(document)
     assert "not-listed" not in outcomes and "not-readable" not in outcomes
+
+
+def _azure_two():
+    vaults = json.dumps([{"name": "prod-kv"}]).encode()
+    run = runner(
+        ("account", (0, json.dumps({"id": SUBSCRIPTION, "user": "u"}).encode(), "")),
+        ("--resource-type", (0, vaults, "")),
+    )
+    return probe_azure(run, Moment().now, Moment().sleep, 0)
+
+
+def _gcp_two():
+    run = runner(
+        ("project", (0, b"example-project\n", "")), ("account", (0, b"me@example.com\n", ""))
+    )
+    return probe_gcp("example-project", ["us-east1"], run, Moment().now, Moment().sleep, 0)
+
+
+def _vault_two():
+    run = runner(("auth/token/lookup-self", (0, b"operator", "")))
+    return probe_vault("default", run, Moment().now, Moment().sleep, ["secret", "kv"], 0)
+
+
+def _databricks_two():
+    profiles = {
+        "profiles": [
+            {
+                "name": "ops",
+                "host": "https://example-ws.cloud.databricks.com",
+                "workspace_id": "1",
+                "default": True,
+            }
+        ]
+    }
+    run = runner(
+        ("profiles", (0, json.dumps(profiles).encode(), "")),
+        ("current-user", (0, b'{"userName": "me@example.com"}', "")),
+        ("list-scopes", (0, b'{"scopes": [{"name": "app"}, {"name": "ops"}]}', "")),
+    )
+    return probe_scopes("w", run, Moment().now, Moment().sleep, 0)
+
+
+@pytest.mark.parametrize(
+    "make", [_azure_two, _gcp_two, _vault_two, _databricks_two], ids=lambda f: f.__name__[1:]
+)
+def test_two_requests_that_timed_out_give_one_problem(make):
+    document = make()
+
+    assert document["complete"] is False
+    assert len([p for p in document["problems"] if "gave no answer in time" in p]) == 1
+    assert len([o for o in _outcomes(document) if o == "not-asked"]) >= 2
