@@ -369,7 +369,7 @@ def test_the_probe_commands_take_every_enabled_region(tmp_path, monkeypatch, cap
     } == {"eu-west-1", "us-east-1"}
 
 
-def test_the_aws_profile_is_the_flag_then_the_shell_s_then_default_and_the_record_says_which(
+def test_the_aws_profile_is_the_flag_then_the_shell_s_then_none_and_the_record_says_which(
     tmp_path, monkeypatch
 ):
     asked: list[tuple[str, ...]] = []
@@ -385,7 +385,7 @@ def test_the_aws_profile_is_the_flag_then_the_shell_s_then_default_and_the_recor
     monkeypatch.setattr(probe_module, "run_tool", run)
     out = tmp_path / "r.json"
     for env, argv, profile, chosen in (
-        (None, [], "default", "default"),
+        (None, [], "", "environment"),
         ("ops", [], "ops", "AWS_PROFILE"),
         ("ops", ["--profile", "prod"], "prod", "--profile"),
     ):
@@ -413,14 +413,14 @@ def test_the_aws_profile_is_the_flag_then_the_shell_s_then_default_and_the_recor
             )
             document = json.loads(out.read_text())
             assert (document["profile"], document["profile_from"]) == (profile, chosen)
-            assert (
-                all(
-                    command[command.index("--profile") + 1] == profile
-                    for command in asked
-                    if "--profile" in command
-                )
-                and asked
-            )
+            # With no profile chosen, none is passed: an explicit one makes the aws tool ignore
+            # credentials held in the environment.
+            assert asked
+            for command in asked:
+                if profile:
+                    assert command[command.index("--profile") + 1] == profile
+                else:
+                    assert "--profile" not in command
 
 
 @pytest.mark.parametrize(

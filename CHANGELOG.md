@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - a value followed from a store read through variable copies, pipelines, `jq` and `base64`, `read`, `export` and `$GITHUB_ENV` to where it is sent.
 
 ### Fixed
+- **`probe aws-secrets`, `probe aws-secret-reads`**: with no `--profile` and no `AWS_PROFILE`, no `--profile` is passed to `aws` (it passed `--profile default`, which makes the tool ignore credentials held in the environment, such as CI OIDC or `aws-vault exec`). The record then has an empty `profile` and `profile_from` "environment". A removal planned from such a record is refused, as it names no profile to run under, and the refusal says to probe again with `--profile`.
 - **The source distribution carries the files its tests read**: `ci/`, `.github/workflows/`, `uv.lock`, `scripts/gen_cli_docs.py` and `.pre-commit-config.yaml` are now in the sdist, so the test suite can run from an unpacked one.
 - **`probe aws-secrets`**: a missing `aws` now gives the same answer as a missing `az`, `gcloud`, `vault`, `databricks` or `gh`: the record is written with the problem "is not installed or cannot be run" and the exit code is 3, where the endpoint check ran first and refused with exit 1 and no record.
 - **`probe vault-audit`**: `--out` naming the same file as `--log` (by the same path, a second name or a link) is refused, where the record overwrote the audit log it had read.

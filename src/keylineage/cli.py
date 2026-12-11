@@ -660,14 +660,14 @@ def _load_plan(path: str) -> rotate_plan.Plan:
 def _aws_profile(args: argparse.Namespace) -> tuple[str, str]:
     """Determine the AWS profile for a probe and where it came from.
 
-    Resolves `--profile`, then `AWS_PROFILE`, then `default`, and always passes the
-    chosen profile explicitly to the `aws` CLI.
+    Resolves `--profile`, then `AWS_PROFILE`. With neither the profile is empty and the `aws` CLI is given none,
+    since a profile named explicitly makes it ignore credentials held in the environment.
     """
     if args.profile:
         return args.profile, "--profile"
     if os.environ.get("AWS_PROFILE"):
         return os.environ["AWS_PROFILE"], "AWS_PROFILE"
-    return "default", "default"
+    return "", "environment"
 
 
 def _own_options(args: argparse.Namespace) -> None:
@@ -728,7 +728,7 @@ def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str,
     The probe's aws goes to AWS's own endpoint (`http.aws_environment`): where its user names a stand-in, AWS itself
     is not asked unawares (`http.aws_place_refusal`).
     """
-    if not aws_probe.PROFILE.fullmatch(profile) or profile.startswith("-"):
+    if profile and (not aws_probe.PROFILE.fullmatch(profile) or profile.startswith("-")):
         raise ValueError("profile must be a plain profile name")
 
     missing = False
@@ -2597,7 +2597,7 @@ def build_parser() -> argparse.ArgumentParser:
     probe_parser.add_argument(
         "--profile",
         default=None,
-        help="aws: the profile of the aws tool to ask with (default: AWS_PROFILE, else default); databricks: the profile in ~/.databrickscfg that names the workspace (default: the tool's default profile)",
+        help="aws: the profile of the aws tool to ask with (default: AWS_PROFILE, else none, so the tool's own credentials apply); databricks: the profile in ~/.databrickscfg that names the workspace (default: the tool's default profile)",
     )
     probe_parser.add_argument(
         "--max-vaults",
