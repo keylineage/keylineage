@@ -362,14 +362,17 @@ def _part_of(facts: Facts) -> None:
             facts.edge(Edge(node.id, facts.node(parent), "part-of"))
 
 
-def _gaps(facts: Facts) -> list[dict[str, str]]:
+def _gaps(facts: Facts) -> list[dict]:
     consumed: dict[str, set[str]] = defaultdict(set)
     filled: dict[str, set[str]] = defaultdict(set)
+    scope: dict[str, tuple[str, str, str]] = {}
 
     def parts(secret_id: str) -> tuple[str, str]:
         # From the node's own fields: a unit is a directory path and may hold any character.
         found = dict(facts.nodes[secret_id].attrs)
-        return k8s_secret(found["unit"], found["namespace"], found["name"]).id, found.get("key", "")
+        whole = k8s_secret(found["unit"], found["namespace"], found["name"]).id
+        scope[whole] = (found["unit"], found["namespace"], found["name"])
+        return whole, found.get("key", "")
 
     for edge in facts.edges:
         if edge.kind in CONSUMES:
@@ -382,7 +385,12 @@ def _gaps(facts: Facts) -> list[dict[str, str]]:
     def node_id(whole: str, key: str) -> str:
         return f"{whole}#{key}" if key else whole
 
-    gaps: list[dict[str, str]] = []
+    # A templated or missing Secret name or key may be this Secret's key: not known.
+    uncertain: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+    for unit, namespace, name, file in facts.k8s_secret_uncertain:
+        uncertain[(unit, namespace, name)].add(file)
+
+    gaps: list[dict] = []
     for whole in sorted(set(consumed) | set(filled)):
         reads, fills = consumed.get(whole, set()), filled.get(whole, set())
         for key in sorted(reads):
@@ -396,12 +404,25 @@ def _gaps(facts: Facts) -> list[dict[str, str]]:
                 )
         for key in sorted(fills):
             if not (key in reads or "" in reads or (key == "" and reads)):
+                detail = "filled here; no workload read in this unit reads it"
+                unit, namespace, name = scope[whole]
+                maybe = sorted(
+                    uncertain.get((unit, namespace, name), set())
+                    | uncertain.get((unit, namespace, ""), set())
+                )
+                if maybe:
+                    gaps.append(
+                        {
+                            "kind": "file-not-read",
+                            "was": "no-consumer-read",
+                            "node": node_id(whole, key),
+                            "files": maybe[:10],
+                            "detail": f"{detail}; not called dead because a Secret name or key in {', '.join(maybe[:3])} is templated",
+                        }
+                    )
+                    continue
                 gaps.append(
-                    {
-                        "kind": "no-consumer-read",
-                        "node": node_id(whole, key),
-                        "detail": "filled here; no workload read in this unit reads it",
-                    }
+                    {"kind": "no-consumer-read", "node": node_id(whole, key), "detail": detail}
                 )
     return gaps
 

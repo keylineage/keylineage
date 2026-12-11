@@ -1537,6 +1537,11 @@ function blastRadius(id, mode) {
   for (const edge of idx.inc.get(id) || []) {
     if (edge.kind === "in-secret") ownAndChildren.add(edge.src);
   }
+  // A field named `ENTRY#key` is a field of the entry even where no probe joined them.
+  const fieldsOf = (entry) => (byId.get(entry) || {}).kind
+    ? graphNodes.filter((n) => n.kind === byId.get(entry).kind && n.id.startsWith(entry + "#")).map((n) => n.id)
+    : [];
+  for (const field of fieldsOf(id)) ownAndChildren.add(field);
   const creds = new Set();
   for (const candidate of ownAndChildren) {
     for (const c of idx.nodeCreds.get(candidate) || []) creds.add(c);
@@ -1550,6 +1555,9 @@ function blastRadius(id, mode) {
   const propagateFrom = (seeds, hitNodes, hitEdges) => {
     const queue = [];
     for (const s of seeds) { hitNodes.add(s); queue.push(s); }
+    for (const s of seeds) {
+      for (const field of fieldsOf(s)) if (!hitNodes.has(field)) { hitNodes.add(field); queue.push(field); }
+    }
     // Credential node: rotating/deleting breaks every store holding a copy.
     for (const s of seeds) {
       if ((byId.get(s) || {}).kind === "credential") {

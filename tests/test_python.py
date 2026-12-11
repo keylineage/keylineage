@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import time
 import warnings
 from pathlib import Path
@@ -321,6 +322,41 @@ def test_a_name_is_looked_for_in_its_own_function_and_then_in_the_module_only(tm
     # class body is not followed: that is further than this reader goes, and it says so.
     assert sent(document) == [("env:.:MODULE_KEY", "provider:openai")]
     assert [u["line"] for u in document["unresolved"]] == [21, 22]
+
+
+def test_a_name_bound_in_an_enclosing_function_is_not_taken_for_the_module_constant(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        from openai import OpenAI
+
+        KEY = os.environ["MODULE_KEY"]
+
+
+        def outer(KEY):
+            def inner():
+                return OpenAI(api_key=KEY)
+
+
+        def outer2():
+            KEY = os.environ["LOCAL_KEY"]
+
+            def inner():
+                return OpenAI(api_key=KEY)
+
+            return lambda: OpenAI(api_key=KEY)
+
+
+        def outer3(KEY):
+            class Holder:
+                def method(self):
+                    return OpenAI(api_key=KEY)
+        """,
+    )
+
+    assert sent(document) == []
+    assert [u["line"] for u in document["unresolved"]] == [9, 16, 18, 24]
 
 
 def test_a_key_that_cannot_be_followed_to_one_read_is_unresolved_never_guessed(tmp_path):
@@ -1861,6 +1897,22 @@ def test_azure_entra_client_secret_scopes_authority_and_downstream_client(tmp_pa
     ) in edges
 
 
+def test_malformed_url_literals_do_not_abort_the_scan(tmp_path):
+    code = (
+        "import os\n"
+        "import urllib.parse\n"
+        "import requests\n"
+        "from azure.identity import ClientSecretCredential\n"
+        "from azure.keyvault.secrets import SecretClient\n"
+        "cred = ClientSecretCredential('t', 'c', os.environ['AZ_SECRET'], authority='https://[bad')\n"
+        "SecretClient('https://[bad', credential=cred)\n"
+        "requests.get(urllib.parse.urljoin('https://[bad', 'v1/x'),\n"
+        "             headers={'Authorization': os.environ['API_KEY']})\n"
+    )
+    document = scanned(tmp_path, code)
+    assert any(n["id"] == "env:.:AZ_SECRET" for n in document["nodes"])
+
+
 def test_azure_entra_computed_scope_is_unresolved_and_msal_scopes_are_extracted(tmp_path):
     code = (
         "import os\n"
@@ -1948,3 +2000,65 @@ def test_a_plain_connection_with_no_key_in_it_is_not_listed_as_unresolved(tmp_pa
     document = scanned(tmp_path, code)
 
     assert unresolved(document) == []
+
+
+# --- Expressions that nest or refer to themselves without end -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import os\nX = 'a' + " + " + ".join(["y"] * 1000) + "\nk = os.environ['KEY']\n",
+        "import os\nX = 'a' + f" + "()" * 1000 + "\nk = os.environ['KEY']\n",
+        "import os\nX = 'a' + (" + "f()" + " + y" * 400 + ")\nk = os.environ['KEY']\n",
+        "import os\nfrom azure.identity import ClientSecretCredential\n"
+        "cred = ClientSecretCredential(tenant_id='11111111-1111-1111-1111-111111111111',"
+        " client_id='22222222-2222-2222-2222-222222222222', client_secret=os.environ['S'])\n"
+        "scopes = [scopes]\ncred.get_token(scopes)\n",
+        "import os\nfrom azure.identity import ClientSecretCredential\n"
+        "cred = ClientSecretCredential(tenant_id='11111111-1111-1111-1111-111111111111',"
+        " client_id='22222222-2222-2222-2222-222222222222', client_secret=os.environ['S'])\n"
+        "x = [y]\ny = [x]\ncred.get_token(x)\n",
+    ],
+)
+def test_expressions_without_a_bottom_do_not_stop_the_scan(tmp_path, code):
+    (tmp_path / "app.py").write_text(code, encoding="utf-8")
+    document = scan(str(tmp_path))
+
+    assert document["nodes"] is not None
+
+
+def test_a_long_concatenation_is_still_flattened_below_the_limit():
+    tree = python_reader.ast.parse("'a' + b + c + d", mode="eval").body
+    pieces = python_reader._flatten_string_expr(tree)
+    assert pieces is not None and pieces[0] == "a" and len(pieces) == 4
+
+
+def test_the_name_of_an_expression_is_found_through_calls():
+    def name(code: str) -> str:
+        return python_reader._expr_name(python_reader.ast.parse(code, mode="eval").body)
+
+    assert [name("a"), name("a.b()()"), name("a['k']()"), name("1")] == ["a", "b", "k", ""]
+
+
+def test_a_chain_of_names_bound_many_times_is_traced_in_linear_work(tmp_path, monkeypatch):
+    names = "abcdefg"
+    lines = ["import os", "from openai import OpenAI", 'a = os.environ["KEY"]']
+    for previous, name in itertools.pairwise(names):
+        lines += [f"{name} = {previous}"] * 10
+    lines.append(f"client = OpenAI(api_key={names[-1]})")
+    (tmp_path / "app.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    calls = 0
+    original = python_reader._follow_all
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(python_reader, "_follow_all", counting)
+    document = scan(str(tmp_path))
+
+    assert node_ids(document, "env") == ["env:.:KEY"]
+    assert calls < 1000, f"{calls} traces"
