@@ -337,10 +337,14 @@ def test_sarif_uri_normalization_and_unknown_rule_fallback():
     assert sarif._normalize_uri("charts/app/templates/deploy.yaml (rendered abcd1234)") == (
         "charts/app/templates/deploy.yaml"
     )
-    assert sarif._normalize_uri("./a\\b\\c.py") == "a/b/c.py"
+    assert sarif._normalize_uri("./a\\b\\c.py") == "a%5Cb%5Cc.py"
     assert sarif._normalize_uri("/leading/path.py") == "leading/path.py"
     assert sarif._normalize_uri("deploy/my app/config#1.yaml") == "deploy/my%20app/config%231.yaml"
     assert sarif._normalize_uri("../escape.py") == ""
+    assert sarif._normalize_uri("app (copy)/main.py") == "app%20%28copy%29/main.py"
+    assert sarif._normalize_uri("..hidden/main.py") == "..hidden/main.py"
+    assert sarif._normalize_uri("back\\slash.py") == "back%5Cslash.py"
+    assert sarif._normalize_uri("..") == ""
     assert sarif._normalize_uri("   ") == ""
     assert sarif._normalize_uri(".") == ""
 
