@@ -48,6 +48,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Python reader:** a name bound in an enclosing function (a parameter or a local) is no longer resolved to a module-level name of the same spelling from a closure, lambda or class defined inside it. The key is reported as unresolved instead of being joined to the wrong environment variable.
 - **Python reader**: `headers`, `params`, `data` and `json` written by position (for example `requests.post(url, {...})`, `requests.get(url, {...})`, `Session().request(method, url, params, data, headers)`) are now read like the keyword form instead of being ignored.
 - **Python import resolution across files** (`crossfile.py`): a package (`clients/__init__.py`) is now taken before a module file of the same name (`clients.py`), as Python does. An absolute import that more than one folder above the importing file could answer is no longer joined to the nearest one; it is left unresolved.
+- **A folder of another language no longer hides a Python SDK** (`crossfile.py`): a folder named like an SDK that holds only non-Python files (for example `web/hubspot/index.ts`) was taken for a local Python package, so the SDK call lost its `sent-to` edge. Only folders holding Python files count as modules.
 
 ## [0.2.1] - 2026-12-08
 
