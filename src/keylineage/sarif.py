@@ -26,6 +26,7 @@ HELP_URI = (
     "https://github.com/keylineage/keylineage/blob/main/docs/troubleshooting.md#every-kind-by-group"
 )
 
+_RENDERED_SUFFIX = re.compile(r" \(rendered [^()]*\)$")
 _SECURITY_SEVERITY: dict[str, str] = {
     "key-in-file": "8.5",
     "retired-credential": "7.5",
@@ -131,9 +132,6 @@ def _rule_descriptor(rule_id: str, group: str) -> dict[str, Any]:
             "precision": precision,
         },
     }
-
-
-_RENDERED_SUFFIX = re.compile(r" \(rendered [^()]*\)$")
 
 
 def _normalize_uri(path: str) -> str:
