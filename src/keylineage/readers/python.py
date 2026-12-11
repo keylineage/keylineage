@@ -3213,9 +3213,18 @@ def _is_none(node: ast.AST | None) -> bool:
     return isinstance(node, ast.Constant) and node.value is None
 
 
+# What a `model_config` may be called as, to be read from its keywords: any other call is not written out.
+CONFIG_MAKERS = frozenset({"SettingsConfigDict", "ConfigDict", "dict"})
+
+
 def _stated(value: ast.expr | None) -> dict[str, object] | None:
     """What a `model_config` states, setting by setting: `SettingsConfigDict(...)`, `dict(...)` or `{...}`. None when it is not written out in full."""
-    if isinstance(value, ast.Call) and not value.args:
+    if (
+        isinstance(value, ast.Call)
+        and not value.args
+        and (value.func.id if isinstance(value.func, ast.Name) else getattr(value.func, "attr", ""))
+        in CONFIG_MAKERS
+    ):
         pairs = [(keyword.arg, keyword.value) for keyword in value.keywords]
     elif isinstance(value, ast.Dict):
         pairs = [(_text(key), given) for key, given in zip(value.keys, value.values, strict=True)]
