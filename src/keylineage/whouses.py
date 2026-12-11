@@ -106,6 +106,15 @@ class _Walk:
         self.repositories = frozenset(str(name) for name in document.get("repositories", []))
         self.uses = _Uses(document, self.index, self.repositories)
         self.calls: dict[str, list[dict]] = defaultdict(list)  # by the key a call carries
+        self.fields: dict[str, set[str]] = defaultdict(
+            set
+        )  # by entry: a node of its kind named `ENTRY#key`
+        for node_id, found in self.index.nodes.items():
+            whole = str(node_id).split("#", 1)[0]
+            if whole != node_id and self.index.nodes.get(whole, {}).get("kind") == found.get(
+                "kind"
+            ):
+                self.fields[whole].add(str(node_id))
         for edge in document.get("edges", []):
             key = (edge.get("attrs") or {}).get("key")
             if edge.get("kind") == "calls" and key:
@@ -125,7 +134,8 @@ class _Walk:
             for edge in self.index.into.get(entry, [])
             if edge.get("kind") == "in-secret"
         }
-        return [entry, *sorted(fields)]
+        # A reference to one field of the entry (`#key`) is joined to it by a probe alone; without one it is still a field.
+        return [entry, *sorted(fields | self.fields.get(entry, set()))]
 
     def repository(self, node_id: str, edges: tuple[dict, ...] = ()) -> str:
         """The repository a consumer is of: the one it says (a name is its code's), or that of the file its link was read in."""

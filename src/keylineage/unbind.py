@@ -75,7 +75,11 @@ def _parent(lines: list[str], start: int, end: int) -> tuple[int, int]:
     after = end
     while after < len(lines) and _blank(lines[after]):
         after += 1
-    if after < len(lines) and _indent(lines[after]) > column:
+    if after < len(lines) and (
+        _indent(lines[after]) > column
+        # An indentless list (`- name:` at the key's own column): a next item at that column is another child.
+        or (_indent(lines[after]) == column and lines[after].lstrip().startswith("-"))
+    ):
         return start, end  # another child follows
     return above, end
 
@@ -270,6 +274,12 @@ def patch(root: str, document: dict, names: Sequence[str] = ()) -> tuple[str, li
             )
             continue
         header.extend(f"  {rel}:{start + 1}  {name}  ({node})" for start, name, node in taken)
-        diffs.append("".join(difflib.unified_diff(lines, kept, f"a/{rel}", f"b/{rel}")))
+        # A last line with no newline gets the marker `git apply` needs, or the next header is glued onto it.
+        diffs.append(
+            "".join(
+                line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
+                for line in difflib.unified_diff(lines, kept, f"a/{rel}", f"b/{rel}")
+            )
+        )
     text = "\n".join(header) + "\n\n" + "".join(diffs) if diffs else ""
     return text, [bounded(line) for line in refused]

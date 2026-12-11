@@ -414,3 +414,15 @@ def test_the_probe_command_writes_its_record_and_the_audit_takes_it(aws, tmp_pat
 def test_nothing_a_planted_value_could_reach_is_in_any_output(aws, tmp_path):
     document = joined(aws, tmp_path)
     assert fake_aws_store.VALUE not in to_json(document) + audit(document)
+
+
+def test_a_missing_aws_is_said_in_a_record_and_exits_3_as_every_other_missing_tool_does(
+    tmp_path, monkeypatch, capfd
+):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    record = tmp_path / "x.json"
+
+    assert main(["probe", "aws-secrets", "--out", str(record)]) == 3
+
+    assert "problem: aws is not installed or cannot be run" in capfd.readouterr().out
+    assert json.loads(record.read_text())["complete"] is False

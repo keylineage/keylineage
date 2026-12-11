@@ -304,6 +304,8 @@ def test_a_name_that_no_environment_variable_can_have_here_is_unresolved(tmp_pat
     "body",
     [
         "    model_config = CONFIG\n",
+        "    model_config = make_config()\n",
+        '    model_config = make_config(env_prefix="APP_")\n',
         "    model_config = SettingsConfigDict(**shared)\n",
         '    model_config = SettingsConfigDict(shared, env_prefix="APP_")\n',
         '    model_config = {**shared, "env_prefix": "APP_"}\n',

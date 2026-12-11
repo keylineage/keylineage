@@ -1025,6 +1025,27 @@ def test_a_file_taken_in_under_two_namespaces_is_given_neither_and_said(tmp_path
     ]
 
 
+@pytest.mark.parametrize("key", ["helmCharts", "helmChartInflationGenerator"])
+def test_an_inflated_helm_chart_is_an_unapplied_source(tmp_path: Path, key: str):
+    write_tree(
+        tmp_path,
+        {
+            "kustomization.yaml": (
+                "resources:\n  - secret.yaml\n"
+                f"{key}:\n  - name: app\n    repo: https://charts.example.com\n"
+            ),
+            "secret.yaml": (
+                "apiVersion: v1\nkind: Secret\nmetadata:\n  name: app-secrets\n"
+                "stringData:\n  password: x\n"
+            ),
+        },
+    )
+    gaps = scan(str(tmp_path))["gaps"]
+    assert [(g["kind"], g["reasons"]) for g in gaps] == [
+        ("kustomization-not-applied", [f"unapplied: {key}"])
+    ]
+
+
 def test_a_namespace_that_is_not_plain_is_not_applied_but_listed(tmp_path: Path):
     ids, unread = _namespaced(
         tmp_path,

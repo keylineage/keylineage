@@ -141,3 +141,15 @@ def test_a_workflow_that_starts_to_set_a_name_and_a_file_that_starts_to_set_one_
     added = diff(old, new).split("Added")[1]
     assert "  file:.github/workflows/ci.yml  sets  gh-secret:.:TOKEN\n" in added
     assert "  env:.:MODE  set-in  file:compose.yaml\n" in added
+
+
+def test_a_second_edge_of_one_kind_between_the_same_ends_under_another_name_is_a_fact():
+    def graph(*names: str) -> dict:
+        edges = [{"kind": "env", "src": "k8s:db", "dst": "app:api", "name": n} for n in names]
+        return {"edges": edges, "gaps": []}
+
+    text = diff(graph("DB_PASSWORD"), graph("DB_PASSWORD", "LEGACY_ADMIN_PASSWORD"))
+    assert "1 facts added, 0 removed" in text
+    assert "  k8s:db  env  app:api as LEGACY_ADMIN_PASSWORD\n" in text
+    text = diff(graph("DB_PASSWORD", "LEGACY_ADMIN_PASSWORD"), graph("DB_PASSWORD"))
+    assert "0 facts added, 1 removed" in text
