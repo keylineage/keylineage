@@ -129,6 +129,7 @@ MAX_INSTANCES = (
 )
 MAX_ITEMS = 1024  # the most items a list or map written out is read with
 MAX_MODULE_DEPTH = 8  # how many calls deep a module is read
+MAX_MODULE_READS = 4096  # how many times modules are read from one root module, calls and instances of them together
 # A `module` block's arguments that are not the called module's variables (Terraform's module block reference, v1.17).
 MODULE_META = frozenset({"source", "version", "count", "for_each", "providers", "depends_on"})
 
@@ -999,7 +1000,9 @@ def read_modules(
     alone. A module no local call in the tree reaches is a root module, read on its own with its
     `.tfvars`, as before. `module.NAME.OUTPUT` is what that output's `value` comes to in the call
     (one without `count` or `for_each`). A call of a module it is already inside, or deeper than
-    MAX_MODULE_DEPTH, is unresolved. The evidence names the call: `resource TYPE.NAME in
+    MAX_MODULE_DEPTH, is unresolved, as is each call past MAX_MODULE_READS reads from one root module
+    (nested `count` multiplies; each root module has its own budget, so one never cuts
+    another's calls short). The evidence names the call: `resource TYPE.NAME in
     module.db`.
 
     `var_files` are variables files the operator states for a root module, as Terraform's
@@ -1108,6 +1111,7 @@ def read_modules(
         return values
 
     owners = _github_owners(parsed, called, github_owners, facts)
+    reads = [0]  # how many times a module has been read from the root module being read
 
     def visit(
         directory: str,
@@ -1123,6 +1127,7 @@ def read_modules(
             "path.module": posixpath.relpath(directory or ".", stack[0] or "."),
             "path.root": ".",
         }
+        reads[0] += 1
         _read(parsed[directory], values, repository_of(directory), facts, names, where)
         for name, call in sorted(parsed[directory].calls.items()):
             child = _local_source(directory, call)
@@ -1146,6 +1151,17 @@ def read_modules(
                     Unresolved(call.rel, call.line(), READER_DATA, why, bounded(shown))
                 )
             for key, instance in instances:
+                if reads[0] >= MAX_MODULE_READS:
+                    facts.unresolved.add(
+                        Unresolved(
+                            call.rel,
+                            call.line(),
+                            READER_DATA,
+                            "the modules are called more times than can be read",
+                            bounded(shown),
+                        )
+                    )
+                    break
                 values.instance = instance
                 inputs = _inputs(values, call, 0)
                 env_in = _env_inputs(values, call, 0)
@@ -1159,6 +1175,9 @@ def read_modules(
 
     for directory in sorted(parsed):
         if directory not in called:
+            reads[0] = (
+                0  # its own budget: a root module read earlier never cuts this one's calls short
+            )
             visit(directory, None, "", (directory,))
 
 
