@@ -84,6 +84,40 @@ AUDIT_FORMATS = ("text", "json", "sarif", "csv", "otel")
 EVIDENCE_FORMATS = ("json", "csv", "otel")
 
 MAX_GRAPH_BYTES = 256 * 1024 * 1024
+
+# The kinds of probe that take each option, by its name in the parsed arguments: any other kind is refused one.
+_ALL_ASKED = (
+    probe_module.KIND,
+    vault_probe.KIND,
+    github_probe.KIND,
+    aws_probe.KIND,
+    azure_probe.KIND,
+    azure_entra_probe.KIND,
+    gcp_probe.KIND,
+    aws_reads.KIND,
+)
+_PROBE_OPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "pause": ("--pause", _ALL_ASKED),
+    "workspace": ("--workspace", (probe_module.KIND,)),
+    "max_scopes": ("--max-scopes", (probe_module.KIND,)),
+    "server": ("--server", (vault_probe.KIND,)),
+    "mount": ("--mount", (vault_probe.KIND,)),
+    "metadata": ("--metadata", (vault_probe.KIND,)),
+    "max_requests": ("--max-requests", (vault_probe.KIND, github_probe.KIND)),
+    "host": ("--host", (github_probe.KIND,)),
+    "profile": ("--profile", (probe_module.KIND, aws_probe.KIND, aws_reads.KIND)),
+    "max_vaults": ("--max-vaults", (azure_probe.KIND,)),
+    "max_apps": ("--max-apps", (azure_entra_probe.KIND,)),
+    "region": ("--region", (aws_probe.KIND, aws_reads.KIND)),
+    "all_regions": ("--all-regions", (aws_probe.KIND, aws_reads.KIND)),
+    "days": ("--days", (aws_reads.KIND,)),
+    "max_events": ("--max-events", (aws_reads.KIND,)),
+    "log": ("--log", (vault_audit.KIND,)),
+    "project": ("--project", (gcp_probe.KIND,)),
+    "location": ("--location", (gcp_probe.KIND,)),
+    "repository": ("--repository", (github_probe.KIND,)),
+    "inventory": ("--inventory", (github_probe.KIND,)),
+}
 # Why a run's log cannot be opened, said plainly: what is at its place is not a file to append to.
 NOT_A_LOG = {
     errno.ELOOP: "it is a link, which is not followed",
@@ -636,41 +670,6 @@ def _aws_profile(args: argparse.Namespace) -> tuple[str, str]:
     return "default", "default"
 
 
-# The kinds of probe that take each option, by its name in the parsed arguments: any other kind is refused one.
-_ALL_ASKED = (
-    probe_module.KIND,
-    vault_probe.KIND,
-    github_probe.KIND,
-    aws_probe.KIND,
-    azure_probe.KIND,
-    azure_entra_probe.KIND,
-    gcp_probe.KIND,
-    aws_reads.KIND,
-)
-_PROBE_OPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "pause": ("--pause", _ALL_ASKED),
-    "workspace": ("--workspace", (probe_module.KIND,)),
-    "max_scopes": ("--max-scopes", (probe_module.KIND,)),
-    "server": ("--server", (vault_probe.KIND,)),
-    "mount": ("--mount", (vault_probe.KIND,)),
-    "metadata": ("--metadata", (vault_probe.KIND,)),
-    "max_requests": ("--max-requests", (vault_probe.KIND, github_probe.KIND)),
-    "host": ("--host", (github_probe.KIND,)),
-    "profile": ("--profile", (probe_module.KIND, aws_probe.KIND, aws_reads.KIND)),
-    "max_vaults": ("--max-vaults", (azure_probe.KIND,)),
-    "max_apps": ("--max-apps", (azure_entra_probe.KIND,)),
-    "region": ("--region", (aws_probe.KIND, aws_reads.KIND)),
-    "all_regions": ("--all-regions", (aws_probe.KIND, aws_reads.KIND)),
-    "days": ("--days", (aws_reads.KIND,)),
-    "max_events": ("--max-events", (aws_reads.KIND,)),
-    "log": ("--log", (vault_audit.KIND,)),
-    "project": ("--project", (gcp_probe.KIND,)),
-    "location": ("--location", (gcp_probe.KIND,)),
-    "repository": ("--repository", (github_probe.KIND,)),
-    "inventory": ("--inventory", (github_probe.KIND,)),
-}
-
-
 def _own_options(args: argparse.Namespace) -> None:
     """Refuse an option the kind of probe asked for does not take, as `rotate plan` does, before anything is asked."""
     for dest, (flag, kinds) in _PROBE_OPTIONS.items():
@@ -732,13 +731,20 @@ def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str,
     if not aws_probe.PROFILE.fullmatch(profile) or profile.startswith("-"):
         raise ValueError("profile must be a plain profile name")
 
+    missing = False
+
     def ask(asked: str, setting: str) -> tuple[int | None, str, str]:
+        nonlocal missing
         code, out, error = run_tool(http.aws_setting(asked, setting))
+        missing = (
+            missing or code in probe_module.NO_ANSWER[1:]
+        )  # aws is not there, or was not started
         first = next(iter(error.strip().splitlines()), "")
         return code, out.decode("utf-8", "replace").strip(), bounded(first) or f"exit code {code}"
 
     refused = http.aws_place_refusal([profile], ask, os.environ, services)
-    if refused:
+    # No aws command runs where aws is missing: the probe says so itself, in its record, as every other tool's does.
+    if refused and not missing:
         raise ValueError(refused)
 
 
