@@ -757,14 +757,14 @@ def _source(f: _File, node: ast.expr, scope: _Scope) -> tuple[str, Node | None, 
 
     None when the expression is not a read this reader knows.
     """
-    if isinstance(node, ast.Subscript) and f.dotted(node.value) == "os.environ":
+    if isinstance(node, ast.Subscript) and f.dotted(node.value, scope) == "os.environ":
         name = _text(node.slice)
         if name is None or not _ENV_NAME.fullmatch(name):
             return "computed", None, "os.environ[...]"
         return "read", env(f.repository, name), f"os.environ[{name}]"
     if not isinstance(node, ast.Call):
         return None
-    called = f.dotted(node.func)
+    called = f.dotted(node.func, scope)
     method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
     if called in ("os.getenv", "os.environ.get"):
         name = _text(_argument(node, "key", 0))

@@ -83,6 +83,9 @@ def test_every_way_of_reading_the_environment_is_one_read_of_that_name(tmp_path,
         "import os\nx = os.environ.items()",
         'from mylib import os\nx = os.getenv("API_KEY")',
         'x = {"API_KEY": 1}["API_KEY"]',
+        'def f(os):\n    return os.getenv("API_KEY")',
+        'def f(os):\n    return os.environ["API_KEY"]',
+        'import os\ndef f(os):\n    return os.environ.get("API_KEY")',
     ],
 )
 def test_what_only_looks_like_a_read_is_not_one(tmp_path, code):
