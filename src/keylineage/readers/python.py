@@ -1422,10 +1422,21 @@ def _url_pieces(
         rel_pieces = _url_pieces(f, _argument(node, "url", 1), scope, depth + 1)
         if base_str is not None and rel_pieces is not None:
             head_str = rel_pieces[0] if isinstance(rel_pieces[0], str) else ""
-            joined = urllib.parse.urljoin(base_str, head_str)
+            try:
+                joined = urllib.parse.urljoin(base_str, head_str)
+            except ValueError:
+                return None
             rest = rel_pieces[1:] if isinstance(rel_pieces[0], str) else rel_pieces
             return [joined, *rest]
     return None
+
+
+def _hostname(text: str) -> str:
+    """The host of a URL literal, or "" when the literal is not a parseable URL."""
+    try:
+        return urllib.parse.urlparse(text).hostname or ""
+    except ValueError:
+        return ""
 
 
 def _url(
@@ -2229,7 +2240,7 @@ def _emit_entra_context(
     if isinstance(auth_expr, ast.Name):
         auth_expr = scope.find(auth_expr.id)
     if auth_text := _text(auth_expr):
-        auth_host = (urllib.parse.urlparse(auth_text).hostname or "").lower()
+        auth_host = _hostname(auth_text).lower()
         if auth_host and _HOST.fullmatch(auth_host):
             auth_node = host(auth_host)
             f.facts.edge(
@@ -3027,7 +3038,7 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                         ep_expr = scope.find(ep_expr.id)
                     if ep_text := _text(ep_expr):
                         ep_host = (
-                            urllib.parse.urlparse(ep_text).hostname or ep_text
+                            _hostname(ep_text) or ep_text
                             if "://" in ep_text
                             else ep_text.split("/", 1)[0]
                         ).lower()

@@ -1856,6 +1856,22 @@ def test_azure_entra_client_secret_scopes_authority_and_downstream_client(tmp_pa
     ) in edges
 
 
+def test_malformed_url_literals_do_not_abort_the_scan(tmp_path):
+    code = (
+        "import os\n"
+        "import urllib.parse\n"
+        "import requests\n"
+        "from azure.identity import ClientSecretCredential\n"
+        "from azure.keyvault.secrets import SecretClient\n"
+        "cred = ClientSecretCredential('t', 'c', os.environ['AZ_SECRET'], authority='https://[bad')\n"
+        "SecretClient('https://[bad', credential=cred)\n"
+        "requests.get(urllib.parse.urljoin('https://[bad', 'v1/x'),\n"
+        "             headers={'Authorization': os.environ['API_KEY']})\n"
+    )
+    document = scanned(tmp_path, code)
+    assert any(n["id"] == "env:.:AZ_SECRET" for n in document["nodes"])
+
+
 def test_azure_entra_computed_scope_is_unresolved_and_msal_scopes_are_extracted(tmp_path):
     code = (
         "import os\n"

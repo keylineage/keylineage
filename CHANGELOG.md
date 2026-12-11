@@ -42,6 +42,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **Python reader: a header built from several reads** (`readers/python.py`): when a header value combined more than one environment read (a base64-encoded `id:secret`, or parts joined with `+` or `.format`), only the first read was recorded as sent to the endpoint. Every read in the header is now recorded.
 - **Python reader: constructor overrides** (`readers/python.py`): a `@dataclass` or settings instance built with arguments (`Config(password=os.environ["PROD_PW"])`) is no longer treated as holding the class default for the fields those arguments may set. The field is left unresolved instead of resolving to the wrong name.
+- **Python reader: a malformed URL literal no longer aborts the scan** (`readers/python.py`): an `authority=` or `vault_url=` literal such as `"https://[bad"`, or a `urllib.parse.urljoin` call on one, raised `Invalid IPv6 URL` and stopped the whole scan. The call is now left unresolved and the rest of the tree is scanned.
 
 ## [0.2.1] - 2026-12-08
 
