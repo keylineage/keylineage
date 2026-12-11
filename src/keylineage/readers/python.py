@@ -1154,9 +1154,7 @@ def _in_header_all(
     collected: list[tuple[str, Node | None, str]] = []
     for part in candidates:
         inner = _in_header_all(f, part, scope, depth + 1, seen)
-        if inner:
-            collected.extend(inner)
-            break
+        collected.extend(inner)
     return _dedupe_reads(collected)
 
 
