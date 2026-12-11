@@ -188,6 +188,19 @@ def test_a_region_refused_throttled_or_cut_short_is_recorded_and_throttling_stop
     )
 
 
+def test_the_default_max_events_can_be_read_inside_the_tool_timeout():
+    # 50 events a page, about two pages a second.
+    assert aws_reads.DEFAULT_MAX_EVENTS / 50 / 2 < aws_reads.TOOL_TIMEOUT_SECONDS / 2
+
+
+def test_a_region_whose_read_timed_out_says_why_and_the_probe_is_incomplete():
+    run, _ = runner({"us-east-1": (124, {}, "no answer in time")})
+    document = aws_reads.probe_reads("default", ["us-east-1"], run, Clock().now, Clock().sleep)
+    record = document["regions"][0]
+    assert record["outcome"] == "not-listed" and not document["complete"]
+    assert "lower --max-events" in record["said"] and "60 seconds" in record["said"]
+
+
 def test_a_reply_too_large_is_not_read(monkeypatch):
     monkeypatch.setattr(aws_reads, "MAX_OUTPUT_BYTES", 10)
     run, _ = runner({"us-east-1": (0, {"Events": [event("a")]}, "")})

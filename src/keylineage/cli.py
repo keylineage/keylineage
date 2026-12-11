@@ -2632,7 +2632,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-events",
         type=int,
         default=aws_reads.DEFAULT_MAX_EVENTS,
-        help="aws-secret-reads: stop reading a region's events after this many",
+        help="aws-secret-reads: stop reading a region's events after this many (the aws tool has 60 seconds for a region, about 50 events a page: a busier region needs a lower number)",
     )
     probe_parser.add_argument(
         "--log",

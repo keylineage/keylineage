@@ -26,11 +26,14 @@ from datetime import datetime, timedelta
 
 from .aws_probe import ACCOUNT, ARN, PROFILE, REGION, SECRET_NAME, profile_words, when
 from .model import MARKER_KEY, bounded, read_json
-from .probe import MAX_OUTPUT_BYTES, PROBE_SCHEMA, Runner, _stamp
+from .probe import MAX_OUTPUT_BYTES, NO_ANSWER, PROBE_SCHEMA, TOOL_TIMEOUT_SECONDS, Runner, _stamp
 
 KIND = "aws-secret-reads"
 DEFAULT_DAYS = 90
-DEFAULT_MAX_EVENTS = 10_000
+# One `aws` process reads every page before it prints, and `run_tool` stops it after 60 seconds, losing the
+# events of the region. CloudTrail gives at most 50 events a page, at about two requests a second: 2,500 events
+# are 50 pages, about 25 seconds.
+DEFAULT_MAX_EVENTS = 2_500
 MAX_READERS = 20
 DEFAULT_PAUSE_SECONDS = 1.0
 _SLOW_DOWN = ("ThrottlingException", "Rate exceeded")
@@ -147,6 +150,11 @@ def probe_reads(
         code, output, error = run(command)
         if code != 0:
             record["outcome"], record["said"] = "not-listed", _said(error, code)
+            if code == NO_ANSWER[0]:
+                record["said"] += (
+                    f"; the tool has {TOOL_TIMEOUT_SECONDS} seconds for the whole region, and no event of"
+                    " it is kept: lower --max-events or --days"
+                )
             if any(word in error for word in _SLOW_DOWN):
                 stopped = "not asked: AWS said to slow down"
                 document["problems"].append(
