@@ -75,7 +75,11 @@ def _parent(lines: list[str], start: int, end: int) -> tuple[int, int]:
     after = end
     while after < len(lines) and _blank(lines[after]):
         after += 1
-    if after < len(lines) and _indent(lines[after]) > column:
+    if after < len(lines) and (
+        _indent(lines[after]) > column
+        # An indentless list (`- name:` at the key's own column): a next item at that column is another child.
+        or (_indent(lines[after]) == column and lines[after].lstrip().startswith("-"))
+    ):
         return start, end  # another child follows
     return above, end
 
