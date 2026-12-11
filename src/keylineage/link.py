@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import posixpath
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
@@ -2615,12 +2615,23 @@ def _resolve_rust_calls(facts: Facts) -> None:
         )
 
 
-def _tagged(probe: dict) -> tuple[str, list[tuple[str, object]]]:
-    """The reader of a probe, and each entry it listed with the credential its tag names: an entry as its own join names it."""
+def _tagged(probe: dict, scoped: bool = False) -> tuple[str, list[tuple[str, object]]]:
+    """The reader of a probe, and each entry it listed with the credential its tag names: an entry as its own join names it.
+
+    `scoped`, when this is one of several probes of its kind, names each entry by its scope, as `_apply_aws` and `_apply_vault` do.
+    """
     kind = probe.get("kind")
     if kind == "aws-secrets":
+        account = str(probe.get("account", ""))
         return AWS_READER, [
-            (aws_secret(e["name"]).id, e.get("credential"))
+            (
+                (
+                    in_scope(aws_secret(e["name"]), f"{account}/{r['region']}")
+                    if scoped
+                    else aws_secret(e["name"])
+                ).id,
+                e.get("credential"),
+            )
             for r in probe["regions"]
             for e in r["secrets"]["entries"]
         ]
@@ -2632,7 +2643,14 @@ def _tagged(probe: dict) -> tuple[str, list[tuple[str, object]]]:
         ]
     if kind == "vault-kv":
         return VAULT_READER, [
-            (vault_mount(m["mount"], s["path"]).id, s.get("credential"))
+            (
+                (
+                    in_scope(vault_mount(m["mount"], s["path"]), vault_scope(probe))
+                    if scoped
+                    else vault_mount(m["mount"], s["path"])
+                ).id,
+                s.get("credential"),
+            )
             for m in probe["mounts"]
             if _VAULT_MOUNT.fullmatch(m["mount"])
             for s in m["secrets"]
@@ -2649,8 +2667,9 @@ def _copies(facts: Facts, probes: Sequence[dict], stated: dict | None) -> list[d
     said: dict[str, dict[str, list[str]]] = defaultdict(
         dict
     )  # by entry, by credential: how each was said
+    several = Counter(str(probe.get("kind")) for probe in probes)
     for probe in probes:
-        reader, entries = _tagged(probe)
+        reader, entries = _tagged(probe, several[str(probe.get("kind"))] > 1)
         for node_id, tag in entries:
             found = label(tag)
             if found:
