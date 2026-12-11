@@ -2707,7 +2707,7 @@ def _declared(
             written_methods = (
                 [(_text(e) or "").upper() for e in listed.elts]
                 if isinstance(listed, ast.List | ast.Tuple | ast.Set)
-                else ["GET"]
+                else ([] if listed is not None else ["GET"])
             )
             methods = [m for m in written_methods if _METHOD.fullmatch(m)]
         if (

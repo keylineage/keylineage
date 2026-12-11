@@ -937,13 +937,15 @@ def test_flask_routes_and_blueprints_are_read_the_same_way(tmp_path):
     )
 
     assert route_reads(document) == [
-        ("route:.:GET:/odd", "env:.:FLASK_KEY", "handler"),
         ("route:.:POST:/v1/orders", "env:.:FLASK_KEY", "depends on require_key"),
         ("route:.:POST:/v1/orders", "env:.:ORDERS_DB", "handler"),
         ("route:.:PUT:/v1/orders", "env:.:FLASK_KEY", "depends on require_key"),
         ("route:.:PUT:/v1/orders", "env:.:ORDERS_DB", "handler"),
     ]
-    assert [(u["line"], u["text"]) for u in document["unresolved"]] == [(32, "@route(...)")]
+    assert [(u["line"], u["text"]) for u in document["unresolved"]] == [
+        (27, "@route(...)"),
+        (32, "@route(...)"),
+    ]
 
 
 def test_dependencies_are_followed_a_few_levels_and_no_further(tmp_path):
