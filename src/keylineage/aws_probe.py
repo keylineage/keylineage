@@ -29,7 +29,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 
 from .copies import label
-from .model import MARKER_KEY, bounded, read_json, texts
+from .model import AWS_SECRET_NAME, MARKER_KEY, bounded, read_json, texts
 from .probe import MAX_OUTPUT_BYTES, NO_ANSWER, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
 
 KIND = "aws-secrets"
@@ -39,7 +39,7 @@ OUTCOMES = ("listed", "not-listed", "not-asked")
 PROFILE = re.compile(r"[A-Za-z0-9_.@+=-]{1,64}")
 REGION = re.compile(r"[a-z]{2}(?:-gov|-iso[a-z]?)?-[a-z]+-[0-9]")
 
-SECRET_NAME = re.compile(r"[A-Za-z0-9/_+=.@][A-Za-z0-9/_+=.@-]{0,511}")
+SECRET_NAME = AWS_SECRET_NAME
 ARN = re.compile(
     r"arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]{1,512}"
 )

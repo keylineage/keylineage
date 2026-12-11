@@ -28,7 +28,7 @@ from datetime import datetime
 
 from .aws_probe import when
 from .copies import label
-from .model import MARKER_KEY, bounded, read_json, texts
+from .model import AZURE_SECRET_NAME, MARKER_KEY, bounded, read_json, texts
 from .probe import MAX_OUTPUT_BYTES, NO_ANSWER, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
 
 KIND = "azure-keyvault"
@@ -36,7 +36,7 @@ DEFAULT_PAUSE_SECONDS = 1.0
 DEFAULT_MAX_VAULTS = 200
 OUTCOMES = ("listed", "not-listed", "not-asked")
 VAULT = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{2,23}")
-SECRET = re.compile(r"[0-9A-Za-z][0-9A-Za-z-]{0,126}")
+SECRET = AZURE_SECRET_NAME
 SUBSCRIPTION = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
