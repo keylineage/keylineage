@@ -49,6 +49,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Shell reader**: a `wget --user` or `--http-user` name is no longer reported as a key; only `--password` and `--http-password` are.
 - **`scan`**: a file or directory name that is not valid UTF-8 (a Latin-1 name on Linux) is noted as `name-not-utf-8` and skipped, where its lone surrogates reached the graph and made the write fail after the output file had been emptied.
 - **`scan -j`**: a worker process that dies (the OOM killer, a `kill`) now ends the command with a one-line error and exit 1, where it printed a `BrokenProcessPool` traceback.
+- **Roots**: a loose file (outside any repository) that two unnamed roots both hold is refused, naming the roots, as a repository two roots give already was. Before, the file was read from the last root only and the other was dropped without a word.
 
 ### Changed
 - **`--policy` is optional on `naming check`, `naming plan` and `naming purgeable`** (PR #83): without it the built-in default policy is used (`PROVIDER__INSTANCE__ROLE`, with an optional `__SUB_CATEGORY`), and stderr says so. A `--policy` path that does not exist is still an error.
