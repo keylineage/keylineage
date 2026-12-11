@@ -1189,6 +1189,9 @@ class Facts:
     k8s_configmap_refs: list[tuple[str, str, str, str, str, str, str, Evidence]] = field(
         default_factory=list
     )
+    # Workload Secret references whose name or key is templated or missing: (unit, namespace, name,
+    # file), where name is "" when the Secret itself is not known (any Secret of the namespace).
+    k8s_secret_uncertain: list[tuple[str, str, str, str]] = field(default_factory=list)
     # Vault Agent and Nomad cross-file `template { source = "..." }` references.
     template_links: list[TemplateLink] = field(default_factory=list)
     # Summon provider hints (`summon -p <provider>`, `SUMMON_PROVIDER=...`) per repository, and deferred `!var` items.

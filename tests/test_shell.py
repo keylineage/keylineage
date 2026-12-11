@@ -539,6 +539,20 @@ https -a "user:$HTTPIE_PASS" https://api.example.com/v1/auth
     ]
 
 
+def test_wget_user_name_is_not_a_key():
+    script = """\
+wget --user=u --password="$WP" https://dl.example.com/f
+wget --http-user=u --http-password="$WHP" https://dl.example.com/g
+wget --user="$WGET_USER" https://dl.example.com/h
+"""
+    facts = read(script)
+    assert sent(facts) == [
+        ("WHP", "endpoint:GET:dl.example.com/g", "wget --http-password"),
+        ("WP", "endpoint:GET:dl.example.com/f", "wget --password"),
+    ]
+    assert not facts.unresolved
+
+
 def test_url_embedded_credentials_in_git_and_db_commands():
     script = """\
 git clone "https://x-access-token:${GITHUB_TOKEN}@github.com/org/repo.git"
