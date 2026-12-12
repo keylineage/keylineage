@@ -73,6 +73,9 @@ ENTERPRISE_TOKENS = frozenset({"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
 # What moves where the aws tool sends a request, or whom it trusts: an endpoint, a CA, or a folder of its own data,
 # whose endpoint rule sets may name any host (`AWS_DATA_PATH`).
 AWS_PLACES = re.compile(r"AWS_ENDPOINT_URL(?:_[A-Z0-9_]+)?|AWS_CA_BUNDLE|AWS_DATA_PATH")
+# The CA the aws tool is given in this shell. A command that sends or reads a value is not given it; a metadata probe
+# is (`aws_environment`).
+AWS_CA = "AWS_CA_BUNDLE"
 # The variables that name an endpoint for the aws tool: set, keylineage's aws commands are refused (`aws_place_refusal`).
 ENDPOINT_SET = re.compile(r"AWS_ENDPOINT_URL(?:_[A-Z0-9_]+)?")
 # The aws tool's command for a service, and the service's id in `AWS_ENDPOINT_URL_<ID>` (the SDKs' service-specific
@@ -110,12 +113,17 @@ ALIAS_BYTES = 1 << 20
 # an endpoint, a `services` section of an endpoint for each service, or a data path, whose endpoint rule sets may
 # name any host. The tool is told to ignore the first two (`aws_environment`), so a profile that names one is one
 # whose user means a stand-in, not AWS (the re-checks of #24).
-AWS_PLACE_SETTINGS = (
+AWS_ENDPOINT_SETTINGS = (
     ("endpoint_url", "an endpoint"),
     ("services", "a services section of endpoints"),
     ("data_path", "a data path, whose endpoint rule sets may name any host"),
-    ("ca_bundle", "a CA bundle, which the tool trusts in place of its own CAs"),
 )
+# A CA bundle the profile names, which the tool trusts in place of its own CAs: the holder of that CA (a proxy that
+# intercepts TLS) can read what is sent and answered. Refused where a value is sent or read (the security re-check of
+# #24, 4a67515, 5). A metadata probe sends and reads no value, and SigV4 never sends the secret key, so it goes on under
+# one: behind a corporate proxy the aws tool has no other way to trust its CA.
+AWS_CA_SETTING = ("ca_bundle", "a CA bundle, which the tool trusts in place of its own CAs")
+AWS_PLACE_SETTINGS = (*AWS_ENDPOINT_SETTINGS, AWS_CA_SETTING)
 # Asks a profile's setting: its exit code (None when it did not end), what it printed, and what went wrong.
 Asker = Callable[[str, str], tuple[int | None, str, str]]
 
@@ -535,16 +543,23 @@ def make_refusal(command: tuple[str, ...]) -> str:
     return _sent(command, ("POST",))
 
 
-def aws_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """The environment an `aws` command is run in: its endpoint and its CA are AWS's, whatever this shell sets.
+def aws_environment(environ: Mapping[str, str], values: bool = True) -> dict[str, str]:
+    """The environment an `aws` command is run in: its endpoint is AWS's, and its CA too, whatever this shell sets.
 
     Args:
         environ: The environment it would otherwise be given.
+        values: Whether the command may send or read a value. A metadata probe's may not, and keeps `AWS_CA_BUNDLE`
+            (`AWS_CA_SETTING`).
 
     Returns:
-        That environment, without the variables that move an endpoint or a CA, and with configured endpoints ignored.
+        That environment, without the variables that move an endpoint (or a CA, where `values`), and with configured
+        endpoints ignored.
     """
-    kept = {name: value for name, value in environ.items() if not AWS_PLACES.fullmatch(name)}
+    kept = {
+        name: value
+        for name, value in environ.items()
+        if not AWS_PLACES.fullmatch(name) or (not values and name == AWS_CA)
+    }
     # Whatever a profile says, the tool keeps no history of what it sends and is answered: a value read or written
     # would be in it (`history_kept` asks too, and says so, for a profile that keeps one).
     return {
@@ -746,6 +761,7 @@ def aws_place_refusal(
     ask: Asker,
     environ: Mapping[str, str],
     services: Collection[str] | None = None,
+    values: bool = True,
 ) -> str:
     """Why keylineage runs no aws command here: this shell, or a profile, sends the tool elsewhere than AWS; empty when not.
 
@@ -761,6 +777,8 @@ def aws_place_refusal(
         services: The ids of the services the aws commands call (`aws_services`): only `AWS_ENDPOINT_URL` and their
             own variables refuse them. None: any `AWS_ENDPOINT_URL_<ID>` does. A `services` section of the profile
             is refused whatever services it names: which it names is not asked.
+        values: Whether the aws commands send or read a value. Where not (a metadata probe), a profile's CA bundle
+            is not asked, and refuses nothing (`AWS_CA_SETTING`).
 
     Returns:
         Why no aws command is run, or an empty string.
@@ -785,7 +803,7 @@ def aws_place_refusal(
         return files
     for profile in profiles:
         which = f"the aws profile {profile}" if profile else "the aws profile this shell selects"
-        for setting, what in AWS_PLACE_SETTINGS:
+        for setting, what in AWS_PLACE_SETTINGS if values else AWS_ENDPOINT_SETTINGS:
             code, said, detail = ask(profile, setting)
             if code == 0 and said:
                 return (

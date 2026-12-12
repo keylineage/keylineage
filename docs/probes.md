@@ -44,7 +44,10 @@ A few specifics:
 - **AWS.** The probe asks `sts get-caller-identity` first, so the record says whom it asked as. It
   takes secrets scheduled for deletion too, so a reference to one is a broken reference. AWS
   records "the date that the secret was last accessed" and omits it if the secret was never
-  retrieved; the audit shows that beside each dead candidate.
+  retrieved; the audit shows that beside each dead candidate. Behind a proxy that intercepts TLS,
+  give aws the proxy's CA as usual (`AWS_CA_BUNDLE` or the profile's `ca_bundle`): the probe runs
+  under it, and its summary says so. A rotation does not: see "Behind a proxy that intercepts TLS"
+  in [Configuration](configuration.md).
 - **Google.** A secret's name may carry the project's number where a reference writes its id. A
   project number is learned from the listing when it can be; when it cannot, a reference the
   listing may hold is "not probed", never "not in store".

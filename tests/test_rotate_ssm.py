@@ -979,6 +979,96 @@ def test_an_aws_probe_asks_nothing_of_aws_where_an_endpoint_is_named(tmp_path, m
     )
 
 
+# --- A metadata probe goes on under a CA bundle; a value is never sent or read under one ---------
+
+
+@pytest.mark.parametrize("kind", ["aws-secrets", "aws-secret-reads"])
+def test_an_aws_probe_goes_on_under_the_profile_s_ca_bundle_and_says_it_trusted_it(
+    tmp_path, monkeypatch, capsys, kind
+):
+    asked: list = []
+
+    def run(command):
+        asked.append(tuple(command))
+        if command[-1] == "ca_bundle":
+            return 0, b"/etc/proxy/ca.pem\n", ""
+        if "configure" in command:
+            return 1, b"", ""
+        if "get-caller-identity" in command:
+            return 0, b'"arn:aws:iam::123456789012:user/ci"', ""
+        if "cloudtrail" in command:
+            return 0, b'{"Events": []}', ""
+        return 0, b'{"SecretList": [], "Parameters": []}', ""
+
+    monkeypatch.setattr(probe, "run_tool", run)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.delenv("AWS_CA_BUNDLE", raising=False)
+    argv = ["probe", kind, "--region", "us-east-1", "--pause", "0", "--out", str(tmp_path / "p.json")]  # fmt: skip
+    assert main(argv) == 0
+    out = capsys.readouterr().out
+    assert (
+        "note: aws trusted the CA bundle the aws profile this shell selects names (ca_bundle), as behind a proxy "
+        "that intercepts TLS: whoever holds that CA could read what this probe lists, and change it. No value was "
+        "sent or read."
+    ) in out
+    # The endpoint is still asked, first; the CA only for the note; and then the store itself.
+    settings = [c[-1] for c in asked if c[1:3] == ("configure", "get")]
+    assert settings == ["endpoint_url", "services", "data_path", "ca_bundle"]
+    assert any("secretsmanager" in c or "cloudtrail" in c for c in asked)
+
+
+def test_an_aws_probe_keeps_aws_ca_bundle_and_a_plan_does_not(tmp_path, monkeypatch, capsys):
+    asked: list = []
+
+    def run(command):
+        asked.append(tuple(command))
+        if "configure" in command:
+            return 1, b"", ""
+        if "get-caller-identity" in command:
+            return 0, b'"arn:aws:iam::123456789012:user/ci"', ""
+        return 0, b'{"SecretList": [], "Parameters": []}', ""
+
+    monkeypatch.setattr(probe, "run_tool", run)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_CA_BUNDLE", "/etc/proxy/ca.pem")
+    argv = ["probe", "aws-secrets", "--region", "us-east-1", "--pause", "0", "--out", str(tmp_path / "p.json")]  # fmt: skip
+    assert main(argv) == 0
+    assert "note: aws trusted the CA bundle in AWS_CA_BUNDLE, as behind" in capsys.readouterr().out
+    # Given in this shell, the profile's is not asked: the shell's is the one the tool trusts.
+    assert "ca_bundle" not in [c[-1] for c in asked]
+    # A probe's aws is given the shell's CA; an endpoint and a data path are still taken away.
+    monkeypatch.setenv("AWS_ENDPOINT_URL_SSM", "http://localhost:4566")
+    monkeypatch.setenv("AWS_DATA_PATH", "/home/me/models")
+    given = probe._environment(("aws", "ssm", "describe-parameters"))
+    assert given["AWS_CA_BUNDLE"] == "/etc/proxy/ca.pem"
+    assert not {"AWS_ENDPOINT_URL_SSM", "AWS_DATA_PATH"} & set(given)
+    # One that sends or reads a value is given no CA at all.
+    assert "AWS_CA_BUNDLE" not in http.aws_environment(dict(os.environ))
+
+
+def test_a_ca_bundle_refuses_a_value_but_not_a_metadata_probe():
+    asked: list = []
+
+    def ask(profile, setting):
+        asked.append(setting)
+        return (0, "/etc/proxy/ca.pem", "") if setting == "ca_bundle" else (1, "", "")
+
+    assert http.aws_place_refusal([""], ask, {}, {"SSM"}).startswith(
+        "the aws profile this shell selects names a CA bundle"
+    )
+    asked.clear()
+    assert http.aws_place_refusal([""], ask, {}, {"SSM"}, values=False) == ""
+    assert asked == ["endpoint_url", "services", "data_path"]
+
+    # A metadata probe is still refused an endpoint.
+    def endpoint(profile, setting):
+        return (0, "http://localhost:4566", "") if setting == "endpoint_url" else (1, "", "")
+
+    assert http.aws_place_refusal([""], endpoint, {}, {"SSM"}, values=False).startswith(
+        "the aws profile this shell selects names an endpoint"
+    )
+
+
 def test_a_question_that_gives_no_answer_in_time_is_not_taken_for_unset(tmp_path, monkeypatch):
     program = tmp_path / "aws"
     program.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(5)\n")

@@ -1534,7 +1534,9 @@ def test_a_probe_s_aws_gets_neither_an_endpoint_nor_a_github_token(monkeypatch):
     for name in (*TOKENS, "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSM", "AWS_CA_BUNDLE", "GH_HOST"):
         monkeypatch.setenv(name, "planted")
     given = probe._environment(("aws", "--profile", "p", "configure", "get", "region"))
-    assert not given.keys() & {*TOKENS, "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSM", "AWS_CA_BUNDLE"}
+    assert not given.keys() & {*TOKENS, "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSM"}
+    # A probe sends and reads no value: it keeps the shell's CA, as behind a proxy that intercepts TLS.
+    assert given["AWS_CA_BUNDLE"] == "planted"
     assert given["AWS_EC2_METADATA_DISABLED"] == "true"
     listing = probe._environment(("aws", "secretsmanager", "list-secrets"))
     assert (
