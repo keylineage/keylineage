@@ -1024,3 +1024,23 @@ def test_a_write_that_fails_changes_no_file_so_the_same_plan_applies_after(tmp_p
         "app.py",
         "deploy/k8s.yaml",
     )
+
+
+def test_edits_to_a_file_with_a_byte_order_mark_land_where_they_were_found(tmp_path):
+    # Offsets were taken on the text without the BOM and applied to the bytes with it (item 12).
+    k8s = K8S_MANIFEST.replace("VECTOR_STORE_PC", "OPENAI_API_KEY")
+    for mode in ("atomic", "introduce"):
+        root = write_tree(tmp_path / mode, {"app.py": OPENAI_APP, "k8s.yaml": k8s})
+        for rel in ("app.py", "k8s.yaml"):
+            path = tmp_path / mode / rel
+            path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+        plan = build_plan(
+            root, default_policy(), DEFAULT_POLICY_TOML, mode=mode, derive_default=True
+        )
+        assert apply_plan(plan, approve=plan.digest(), root=root).verified
+        app = (tmp_path / mode / "app.py").read_bytes()
+        assert app.startswith(b"\xef\xbb\xbfimport os\n") and b"OPENAI__DEFAULT__API_KEY" in app
+        manifest = (tmp_path / mode / "k8s.yaml").read_text(encoding="utf-8-sig")
+        assert (
+            "        - name: OPENAI__DEFAULT__API_KEY\n" in manifest and "key: pc-key\n" in manifest
+        )

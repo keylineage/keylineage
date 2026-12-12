@@ -14,7 +14,7 @@ import json
 import os
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import tree_sitter_bash
 import tree_sitter_go
@@ -1542,7 +1542,23 @@ def collect_key_plan_edits(
         manual_hits += find_manual_review_hits(
             root, files, repositories, frozenset(repositories), name, selected_spans
         )
-    return sorted(set(selected_spans)), [], sorted(set(manual_hits))
+    return sorted(set(_past_bom(root, selected_spans))), [], sorted(set(manual_hits))
+
+
+def _past_bom(root: str, spans: Sequence[EditSpan]) -> list[EditSpan]:
+    """Spans moved past a file's UTF-8 byte order mark: they were found in its text, which `read_text` gives without it."""
+    bom = b"\xef\xbb\xbf"
+    marked: set[str] = set()
+    for rel in {span.rel for span in spans}:
+        with open_regular(os.path.join(root, *rel.split("/")), follow=False) as handle:
+            if handle.read(len(bom)) == bom:
+                marked.add(rel)
+    return [
+        replace(span, start_byte=span.start_byte + len(bom), end_byte=span.end_byte + len(bom))
+        if span.rel in marked
+        else span
+        for span in spans
+    ]
 
 
 def _collapse_fallbacks(
