@@ -1,4 +1,4 @@
-keylineage: 23 files read, 85 nodes, 111 edges, 13 gaps, 3 unresolved
+keylineage: 23 files read, 86 nodes, 112 edges, 13 gaps, 3 unresolved
 
 Stores
   avp:secret/data/ml/batch#api_key
@@ -41,6 +41,8 @@ Stores
       bound-to  <-  env:.:RESEND_API_KEY   .github/workflows/deploy.yml:11
       reads  <-  file:.github/workflows/deploy.yml   .github/workflows/deploy.yml:11
       sets RESEND_API_KEY  <-  file:.github/workflows/deploy.yml   .github/workflows/deploy.yml:11
+  host:api.resend.com
+      on  <-  endpoint:GET:api.resend.com/domains   ci/smoke.sh:5
   host:api.smith.langchain.com
       on  <-  endpoint:DELETE:api.smith.langchain.com/runs/{}   app/api.py:43
       on  <-  endpoint:GET:api.smith.langchain.com/sessions   app/api.py:44

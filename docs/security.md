@@ -41,6 +41,10 @@ An endpoint a key is sent to is named by the host and path written in the code (
 The query string and any `user:password@` are left out, and a path segment shaped like a key (a
 vendor token, a Telegram bot token, a Slack webhook's secret, a long random-looking run) is put as
 `{}`, the same as a part the code computes.
+Text the code keeps in a constant or a variable is put into an endpoint only where it starts the
+URL (a base URL kept in a constant), or is a path that starts with `/`; anywhere else, and anywhere
+in the query string, it is `{}`. The Python, Go, Rust and Java readers also take a host a name holds
+right after `https://`, and never take the text of a name that says it holds a key (`API_TOKEN`).
 
 A rotation plan holds the commands that rotate a credential, and the store identifiers they use. It
 never holds the new value: that moves between the vendor tools through an operating-system pipe.

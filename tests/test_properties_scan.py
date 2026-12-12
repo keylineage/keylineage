@@ -101,7 +101,18 @@ def a_reference() -> st.SearchStrategy[tuple[str, str]]:
 
 
 WRAPPERS = ["k{i}: '{ref}'", '"k{i}": "{ref}",', "  - {ref}", "{ref}", 'x = "{ref}"  # note']
-FILE_NAMES = ["a.yaml", "b.json", "c.tf", "d.bicep", "e.py", "f.toml", "g.tpl"]
+FILE_NAMES = [
+    "a.yaml",
+    "b.json",
+    "c.tf",
+    "d.bicep",
+    "e.py",
+    "f.toml",
+    "g.tpl",
+    "h.go",
+    "i.rs",
+    "j.java",
+]
 
 
 @SCAN_SETTINGS
