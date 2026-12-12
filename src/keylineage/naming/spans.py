@@ -732,7 +732,10 @@ def _yaml_spans(
     covered: set[int] = set()
 
     def _emit_config_entry(
-        scalar_node: yaml.ScalarNode, is_list_item: bool, literal_value: str | None = None
+        scalar_node: yaml.ScalarNode,
+        is_list_item: bool,
+        literal_value: str | None = None,
+        in_flow: bool = False,
     ) -> None:
         inner = _scalar_inner_bytes(text, char_map, scalar_node, old_name)
         if inner is None:
@@ -744,7 +747,11 @@ def _yaml_spans(
             )
             return
         at = line_no - 1
-        block = _yaml_item(lines, at) if is_list_item else _yaml_mapping_block(lines, at)
+        # A key of a flow mapping (`env: {A: x, B: y}`) shares its line: it is no block of its own.
+        if in_flow:
+            block = None
+        else:
+            block = _yaml_item(lines, at) if is_list_item else _yaml_mapping_block(lines, at)
         if block is not None:
             covered.update(range(block[0] + 1, block[1] + 1))
         if mode == "atomic":
@@ -794,6 +801,11 @@ def _yaml_spans(
     expr_re = re.compile(rf"\$\{{\{{\s*env\.({re.escape(old_name)})\b")
     expand_re = re.compile(rf"\$\(({re.escape(old_name)})\)")
 
+    # Only a key of an `env:` map (or Compose's `environment:`) names a variable. A key of any other
+    # map that happens to equal the name, a Secret's `stringData`, a step's `with:` or a called
+    # workflow's `secrets:`, is read by what refers to it by that key, so it is left as it is.
+    env_maps = ("env",) if is_workflow else ("env", "environment")
+
     def _visit(node: yaml.Node, parent_key: str = "") -> None:
         if isinstance(node, yaml.MappingNode):
             for k_node, v_node in node.value:
@@ -801,12 +813,15 @@ def _yaml_spans(
                 if (
                     isinstance(k_node, yaml.ScalarNode)
                     and k_val == old_name
-                    and (
-                        parent_key in ("env", "environment") or isinstance(v_node, yaml.ScalarNode)
-                    )
+                    and parent_key in env_maps
                 ):
                     lit_val = v_node.value if isinstance(v_node, yaml.ScalarNode) else None
-                    _emit_config_entry(k_node, is_list_item=False, literal_value=lit_val)
+                    _emit_config_entry(
+                        k_node,
+                        is_list_item=False,
+                        literal_value=lit_val,
+                        in_flow=bool(node.flow_style),
+                    )
                 if k_val == "env" and isinstance(v_node, yaml.SequenceNode):
                     for item in v_node.value:
                         if isinstance(item, yaml.MappingNode):

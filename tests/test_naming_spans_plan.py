@@ -836,3 +836,46 @@ def test_spans_edge_cases_yaml_json_ast_and_plan_branches(tmp_path, monkeypatch)
     p_code = build_plan(root, pol, PINECONE_POLICY, names=["a:VECTOR_STORE_PC"], mode="atomic")
     monkeypatch.setattr(plan_mod, "scrubbed", lambda _line: "SAME")
     assert f"\n-SAME\n+SAME{plan_mod.CHANGED_UNSHOWN}\n" in render_diff(root, p_code)
+
+
+def test_only_a_key_of_an_env_map_is_renamed_as_a_variable():
+    # A Secret's data key, a step's `with:` input and a called workflow's `secrets:` share the name but
+    # are not the variable: renaming them breaks what refers to them by that key (keylineage#86, item 1).
+    secret = (
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: api-secrets\n"
+        "stringData:\n  OPENAI_API_KEY: <path:kv/data/api#openai>\n"
+    )
+    for mode in ("atomic", "introduce", "retire"):
+        assert collect_file_spans("k8s.yaml", secret, ".", "OPENAI_API_KEY", "NEW", mode) == (
+            [],
+            [],
+        )
+    workflow = (
+        "on: push\njobs:\n  call:\n    uses: ./.github/workflows/reuse.yml\n    secrets:\n"
+        "      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n  b:\n    runs-on: x\n    steps:\n"
+        "      - uses: some/action@v1\n        with:\n          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n"
+        "      - run: python app.py\n        env:\n          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n"
+        "    environment: {OPENAI_API_KEY: x}\n"
+    )
+    rel = ".github/workflows/ci.yml"
+    spans, blockers = collect_file_spans(rel, workflow, ".", "OPENAI_API_KEY", "NEW", "atomic")
+    assert blockers == [] and [s.line for s in spans] == [15]
+    spans, _ = collect_file_spans(rel, workflow, ".", "OPENAI_API_KEY", "NEW", "retire")
+    assert [s.line for s in spans] == [15]
+    # Compose keeps its `environment:` map.
+    compose = "services:\n  api:\n    environment:\n      OPENAI_API_KEY: ${OPENAI_API_KEY}\n"
+    spans, _ = collect_file_spans("compose.yaml", compose, ".", "OPENAI_API_KEY", "NEW", "atomic")
+    assert [s.line for s in spans] == [4]
+
+
+def test_a_key_of_a_flow_mapping_is_not_a_block_to_copy_or_remove():
+    # `env: {A: x, B: y}` is one line: copying it gave the job two `env:` keys (keylineage#86, item 4).
+    text = 'env: {OPENAI_API_KEY: "${{ secrets.OPENAI_API_KEY }}", NODE_ENV: test}\n'
+    rel = ".github/workflows/ci.yml"
+    for mode in ("introduce", "retire"):
+        spans, blockers = collect_file_spans(rel, text, ".", "OPENAI_API_KEY", "NEW", mode)
+        assert spans == [] and blockers == [
+            f"{rel}:1: YAML item is not a standalone block for {mode}"
+        ]
+    spans, blockers = collect_file_spans(rel, text, ".", "OPENAI_API_KEY", "NEW", "atomic")
+    assert blockers == [] and _apply_str(text, spans).startswith("env: {NEW: ")
