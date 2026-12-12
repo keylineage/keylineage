@@ -14,7 +14,7 @@ import json
 import os
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import tree_sitter_bash
 import tree_sitter_go
@@ -26,12 +26,13 @@ import yaml
 from tree_sitter import Language, Parser
 from tree_sitter import Node as Syntax
 
-from ..model import scrubbed
+from ..model import open_regular, scrubbed
 from ..readers import actions, mcp
 from ..readers.python import READER_DEFAULT
 from ..unbind import _item as _yaml_item
 from ..unbind import _parent as _yaml_parent
 from ..walk import (
+    MAX_FILE_BYTES,
     is_compose,
     is_dockerfile,
     is_dotenv,
@@ -73,6 +74,20 @@ _ENV_UNRESOLVED_READERS = frozenset(
     }
 )
 _BLOCKING_NOTES = frozenset({"too-large"})
+# A file noted as not read in full by these may still name the variable: it blocks the key when its
+# bytes hold the name, or cannot be read to tell (a directory that could not be listed always does).
+_UNREAD_NOTES = frozenset(
+    {
+        "not-utf8",
+        "unreadable",
+        "yaml-error",
+        "yaml-too-deep",
+        "dockerfile-not-read",
+        "mcp-config-not-read",
+        "terraform-not-read",
+        "run-not-read",
+    }
+)
 _DOC_EXTS = frozenset({".md", ".markdown", ".rst", ".txt"})
 _DOTENV_TEMPLATE = re.compile(r"(?i)(?:^|/)\.env\.(?:example|sample|template|dist)$")
 _SIMPLE_PLACEHOLDER = re.compile(r"^\s*(?:\$\{[^}]+\})?\s*$")
@@ -165,6 +180,23 @@ def _line_starts(raw: bytes) -> list[int]:
     return starts
 
 
+def text_lines(text: str) -> list[str]:
+    """`text`'s lines, each with its end, broken after a line feed alone, as `_line_starts` counts them.
+
+    `str.splitlines` breaks on a form feed, U+2028, U+0085 and others too, so its line numbers are
+    not the ones the byte offsets give.
+
+    Args:
+        text: The text.
+
+    Returns:
+        Its lines, each with its line feed but a last one that has none.
+    """
+    lines = [line + "\n" for line in text.split("\n")]
+    lines[-1] = lines[-1][:-1]
+    return lines if lines[-1] else lines[:-1]
+
+
 def _char_to_byte_map(text: str) -> list[int]:
     offsets = [0]
     total = 0
@@ -192,6 +224,16 @@ def _duplicate_block(
     orig = raw[s_byte:e_byte]
     dup = orig[: inner_s - s_byte] + new_name.encode("utf-8") + orig[inner_e - s_byte :]
     return dup if orig.endswith(b"\n") else b"\n" + dup
+
+
+def _may_name(root: str, rel: str, old_name: str) -> bool:
+    """Whether a file the scan did not read in full may name `old_name`: its bytes hold it, in UTF-8 or UTF-16, or cannot be read."""
+    try:
+        with open_regular(os.path.join(root, *rel.split("/")), follow=False) as handle:
+            data = handle.read(MAX_FILE_BYTES + 1)
+    except (OSError, ValueError):
+        return True
+    return any(old_name.encode(codec) in data for codec in ("utf-8", "utf-16-le", "utf-16-be"))
 
 
 def _parse_ts(lang_key: str, raw: bytes) -> Syntax:
@@ -609,12 +651,18 @@ def _shell_spans(
     new_name: str,
     base_offset: int = 0,
     full_starts: Sequence[int] | None = None,
-) -> list[EditSpan]:
-    """Collect direct Bash AST `$OLD`, `${OLD...}`, and `export OLD=...` spans (refusing indirect `${!OLD}`)."""
+    mode: str = "atomic",
+) -> tuple[list[EditSpan], list[str]]:
+    """Collect direct Bash AST `$OLD`, `${OLD...}`, and `export OLD=...` spans (refusing indirect `${!OLD}`).
+
+    A `local`, `declare`, `typeset` or `readonly` of the name blocks it: a function's own variable of
+    that name shadows the environment's, and its uses are not the variable's.
+    """
     root = _parse_ts("bash", raw)
     starts = full_starts if full_starts is not None else _line_starts(raw)
     target = old_name.encode("utf-8")
     spans: list[EditSpan] = []
+    blockers: list[str] = []
 
     def _txt(n: Syntax) -> bytes:
         return raw[n.start_byte : n.end_byte]
@@ -631,11 +679,33 @@ def _shell_spans(
                         rel, s, e, old_name, new_name, _line_of_byte(starts, s), "code", "replace"
                     )
                 )
-        elif node.type == "declaration_command" and _txt(node).startswith(b"export"):
+        elif node.type == "declaration_command" and node.children[0].type != "export":
+            for child in node.named_children:
+                declared = (
+                    child.child_by_field_name("name")
+                    if child.type == "variable_assignment"
+                    else child
+                )
+                if (
+                    declared is not None
+                    and declared.type == "variable_name"
+                    and _txt(declared) == target
+                ):
+                    line = _line_of_byte(starts, base_offset + node.start_byte)
+                    blockers.append(
+                        f"{rel}:{line}: shell `{node.children[0].type}` declares its own {old_name}; update manually"
+                    )
+        elif node.type == "declaration_command":
             for child in node.named_children:
                 if child.type == "variable_assignment":
                     lhs = child.child_by_field_name("name")
-                    if lhs is not None and _txt(lhs) == target:
+                    if lhs is not None and _txt(lhs) == target and mode == "introduce":
+                        # Both names must be bound while code moves; a second export would copy the value's text.
+                        blockers.append(
+                            f"{rel}:{_line_of_byte(starts, base_offset + lhs.start_byte)}: shell export of {old_name} "
+                            "cannot be given a second name by introduce; use --mode atomic or add the export by hand"
+                        )
+                    elif lhs is not None and _txt(lhs) == target:
                         s, e = base_offset + lhs.start_byte, base_offset + lhs.end_byte
                         spans.append(
                             EditSpan(
@@ -649,7 +719,7 @@ def _shell_spans(
                                 "replace",
                             )
                         )
-    return spans
+    return spans, blockers
 
 
 def _scalar_inner_bytes(
@@ -726,13 +796,16 @@ def _yaml_spans(
         return [], [f"{rel}:1: YAML could not be composed"], set()
     char_map = _char_to_byte_map(text)
     starts = _line_starts(raw)
-    lines = text.splitlines(keepends=True)
+    lines = text_lines(text)
     spans: list[EditSpan] = []
     blockers: list[str] = []
     covered: set[int] = set()
 
     def _emit_config_entry(
-        scalar_node: yaml.ScalarNode, is_list_item: bool, literal_value: str | None = None
+        scalar_node: yaml.ScalarNode,
+        is_list_item: bool,
+        literal_value: str | None = None,
+        in_flow: bool = False,
     ) -> None:
         inner = _scalar_inner_bytes(text, char_map, scalar_node, old_name)
         if inner is None:
@@ -744,7 +817,11 @@ def _yaml_spans(
             )
             return
         at = line_no - 1
-        block = _yaml_item(lines, at) if is_list_item else _yaml_mapping_block(lines, at)
+        # A key of a flow mapping (`env: {A: x, B: y}`) shares its line: it is no block of its own.
+        if in_flow:
+            block = None
+        else:
+            block = _yaml_item(lines, at) if is_list_item else _yaml_mapping_block(lines, at)
         if block is not None:
             covered.update(range(block[0] + 1, block[1] + 1))
         if mode == "atomic":
@@ -794,6 +871,11 @@ def _yaml_spans(
     expr_re = re.compile(rf"\$\{{\{{\s*env\.({re.escape(old_name)})\b")
     expand_re = re.compile(rf"\$\(({re.escape(old_name)})\)")
 
+    # Only a key of an `env:` map (or Compose's `environment:`) names a variable. A key of any other
+    # map that happens to equal the name, a Secret's `stringData`, a step's `with:` or a called
+    # workflow's `secrets:`, is read by what refers to it by that key, so it is left as it is.
+    env_maps = ("env",) if is_workflow else ("env", "environment")
+
     def _visit(node: yaml.Node, parent_key: str = "") -> None:
         if isinstance(node, yaml.MappingNode):
             for k_node, v_node in node.value:
@@ -801,12 +883,15 @@ def _yaml_spans(
                 if (
                     isinstance(k_node, yaml.ScalarNode)
                     and k_val == old_name
-                    and (
-                        parent_key in ("env", "environment") or isinstance(v_node, yaml.ScalarNode)
-                    )
+                    and parent_key in env_maps
                 ):
                     lit_val = v_node.value if isinstance(v_node, yaml.ScalarNode) else None
-                    _emit_config_entry(k_node, is_list_item=False, literal_value=lit_val)
+                    _emit_config_entry(
+                        k_node,
+                        is_list_item=False,
+                        literal_value=lit_val,
+                        in_flow=bool(node.flow_style),
+                    )
                 if k_val == "env" and isinstance(v_node, yaml.SequenceNode):
                     for item in v_node.value:
                         if isinstance(item, yaml.MappingNode):
@@ -910,16 +995,17 @@ def _yaml_spans(
                     and mode != "retire"
                 ):
                     s_b, e_b = char_map[v_node.start_mark.index], char_map[v_node.end_mark.index]
-                    spans.extend(
-                        _shell_spans(
-                            rel,
-                            raw[s_b:e_b],
-                            old_name,
-                            new_name,
-                            base_offset=s_b,
-                            full_starts=starts,
-                        )
+                    run_spans, run_blockers = _shell_spans(
+                        rel,
+                        raw[s_b:e_b],
+                        old_name,
+                        new_name,
+                        base_offset=s_b,
+                        full_starts=starts,
+                        mode=mode,
                     )
+                    spans.extend(run_spans)
+                    blockers.extend(run_blockers)
                 _visit(v_node, parent_key=k_val)
         elif isinstance(node, yaml.SequenceNode):
             for item in node.value:
@@ -967,7 +1053,7 @@ def _dotenv_spans(
 ) -> tuple[list[EditSpan], list[str]]:
     """Collect `.env` spans, refusing to copy/diff files that hold literal secret values."""
     starts = _line_starts(raw)
-    lines = text.splitlines(keepends=True)
+    lines = text_lines(text)
     line_re = re.compile(rf"^(\s*(?:export\s+)?)({re.escape(old_name)})(\s*=)(.*)$")
     spans: list[EditSpan] = []
     blockers: list[str] = []
@@ -1016,7 +1102,7 @@ def _dockerfile_spans(
 ) -> tuple[list[EditSpan], list[str]]:
     """Collect Dockerfile `ENV`/`ARG`/`--mount=...,env=` spans."""
     starts = _line_starts(raw)
-    lines = text.splitlines(keepends=True)
+    lines = text_lines(text)
     env_arg_re = re.compile(
         rf"^(\s*(?:ENV|ARG)\s+)({re.escape(old_name)})(?=$|[\s=])(.*)$", re.IGNORECASE
     )
@@ -1080,7 +1166,7 @@ def _json_mcp_spans(
     except ValueError:
         return [], [f"{rel}:1: JSON could not be parsed"]
     starts = _line_starts(raw)
-    lines = text.splitlines(keepends=True)
+    lines = text_lines(text)
     key_re = re.compile(rf'^(\s*")({re.escape(old_name)})("\s*:\s*)(.+?)(,?\s*)$')
     ref_re = re.compile(rf"\$\{{(?:env:)?({re.escape(old_name)})\}}")
     spans: list[EditSpan] = []
@@ -1157,7 +1243,7 @@ def _spring_properties_spans(
     starts = _line_starts(raw)
     pat = re.compile(rf"\$\{{({re.escape(old_name)})(?::[^}}]*)?\}}")
     spans: list[EditSpan] = []
-    for idx, line in enumerate(text.splitlines(keepends=True)):
+    for idx, line in enumerate(text_lines(text)):
         s_line = starts[idx]
         for match in pat.finditer(line):
             s = s_line + len(line[: match.start(1)].encode("utf-8"))
@@ -1208,7 +1294,9 @@ def collect_file_spans(
     elif is_java(rel):
         spans.extend(_java_spans(rel, raw, old_name, new_name))
     elif is_shell(rel):
-        spans.extend(_shell_spans(rel, raw, old_name, new_name))
+        s, b = _shell_spans(rel, raw, old_name, new_name, mode=mode)
+        spans.extend(s)
+        blockers.extend(b)
     elif (
         is_yaml(rel)
         or actions.is_workflow(rel, repository)
@@ -1299,12 +1387,12 @@ def collect_key_plan_edits(
     for n in document.get("notes", []):
         n_file = str(n.get("file", ""))
         n_kind = str(n.get("kind", ""))
-        if (
-            n_file
-            and _in_closure(n_file)
-            and (n_kind.endswith(("-not-parsed", "-partly-parsed")) or n_kind in _BLOCKING_NOTES)
-        ):
+        if not n_file or not _in_closure(n_file):
+            continue
+        if n_kind.endswith(("-not-parsed", "-partly-parsed")) or n_kind in _BLOCKING_NOTES:
             blockers.append(f"{n_file}: incomplete parse ({n_kind})")
+        elif n_kind in _UNREAD_NOTES and _may_name(root, n_file, old_name):
+            blockers.append(f"{n_file}: not read in full ({n_kind}) and may name {old_name}")
 
     required_sites: set[tuple[str, int, str]] = set()
     live_code_reads: list[tuple[str, int]] = []
@@ -1471,7 +1559,23 @@ def collect_key_plan_edits(
         manual_hits += find_manual_review_hits(
             root, files, repositories, frozenset(repositories), name, selected_spans
         )
-    return sorted(set(selected_spans)), [], sorted(set(manual_hits))
+    return sorted(set(_past_bom(root, selected_spans))), [], sorted(set(manual_hits))
+
+
+def _past_bom(root: str, spans: Sequence[EditSpan]) -> list[EditSpan]:
+    """Spans moved past a file's UTF-8 byte order mark: they were found in its text, which `read_text` gives without it."""
+    bom = b"\xef\xbb\xbf"
+    marked: set[str] = set()
+    for rel in {span.rel for span in spans}:
+        with open_regular(os.path.join(root, *rel.split("/")), follow=False) as handle:
+            if handle.read(len(bom)) == bom:
+                marked.add(rel)
+    return [
+        replace(span, start_byte=span.start_byte + len(bom), end_byte=span.end_byte + len(bom))
+        if span.rel in marked
+        else span
+        for span in spans
+    ]
 
 
 def _collapse_fallbacks(
@@ -1556,7 +1660,7 @@ def find_manual_review_hits(
         raw = text.encode("utf-8")
         starts = _line_starts(raw)
         ranges = by_file.get(rel, [])
-        for idx, line in enumerate(text.splitlines()):
+        for idx, line in enumerate(text_lines(text)):
             line_start = starts[idx]
             for match in pat.finditer(line):
                 m_start = line_start + len(line[: match.start()].encode("utf-8"))

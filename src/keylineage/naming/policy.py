@@ -399,6 +399,12 @@ def load_policy_bytes(raw: bytes) -> Policy:
             raise PolicyError(
                 f"[naming.keys.{key_name!r}] segment names must be lower_snake_case identifiers"
             )
+        for field, value in sorted(table.items()):
+            if field != "provider":
+                try:
+                    normalize_segment(value)
+                except PolicyError as err:
+                    raise PolicyError(f"[naming.keys.{key_name!r}] {field}: {err}") from None
         prov_override = table.get("provider", "").strip()
         vals = tuple(sorted((k, v) for k, v in table.items() if k != "provider"))
         parsed_keys.append((key_name, KeyRule(provider=prov_override, values=vals)))

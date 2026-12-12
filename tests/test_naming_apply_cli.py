@@ -13,7 +13,13 @@ import keylineage.naming.apply as apply_mod
 from keylineage.cli import main
 from keylineage.naming.apply import apply_plan, run_pr_cli
 from keylineage.naming.check import DERIVED_POLICY_HEADER, evaluate
-from keylineage.naming.plan import NamingPlanError, build_plan, load_plan, plan_to_json
+from keylineage.naming.plan import (
+    NamingPlanError,
+    build_plan,
+    load_plan,
+    plan_from_document,
+    plan_to_json,
+)
 from keylineage.naming.policy import DEFAULT_POLICY_TOML, default_policy, load_policy_bytes
 from keylineage.naming.spans import EditSpan
 from keylineage.scan import scan
@@ -909,3 +915,163 @@ def test_naming_cli_defaults_to_default_policy_when_omitted(tmp_path, capsys):
         body = apply_mod._pr_body(default_plan, ".", default_plan.files, [])
         assert "keylineage naming plan <DIR> --mode retire --out retire-plan.json" in body
         assert "--policy naming.toml" not in body
+
+
+OPENAI_APP = 'import os\nfrom openai import OpenAI\n\nclient = OpenAI(api_key=os.environ["OPENAI_API_KEY"])\n'
+
+
+def test_a_read_with_no_binding_is_the_same_finding_under_its_new_name(tmp_path):
+    # With app.py alone, every plan failed apply: the read's no-binding-read gap was compared by
+    # node id, so under the new name it was a new broken reference (keylineage#86, item 10).
+    for mode in ("atomic", "introduce"):
+        root = write_tree(tmp_path / mode, {"app.py": OPENAI_APP})
+        plan = build_plan(
+            root, default_policy(), DEFAULT_POLICY_TOML, mode=mode, derive_default=True
+        )
+        assert [r.new_name for r in plan.renames] == ["OPENAI__DEFAULT__API_KEY"]
+        result = apply_plan(plan, approve=plan.digest(), root=root)
+        assert result.verified and result.files_written == ("app.py",)
+
+
+def test_introduce_blocks_a_shell_export_it_cannot_give_a_second_name(tmp_path):
+    # Introduce replaced `export OPENAI_API_KEY=` and apply then refused, dual-bind targets not matching.
+    script = (
+        'export OPENAI_API_KEY="$(vault kv get -field=key secret/openai)"\necho "$OPENAI_API_KEY"\n'
+    )
+    root = write_tree(
+        tmp_path / "t",
+        {
+            "run.sh": script,
+            "app.py": OPENAI_APP,
+        },
+    )
+    plan = build_plan(
+        root, default_policy(), DEFAULT_POLICY_TOML, mode="introduce", derive_default=True
+    )
+    assert plan.files == () and plan.skipped[0]["detail"] == (
+        "run.sh:1: shell export of OPENAI_API_KEY cannot be given a second name by introduce; "
+        "use --mode atomic or add the export by hand"
+    )
+    plan = build_plan(
+        root, default_policy(), DEFAULT_POLICY_TOML, mode="atomic", derive_default=True
+    )
+    assert apply_plan(plan, approve=plan.digest(), root=root).verified
+    assert (tmp_path / "t" / "run.sh").read_text().startswith("export OPENAI__DEFAULT__API_KEY=")
+
+
+def test_a_write_that_fails_changes_no_file_so_the_same_plan_applies_after(tmp_path, monkeypatch):
+    # With deploy/ not writable, app.py was rewritten and the plan then refused as changed on disk (item 11).
+    root = write_tree(
+        tmp_path / "t",
+        {
+            "app.py": OPENAI_APP,
+            "deploy/k8s.yaml": K8S_MANIFEST.replace("VECTOR_STORE_PC", "OPENAI_API_KEY"),
+        },
+    )
+    plan = build_plan(
+        root, default_policy(), DEFAULT_POLICY_TOML, mode="atomic", derive_default=True
+    )
+    before = {p: (tmp_path / "t" / p).read_bytes() for p in ("app.py", "deploy/k8s.yaml")}
+    real_replace, real_chmod, real_stage = (
+        apply_mod.os.replace,
+        apply_mod.os.chmod,
+        apply_mod._stage,
+    )
+
+    def unchanged() -> bool:
+        leftovers = [p.name for p in (tmp_path / "t").rglob(".keylineage-naming-*")]
+        return not leftovers and all(
+            (tmp_path / "t" / p).read_bytes() == raw for p, raw in before.items()
+        )
+
+    def failing_chmod(path, mode):
+        if "deploy" in str(path):
+            raise PermissionError(13, "Permission denied")
+        real_chmod(path, mode)
+
+    monkeypatch.setattr(apply_mod.os, "chmod", failing_chmod)
+    with pytest.raises(
+        NamingPlanError,
+        match=r"deploy/k8s\.yaml: cannot write file: Permission denied; no file was changed",
+    ):
+        apply_plan(plan, approve=plan.digest(), root=root)
+    assert unchanged()
+    monkeypatch.setattr(apply_mod.os, "chmod", real_chmod)
+
+    def failing_replace(src, dst):
+        if str(dst).endswith("k8s.yaml"):
+            raise PermissionError(13, "Permission denied")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(apply_mod.os, "replace", failing_replace)
+    with pytest.raises(
+        NamingPlanError,
+        match=r"deploy/k8s\.yaml: cannot write file: Permission denied; no file was changed",
+    ):
+        apply_plan(plan, approve=plan.digest(), root=root)
+    assert unchanged()
+
+    # Should app.py not take its old text back either, it is named.
+    calls = []
+
+    def stage_once(full, content, mode):
+        calls.append(full)
+        if len(calls) > 2:
+            raise PermissionError(13, "Permission denied")
+        return real_stage(full, content, mode)
+
+    monkeypatch.setattr(apply_mod, "_stage", stage_once)
+    with pytest.raises(NamingPlanError, match=r"; still changed: app\.py$"):
+        apply_plan(plan, approve=plan.digest(), root=root)
+    monkeypatch.undo()
+    (tmp_path / "t" / "app.py").write_bytes(before["app.py"])
+    assert unchanged()
+    assert apply_plan(plan, approve=plan.digest(), root=root).files_written == (
+        "app.py",
+        "deploy/k8s.yaml",
+    )
+
+
+def test_edits_to_a_file_with_a_byte_order_mark_land_where_they_were_found(tmp_path):
+    # Offsets were taken on the text without the BOM and applied to the bytes with it (item 12).
+    k8s = K8S_MANIFEST.replace("VECTOR_STORE_PC", "OPENAI_API_KEY")
+    for mode in ("atomic", "introduce"):
+        root = write_tree(tmp_path / mode, {"app.py": OPENAI_APP, "k8s.yaml": k8s})
+        for rel in ("app.py", "k8s.yaml"):
+            path = tmp_path / mode / rel
+            path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+        plan = build_plan(
+            root, default_policy(), DEFAULT_POLICY_TOML, mode=mode, derive_default=True
+        )
+        assert apply_plan(plan, approve=plan.digest(), root=root).verified
+        app = (tmp_path / mode / "app.py").read_bytes()
+        assert app.startswith(b"\xef\xbb\xbfimport os\n") and b"OPENAI__DEFAULT__API_KEY" in app
+        manifest = (tmp_path / mode / "k8s.yaml").read_text(encoding="utf-8-sig")
+        assert (
+            "        - name: OPENAI__DEFAULT__API_KEY\n" in manifest and "key: pc-key\n" in manifest
+        )
+
+
+def test_a_plan_with_a_span_field_of_the_wrong_type_or_an_approval_outside_ascii_is_one_line(
+    tmp_path, capsys
+):
+    # Each gave a TypeError traceback from `naming apply` (keylineage#86, item 14).
+    root = write_tree(tmp_path / "t", {"app.py": OPENAI_APP})
+    plan = build_plan(
+        root, default_policy(), DEFAULT_POLICY_TOML, mode="atomic", derive_default=True
+    )
+    for field in ("start_byte", "end_byte", "line", "old_text", "kind"):
+        for bad in (None, [], {}, True, -1, "5"):
+            if field in ("old_text", "kind") and isinstance(bad, str):
+                continue
+            doc = json.loads(plan_to_json(plan))
+            doc["files"][0]["spans"][0][field] = bad
+            with pytest.raises(NamingPlanError, match=r"^naming plan span is malformed$"):
+                plan_from_document(doc)
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(plan_to_json(plan))
+    assert main(["naming", "apply", str(plan_file), "--approve", "é" * 64, "--root", root]) == 1
+    assert (
+        capsys.readouterr().err
+        == f"keylineage: approval hash does not match plan hash {plan.digest()}\n"
+    )

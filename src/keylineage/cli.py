@@ -528,6 +528,9 @@ def _naming(args: argparse.Namespace) -> int:
                 _copies(args.copies),
                 progress=progress,
             )
+            if args.policy is None:
+                # As `plan --entries` without --policy: the providers the scan proves are declared, so a twin it moved to is one here.
+                policy = naming.derive_default_policy(document)
             progress.stage("finding what refers to each old entry")
             log = purge.purgeable(os.path.abspath(args.root), document, policy, args.credential)
         if args.out:

@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from ..model import bounded
 from .check import _parse_compliant
 from .policy import Policy
-from .spans import EditSpan, ManualHit
+from .spans import EditSpan, ManualHit, text_lines
 
 KIND = "entry"  # the kind of an edit this plan makes
 _DATABRICKS = re.compile(r"databricks:(?:\[(?P<host>[^\]]+)\])?(?P<scope>[^/\[\]]+)/(?P<key>[^/]+)")
@@ -367,7 +367,7 @@ class _Text:
 
     def __init__(self, raw: bytes) -> None:
         self.text = raw.decode("utf-8")
-        self.lines = self.text.splitlines(keepends=True)
+        self.lines = text_lines(self.text)
         self.starts: list[int] = []
         offset = 0
         for line in self.lines:

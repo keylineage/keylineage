@@ -274,8 +274,16 @@ def _verify_in_memory(
                     f"verification failed: retiring {r.old_name} altered {r.new_name} or left {r.old_name} present"
                 )
 
-    # 3. Zero new audit regressions
-    new_broken = _gap_keys(after_doc, "no-binding-read") - _gap_keys(before_doc, "no-binding-read")
+    # 3. Zero new audit regressions. A read that had no binding under the old name has none under the
+    # new one either: it is the same finding, by the variable's new node.
+    moved = {
+        f"env:{repository}:{r.old_name}": f"env:{repository}:{r.new_name}"
+        for r in plan.renames
+        for repository in closures.get(r.repository, frozenset({r.repository}))
+    }
+    broken_before = _gap_keys(before_doc, "no-binding-read")
+    broken_before |= {(moved[node], name) for node, name in broken_before if node in moved}
+    new_broken = _gap_keys(after_doc, "no-binding-read") - broken_before
     if new_broken:
         raise NamingPlanError(
             f"verification failed: rename introduced broken reference {sorted(new_broken)[0]}"
@@ -624,6 +632,61 @@ def _create_pr_for_repo(
     return PullRequest(repository=repo, branch=branch, url=url, tool=tool)
 
 
+def _stage(full: str, content: bytes, mode: int) -> str:
+    """`content` written to a new temporary file beside `full`, with `full`'s mode: its path."""
+    fd, tmp_path = tempfile.mkstemp(prefix=".keylineage-naming-", dir=os.path.dirname(full))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        os.chmod(tmp_path, mode)
+    except OSError:
+        os.unlink(tmp_path)
+        raise
+    return tmp_path
+
+
+def _write_all(
+    target_root: str,
+    rels: Sequence[str],
+    contents: Mapping[str, bytes],
+    originals: Mapping[str, bytes],
+    modes: Mapping[str, int],
+) -> None:
+    """Every file written, or none.
+
+    Each file's new text is written beside it first; only once all are written is each put in place.
+    Should putting one in place fail, those already in place get their old text back, so the same
+    plan can be applied once the cause is fixed.
+    """
+    fulls = {rel: os.path.join(target_root, *rel.split("/")) for rel in rels}
+    staged: list[tuple[str, str]] = []
+    try:
+        for rel in rels:
+            staged.append((rel, _stage(fulls[rel], contents[rel], modes[rel])))
+    except OSError as err:
+        for _, tmp_path in staged:
+            os.unlink(tmp_path)
+        raise NamingPlanError(
+            f"{rel}: cannot write file: {err.strerror or err}; no file was changed"
+        ) from None
+    for at, (rel, tmp_path) in enumerate(staged):
+        try:
+            os.replace(tmp_path, fulls[rel])
+        except OSError as err:
+            for _, rest in staged[at:]:
+                os.unlink(rest)
+            kept: list[str] = []
+            for done, _ in staged[:at]:
+                try:
+                    os.replace(_stage(fulls[done], originals[done], modes[done]), fulls[done])
+                except OSError:
+                    kept.append(done)
+            left = f"; still changed: {', '.join(kept)}" if kept else "; no file was changed"
+            raise NamingPlanError(
+                f"{rel}: cannot write file: {err.strerror or err}{left}"
+            ) from None
+
+
 def apply_plan(
     plan: NamingPlan,
     approve: str,
@@ -659,7 +722,8 @@ def apply_plan(
         The outcome: the files written, the plan hash, whether verification passed, and any pull requests opened.
     """
     digest = plan.digest()
-    if not hmac.compare_digest(approve.strip(), digest):
+    # As bytes: compare_digest refuses a str with a character outside ASCII.
+    if not hmac.compare_digest(approve.strip().encode("utf-8"), digest.encode("ascii")):
         raise NamingPlanError(f"approval hash does not match plan hash {digest}")
     if not plan.files:
         raise NamingPlanError("naming plan has no file edits to apply")
@@ -668,6 +732,7 @@ def apply_plan(
 
     target_root = os.path.abspath(root)
     patched_by_rel: dict[str, bytes] = {}
+    originals_by_rel: dict[str, bytes] = {}
     modes_by_rel: dict[str, int] = {}
 
     for pf in plan.files:
@@ -688,6 +753,7 @@ def apply_plan(
         if hashlib.sha256(patched).hexdigest() != pf.patched_sha256:
             raise NamingPlanError(f"{pf.rel}: patched SHA-256 mismatch")
         patched_by_rel[pf.rel] = patched
+        originals_by_rel[pf.rel] = original
         modes_by_rel[pf.rel] = st.st_mode & 0o7777
 
     # Pre-check git cleanliness & branch availability before modifying the working tree.
@@ -701,21 +767,10 @@ def apply_plan(
     _verify_in_memory(target_root, plan, patched_by_rel, probes, copies, progress)
 
     progress.stage("writing the files")
-    written: list[str] = []
-    for pf in plan.files:
-        full = os.path.join(target_root, *pf.rel.split("/"))
-        parent = os.path.dirname(full)
-        fd, tmp_path = tempfile.mkstemp(prefix=".keylineage-naming-", dir=parent)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(patched_by_rel[pf.rel])
-            os.chmod(tmp_path, modes_by_rel[pf.rel])
-            os.replace(tmp_path, full)
-        except Exception:  # pragma: no cover - defensive cleanup on OS write failure
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            raise
-        written.append(pf.rel)
+    _write_all(
+        target_root, [pf.rel for pf in plan.files], patched_by_rel, originals_by_rel, modes_by_rel
+    )
+    written = [pf.rel for pf in plan.files]
 
     prs: list[PullRequest] = []
     if create_pr:

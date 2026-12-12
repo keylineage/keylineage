@@ -295,8 +295,11 @@ keylineage uses the default naming policy (`PROVIDER__INSTANCE__ROLE`, optional 
 On `naming plan` (including `--end-state`), missing `instance` and `role` segments for keys with
 a proven provider are derived deterministically from the scanned repository (`instance` from the
 repository name or `DEFAULT`, `role` from the existing variable name) and embedded in the plan so
-it can be previewed and applied without writing a `naming.toml`.
-`naming check` always exits 0; it reports and does not fail.
+it can be previewed and applied without writing a `naming.toml`. Each derived rule is for its own
+repository's key. `naming purgeable` without `--policy` takes the providers the scan proves the same
+way, so a twin `plan --entries` moved references to is a twin to it too.
+`naming check` always exits 0 once its policy is read; it reports and does not fail. A policy whose
+`[naming.keys]` value is not a valid segment is refused when it is read, with the key named.
 
 ### When a step that makes a key fails
 

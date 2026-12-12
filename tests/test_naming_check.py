@@ -759,3 +759,44 @@ def test_derive_default_policy_handles_proven_wrong_provider_multirepo_edge_name
     )
     assert by_name[("---", "STRIPE_SECRET")] == ("rename", "STRIPE__DEFAULT__SECRET")
     assert by_name[(".", "ADMIN_API_KEY")][0] == "missing-provider"
+
+
+def _env(repo: str, name: str, provider: str = "") -> tuple[list[dict], list[dict]]:
+    node = {"id": f"env:{repo}:{name}", "kind": "env", "attrs": {"repository": repo, "name": name}}
+    edges = (
+        [{"src": node["id"], "dst": f"provider:{provider}", "kind": "sent-to"}] if provider else []
+    )
+    return [node], edges
+
+
+def test_a_derived_rule_is_its_own_repositorys_and_keeps_the_sub_category():
+    # The rule for `.`'s key was keyed by the bare name, so it named a nested repository's key that
+    # nothing proves (keylineage#86, item 6); a wrong-provider name lost its sub-category (item 9).
+    nodes, edges = [], []
+    for repo, name, provider in (
+        (".", "OPENAI_API_KEY", "openai"),
+        ("tools/mock", "OPENAI_API_KEY", ""),
+        (".", "OPENAI__PROD__CHAT__V2", "anthropic"),
+    ):
+        n, e = _env(repo, name, provider)
+        nodes += n
+        edges += e
+    doc = {"repositories": [".", "tools/mock"], "nodes": nodes, "edges": edges}
+    derived = derive_default_policy(doc)
+    assert '[naming.keys.".:OPENAI_API_KEY"]' in derived.raw_toml
+    by_key = {
+        (i["repository"], i["name"]): i for i in evaluate(doc, derived, all_names=True)["items"]
+    }
+    assert by_key[(".", "OPENAI_API_KEY")]["target"] == "OPENAI__DEFAULT__API_KEY"
+    assert by_key[("tools/mock", "OPENAI_API_KEY")]["status"] == "missing-provider"
+    assert by_key[(".", "OPENAI__PROD__CHAT__V2")]["target"] == "ANTHROPIC__PROD__CHAT__V2"
+
+
+def test_a_derived_policy_writes_any_repository_path_as_toml_reads_it():
+    # json.dumps wrote `svc-🚀` as a surrogate pair, which TOML refuses (keylineage#86, item 7).
+    for repo in ("svc-🚀", 'odd "q" \\ \x7f\x01', ""):
+        nodes, edges = _env(repo, "OPENAI_API_KEY", "openai")
+        derived = derive_default_policy({"repositories": [repo], "nodes": nodes, "edges": edges})
+        assert derived.key_rule(repo, "OPENAI_API_KEY") is not None
+        if repo == "svc-🚀":
+            assert '[naming.keys."svc-🚀:OPENAI_API_KEY"]' in derived.raw_toml
