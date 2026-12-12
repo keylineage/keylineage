@@ -180,6 +180,23 @@ def _line_starts(raw: bytes) -> list[int]:
     return starts
 
 
+def text_lines(text: str) -> list[str]:
+    """`text`'s lines, each with its end, broken after a line feed alone, as `_line_starts` counts them.
+
+    `str.splitlines` breaks on a form feed, U+2028, U+0085 and others too, so its line numbers are
+    not the ones the byte offsets give.
+
+    Args:
+        text: The text.
+
+    Returns:
+        Its lines, each with its line feed but a last one that has none.
+    """
+    lines = [line + "\n" for line in text.split("\n")]
+    lines[-1] = lines[-1][:-1]
+    return lines if lines[-1] else lines[:-1]
+
+
 def _char_to_byte_map(text: str) -> list[int]:
     offsets = [0]
     total = 0
@@ -779,7 +796,7 @@ def _yaml_spans(
         return [], [f"{rel}:1: YAML could not be composed"], set()
     char_map = _char_to_byte_map(text)
     starts = _line_starts(raw)
-    lines = text.splitlines(keepends=True)
+    lines = text_lines(text)
     spans: list[EditSpan] = []
     blockers: list[str] = []
     covered: set[int] = set()
@@ -1036,7 +1053,7 @@ def _dotenv_spans(
 ) -> tuple[list[EditSpan], list[str]]:
     """Collect `.env` spans, refusing to copy/diff files that hold literal secret values."""
     starts = _line_starts(raw)
-    lines = text.splitlines(keepends=True)
+    lines = text_lines(text)
     line_re = re.compile(rf"^(\s*(?:export\s+)?)({re.escape(old_name)})(\s*=)(.*)$")
     spans: list[EditSpan] = []
     blockers: list[str] = []
@@ -1085,7 +1102,7 @@ def _dockerfile_spans(
 ) -> tuple[list[EditSpan], list[str]]:
     """Collect Dockerfile `ENV`/`ARG`/`--mount=...,env=` spans."""
     starts = _line_starts(raw)
-    lines = text.splitlines(keepends=True)
+    lines = text_lines(text)
     env_arg_re = re.compile(
         rf"^(\s*(?:ENV|ARG)\s+)({re.escape(old_name)})(?=$|[\s=])(.*)$", re.IGNORECASE
     )
@@ -1149,7 +1166,7 @@ def _json_mcp_spans(
     except ValueError:
         return [], [f"{rel}:1: JSON could not be parsed"]
     starts = _line_starts(raw)
-    lines = text.splitlines(keepends=True)
+    lines = text_lines(text)
     key_re = re.compile(rf'^(\s*")({re.escape(old_name)})("\s*:\s*)(.+?)(,?\s*)$')
     ref_re = re.compile(rf"\$\{{(?:env:)?({re.escape(old_name)})\}}")
     spans: list[EditSpan] = []
@@ -1226,7 +1243,7 @@ def _spring_properties_spans(
     starts = _line_starts(raw)
     pat = re.compile(rf"\$\{{({re.escape(old_name)})(?::[^}}]*)?\}}")
     spans: list[EditSpan] = []
-    for idx, line in enumerate(text.splitlines(keepends=True)):
+    for idx, line in enumerate(text_lines(text)):
         s_line = starts[idx]
         for match in pat.finditer(line):
             s = s_line + len(line[: match.start(1)].encode("utf-8"))
@@ -1643,7 +1660,7 @@ def find_manual_review_hits(
         raw = text.encode("utf-8")
         starts = _line_starts(raw)
         ranges = by_file.get(rel, [])
-        for idx, line in enumerate(text.splitlines()):
+        for idx, line in enumerate(text_lines(text)):
             line_start = starts[idx]
             for match in pat.finditer(line):
                 m_start = line_start + len(line[: match.start()].encode("utf-8"))

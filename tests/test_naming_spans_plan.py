@@ -10,6 +10,7 @@ from conftest import write_tree
 
 import keylineage.naming.plan as plan_mod
 import keylineage.naming.spans as spans_mod
+from keylineage.naming.entries import _Text
 from keylineage.naming.plan import (
     NamingPlanError,
     build_plan,
@@ -950,3 +951,30 @@ def test_a_shell_variable_of_a_function_that_shadows_the_name_blocks_it():
     rel = ".github/workflows/ci.yml"
     _, blockers = collect_file_spans(rel, workflow, ".", "OPENAI_API_KEY", "NEW", "atomic")
     assert blockers == [f"{rel}:7: shell `local` declares its own OPENAI_API_KEY; update manually"]
+
+
+def test_lines_are_counted_by_line_feed_alone_as_the_offsets_are():
+    # str.splitlines also breaks on a form feed, U+2028 and U+0085 (keylineage#86, item 13).
+    assert spans_mod.text_lines("a\fb\u2028c\x85d\r\ne\n") == ["a\fb\u2028c\x85d\r\n", "e\n"]
+    assert spans_mod.text_lines("a\nb") == ["a\n", "b"] and spans_mod.text_lines("") == []
+    k8s = OPENAI_K8S.replace(
+        "  name: api\n", '  name: api\n  annotations:\n    note: "a\u2028b"\n', 1
+    )
+    spans, blockers = collect_file_spans("k8s.yaml", k8s, ".", "OPENAI_API_KEY", "NEW", "introduce")
+    assert blockers == [] and _apply_str(k8s, spans) == k8s.replace(
+        "              key: openai\n",
+        "              key: openai\n        - name: NEW\n          valueFrom:\n            secretKeyRef:\n"
+        "              name: api-secrets\n              key: openai\n",
+    )
+    spans, _ = collect_file_spans("k8s.yaml", k8s, ".", "OPENAI_API_KEY", "NEW", "retire")
+    assert "OPENAI_API_KEY" not in _apply_str(k8s, spans) and "a\u2028b" in _apply_str(k8s, spans)
+
+
+def test_a_form_feed_line_does_not_throw_the_review_or_the_entries_off(tmp_path):
+    root = write_tree(tmp_path / "t", {"doc.py": 'import os\n\f\nprint("uses OPENAI_API_KEY")\n'})
+    hits = spans_mod.find_manual_review_hits(
+        root, ["doc.py"], frozenset({"."}), frozenset({"."}), "OPENAI_API_KEY", []
+    )
+    assert [(h.file, h.line) for h in hits] == [("doc.py", 3)]
+    text = _Text(b'\f\nk = dbutils.secrets.get(scope="s", key="old")\n')
+    assert text.line(2).startswith("k = ") and text.offset(2, 4) == 6
