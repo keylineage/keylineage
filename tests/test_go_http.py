@@ -203,6 +203,12 @@ def test_a_key_header_set_on_a_request_not_made_here_is_listed(tmp_path):
         "\tm := map[string]string{}\n"
         '\tm["Authorization"] = "x"\n'
         '\tm.Header.x["Authorization"] = []string{"x"}\n'
+        "}\n"
+        "func replaced(r *http.Request, h http.Header) {\n"
+        '\tr.Header = http.Header{"X-Api-Key": {os.Getenv("K")}, "Accept": {"json"}, "X-Token-sk_live_HEADERSECRET01": {"x"}}\n'
+        "\tr.Header = h\n"
+        '\treq, _ := http.NewRequest("GET", "https://d.example.com/x", nil)\n'
+        '\treq.Header = http.Header{"X-Api-Key": {os.Getenv("K")}}\n'
         "}\n",
     )
 
@@ -210,9 +216,15 @@ def test_a_key_header_set_on_a_request_not_made_here_is_listed(tmp_path):
     assert gaps(document) == [
         (4, reason, "Header.Set(Authorization)"),
         (6, reason, "Header[X-Api-Key]"),
-        (15, reason, "Header.Set(Authorization)"),
+        # Given two requests, `req` is neither: what is set on it is not followed, and says why.
+        (15, "the request is assigned more than once", "Header.Set(Authorization)"),
+        # Every key header of an `http.Header{...}` put on a request not made here (a name that is none is never shown).
+        (27, reason, "Header{X-Api-Key}"),
     ]
-    assert sent(document) == []
+    assert sent(document) == [
+        ("K", "endpoint:GET:d.example.com/x", 29, "http.NewRequest(header X-Api-Key)"),
+    ]
+    assert "HEADERSECRET" not in to_json(document)
 
 
 def test_net_http_sends_of_its_own_carry_a_key_only_in_their_query(tmp_path):
@@ -279,6 +291,7 @@ func main() {
 	client.R().SetQueryParams(params).Post("https://other.example.com/v2")
 	client.R().SetHeaders(headers).Delete("/v1/x")
 	client.R().Get("/v1/plain")
+	resty.New().R().SetHeaders(headers).Get("https://bare.example.com/x")
 }
 """
 
@@ -307,7 +320,10 @@ def test_a_resty_client_and_request_carry_what_is_set_on_them(tmp_path):
         ("TENANT_KEY", "endpoint:PATCH:api.example.com/v1/items", 22, "resty Execute(header X-Tenant-Key)"),
         ("TENANT_KEY", "endpoint:POST:other.example.com/v2", 24, "resty Post(header X-Tenant-Key)"),
     ]  # fmt: skip
-    assert gaps(document) == []
+    # Headers that cannot be read are listed where no key is read with them (on line 25 the client's are).
+    assert gaps(document) == [
+        (27, "an HTTP call passes headers that cannot be read statically", "resty Get(headers)"),
+    ]
     # A header or parameter that is no key's is not read: nothing written out is recorded.
     assert literal(document) == []
 
@@ -522,16 +538,36 @@ def test_a_string_reached_through_a_name_is_never_part_of_an_endpoint(tmp_path):
         '\tg, _ := http.NewRequest("GET", v, nil)\n'
         '\tg.Header.Set("Authorization", "Bearer "+tok)\n'
         '\tg.Header.Set("X-Api-Key", fmt.Sprintf("%s", split))\n'
+        'const items = "/items"\n'
+        'const apiKey = "/sk_live_PATHSECRET0123"\n'
+        '\th, _ := http.NewRequest("GET", "https://api.example.com"+items, nil)\n'
+        '\th.Header.Set("X-Api-Key", k)\n'
+        '\ti, _ := http.NewRequest("GET", "https://api.example.com"+apiKey, nil)\n'
+        '\ti.Header.Set("X-Api-Key", k)\n'
+        'const authToken = "https://api.example.com/%s/t"\n'
+        '\tj, _ := http.NewRequest("GET", fmt.Sprintf(authToken, "x"), nil)\n'
+        '\tj.Header.Set("X-Api-Key", k)\n'
+        'const form2 = "https://api.example.com/%s/v1:run"\n'
+        '\tl, _ := http.NewRequest("GET", fmt.Sprintf(form2, "x"), nil)\n'
+        '\tl.Header.Set("X-Api-Key", k)\n'
         "}\n",
     )
 
     assert sent(document) == [
         ("API_KEY", "endpoint:GET:api.example.com/a/{}/items", 9, "http.NewRequest(header X-Api-Key)"),
+        # A `/` path a name holds stays; one a name that says it holds a key holds never does.
+        ("API_KEY", "endpoint:GET:api.example.com/items", 26, "http.NewRequest(header X-Api-Key)"),
         ("API_KEY", "endpoint:GET:api.example.com/v1/items", 11, "http.NewRequest(header X-Api-Key)"),
         ("API_KEY", "endpoint:GET:api.example.com/v2/items", 18, "http.NewRequest(header X-Api-Key)"),
         ("API_KEY", "endpoint:GET:api.example.com/{}/c", 13, "http.NewRequest(header X-Api-Key)"),
-        # A format kept in a constant is a name's text: only its start is the URL's own.
-        ("API_KEY", "endpoint:GET:api.example.com/{}{}", 15, "http.NewRequest(header X-Api-Key)"),
+        # A format kept in a constant is a name's text: its start, and a `/` path with no `:` or `?`, are the URL's own.
+        ("API_KEY", "endpoint:GET:api.example.com/{}/f", 15, "http.NewRequest(header X-Api-Key)"),
+        # Only a `/` path a name holds stays: `/v1:run` is no such path.
+        ("API_KEY", "endpoint:GET:api.example.com/{}{}", 34, "http.NewRequest(header X-Api-Key)"),
+        # (with no `/` after it, the host is not written out either)
+        ("API_KEY", "operation:http:GET", 28, "http.NewRequest(header X-Api-Key)"),
+        # A format a name that says it holds a key holds is never the URL's, not even its start.
+        ("API_KEY", "operation:http:GET", 31, "http.NewRequest(header X-Api-Key)"),
     ]  # fmt: skip
     # A key a constant holds is a key written out, recorded by its place.
     assert literal(document) == [
@@ -540,6 +576,7 @@ def test_a_string_reached_through_a_name_is_never_part_of_an_endpoint(tmp_path):
     ]  # fmt: skip
     shown = to_json(document)
     assert SECRET not in shown and "SPLITSECRET" not in shown and "ARGSECRET" not in shown
+    assert "PATHSECRET" not in shown
 
 
 def test_a_value_put_together_from_too_many_pieces_is_not_followed_and_each_is_taken_apart_once(
@@ -686,3 +723,212 @@ def test_a_name_a_closure_gives_again_is_its_own_and_later_settings_replace_earl
         # A request another file gives this name is no request made here.
         (66, "a key header is set on a request that is not made here", "Header.Set(Authorization)"),
     ]
+
+
+UNREADABLE = "an HTTP call passes headers that cannot be read statically"
+
+
+def test_a_name_that_is_not_a_header_or_parameter_name_is_never_shown(tmp_path):
+    """A header's name is `[A-Za-z0-9-]`, a parameter's `[A-Za-z0-9_.-]`: anything else cannot be read, and is never shown."""
+    document = scanned(
+        tmp_path,
+        "package main\n"
+        'import ("net/http"; "os"; "github.com/go-resty/resty/v2")\n'
+        f'const hdr = "X-Token-{SECRET}"\n'
+        'const param = "api key sk_live_PARAMSECRET0123"\n'
+        "func names(r *http.Request) {\n"
+        '\ta, _ := http.NewRequest("GET", "https://a.example.com/x", nil)\n'
+        '\ta.Header.Set(hdr, os.Getenv("A_KEY"))\n'
+        '\tb, _ := http.NewRequest("GET", "https://b.example.com/x", nil)\n'
+        '\tb.Header[hdr] = []string{os.Getenv("B_KEY")}\n'
+        '\tb.Header.Set("X-Api-Key", os.Getenv("B_KEY"))\n'
+        '\tr.Header.Set(hdr, os.Getenv("R_KEY"))\n'
+        '\tr.Header[hdr] = []string{"x"}\n'
+        '\tresty.New().R().SetHeader(hdr, os.Getenv("C_KEY")).Get("https://c.example.com/x")\n'
+        '\tresty.New().R().SetQueryParam(param, os.Getenv("D_KEY")).Get("https://d.example.com/x")\n'
+        '\tresty.New().R().SetHeaders(map[string]string{hdr: os.Getenv("E_KEY")}).Get("https://e.example.com/x")\n'
+        '\tresty.New().R().SetQueryParams(map[string]string{param: os.Getenv("F"), "api_key": os.Getenv("G_KEY")}).Get("https://f.example.com/x")\n'
+        '\tresty.New().R().SetQueryParams(map[string]string{param: os.Getenv("F")}).Get("https://g.example.com/x")\n'
+        '\tn, _ := http.NewRequest("GET", "https://n.example.com/x", nil)\n'
+        '\tn.Header = http.Header{"X-Token-sk_live_HEADERSECRET01": {os.Getenv("N_KEY")}}\n'
+        "}\n",
+    )
+
+    assert sent(document) == [
+        ("B_KEY", "endpoint:GET:b.example.com/x", 8, "http.NewRequest(header X-Api-Key)"),
+        ("G_KEY", "endpoint:GET:f.example.com/x", 16, "resty Get(query[api_key])"),
+    ]  # fmt: skip
+    # A header set on a request not made here, by a name that cannot be read, is no key header known.
+    assert gaps(document) == [
+        (6, UNREADABLE, "http.NewRequest(headers)"),
+        (13, UNREADABLE, "resty Get(headers)"),
+        (14, UNREADABLE, "resty Get(headers)"),
+        (15, UNREADABLE, "resty Get(headers)"),
+        (17, UNREADABLE, "resty Get(headers)"),
+        (18, UNREADABLE, "http.NewRequest(headers)"),
+    ]
+    shown = to_json(document)
+    assert SECRET not in shown and "PARAMSECRET" not in shown and "HEADERSECRET" not in shown
+
+
+def test_fmt_sprintf_reads_past_a_verb_that_is_not_a_string_and_a_leading_one(tmp_path):
+    """Any other verb puts something there and the format goes on; only `%[n]` and `*` stop it. Empty text is no piece."""
+    document = scanned(
+        tmp_path,
+        "package main\n"
+        'import ("fmt"; "net/http"; "os"; "github.com/go-resty/resty/v2")\n'
+        "func main() {\n"
+        '\thttp.Get(fmt.Sprintf("https://api.example.com/v1/items/%d/detail?api_key=%s", id, os.Getenv("KEY")))\n'
+        '\thttp.Get(fmt.Sprintf("https://api.example.com/v1/%q/%x?api_key=%s&n=%5.2f", "a", id, os.Getenv("Q_KEY"), 1.5))\n'
+        '\thttp.Get(fmt.Sprintf("https://api.example.com/v1/%[1]s?api_key=%s", "a", os.Getenv("INDEXED")))\n'
+        '\thttp.Get(fmt.Sprintf("https://api.example.com/v1/%*d?api_key=%s", 3, id, os.Getenv("STAR")))\n'
+        '\thttp.Get(fmt.Sprintf("https://api.example.com/v1/%d/items?api_key=%s"))\n'
+        '\thttp.Get(fmt.Sprintf("%s/v1/items?api_key=%s", os.Getenv("API_BASE"), os.Getenv("BASE_KEY")))\n'
+        '\tc := resty.New().SetBaseURL("https://base.example.com").SetAuthToken(os.Getenv("TOKEN"))\n'
+        '\tc.R().Get(fmt.Sprintf("%s/v2", "https://other.example.com"))\n'
+        "}\n",
+    )
+
+    assert sent(document) == [
+        ("BASE_KEY", "operation:http:GET($API_BASE)", 9, "http.Get(query[api_key])"),
+        ("KEY", "endpoint:GET:api.example.com/v1/items/{}/detail", 4, "http.Get(query[api_key])"),
+        ("Q_KEY", "endpoint:GET:api.example.com/v1/{}/{}", 5, "http.Get(query[api_key])"),
+        # A URL that starts with a scheme after a leading `%s` is the whole URL: the client's base is not put in front.
+        ("TOKEN", "endpoint:GET:other.example.com/v2", 11, "resty Get(auth token)"),
+    ]  # fmt: skip
+    assert gaps(document) == [
+        # A verb with no argument left (Go writes `%!d(MISSING)`): what follows it is no key.
+        (8, "the key passed here is computed or comes from further away", "http.Get(query[api_key])"),
+        (9, "a key is sent to a URL that is not written out", "http.Get(query[api_key])"),
+    ]  # fmt: skip
+
+
+def test_headers_that_cannot_be_read_are_listed_where_no_key_is_read_with_them(tmp_path):
+    document = scanned(
+        tmp_path,
+        "package main\n"
+        'import ("context"; "net/http"; "os"; "github.com/go-resty/resty/v2")\n'
+        "func f(name string, h http.Header, headers map[string]string, ctx context.Context) {\n"
+        '\ta, _ := http.NewRequest("GET", "https://a.example.com/x", nil)\n'
+        '\ta.Header.Set(name, os.Getenv("A_KEY"))\n'
+        '\tb, _ := http.NewRequest("GET", "https://b.example.com/x", nil)\n'
+        '\tb.Header[name] = []string{"x"}\n'
+        '\tc, _ := http.NewRequest("GET", "https://c.example.com/x", nil)\n'
+        "\tc.Header = h\n"
+        '\td, _ := http.NewRequest("GET", "https://d.example.com/x", nil)\n'
+        '\td.Header.Set("X-Old-Token", os.Getenv("OLD_KEY"))\n'
+        '\td.Header.Add(name, "x")\n'
+        '\td.Header = http.Header{"Authorization": {"Bearer " + os.Getenv("D_TOKEN")}, "Accept": []string{"json"}, "X-Api-Key": []string{os.Getenv("D_KEY")}}\n'
+        '\te, _ := http.NewRequest("GET", "https://e.example.com/x", nil)\n'
+        '\te.Header.Add(name, "x")\n'
+        '\te.Header = http.Header{"Accept": {"json"}}\n'
+        '\tf, _ := http.NewRequest("GET", "https://f.example.com/x", nil)\n'
+        '\tf.Header = http.Header{name: {"x"}}\n'
+        '\tg, _ := http.NewRequest("GET", "https://g.example.com/x", nil)\n'
+        '\tg.Header.Del(name); g.Header.Set("X-Api-Key", os.Getenv("G_KEY"))\n'
+        "\tif ctx != nil {\n"
+        '\t\tg.Header = http.Header{"Authorization": {os.Getenv("G_TOKEN")}}\n'
+        '\t\tg.Header = map[string][]string{"X-Api-Key": {os.Getenv("NOT_READ")}}\n'
+        "\t}\n"
+        '\tresty.New().R().SetHeaders(headers).Get("https://r.example.com/x")\n'
+        '\tresty.New().R().SetQueryParams(headers).Get("https://s.example.com/x")\n'
+        '\tresty.New().SetAuthToken(os.Getenv("T")).R().SetHeaders(headers).Get("https://t.example.com/x")\n'
+        '\tk, _ := http.NewRequest("GET", "https://k.example.com/x", nil)\n'
+        '\tk.Header.Get("X-Api-Key")\n'
+        '\tk.SetPathValue("id", "1")\n'
+        '\tk.Header["X-Api-Key"] = []string{os.Getenv("H1"), os.Getenv("H2")}\n'
+        '\tm, _ := http.NewRequest("GET", "https://m.example.com/x", nil)\n'
+        "\tm.Header.Del(name)\n"
+        "}\n",
+    )
+
+    assert sent(document) == [
+        # `Header = http.Header{...}` replaces every header: what was set before is not sent, its own entries are.
+        ("D_KEY", "endpoint:GET:d.example.com/x", 10, "http.NewRequest(header X-Api-Key)"),
+        ("D_TOKEN", "endpoint:GET:d.example.com/x", 10, "http.NewRequest(header Authorization)"),
+        # One in a branch may run: it adds its headers, and replaces nothing.
+        ("G_KEY", "endpoint:GET:g.example.com/x", 19, "http.NewRequest(header X-Api-Key)"),
+        ("G_TOKEN", "endpoint:GET:g.example.com/x", 19, "http.NewRequest(header Authorization)"),
+        ("T", "endpoint:GET:t.example.com/x", 27, "resty Get(auth token)"),
+    ]  # fmt: skip
+    assert gaps(document) == [
+        (4, UNREADABLE, "http.NewRequest(headers)"),
+        (6, UNREADABLE, "http.NewRequest(headers)"),
+        (8, UNREADABLE, "http.NewRequest(headers)"),
+        (17, UNREADABLE, "http.NewRequest(headers)"),
+        (25, UNREADABLE, "resty Get(headers)"),
+        (26, UNREADABLE, "resty Get(headers)"),
+        # A header given more than one value: which is the key is not told.
+        (28, "the key passed here is computed or comes from further away", "http.NewRequest(header X-Api-Key)"),
+    ]  # fmt: skip
+    # A header that is no key's (`Accept`) is not read, written out or not.
+    assert literal(document) == []
+
+
+def test_a_request_given_its_name_again_is_followed_only_through_with_context_and_clone(tmp_path):
+    document = scanned(
+        tmp_path,
+        "package main\n"
+        'import ("context"; "net/http"; "os")\n'
+        "func f(ctx context.Context, other *http.Request) {\n"
+        '\ta, _ := http.NewRequest("GET", "https://a.example.com/x", nil)\n'
+        "\ta = a.WithContext(ctx)\n"
+        '\ta.Header.Set("X-Api-Key", os.Getenv("WITH_CONTEXT"))\n'
+        '\tb, _ := http.NewRequest("GET", "https://b.example.com/x", nil)\n'
+        '\tb.Header.Set("X-Api-Key", os.Getenv("CLONED"))\n'
+        "\tb = b.Clone(ctx)\n"
+        '\tc, _ := http.NewRequest("GET", "https://c.example.com/x", nil)\n'
+        "\tc = other.WithContext(ctx)\n"
+        '\tc.Header.Set("X-Api-Key", os.Getenv("OTHER"))\n'
+        '\tc.Header["Authorization"] = []string{os.Getenv("OTHER")}\n'
+        '\td, _ := http.NewRequest("GET", "https://d.example.com/x", nil)\n'
+        "\td = d.WithTimeout(ctx)\n"
+        '\td.Header.Set("X-Api-Key", os.Getenv("OTHER"))\n'
+        "}\n",
+    )
+
+    assert sent(document) == [
+        ("CLONED", "endpoint:GET:b.example.com/x", 7, "http.NewRequest(header X-Api-Key)"),
+        ("WITH_CONTEXT", "endpoint:GET:a.example.com/x", 4, "http.NewRequest(header X-Api-Key)"),
+    ]  # fmt: skip
+    again = "the request is assigned more than once"
+    assert gaps(document) == [
+        (12, again, "Header.Set(X-Api-Key)"),
+        (13, again, "Header[Authorization]"),
+        (16, again, "Header.Set(X-Api-Key)"),
+    ]
+
+
+def test_what_is_set_on_each_variable_is_found_once_for_the_file(tmp_path, monkeypatch):
+    """A generated client: many functions, each with its own `req` and `c`. The work grows with the file, not its square."""
+    counted = []
+    original = go._selector
+
+    def selector(call):
+        counted.append(call.id)
+        return original(call)
+
+    monkeypatch.setattr(go, "_selector", selector)
+    functions = 300
+    text = (
+        "package main\n"
+        + 'import ("net/http"; "os"; "github.com/go-resty/resty/v2")\n'
+        + "".join(
+            f"func NewItem{i}Request() (*http.Request, error) {{\n"
+            f'\treq, err := http.NewRequest("GET", "https://api.example.com/items/{i}", nil)\n'
+            '\treq.Header.Set("X-Api-Key", os.Getenv("K"))\n'
+            '\treq.Header["Authorization"] = []string{os.Getenv("T")}\n'
+            '\treq.SetBasicAuth("u", os.Getenv("P"))\n'
+            "\tc := resty.New()\n"
+            '\tc.SetHeader("X-Api-Key", os.Getenv("K"))\n'
+            f'\tc.R().Get("https://api.example.com/r/{i}")\n'
+            "\treturn req, err\n"
+            "}\n"
+            for i in range(functions)
+        )
+    )
+    document = scanned(tmp_path, text)
+
+    assert len(sent(document)) == 3 * functions
+    # 9 calls a function, each looked at a few times: the square of the file would be 300 times more.
+    assert len(counted) < 60 * functions
