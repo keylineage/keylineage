@@ -916,6 +916,11 @@ def test_a_file_not_read_in_full_that_may_name_the_key_blocks_it(tmp_path):
     assert spans_mod._may_name(root, "gone.py", "OPENAI_API_KEY")
     (tmp_path / "t" / "worker.py").unlink()
     broken.unlink()
+    # One in another repository is that repository's: it does not block this one's key.
+    (tmp_path / "t" / "other" / ".git").mkdir(parents=True)
+    (tmp_path / "t" / "other" / "legacy.py").write_bytes(
+        b'# caf\xe9\nos.environ["OPENAI_API_KEY"]\n'
+    )
     assert len(_derived_plan(root, mode="atomic").files) == 2
 
 
