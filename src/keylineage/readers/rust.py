@@ -43,7 +43,7 @@
   that cannot be read, listed as such where no other key goes in a header. `reqwest::get(url)`
   carries a key only in its URL's query. A header's name is a string, a constant of the file,
   `HeaderName::from_static(...)`, or a constant of `http`'s `header` module (`AUTHORIZATION`),
-  and only a header token (`[A-Za-z0-9-]`, as the Java reader's) is ever recorded; a query
+  and only a header token (`[A-Za-z0-9-]`) is ever recorded; a query
   parameter's name likewise. A key and a URL are followed through `let` bindings of the same
   function (a name bound once, and by nothing else: a `for` or `match` pattern, `if let`, `while
   let`, a destructuring `let`, a function's or closure's parameter, or an assignment makes it one
