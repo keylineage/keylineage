@@ -72,6 +72,10 @@ class Aws:
     def fail(self, *commands: str) -> None:
         (self.state / "fail").write_text(" ".join(commands))
 
+    def land_then_fail(self, how: str = "") -> None:
+        """Make `put-secret-value` write the value and then end with an error, or hang (`how`), as a lost answer does."""
+        (self.state / "land-then-fail").write_text(how)
+
 
 @pytest.fixture
 def aws(tmp_path: Path, monkeypatch) -> Aws:
@@ -118,6 +122,8 @@ def make_plan(tmp_path: Path, capfd, *extra: str) -> tuple[str, str, str]:
 
 
 INTRODUCE = ("--store", "prod/rag/aws", "--store", "prod/batch/aws")
+# The id of a secret's current version in the stand-in aws, before a write and after one (`list-secret-version-ids`).
+VERSION_0, VERSION_1 = "0" * 32, "0" * 31 + "1"
 
 
 # --- The whole change, through real pipes ------------------------------------------------------------
@@ -138,11 +144,15 @@ def test_introduce_puts_the_new_key_in_every_store_and_never_shows_its_secret(aw
     captured = capfd.readouterr()
 
     assert captured.out == (
+        f"ok       aws-secret-version-before-1 [read]: {VERSION_0}\n"
+        f"ok       aws-secret-version-before-2 [read]: {VERSION_0}\n"
         "ok       who [read]: arn:aws:iam::123456789012:user/operator\n"
         f"ok       only-the-old-key [read]: {OLD}\n"
         "ok       create-and-store [create]\n"
+        f"ok       aws-secret-version-after-1 [read]: {VERSION_1}\n"
         f"ok       new-key-id [read]: {NEW_KEY}\n"
         "ok       copy-to-store-2 [write]\n"
+        f"ok       aws-secret-version-after-2 [read]: {VERSION_1}\n"
     )
     assert json.loads(aws.store("prod/rag/aws")) == {
         "AWS_ACCESS_KEY_ID": NEW_KEY,
@@ -158,13 +168,13 @@ def test_introduce_puts_the_new_key_in_every_store_and_never_shows_its_secret(aw
     assert all("file:///dev/stdin" in call for call in aws.calls() if call[1] == "put-secret-value")
 
 
-def _cut_short_on_the_third_step(monkeypatch, how) -> None:
+def _cut_short_on_the_fifth_step(monkeypatch, how) -> None:
     real = rotate_run.run_pipeline
     seen: list[int] = []
 
     def run(*args, **kwargs):
         seen.append(1)
-        if len(seen) == 3:
+        if len(seen) == 5:
             how()
         return real(*args, **kwargs)
 
@@ -189,15 +199,15 @@ def test_a_run_cut_short_still_logs_and_reports_the_steps_that_finished(
 ):
     path, plan_hash, _ = make_plan(tmp_path, capfd, *INTRODUCE)
     before = signal.getsignal(signal.SIGTERM)
-    _cut_short_on_the_third_step(monkeypatch, how)
+    _cut_short_on_the_fifth_step(monkeypatch, how)
 
     assert main(["rotate", "apply", path, "--approve", plan_hash]) == 130
     captured = capfd.readouterr()
 
-    assert captured.out.startswith("ok       who [read]")
+    assert captured.out.startswith("ok       aws-secret-version-before-1 [read]")
     assert "interrupted" in captured.err
     lines = [json.loads(line) for line in Path(path + ".log").read_text().splitlines()]
-    assert [line["step"] for line in lines] == ["who", "only-the-old-key"]
+    assert [line["step"] for line in lines] == ["aws-secret-version-before-1", "aws-secret-version-before-2", "who", "only-the-old-key"]  # fmt: skip
     assert all(line["status"] == "ok" for line in lines)
     assert SECRET not in captured.out + captured.err + Path(path + ".log").read_text()
     assert signal.getsignal(signal.SIGTERM) is before
@@ -211,13 +221,13 @@ def test_a_run_ended_by_an_uncaught_error_still_logs_the_steps_that_finished(
     def boom() -> None:
         raise RuntimeError("boom")
 
-    _cut_short_on_the_third_step(monkeypatch, boom)
+    _cut_short_on_the_fifth_step(monkeypatch, boom)
 
     with pytest.raises(RuntimeError):
         main(["rotate", "apply", path, "--approve", plan_hash])
 
     lines = [json.loads(line) for line in Path(path + ".log").read_text().splitlines()]
-    assert [line["step"] for line in lines] == ["who", "only-the-old-key"]
+    assert [line["step"] for line in lines] == ["aws-secret-version-before-1", "aws-secret-version-before-2", "who", "only-the-old-key"]  # fmt: skip
 
 
 def test_a_run_off_the_main_thread_still_runs(aws, tmp_path, capfd):
@@ -245,7 +255,8 @@ def test_nothing_runs_without_the_plans_own_hash(aws, tmp_path, capfd):
 def test_a_plan_edited_after_it_was_made_is_refused_even_with_its_old_hash(aws, tmp_path, capfd):
     path, plan_hash, _ = make_plan(tmp_path, capfd, *INTRODUCE)
     document = json.loads(Path(path).read_text())
-    document["steps"][2]["pipeline"][3][4] = "someone/elses/secret"
+    create = next(step for step in document["steps"] if step["id"] == "create-and-store")
+    create["pipeline"][3][4] = "someone/elses/secret"
     Path(path).write_text(json.dumps(document))
 
     for command in (["rotate", "apply", path, "--approve", plan_hash], ["rotate", "check", path]):
@@ -261,14 +272,18 @@ def test_a_check_runs_the_reads_and_changes_nothing(aws, tmp_path, capfd):
     out = capfd.readouterr().out
 
     assert out == (
+        f"ok       aws-secret-version-before-1 [read]: {VERSION_0}\n"
+        f"ok       aws-secret-version-before-2 [read]: {VERSION_0}\n"
         "ok       who [read]: arn:aws:iam::123456789012:user/operator\n"
         f"ok       only-the-old-key [read]: {OLD}\n"
         "not-run  create-and-store [create] (a check changes nothing)\n"
+        "not-run  aws-secret-version-after-1 [read] (it follows a change, which a check does not make)\n"
         # Nothing was made, so there is no second key to look for.
         "not-run  new-key-id [read] (it follows a change, which a check does not make)\n"
         "not-run  copy-to-store-2 [write] (a check changes nothing)\n"
+        "not-run  aws-secret-version-after-2 [read] (it follows a change, which a check does not make)\n"
     )
-    assert aws.commands() == ["sts get-caller-identity", "iam list-access-keys"]
+    assert aws.commands() == ["secretsmanager list-secret-version-ids"] * 2 + ["sts get-caller-identity", "iam list-access-keys"]  # fmt: skip
     assert aws.keys() == {OLD: "Active"}
 
 
@@ -294,19 +309,75 @@ def test_a_key_that_could_not_be_stored_is_deleted_again_and_its_secret_is_not_i
     assert main(["rotate", "apply", path, "--approve", plan_hash]) == 1
     captured = capfd.readouterr()
 
+    # The write was answered with an error, and the secret's current version is still the one read before it.
     assert captured.out == (
+        f"ok       aws-secret-version-before-1 [read]: {VERSION_0}\n"
+        f"ok       aws-secret-version-before-2 [read]: {VERSION_0}\n"
         "ok       who [read]: arn:aws:iam::123456789012:user/operator\n"
         f"ok       only-the-old-key [read]: {OLD}\n"
-        "failed   create-and-store [create] (aws secretsmanager failed (exit code 254))\n"
+        "failed   create-and-store [create] (aws secretsmanager failed (exit code 254): the store may now hold the new value; AWS answered with an error and says the secret was not written: it keeps the old key, and the new one is deleted)\n"
+        f"failed   create-and-store/asked/aws-secret-version-after-1 [read]: {VERSION_0} (unchanged: it is still {VERSION_0} (kept as sm_version_1))\n"
         f"ok       create-and-store/undo/find-the-new-key [read]: {NEW_KEY}\n"
         "ok       create-and-store/undo/delete-the-new-key [delete]\n"
+        "not-run  aws-secret-version-after-1 [read] (an earlier step failed)\n"
         "not-run  new-key-id [read] (an earlier step failed)\n"
         "not-run  copy-to-store-2 [write] (an earlier step failed)\n"
+        "not-run  aws-secret-version-after-2 [read] (an earlier step failed)\n"
     )
     # The stand-in printed the secret to both its outputs when it failed. None of that was kept.
     assert SECRET not in captured.out + captured.err
     assert aws.keys() == {OLD: "Active"}
     assert aws.store("prod/rag/aws").startswith('{"access_key_id": "old"')
+
+
+def test_a_write_that_landed_and_then_failed_is_kept_and_the_run_goes_on(aws, tmp_path, capfd):
+    # Secrets Manager holds the new version as `AWSCURRENT` whatever the answer said: deleting the key just made would
+    # leave every reader a key that no longer works (#42). The version read after the write says it landed.
+    aws.land_then_fail()
+    path, plan_hash, _ = make_plan(tmp_path, capfd, *INTRODUCE)
+
+    assert main(["rotate", "apply", path, "--approve", plan_hash]) == 0
+    captured = capfd.readouterr()
+
+    assert (
+        "ok       create-and-store [create] (aws secretsmanager failed (exit code 255): the store may now hold the new value; "
+        "AWS says the secret was written since the plan read it: it holds the new key, which is kept)\n"
+    ) in captured.out
+    assert "delete-the-new-key" not in captured.out and "iam delete-access-key" not in aws.commands()  # fmt: skip
+    assert aws.keys() == {OLD: "Active", NEW_KEY: "Active"}
+    assert SECRET not in captured.out + captured.err
+
+
+def test_a_write_that_landed_and_gave_no_answer_in_time_is_kept_too(
+    aws, tmp_path, capfd, monkeypatch
+):
+    monkeypatch.setattr(rotate_run, "STEP_TIMEOUT_SECONDS", 0.5)
+    aws.land_then_fail("hang")
+    path, plan_hash, _ = make_plan(tmp_path, capfd, *INTRODUCE)
+
+    assert main(["rotate", "apply", path, "--approve", plan_hash]) == 0
+    out = capfd.readouterr().out
+
+    assert "aws gave no answer in 0.5 seconds: the store may now hold the new value; AWS says the secret was written" in out  # fmt: skip
+    assert "iam delete-access-key" not in aws.commands()
+    assert aws.keys() == {OLD: "Active", NEW_KEY: "Active"}
+
+
+def test_a_plan_made_before_the_version_reads_still_deletes_a_key_whose_write_was_refused(
+    aws, tmp_path, capfd
+):
+    # No read says whether the write landed: it is undone as it was before (the plan has no `aws-secret-version-` step).
+    aws.fail("put-secret-value")
+    old = aws_iam.plan(USER, OLD, stores=["prod/rag/aws", "prod/batch/aws"])
+    path = tmp_path / "old-plan.json"
+    path.write_text(json.dumps(old.document()))
+
+    assert main(["rotate", "apply", str(path), "--approve", old.hash]) == 1
+    out = capfd.readouterr().out
+
+    assert "failed   create-and-store [create] (aws secretsmanager failed (exit code 254))\n" in out
+    assert "ok       create-and-store/undo/delete-the-new-key [delete]\n" in out
+    assert aws.keys() == {OLD: "Active"}
 
 
 def test_a_key_that_could_not_be_made_is_never_stored_as_an_empty_value(aws, tmp_path, capfd):
@@ -394,7 +465,11 @@ def test_remove_deletes_the_old_key_only_once_it_is_switched_off(aws, tmp_path, 
 
 def test_the_printed_plan_shows_every_command_and_ends_with_its_hash(tmp_path, capfd):
     path, plan_hash, printed = make_plan(tmp_path, capfd, *INTRODUCE)
-    plan = aws_iam.plan(USER, OLD, stores=["prod/rag/aws", "prod/batch/aws"])
+    document = json.loads(Path(path).read_text())
+    plan = from_document(document)
+    # The recipe's own steps, with the current version of each Secrets Manager secret read before and after its write.
+    own = aws_iam.plan(USER, OLD, stores=["prod/rag/aws", "prod/batch/aws"])
+    assert [s.id for s in plan.steps if not s.id.startswith("aws-secret-version-")] == [s.id for s in own.steps]  # fmt: skip
 
     # Given no graph, it says what was not checked, over the hash and no part of the plan.
     assert printed == render(plan, [guard.NOT_CHECKED]) and plan_hash == plan.hash
@@ -403,7 +478,7 @@ def test_the_printed_plan_shows_every_command_and_ends_with_its_hash(tmp_path, c
         "aws-iam-key: introduce\n  id_field = access_key_id\n  old_key = AKIAOLDOLDOLDOLDOLD1\n"
     )
     assert (
-        "3. [create] Make a second access key for svc-rag and put it in aws-sm:prod/rag/aws\n"
+        "5. [create] Make a second access key for svc-rag and put it in aws-sm:prod/rag/aws\n"
         in printed
     )
     assert (
@@ -423,6 +498,7 @@ def test_the_printed_plan_shows_every_command_and_ends_with_its_hash(tmp_path, c
     document = json.loads(Path(path).read_text())
     assert document["$keylineage"] == "rotation-plan" and document["hash"] == plan_hash
     assert from_document(document) == plan
+    assert "    its output is kept as <<sm_version_1>>\n" in printed
 
 
 def test_without_out_the_plan_is_only_printed(tmp_path, capfd, monkeypatch):
@@ -2084,11 +2160,12 @@ def test_only_an_undo_s_read_finds_by_name_and_a_plan_without_it_keeps_its_hash(
     )
     # A plan with a find by name is 1.1, so a build that reads only 1.0 refuses it by its schema; others stay 1.0.
     assert (plain.document()["schema"], by_name.document()["schema"]) == ("1.0", "1.1")
-    # aws-iam-key's find is asked again (`retry`): 1.1 too. Only GCP's plan, with neither, stays 1.0.
+    # aws-iam-key's find is asked again (`retry`): 1.1 too. So is a plan that writes a Secrets Manager secret, whose
+    # version is read before and after the write (`differs`): all of these write `aws-sm:app/key`.
     for recipe in BY_NAME:
         plan = introduced(recipe)
         assert from_document(plan.document()) == plan
-        assert plan.schema == ("1.0" if recipe == "gcp-service-account-key" else "1.1")
+        assert plan.schema == "1.1"
     for plan, other in ((by_name, "1.0"), (plain, "1.1")):
         claimed = plan.document() | {"schema": other}
         with pytest.raises(

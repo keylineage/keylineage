@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **A Secrets Manager write that timed out but landed no longer has its new key deleted** (`rotate/recipes.py`, `rotate/run.py`, issue #42): a plan that writes an `aws-sm` secret reads the id of its `AWSCURRENT` version before anything is made (`list-secret-version-ids`, which gives no value), and again after the write. If the write timed out, or failed after it reached the store, and the id changed, the secret holds the new key: it is kept, the run goes on, and the step says so. Where the id is unchanged and aws answered with an error (exit code 254), the key is deleted as before; after no answer, or an error that could be a lost answer, nothing is deleted and the key is named.
+- **An account in an `aws-sm:[ACCOUNT/REGION]NAME` or `aws-ssm:[ACCOUNT/REGION]NAME` store is checked against the account this shell's aws reaches** (`rotate/run.py`, issue #43), as an ARN's already was, before any step runs, in a check too. Before, the approval line said "in the AWS account X" for a secret that was written in whatever account aws reached.
+
+### Upgrading
+- Re-make plans that write an `aws-sm` secret (including the bare names of `aws-iam-key`): each now has two more read steps for every such store, is schema 1.1 and has a new hash. The old ones still load and run, and undo a failed write as they did.
+
+### Changed
+- Wording (issue #45): the `settings` module no longer says its file is read "as ssh treats its own files" without saying the folders above it are not checked, and the refusal of an unreadable `~/.aws/cli/alias` says it could not be read as a regular file of aliases.
+
 ## [0.2.2] - 2026-12-11
 
 ### Added
@@ -282,7 +292,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - `~/.aws/models`, as an old `aws configure add-model` leaves it: move it aside;
   - `~/.aws/cli/alias` with an alias for a command keylineage runs, or one that is not a regular file, cannot be read or is longer than 1 MiB: move it aside;
   - `AWS_ENDPOINT_URL`, or `AWS_ENDPOINT_URL_<SERVICE>` of a service the commands call, `STS`, `SSO`, `SSO_OIDC` and `SIGNIN` included: unset it.
-- Re-make plans whose store spec is longer than 60 characters (an `aws-sm:arn:…` spec, or a long parameter name): their step text now shows the spec's length and a six-digit hash of it, so they have a new hash. The old ones still load and run.
+- Re-make plans whose store spec is longer than 60 characters (an `aws-sm:arn:…` spec, or a long parameter name), and every plan with an `aws-ssm` store (its KMS key may now be up to 300 characters): they have a new hash. A long spec's step text now also shows its length and a six-digit hash. The old ones still load and run.
 
 ## [0.1.0] - 2026-12-04
 

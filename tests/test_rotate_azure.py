@@ -125,10 +125,15 @@ def test_the_unused_storage_key_is_regenerated_and_stored_without_a_newline_or_a
     )
 
     assert code == 0
-    assert out == OPERATOR + (
+    assert out == OPERATOR.replace(
+        "ok       who",
+        "ok       aws-secret-version-before-1 [read]: " + "0" * 32 + "\nok       who",
+        1,
+    ) + (
         "ok       account-has-both-keys [read]: key1,key2\n"
         "ok       regenerate-and-store [create]\n"
         "ok       copy-to-store-2 [write]\n"
+        "ok       aws-secret-version-after-1 [read]: " + "0" * 31 + "1\n"
     )
     # Exactly the key: the tools' trailing newline is gone, in both stores, across two clouds.
     assert clouds.vault("kv-prod", "storage-key") == f"{SECRET}-storage-key2"
