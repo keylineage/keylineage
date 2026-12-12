@@ -24,13 +24,17 @@ anything:
   (`headers: authHeaders()`, `() => ({ ... })`), unless what it returned is written to through
   the name it is given; a `new Headers(...)` with each key header that `.set` or `.append` put
   on it anywhere in the file, before the call or after it (one given a header whose name is not
-  written out, changed by any other method than those two and the ones that only ask it
-  (`.delete`), or handed to anything as an argument, cannot be read: nothing it was given is
-  taken to be on it, and it is said to be); and `fetch(new Request(url, init))`. superagent's `.set(...)`, `.auth(user, password)`,
-  `.auth(token, { type: "bearer" })` and `.query({...})`, on the request or through a name it is
-  given; Node's `request(url, options)` and `request(options)`, whose `protocol`, `hostname` (or
-  `host`) and `path` name the URL (a host written with a `/`, `?`, `#`, `@` or a space in it is
-  no host, and the URL is not written out), and whose `auth: "user:password"` is a key as a whole.
+  written out, changed by any method other than those two and the ones that only ask it (such
+  as `.delete`), or handed to anything as an argument, cannot be read: nothing it was given is
+  taken to be on it, and it is listed as unresolved); and `fetch(new Request(url, init))`.
+  superagent's `.set(...)`, `.auth(user, password)`, `.auth(token, { type: "bearer" })` and
+  `.query({...})`, on the request or through a name it is given; Node's `request` and `get`, as
+  `(url, options)` and `(options)`, whose `protocol`, `hostname` (or `host`) and `path` name the
+  URL (a host written with a `/`, `?`, `#`, `@` or a space in it is no host, and the URL is not
+  written out; so is `new URL(path, base)` whose path starts computed, as it may be a whole URL),
+  and whose `auth: "user:password"` is a key as a whole. `URLSearchParams`, `URL` and `Headers`
+  are known as the globals, as what Node's `url` exports, as what the fetch packages export, and
+  otherwise by their name alone (as from a package not named here).
 - **A literal passed as a key.** Recorded as a value in the code, by place only.
 - **A schema over the environment.** `z.object({...}).parse(process.env)`, envalid's
   `cleanEnv(process.env, {...})` and t3-env's `createEnv({...})` read each name the schema writes
@@ -51,9 +55,9 @@ The tables of clients, of their defaults and of the schema libraries are from ea
 README or source as read on 2026-11-27 (the versions are in the README). The
 HTTP libraries' call forms were read the same day; `node-fetch`, `cross-fetch` and `undici` are
 taken to be called like `fetch`, and the route makers are from memory of each framework.
-superagent's call forms and Node's `http.request` options are from memory of superagent's README and
-Node's documentation (2026-12-12), not read again then; a wrong one is a miss. Not read: a superagent `agent()`, a body superagent `.send`s, and a query given as a
-string. Every
+superagent's call forms and Node's `http.request` options are from memory of superagent's
+README and Node's documentation (2026-12-12), not read from them; a wrong one is a miss. Not
+read: a superagent `agent()`, a body superagent `.send`s, and a query given as a string. Every
 entry names its import path, so a wrong one is a miss, never a wrong provider.
 
 The parser is C code that recurses on some inputs, deep enough to overflow an ordinary stack
@@ -291,6 +295,11 @@ HEADERS_MAKERS = frozenset(
 REQUEST_MAKERS = frozenset(
     {"Request", "node-fetch:Request", "undici:Request", "cross-fetch:Request"}
 )
+# what makes a `URLSearchParams` and a `URL`: the globals, and what Node's `url` exports
+SEARCH_PARAMS_MAKERS = frozenset(
+    {"URLSearchParams", "url:URLSearchParams", "node:url:URLSearchParams"}
+)
+URL_MAKERS = frozenset({"URL", "url:URL", "node:url:URL"})
 HEADERS_SETTERS = ("set", "append")
 # what a `Headers` is asked that changes nothing on it; any other method (`delete`, ...) may
 HEADERS_READERS = frozenset({"get", "has", "forEach", "entries", "keys", "values", "getSetCookie"})
@@ -788,6 +797,14 @@ def _made(node: Syntax | None, scope: _Scope) -> tuple[Syntax, _Scope] | None:
     return (node, scope) if node.type in MADE else None
 
 
+def _made_as(f: _File, made: Syntax, scope: _Scope, makers: frozenset[str]) -> bool:
+    """Whether a `new X(...)` makes one of `makers`: by where `X` is from, or by its name alone (as from a package not named here)."""
+    called = _called(made)
+    return made.type == "new_expression" and (
+        _str(called) in makers or _dotted(_ref(f, called, scope)) in makers
+    )
+
+
 def _dict(f: _File, node: Syntax | None, scope: _Scope) -> tuple[Syntax, _Scope] | None:
     """An object literal, also when it is handed to `new Headers(...)` or `new URLSearchParams(...)`."""
     found = _object(f, node, scope)
@@ -798,11 +815,7 @@ def _dict(f: _File, node: Syntax | None, scope: _Scope) -> tuple[Syntax, _Scope]
         return None  # what it was given may have been taken off it again
     if made is None:
         made = _made(node, scope)
-        if (
-            made is None
-            or made[0].type != "new_expression"
-            or _dotted(_ref(f, _called(made[0]), made[1])) != "URLSearchParams"
-        ):
+        if made is None or not _made_as(f, made[0], made[1], SEARCH_PARAMS_MAKERS):
             return None
     return _object(f, _at(_arguments(made[0]), 0), made[1])
 
@@ -820,9 +833,7 @@ def _headers_of(f: _File, node: Syntax | None, scope: _Scope) -> tuple[Syntax, _
         elif field is not None and not field[1][1]:
             node, scope = field[1][0], field[0]
         else:
-            made = node.type == "new_expression" and (
-                _dotted(_ref(f, _called(node), scope)) in HEADERS_MAKERS
-            )
+            made = _made_as(f, node, scope, HEADERS_MAKERS)
             return (node, scope) if made else None
     return None
 
@@ -1878,18 +1889,17 @@ def _node_http(f: _File, node: Syntax, scope: _Scope, module: str, verb: str) ->
     made = _made(first, scope)
     parts = (
         _arguments(made[0])
-        if made is not None
-        and made[0].type == "new_expression"
-        and _dotted(_ref(f, _called(made[0]), made[1])) == "URL"
+        if made is not None and _made_as(f, made[0], made[1], URL_MAKERS)
         else None
     )
     if parts is not None and made is not None:
-        # `new URL(path, base)`: the path is put under the base as a URL would put it.
+        # `new URL(path, base)`: the path is put under the base as a URL would put it. A path that
+        # starts computed may be a whole URL of its own, which the base does not stand under.
         under = _url(_at(parts, 0), made[1])
         base = _url(_at(parts, 1), made[1])[0] if len(parts) > 1 else None
         joined = (
             urllib.parse.urljoin(base, under[0])
-            if base is not None and under[0] is not None
+            if base is not None and under[0] is not None and not under[0].startswith("{}")
             else (under[0] if len(parts) == 1 else None)
         )
         url_named = _at(parts, 1) if len(parts) > 1 else _at(parts, 0)
