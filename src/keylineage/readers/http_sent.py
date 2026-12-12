@@ -1,24 +1,34 @@
-"""Where a key an HTTP call carries goes, the same for each reader whose syntax tree is not Python's or JavaScript's.
+"""Where a key an HTTP call carries goes, for the Go, Rust and Java readers.
 
-A reader (Go, Rust, Java) puts a string together as pieces, in the order the code joins them:
-text as written (`("text", "Bearer ")`), text it found through a name or a format's argument
-(`("named", "https://api.example.com")`, a constant's value), the value of an environment
-variable it read (`("read", "API_KEY")`), and anything it cannot follow (`("other", "")`).
-A named piece is the URL's own text only where it starts the URL (a base URL kept in a constant),
-as the Python and JavaScript readers take it; anywhere else in a URL it is a computed part, `{}`, so
-what a constant holds never becomes part of an endpoint. In a key it is a key written out. It hands this module the
-call's method, its URL's pieces, and the pieces of each key the call carries, under a label that
-says where the key is put (`header Authorization`, `bearer_auth`, `query[api_key]`). From these:
+A reader puts a string together as pieces, in the order the code joins them:
+
+- `("text", "Bearer ")`: text written at the place, or in the expression a name is given;
+- `("named", "/v1/items")`: the whole value of a name (a constant, a variable given once) or of a
+  format's argument, when that value is a string written out;
+- `("named-key", ...)`: the same, held by a name that says it holds a key (`API_TOKEN`);
+- `("read", "API_KEY")`: the value of an environment variable the code reads;
+- `("other", "")`: anything the reader cannot follow.
+
+Where a named piece stands in a URL, it is the URL's own text by the rule the Python reader keeps
+(`_url_pieces`): where it starts the URL with `https://` or `http://` (a base URL), where it is a
+host written right after a scheme, or where it is a path that starts with `/` and holds no `:` and
+no `?`; never in the query, and never when its name says it holds a key. Anywhere else it is a
+computed part, `{}`. In a key, a named piece is a key written out.
+
+The reader hands this module the call's method, its URL's pieces, and the pieces of each key the
+call carries, under a label that says where the key is put (`header Authorization`,
+`bearer_auth`, `query[api_key]`). From these:
 
 - **The target.** A URL whose host is written out is one endpoint (`endpoint:METHOD:HOST/PATH`,
   with `{}` where the code computes a part of the path), on its host (`on`). A URL whose host is
   computed is no endpoint: the key is listed as unresolved, and goes to `operation:http:METHOD`,
-  or `operation:http:METHOD($NAME)` when the URL starts with the variable `NAME`, on
-  `provider:http`, as the Python and JavaScript readers do.
+  or to `operation:http:METHOD($NAME)` when the URL starts with the environment variable `NAME`,
+  on `provider:http`, as the Python and JavaScript readers do.
 - **The key.** Each variable read in it is `sent-to` the target. A key written out in the code
   (more than a scheme's word, `Bearer`) is a `value-in-code` of the file, by its place only. A key
   with nothing the reader can follow is listed as unresolved. A key that is only a scheme's word,
-  or empty, is no key.
+  or empty, is no key. A key written straight into a URL's query text is not read: only a value
+  the code puts after `?name=` (a key parameter's name) is a query key.
 
 No text of a key, nor of a query string, is ever recorded: evidence names the call, the label and
 the variable.
@@ -28,44 +38,78 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from ..model import Edge, Evidence, Facts, Unresolved, attrs, bounded, file_node
-from .python import _ENV_NAME, _QUERY_KEY, _place, endpoint, env, host, is_key_param, operation
+from ..model import Edge, Evidence, Facts, Unresolved, attrs, bounded, file_node, says_key
+from .python import (
+    _ENV_NAME,
+    _QUERY_KEY,
+    _is_safe_host_or_url,
+    _place,
+    endpoint,
+    env,
+    host,
+    is_key_param,
+    operation,
+)
 from .python import provider as provider_node
 from .shell import _writes_key
 
-# A piece of a string as the code puts it together: ("text", what is written), ("named", the text a name or a
-# format's argument holds), ("read", a variable's name), or ("other", "") for anything else.
+# A piece of a string as the code puts it together (see above): ("text" | "named" | "named-key" | "read" | "other", text).
 Piece = tuple[str, str]
 OTHER: Piece = ("other", "")
+NAMED = frozenset({"named", "named-key"})
+WRITTEN = frozenset({"text", "named", "named-key"})
+_SCHEMES = ("https://", "http://")
 METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+
+
+def held(name: str, text: str) -> Piece:
+    """The piece for a string a name holds: `named`, or `named-key` when the name says it holds a key.
+
+    Args:
+        name: The name (a constant's, a variable's), as written.
+        text: The string it holds.
+
+    Returns:
+        The piece.
+    """
+    return ("named-key" if says_key(name) else "named", text)
+
+
+def _inline(text: str, named: str) -> bool:
+    """Whether a named piece is the URL's own text where it stands, after `text`: the Python reader's rule."""
+    return "?" not in text and (
+        (not text and named.startswith(_SCHEMES))
+        or (text in _SCHEMES and _is_safe_host_or_url(named) and not named.startswith(_SCHEMES))
+        or (named.startswith("/") and ":" not in named and "?" not in named)
+    )
 
 
 def url_of(pieces: Sequence[Piece] | None) -> tuple[str | None, list[tuple[str, list[Piece]]], str]:
     """A URL as written, with `{}` for each computed part; the keys in its query; and the variable it starts with.
 
     Args:
-        pieces: The URL's pieces, or None when the URL is not given.
+        pieces: The URL's pieces, or None when the URL is not given. Empty text is left out.
 
     Returns:
-        The URL's text (None when no piece of it is text), each key its query carries as
-        (`query[NAME]`, its pieces), and the name of the variable the URL starts with, if it
-        starts with one ("" otherwise).
+        The URL's text (None when no piece of it is written), each key its query carries as
+        (`query[NAME]`, its pieces), and the name of the environment variable the URL starts
+        with, if it starts with one ("" otherwise).
     """
-    if not pieces:
+    given = [(kind, written) for kind, written in pieces or () if written or kind not in WRITTEN]
+    if not given:
         return None, [], ""
-    text, keys = "", []
-    for kind, written in pieces:
-        if kind == "text" or (kind == "named" and not text):
+    text, keys, written_out = "", [], False
+    for kind, written in given:
+        if kind == "text" or (kind == "named" and _inline(text, written)):
             text += written
+            written_out = True
             continue
         named = _QUERY_KEY.search(text)
         if named is not None and "?" in text and is_key_param(named[1]):
             keys.append((f"query[{named[1]}]", [(kind, written)]))
         text += "{}"
-    kind, written = pieces[0]
-    starts = written if kind == "read" else ""
-    written_out = any(kind == "text" for kind, _ in pieces) or pieces[0][0] == "named"
-    return (text if written_out else None), keys, starts
+    kind, written = given[0]
+    return (text if written_out else None), keys, (written if kind == "read" else "")
 
 
 def send(
@@ -102,7 +146,7 @@ def send(
         reads = sorted(
             {name for kind, name in pieces if kind == "read" and _ENV_NAME.fullmatch(name)}
         )
-        literal = all(kind in ("text", "named") for kind, _ in pieces)
+        literal = all(kind in WRITTEN for kind, _ in pieces)
         sent = f"{how}({label})"
         if literal and not _writes_key("".join(written for _, written in pieces)):
             continue

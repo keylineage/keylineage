@@ -5,7 +5,7 @@ from __future__ import annotations
 from conftest import edges, write_tree
 
 from keylineage.model import Facts
-from keylineage.readers.http_sent import OTHER, send, url_of
+from keylineage.readers.http_sent import OTHER, held, send, url_of
 from keylineage.scan import scan
 
 WHERE = ("app/main.go", ".", 7, "test.key-sent")
@@ -288,3 +288,55 @@ def test_text_found_through_a_name_starts_a_url_but_is_never_part_of_its_path():
         ("value-in-code", "endpoint:GET:api.example.com/v1/{}"),
     ]
     assert SECRET not in repr(recorded(facts)) + repr(gaps(facts))
+
+
+def test_a_named_piece_stays_in_a_url_by_the_python_readers_rule():
+    path = ("named", "/v1/items")
+    # A path a constant holds, written after the host.
+    assert url_of([("text", "https://h.example.com"), path])[0] == "https://h.example.com/v1/items"
+    # A host a constant holds, right after the scheme; not one that is no plain host.
+    assert url_of([("text", "https://"), ("named", "h.example.com"), ("text", "/x")])[0] == (
+        "https://h.example.com/x"
+    )
+    assert url_of([("text", "https://"), ("named", "h.example.com@x"), ("text", "/x")])[0] == (
+        "https://{}/x"
+    )
+    # A base that starts the URL; a base anywhere else is computed.
+    assert url_of([("named", "https://h.example.com"), ("text", "/x")])[0] == (
+        "https://h.example.com/x"
+    )
+    assert url_of([("text", "x"), ("named", "https://h.example.com")])[0] == "x{}"
+    # A path segment with no leading `/`, or holding `:` or `?`, is computed; so is anything in the query.
+    for odd in ("orders", "/a:b", "/a?b"):
+        assert url_of([("text", "https://h.example.com/v1/"), ("named", odd)])[0] == (
+            "https://h.example.com/v1/{}"
+        )
+    assert (
+        url_of([("text", "https://h.example.com/x?a="), path])[0] == "https://h.example.com/x?a={}"
+    )
+    # A name that says it holds a key is never part of the URL.
+    assert held("API_TOKEN", "/v1/items") == ("named-key", "/v1/items")
+    assert held("ITEMS_PATH", "/v1/items") == ("named", "/v1/items")
+    assert url_of([("text", "https://h.example.com"), held("API_TOKEN", "/v1/x")])[0] == (
+        "https://h.example.com{}"
+    )
+    # A named key piece is still a key written out.
+    facts = Facts()
+    send(
+        facts,
+        WHERE,
+        "req.Header.Set",
+        "GET",
+        ([("text", "https://api.example.com/v1")], None),
+        [("header Authorization", [held("API_TOKEN", SECRET)])],
+    )
+    assert [kind for kind, *_ in recorded(facts)] == ["on", "value-in-code"]
+
+
+def test_empty_text_is_left_out_so_a_url_still_starts_with_its_variable():
+    assert url_of([("text", ""), ("read", "API_BASE"), ("text", "/v1/chat")]) == (
+        "{}/v1/chat",
+        [],
+        "API_BASE",
+    )
+    assert url_of([("text", ""), ("named", "")]) == (None, [], "")
