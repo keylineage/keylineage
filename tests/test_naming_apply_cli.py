@@ -951,3 +951,76 @@ def test_introduce_blocks_a_shell_export_it_cannot_give_a_second_name(tmp_path):
     )
     assert apply_plan(plan, approve=plan.digest(), root=root).verified
     assert (tmp_path / "t" / "run.sh").read_text().startswith("export OPENAI__DEFAULT__API_KEY=")
+
+
+def test_a_write_that_fails_changes_no_file_so_the_same_plan_applies_after(tmp_path, monkeypatch):
+    # With deploy/ not writable, app.py was rewritten and the plan then refused as changed on disk (item 11).
+    root = write_tree(
+        tmp_path / "t",
+        {
+            "app.py": OPENAI_APP,
+            "deploy/k8s.yaml": K8S_MANIFEST.replace("VECTOR_STORE_PC", "OPENAI_API_KEY"),
+        },
+    )
+    plan = build_plan(
+        root, default_policy(), DEFAULT_POLICY_TOML, mode="atomic", derive_default=True
+    )
+    before = {p: (tmp_path / "t" / p).read_bytes() for p in ("app.py", "deploy/k8s.yaml")}
+    real_replace, real_chmod, real_stage = (
+        apply_mod.os.replace,
+        apply_mod.os.chmod,
+        apply_mod._stage,
+    )
+
+    def unchanged() -> bool:
+        leftovers = [p.name for p in (tmp_path / "t").rglob(".keylineage-naming-*")]
+        return not leftovers and all(
+            (tmp_path / "t" / p).read_bytes() == raw for p, raw in before.items()
+        )
+
+    def failing_chmod(path, mode):
+        if "deploy" in str(path):
+            raise PermissionError(13, "Permission denied")
+        real_chmod(path, mode)
+
+    monkeypatch.setattr(apply_mod.os, "chmod", failing_chmod)
+    with pytest.raises(
+        NamingPlanError,
+        match=r"deploy/k8s\.yaml: cannot write file: Permission denied; no file was changed",
+    ):
+        apply_plan(plan, approve=plan.digest(), root=root)
+    assert unchanged()
+    monkeypatch.setattr(apply_mod.os, "chmod", real_chmod)
+
+    def failing_replace(src, dst):
+        if str(dst).endswith("k8s.yaml"):
+            raise PermissionError(13, "Permission denied")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(apply_mod.os, "replace", failing_replace)
+    with pytest.raises(
+        NamingPlanError,
+        match=r"deploy/k8s\.yaml: cannot write file: Permission denied; no file was changed",
+    ):
+        apply_plan(plan, approve=plan.digest(), root=root)
+    assert unchanged()
+
+    # Should app.py not take its old text back either, it is named.
+    calls = []
+
+    def stage_once(full, content, mode):
+        calls.append(full)
+        if len(calls) > 2:
+            raise PermissionError(13, "Permission denied")
+        return real_stage(full, content, mode)
+
+    monkeypatch.setattr(apply_mod, "_stage", stage_once)
+    with pytest.raises(NamingPlanError, match=r"; still changed: app\.py$"):
+        apply_plan(plan, approve=plan.digest(), root=root)
+    monkeypatch.undo()
+    (tmp_path / "t" / "app.py").write_bytes(before["app.py"])
+    assert unchanged()
+    assert apply_plan(plan, approve=plan.digest(), root=root).files_written == (
+        "app.py",
+        "deploy/k8s.yaml",
+    )
