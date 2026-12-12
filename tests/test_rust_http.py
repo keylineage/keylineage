@@ -521,8 +521,13 @@ def test_text_found_through_a_name_is_never_part_of_an_endpoint(tmp_path):
         '    c.get(written).bearer_auth(env::var("API_KEY").unwrap()).send().await?;\n'
         '    let plus = BASE.to_string() + "/let";\n'
         '    c.get(&plus).bearer_auth(env::var("API_KEY").unwrap()).send().await?;\n'
-        '    c.get("https://api.example.com/v1/k").header("X-Api-Key", key).send().await?;\n',
+        '    c.get("https://api.example.com/v1/k").header("X-Api-Key", key).send().await?;\n'
+        # Text that looks like no key is kept out of the path all the same: by where it came from, not by its look.
+        '    let seg = "orders";\n'
+        '    c.get(format!("https://api.example.com/v4/{}/x", seg)).bearer_auth(env::var("API_KEY").unwrap()).send().await?;\n'
+        '    c.get(format!("https://api.example.com/v3/{SEG}/x")).bearer_auth(env::var("API_KEY").unwrap()).send().await?;\n',
         head=(
+            'const SEG: &str = "accounts";\n'
             'const TOK: &str = "sk_live_RSCONSTSECRET123456";\n'
             'const BASE: &str = "https://api.example.com/v1";\n'
         ),
@@ -536,9 +541,11 @@ def test_text_found_through_a_name_is_never_part_of_an_endpoint(tmp_path):
         "endpoint:GET:api.example.com/v1/written",
         "endpoint:GET:api.example.com/v1/{}/items",
         "endpoint:GET:api.example.com/v2/{}/x",
+        "endpoint:GET:api.example.com/v3/{}/x",
+        "endpoint:GET:api.example.com/v4/{}/x",
     ]
     # A key held in a name is a key written out: its place, never its text.
-    assert ("file:src/main.rs", "endpoint:GET:api.example.com/v1/k", "value-in-code", 17) in sent(
+    assert ("file:src/main.rs", "endpoint:GET:api.example.com/v1/k", "value-in-code", 18) in sent(
         document
     )
     assert SECRET not in to_json(document)

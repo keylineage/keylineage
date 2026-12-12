@@ -597,6 +597,8 @@ class Custody {{
         WebClient.create(BASE).get().uri("/v10").header(HEADER, key).retrieve();
         HttpRequest.newBuilder().uri(URI.create(String.format("https://api.example.com/v11/%s", "{SECRET}"))).header("X-Api-Key", key).build();
         HttpRequest.newBuilder().uri(URI.create("https://api.example.com/v12/".concat("{SECRET}"))).header("X-Api-Key", key).build();
+        HttpRequest.newBuilder().uri(URI.create(String.format("https://api.example.com/v13/%s", "orders"))).header("X-Api-Key", key).build();
+        HttpRequest.newBuilder().uri(URI.create("https://api.example.com/v14/".concat("orders"))).header("X-Api-Key", key).build();
     }}
 }}
 """
@@ -614,6 +616,9 @@ def test_what_a_name_or_a_format_holds_is_never_part_of_an_endpoint_or_its_evide
         ("endpoint:GET:api.example.com/v1/{}{}", 15, "HttpRequest(header X-Api-Key)"),
         ("endpoint:GET:api.example.com/v11/{}", 28, "HttpRequest(header X-Api-Key)"),
         ("endpoint:GET:api.example.com/v12/{}", 29, "HttpRequest(header X-Api-Key)"),
+        # Text that looks like no key is kept out all the same: by where it came from, not by its look.
+        ("endpoint:GET:api.example.com/v13/{}", 30, "HttpRequest(header X-Api-Key)"),
+        ("endpoint:GET:api.example.com/v14/{}", 31, "HttpRequest(header X-Api-Key)"),
         ("endpoint:GET:api.example.com/v2/{}", 16, "HttpRequest(header X-Api-Key)"),
         ("endpoint:GET:api.example.com/v3/{}", 18, "HttpRequest(header X-Api-Key)"),
         ("endpoint:GET:api.example.com/v4/{}", 17, "HttpRequest(header X-Api-Key)"),
