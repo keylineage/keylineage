@@ -473,15 +473,15 @@ Every `aws` command keylineage runs is also given `AWS_CLI_HISTORY_FILE=/dev/nul
 history whatever the profile says.
 
 **Nothing is run against a stand-in for AWS.** Every `aws` command keylineage runs goes to AWS's
-own endpoint: `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` and `AWS_DATA_PATH` (whose endpoint rule sets
-may name any host) are not given to the tool, and an `endpoint_url` or `services` section in the
+own endpoint: `AWS_ENDPOINT_URL*` and `AWS_DATA_PATH` (whose endpoint rule sets may name any host)
+are not given to the tool, nor `AWS_CA_BUNDLE` but to a probe (below), and an `endpoint_url` or `services` section in the
 profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`). So where `AWS_ENDPOINT_URL` is set,
 or `AWS_ENDPOINT_URL_<SERVICE>` of a service the commands call (`IAM`, `SECRETS_MANAGER`, `SSM`
 and `STS`; a probe's `EC2` and `CLOUDTRAIL` too; and always `STS`, `SSO`, `SSO_OIDC` and `SIGNIN`,
 which the tool may ask for a profile's credentials; another service's, such as `_S3`, stops nothing),
 or a profile the `aws` commands run under names an `endpoint_url`, a `services` section (whatever
-services it names), a `data_path` or a `ca_bundle` (`aws configure get endpoint_url`, `services`,
-`data_path`, `ca_bundle`),
+services it names), a `data_path`, or, for a command that sends or reads a value, a `ca_bundle`
+(`aws configure get endpoint_url`, `services`, `data_path`, `ca_bundle`),
 as for LocalStack or moto, nothing is run: `rotate check` and `rotate
 apply` stop before the first step, `copies verify` and `copies find --read-values` read no AWS
 copy (each is "not compared", with the reason), and `probe aws-secrets` and `probe
@@ -497,6 +497,16 @@ may name any host. Both are under
 `$HOME`, whatever `AWS_CONFIG_FILE` says. A plugin the config's `[plugins]` section loads is not
 looked at: it runs inside the tool. A proxy in `HTTPS_PROXY` is still used; with no CA given to the
 tool, one that intercepts TLS is not trusted.
+
+**Behind a proxy that intercepts TLS** (Zscaler, Netskope), the aws tool trusts the proxy's CA only
+through `AWS_CA_BUNDLE` or the profile's `ca_bundle`: it does not read the system's store. A
+command that sends or reads a value (`rotate check` and `apply`, `copies verify`, `copies find
+--read-values`) is still refused under a profile's `ca_bundle` and given no `AWS_CA_BUNDLE`, as the
+proxy could read the value. `probe aws-secrets` and `probe aws-secret-reads` send and read none
+(names, ARNs, dates, and who read what), and the tool never sends the secret key, which only signs
+each request. They go on under either, and the summary ends with a line that says aws trusted that
+CA: whoever holds it could read what the probe lists, and change it. An endpoint, a `services`
+section, a data path, an alias or `~/.aws/models` stops a probe as before.
 
 A plan's `aws` command gives the tool none of its own options but `--profile`, `--region`,
 `--output` and `--query`, each spelled whole: one that gives `--endpoint-url`, `--ca-bundle`,

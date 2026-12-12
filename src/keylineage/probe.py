@@ -76,8 +76,9 @@ GH_UNSET = frozenset({"SSL_CERT_FILE", "SSL_CERT_DIR", "GH_HOST", "GH_REPO"})
 def _environment(argv: Sequence[str]) -> dict[str, str]:
     """A probe's tool's environment: no admin key, and no GitHub token but to `gh`, which asks GitHub with it.
 
-    Of `aws`, AWS's own endpoint and CA, as a plan's (`aws_environment`), and no instance metadata service for a
-    question of its settings (`asked_environment`). `gh` is given an enterprise token only for a command naming a
+    Of `aws`, AWS's own endpoint, as a plan's, but the CA this shell gives it (`AWS_CA_BUNDLE`), as a probe sends and
+    reads no value (`aws_environment`); and no instance metadata service for a question of its settings
+    (`asked_environment`). `gh` is given an enterprise token only for a command naming a
     host other than github.com with `--hostname`: the probe asks only a host the settings list (`cli`), so that is
     one of them. Both scrubs hold: #24's for aws, #25's for every tool but gh (their merge).
     """
@@ -85,7 +86,7 @@ def _environment(argv: Sequence[str]) -> dict[str, str]:
     if tuple(argv[:1]) != ("gh",):
         others = {name: value for name, value in plain.items() if name not in GITHUB_TOKENS}
         return (
-            asked_environment(argv, aws_environment(others))
+            asked_environment(argv, aws_environment(others, values=False))
             if tuple(argv[:1]) == ("aws",)
             else others
         )
