@@ -4505,6 +4505,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("actions secrets: secrets inherit to another repository is not unresolved", GHA, '            elif called:\n                # A workflow of another repository, which is not read, is given every secret of this one; a job it\n                # runs may name any environment of this repository, and is given that environment\'s secrets too.\n                line = index.line_of(node.start_mark.index)\n                facts.unresolved.add(', '            elif called:\n                # A workflow of another repository, which is not read, is given every secret of this one; a job it\n                # runs may name any environment of this repository, and is given that environment\'s secrets too.\n                line = index.line_of(node.start_mark.index)\n                set().add('),
     ("actions secrets: secrets inherit with no workflow called reads every secret", GHA, '            elif called:\n', '            else:\n'),
     ("actions secrets: not merged from a worker", SCAN, '    target.unnamed_secret_reads.update(source.unnamed_secret_reads)\n', ''),
+    ("crossfile: a computed source starts a sent-to edge from no node", "src/keylineage/crossfile.py", '                    found.update(s for s in self.taint[src_key] if s.kind != "computed")\n', '                    found.update(self.taint[src_key])\n'),
 ]
 
 
