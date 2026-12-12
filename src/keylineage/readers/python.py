@@ -406,6 +406,15 @@ DEPENDS = ("Depends", "Security")
 MAX_DEPENDS = 3
 
 _URL_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]{0,400}")
+# What in a written path is a credential rather than the name of a resource (`_masked`): a Telegram
+# bot token (`bot<digits>:<secret>`, with or without its `bot`), the secret that ends a Slack incoming
+# webhook (`/services/T…/B…/<secret>`), and a long random-looking run of letters and digits: 20 or more
+# holding a digit and both cases, or 32 or more hex digits holding a letter and a digit. A word, a
+# version, a date or a UUID written with its hyphens is none of these.
+_BOT_TOKEN = re.compile(r"[0-9]{5,16}:[A-Za-z0-9_-]{30,}")
+_SLACK_HOOK = re.compile(r"(/services/T[A-Z0-9]{6,}/B[A-Z0-9]{6,}/)[^/]+")
+_RANDOM_RUN = re.compile(r"[A-Za-z0-9]{20,}")
+_HEX_RUN = re.compile(r"[0-9A-Fa-f]{32,}")
 _METHOD = re.compile(r"[A-Z]{1,12}")
 _QUERY_KEY = re.compile(r"[?&]([A-Za-z0-9_.-]{1,64})=$")
 _PERCENT_SPEC = re.compile(r"%(?:\((?P<name>[^)]+)\))?(?P<kind>[sdifrx%])")
@@ -1533,11 +1542,51 @@ def _url_env_name(f: _File, node: ast.expr | None, scope: _Scope) -> str:
     return ""
 
 
+def _credential_segment(segment: str) -> bool:
+    """Return whether one segment of a written path holds a credential, by its shape alone.
+
+    The segment is read percent-decoded, and each piece of it between computed parts (`{}`) on its
+    own. A piece holds a credential where a known vendor shape (`model._CREDENTIAL_SHAPES`) or a
+    Telegram bot token is found anywhere in it, or where it has a long random-looking run (`_RANDOM_RUN`,
+    `_HEX_RUN`).
+    """
+    for piece in urllib.parse.unquote(segment).split("{}"):
+        if any(pattern.search(piece) for _, pattern in _CREDENTIAL_SHAPES) or _BOT_TOKEN.search(
+            piece
+        ):
+            return True
+        if any(
+            any(ch.isdigit() for ch in run) and run != run.lower() and run != run.upper()
+            for run in _RANDOM_RUN.findall(piece)
+        ) or any(
+            any(ch.isdigit() for ch in run) and any(ch.isalpha() for ch in run)
+            for run in _HEX_RUN.findall(piece)
+        ):
+            return True
+    return False
+
+
+def _masked(path: str) -> str:
+    """A written path with each segment that holds a credential put as `{}`, as a computed part is.
+
+    A URL in code may carry its key in the path itself: a Telegram bot token, a Slack webhook's
+    secret, a token as a resource name. The endpoint is still the same endpoint; only what would
+    give the key away is left out, the same way on every run.
+    """
+    path = _SLACK_HOOK.sub(r"\1{}", path)
+    return "/".join(
+        "{}" if _credential_segment(segment) else segment for segment in path.split("/")
+    )
+
+
 def _place(text: str | None, base: str | None) -> tuple[str, str] | None:
     """The host and path a written URL names, or a written path under a session's written base.
 
     The host must be written out in full: a host with a computed part is no host. The query
-    string is left out, so nothing passed in it is ever recorded.
+    string is left out, so nothing passed in it is ever recorded, and so is any `user:password@`.
+    A path segment that holds a credential is put as `{}` (`_masked`), so no key written into a
+    URL reaches an endpoint's id or its evidence. Every reader that names an endpoint (Python,
+    JavaScript, the shell, C and C++, and the files they share) places it here.
     """
     if text is None:
         return None
@@ -1557,7 +1606,7 @@ def _place(text: str | None, base: str | None) -> tuple[str, str] | None:
         or not _URL_PATH.fullmatch(path)
     ):
         return None
-    return name, path
+    return name, _masked(path)
 
 
 def _chain(node: ast.AST) -> tuple[ast.AST | None, list[str]]:
@@ -2499,7 +2548,8 @@ def _opened(f: _File, provider_name: str, call: str, use: ast.Call, scope: _Scop
     A host is kept over a name: Pinecone's own advice for production. Each is a literal written in
     the call, or a name bound once in scope to one. A host in another shape than Pinecone's, a name
     Pinecone would not take, or either one computed, opens no index that can be told, and is listed
-    as unresolved; the call stays an operation on the client.
+    as unresolved; the call stays an operation on the client. The unresolved entry names the
+    parameters written as text (`Index(host)`), never what is written: a host may carry a password.
     """
     if provider_name != "pinecone" or call not in PINECONE_OPENS:
         return None
@@ -2526,7 +2576,7 @@ def _opened(f: _File, provider_name: str, call: str, use: ast.Call, scope: _Scop
             use.lineno,
             READER_KEY,
             "the Pinecone index it opens is not written as Pinecone names one",
-            bounded(f"{call}({', '.join(f'{k}={v}' for k, v in sorted(found.items())) or '...'})"),
+            bounded(f"{call}({', '.join(sorted(found)) or '...'})"),
         )
     )
     return None

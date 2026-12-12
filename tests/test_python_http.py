@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from conftest import edges, write_tree
 
+from keylineage.readers import python
 from keylineage.scan import scan
 
 
@@ -661,3 +663,65 @@ def fmt():
     dst = "endpoint:GET:api.example.com/v1/x"
     for name in ("CLIENT_ID", "CLIENT_SECRET", "TENANT", "TENANT_SECRET", "F_ID", "F_SECRET"):
         assert (f"env:.:{name}", dst) in pairs
+
+
+def test_a_credential_written_into_a_url_path_never_reaches_an_endpoint_id(tmp_path: Path):
+    # Planted, fake values shaped as each kind of key: none of them may appear anywhere in the graph.
+    root = write_tree(
+        tmp_path,
+        {
+            "app.py": """\
+import os
+import requests
+
+HOOK = "/services/T0PLANTED0/B0PLANTED0/PLANTEDslackhooksecretxx"
+
+requests.get("https://api.example.com/v1/tokens/ghp_PLANTEDPLANTEDPLANTEDPLANTED0001", headers={"X-Api-Key": os.environ["GH_KEY"]})
+requests.post("https://api.telegram.org/bot123456789:AAPLANTEDPLANTEDPLANTEDPLANTED0000/sendMessage", headers={"X-Api-Key": os.environ["TG_KEY"]})
+requests.post("https://hooks.slack.com" + HOOK, headers={"X-Api-Key": os.environ["SLACK_KEY"]})
+requests.get("https://api.example.com/hooks/PLANTEDa1B2c3D4e5F6g7H8/run", headers={"X-Api-Key": os.environ["RAND_KEY"]})
+requests.get("https://api.example.com/keys/PLANTEDa1B2%633D4e5F6g7H8/run", headers={"X-Api-Key": os.environ["PCT_KEY"]})
+requests.get("https://api.example.com/sig/0123456789abcdef0123456789abcdef", headers={"X-Api-Key": os.environ["HEX_KEY"]})
+requests.get("https://user:PLANTEDpass0rd@api.example.com/v1/me", headers={"X-Api-Key": os.environ["USER_KEY"]})
+""",
+        },
+    )
+    document = scan(root)
+    pairs = sent(document)
+    assert ("env:.:GH_KEY", "endpoint:GET:api.example.com/v1/tokens/{}") in pairs
+    assert ("env:.:TG_KEY", "endpoint:POST:api.telegram.org/{}/sendMessage") in pairs
+    assert (
+        "env:.:SLACK_KEY",
+        "endpoint:POST:hooks.slack.com/services/T0PLANTED0/B0PLANTED0/{}",
+    ) in pairs
+    assert ("env:.:RAND_KEY", "endpoint:GET:api.example.com/hooks/{}/run") in pairs
+    assert ("env:.:PCT_KEY", "endpoint:GET:api.example.com/keys/{}/run") in pairs
+    assert ("env:.:HEX_KEY", "endpoint:GET:api.example.com/sig/{}") in pairs
+    assert ("env:.:USER_KEY", "endpoint:GET:api.example.com/v1/me") in pairs
+    for planted in (
+        "ghp_PLANTED",
+        "AAPLANTED",
+        "PLANTEDslack",
+        "PLANTEDa1B2",
+        "LANTEDa1B2",
+        "0123456789abcdef0123",
+        "PLANTEDpass",
+    ):
+        assert planted not in str(document)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/users/{id}",
+        "/v1/users/{}",
+        "/openai/deployments/gpt-4o-mini-2024-07-18/chat/completions",
+        "/v1/projects/550e8400-e29b-41d4-a716-446655440000/items",
+        "/api/listAllOrganizationMembers/page",
+        "/v2/accounts/12345678901234567890123/balance",
+        "/bot/sendMessage",
+        "/services/data/v58.0/sobjects/Account",
+    ],
+)
+def test_an_ordinary_path_is_placed_as_written(path: str):
+    assert python._place(f"https://api.example.com{path}", None) == ("api.example.com", path)
