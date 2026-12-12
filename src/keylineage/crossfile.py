@@ -1030,7 +1030,9 @@ class _FixpointSolver:
                     keys.append((how, item))
             elif err:
                 errors.append((err, f"{how}=...)"))
-            elif arg.dynamic or arg.refs or any(s.kind == "computed" for s in arg.sources):
+            else:
+                # A sink argument always holds a source, a reference or a dynamic part (the readers emit no other):
+                # with no source found and no error, the key is computed or comes from further away.
                 errors.append(
                     ("the key passed here is computed or comes from further away", f"{how}=...)")
                 )
