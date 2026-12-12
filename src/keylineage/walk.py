@@ -457,6 +457,7 @@ def walk_roots(
     repositories: set[str] = set()
     where: dict[str, tuple[str, str]] = {}
     given: dict[str, int] = {}
+    provided: dict[str, int] = {}
     named = [root.name for root in roots if root.name]
     for at, first in enumerate(named):
         for second in named[at + 1 :]:
@@ -490,6 +491,9 @@ def walk_roots(
                 if inside is not None:
                     raise _twice(other.name, root, other)
         for rel in found:
+            if rel in provided:
+                raise _twice(rel, roots[provided[rel]], root)
+            provided[rel] = number
             where[rel] = (root.path, rel[len(root.name) + 1 :] if root.name else rel)
         files += found
         notes += found_notes
