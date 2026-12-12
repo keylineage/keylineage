@@ -634,12 +634,17 @@ def _shell_spans(
     new_name: str,
     base_offset: int = 0,
     full_starts: Sequence[int] | None = None,
-) -> list[EditSpan]:
-    """Collect direct Bash AST `$OLD`, `${OLD...}`, and `export OLD=...` spans (refusing indirect `${!OLD}`)."""
+) -> tuple[list[EditSpan], list[str]]:
+    """Collect direct Bash AST `$OLD`, `${OLD...}`, and `export OLD=...` spans (refusing indirect `${!OLD}`).
+
+    A `local`, `declare`, `typeset` or `readonly` of the name blocks it: a function's own variable of
+    that name shadows the environment's, and its uses are not the variable's.
+    """
     root = _parse_ts("bash", raw)
     starts = full_starts if full_starts is not None else _line_starts(raw)
     target = old_name.encode("utf-8")
     spans: list[EditSpan] = []
+    blockers: list[str] = []
 
     def _txt(n: Syntax) -> bytes:
         return raw[n.start_byte : n.end_byte]
@@ -656,7 +661,23 @@ def _shell_spans(
                         rel, s, e, old_name, new_name, _line_of_byte(starts, s), "code", "replace"
                     )
                 )
-        elif node.type == "declaration_command" and _txt(node).startswith(b"export"):
+        elif node.type == "declaration_command" and node.children[0].type != "export":
+            for child in node.named_children:
+                declared = (
+                    child.child_by_field_name("name")
+                    if child.type == "variable_assignment"
+                    else child
+                )
+                if (
+                    declared is not None
+                    and declared.type == "variable_name"
+                    and _txt(declared) == target
+                ):
+                    line = _line_of_byte(starts, base_offset + node.start_byte)
+                    blockers.append(
+                        f"{rel}:{line}: shell `{node.children[0].type}` declares its own {old_name}; update manually"
+                    )
+        elif node.type == "declaration_command":
             for child in node.named_children:
                 if child.type == "variable_assignment":
                     lhs = child.child_by_field_name("name")
@@ -674,7 +695,7 @@ def _shell_spans(
                                 "replace",
                             )
                         )
-    return spans
+    return spans, blockers
 
 
 def _scalar_inner_bytes(
@@ -950,16 +971,11 @@ def _yaml_spans(
                     and mode != "retire"
                 ):
                     s_b, e_b = char_map[v_node.start_mark.index], char_map[v_node.end_mark.index]
-                    spans.extend(
-                        _shell_spans(
-                            rel,
-                            raw[s_b:e_b],
-                            old_name,
-                            new_name,
-                            base_offset=s_b,
-                            full_starts=starts,
-                        )
+                    run_spans, run_blockers = _shell_spans(
+                        rel, raw[s_b:e_b], old_name, new_name, base_offset=s_b, full_starts=starts
                     )
+                    spans.extend(run_spans)
+                    blockers.extend(run_blockers)
                 _visit(v_node, parent_key=k_val)
         elif isinstance(node, yaml.SequenceNode):
             for item in node.value:
@@ -1248,7 +1264,9 @@ def collect_file_spans(
     elif is_java(rel):
         spans.extend(_java_spans(rel, raw, old_name, new_name))
     elif is_shell(rel):
-        spans.extend(_shell_spans(rel, raw, old_name, new_name))
+        s, b = _shell_spans(rel, raw, old_name, new_name)
+        spans.extend(s)
+        blockers.extend(b)
     elif (
         is_yaml(rel)
         or actions.is_workflow(rel, repository)

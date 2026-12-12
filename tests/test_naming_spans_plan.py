@@ -916,3 +916,37 @@ def test_a_file_not_read_in_full_that_may_name_the_key_blocks_it(tmp_path):
     (tmp_path / "t" / "worker.py").unlink()
     broken.unlink()
     assert len(_derived_plan(root, mode="atomic").files) == 2
+
+
+def test_a_shell_variable_of_a_function_that_shadows_the_name_blocks_it():
+    # `local OPENAI_API_KEY="$1"` stayed while its uses moved to the exported key (keylineage#86, item 3).
+    script = (
+        "#!/bin/bash\n"
+        'export OPENAI_API_KEY="$(vault kv get -field=key secret/openai)"\n'
+        "helper() {\n"
+        '  local OPENAI_API_KEY="$1"\n'
+        '  curl -H "Authorization: Bearer $OPENAI_API_KEY" https://api.openai.com/v1/models\n'
+        "}\n"
+    )
+    spans, blockers = collect_file_spans("run.sh", script, ".", "OPENAI_API_KEY", "NEW", "atomic")
+    assert blockers == ["run.sh:4: shell `local` declares its own OPENAI_API_KEY; update manually"]
+    for line in (
+        "declare OPENAI_API_KEY",
+        "typeset -r OPENAI_API_KEY=x",
+        "readonly OPENAI_API_KEY",
+    ):
+        _, blockers = collect_file_spans(
+            "run.sh", f'{line}\necho "$OPENAI_API_KEY"\n', ".", "OPENAI_API_KEY", "NEW", "atomic"
+        )
+        assert len(blockers) == 1 and blockers[0].startswith("run.sh:1: shell `")
+    # Another name declared, and an export, are no shadow.
+    text = 'f() { local OTHER C=1; }\nexport OPENAI_API_KEY=x\necho "$OPENAI_API_KEY"\n'
+    spans, blockers = collect_file_spans("run.sh", text, ".", "OPENAI_API_KEY", "NEW", "atomic")
+    assert blockers == [] and len(spans) == 2
+    workflow = (
+        "on: push\njobs:\n  b:\n    runs-on: x\n    steps:\n      - run: |\n"
+        '          local OPENAI_API_KEY=x\n          echo "$OPENAI_API_KEY"\n'
+    )
+    rel = ".github/workflows/ci.yml"
+    _, blockers = collect_file_spans(rel, workflow, ".", "OPENAI_API_KEY", "NEW", "atomic")
+    assert blockers == [f"{rel}:7: shell `local` declares its own OPENAI_API_KEY; update manually"]
