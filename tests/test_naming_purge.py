@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from conftest import write_tree
 from test_naming_entries import (
     LABEL,
     POLICY,
@@ -358,3 +359,28 @@ def test_a_file_not_read_in_full_holds_an_entry_it_may_refer_to(made, tmp_path, 
             "why": "not applied in full: it may refer to it",
         }
     ]
+
+
+def test_without_policy_purgeable_takes_the_twins_plan_entries_takes(tmp_path, capfd):
+    # plan --entries derived the providers the scan proves; purgeable used the bare default, so an
+    # Anthropic twin was no twin to it (keylineage#86, item 8).
+    old, twin = (
+        "vault:[secret]ml/claude#claude-key",
+        "vault:[secret]ml/claude#ANTHROPIC__DEFAULT__API_KEY",
+    )
+    root = write_tree(
+        tmp_path / "work",
+        {
+            "app.py": 'import os\nimport anthropic\n\nc = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])\n',
+            "job.py": (
+                "import hvac\n\nclient = hvac.Client()\n"
+                'resp = client.secrets.kv.v2.read_secret_version(path="ml/claude", mount_point="secret")\n'
+                'value = resp["data"]["data"]["claude-key"]\n'
+            ),
+        },
+    )
+    statement = tmp_path / "copies.toml"
+    statement.write_text(f'[copies]\nclaude = ["{old}", "{twin}"]\n')
+    assert main(["naming", "purgeable", root, "--copies", str(statement), "--format", "json"]) == 0
+    entries = json.loads(capfd.readouterr().out)["entries"]
+    assert [(e["old"], e["twin"], e["status"]) for e in entries] == [(old, twin, "held")]
