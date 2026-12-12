@@ -696,6 +696,13 @@ def plan_from_document(doc: object) -> NamingPlan:
                 )
             ):
                 raise NamingPlanError("naming plan span is malformed")
+            if not (
+                all(type(s[k]) is int and s[k] >= 0 for k in ("start_byte", "end_byte", "line"))
+                and all(
+                    isinstance(s[k], str) for k in ("rel", "old_text", "new_text", "role", "kind")
+                )
+            ):
+                raise NamingPlanError("naming plan span is malformed")
             span = EditSpan.from_dict(s)
             if (
                 span.rel != entry["rel"]

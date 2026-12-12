@@ -722,7 +722,8 @@ def apply_plan(
         The outcome: the files written, the plan hash, whether verification passed, and any pull requests opened.
     """
     digest = plan.digest()
-    if not hmac.compare_digest(approve.strip(), digest):
+    # As bytes: compare_digest refuses a str with a character outside ASCII.
+    if not hmac.compare_digest(approve.strip().encode("utf-8"), digest.encode("ascii")):
         raise NamingPlanError(f"approval hash does not match plan hash {digest}")
     if not plan.files:
         raise NamingPlanError("naming plan has no file edits to apply")

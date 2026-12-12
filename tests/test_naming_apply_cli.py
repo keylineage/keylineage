@@ -13,7 +13,13 @@ import keylineage.naming.apply as apply_mod
 from keylineage.cli import main
 from keylineage.naming.apply import apply_plan, run_pr_cli
 from keylineage.naming.check import DERIVED_POLICY_HEADER, evaluate
-from keylineage.naming.plan import NamingPlanError, build_plan, load_plan, plan_to_json
+from keylineage.naming.plan import (
+    NamingPlanError,
+    build_plan,
+    load_plan,
+    plan_from_document,
+    plan_to_json,
+)
 from keylineage.naming.policy import DEFAULT_POLICY_TOML, default_policy, load_policy_bytes
 from keylineage.naming.spans import EditSpan
 from keylineage.scan import scan
@@ -1044,3 +1050,28 @@ def test_edits_to_a_file_with_a_byte_order_mark_land_where_they_were_found(tmp_p
         assert (
             "        - name: OPENAI__DEFAULT__API_KEY\n" in manifest and "key: pc-key\n" in manifest
         )
+
+
+def test_a_plan_with_a_span_field_of_the_wrong_type_or_an_approval_outside_ascii_is_one_line(
+    tmp_path, capsys
+):
+    # Each gave a TypeError traceback from `naming apply` (keylineage#86, item 14).
+    root = write_tree(tmp_path / "t", {"app.py": OPENAI_APP})
+    plan = build_plan(
+        root, default_policy(), DEFAULT_POLICY_TOML, mode="atomic", derive_default=True
+    )
+    for field in ("start_byte", "end_byte", "line", "old_text", "kind"):
+        for bad in (None, [], {}, True, -1, "5"):
+            if field in ("old_text", "kind") and isinstance(bad, str):
+                continue
+            doc = json.loads(plan_to_json(plan))
+            doc["files"][0]["spans"][0][field] = bad
+            with pytest.raises(NamingPlanError, match=r"^naming plan span is malformed$"):
+                plan_from_document(doc)
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(plan_to_json(plan))
+    assert main(["naming", "apply", str(plan_file), "--approve", "é" * 64, "--root", root]) == 1
+    assert (
+        capsys.readouterr().err
+        == f"keylineage: approval hash does not match plan hash {plan.digest()}\n"
+    )
