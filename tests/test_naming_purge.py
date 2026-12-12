@@ -317,3 +317,44 @@ def test_every_credential_is_logged_and_a_reference_that_cannot_move_holds_its_e
         "line": 6,
         "why": "a field of it is read in another way, at line 10",
     } in vault["held_by"]
+
+
+def test_a_file_not_read_in_full_holds_an_entry_it_may_refer_to(made, tmp_path, capfd):
+    # After the move, a latin-1 job the scan cannot read may still read the old key: purgeable called
+    # it eligible while audit listed the entry with `unread:` (keylineage#86, item 5).
+    root, statement, probe = made
+    plan = plan_of(root, statement, probe)
+    apply_plan(plan, approve=plan.digest(), root=root, probes=[probe], copies=copies_of(statement))
+    (tmp_path / "work" / "legacy_job.py").write_bytes(
+        b'# caf\xe9\nk = dbutils.secrets.get(scope="ml-scope", key="pinecone-api-key")\n'
+    )
+    assert main(run(made, tmp_path)) == 0
+    shown = capfd.readouterr().out
+    assert f"\nheld      {SCOPE_OLD}  (twin {SCOPE_TWIN})  [{LABEL}]\n" in shown
+    assert "  legacy_job.py  not read in full: it may refer to it\n" in shown
+    assert "delete-secret" not in shown
+    document = {
+        "gaps": [
+            {
+                "kind": "kustomization-not-applied",
+                "node": "n",
+                "kustomization": "k/kustomization.yaml",
+            },
+            {"kind": "no-reference-read", "node": "n"},
+            {"kind": "file-not-read", "node": "other", "files": ["x.py"]},
+        ],
+        "nodes": [
+            {
+                "id": "n",
+                "kind": "databricks",
+                "attrs": {"scope": "ml-scope", "key": "pinecone-api-key"},
+            }
+        ],
+    }
+    assert purge._not_read(document, parse_entry(SCOPE_OLD)) == [
+        {
+            "file": "k/kustomization.yaml",
+            "line": 0,
+            "why": "not applied in full: it may refer to it",
+        }
+    ]
