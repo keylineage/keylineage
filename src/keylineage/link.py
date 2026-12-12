@@ -908,20 +908,25 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
 
     A scope and a key belong to a workspace, named by its host: the same names in two workspaces
     are two secrets. Every scope a probe recorded becomes a node, readable or not, and every key
-    it listed a store entry in it. A reference names a scope and a key and no workspace, so it is
-    joined to the entry of that name in each workspace that holds one. What does not meet is a gap:
+    it listed a store entry in it, each named as the probe listed it. A reference names a scope and
+    a key and no workspace, so it is joined to the entry of that name in each workspace that holds
+    one. Databricks does not tell scope names or key names apart by case, so neither does the join:
+    a reference written in another case than the workspace keeps meets the listed scope and the
+    listed key (`in-secret` to the entry as the probe named it). What does not meet is a gap:
     referenced and not visible, referenced and absent, stored and unreferenced. When some
     workspaces hold it and others do not, which one the code runs in is not stated, and that is
     not known rather than broken.
     """
     referenced = sorted(n for n in facts.nodes.values() if n.kind == "databricks")
     workspaces: list[
-        tuple[str, dict, dict[str, dict], dict[str, str]]
-    ] = []  # host, probe, scopes by name, scope node ids
+        tuple[str, dict, dict[str, dict], dict[str, str], dict[str, str]]
+    ] = []  # host, probe, scopes by name, scope node ids, each scope's name by its name in lower case
     gaps: list[dict[str, str]] = []
     for probe in probes:
         host = _told(probe.get("host") or probe.get("workspace"))
         scopes = {entry["scope"]: entry for entry in probe["scopes"]}
+        # Databricks keeps one scope of a name whatever its case, so the name in lower case finds it.
+        listed = {name.lower(): name for name in scopes}
         scope_ids = {
             name: facts.node(databricks_scope(
                 host, name,
@@ -934,7 +939,7 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
             ))
             for name, entry in scopes.items()
         }  # fmt: skip
-        workspaces.append((host, probe, scopes, scope_ids))
+        workspaces.append((host, probe, scopes, scope_ids, listed))
 
     joined: set[str] = set()
     several = len(workspaces) > 1
@@ -944,9 +949,9 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
         missing: list[
             tuple[str, str, str]
         ] = []  # the gap each workspace gives: kind, workspace, what it said
-        for host, probe, scopes, scope_ids in workspaces:
-            entry = scopes.get(scope)
-            if entry is None:
+        for host, probe, scopes, scope_ids, listed in workspaces:
+            name = listed.get(scope.lower())
+            if name is None:
                 if probe.get("complete") is True:
                     missing.append(
                         ("scope-not-listed", host, "the workspace's scope list has no such scope")
@@ -954,13 +959,17 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
                 else:
                     missing.append(("", host, "the probe did not finish"))
                 continue
-            stored = databricks_stored(host, scope, key)
-            if entry["outcome"] == "readable" and any(item["key"] == key for item in entry["keys"]):
-                facts.edge(Edge(node.id, facts.node(stored), "in-secret"))
-                joined.add(stored.id)
+            entry = scopes[name]
+            # Each listed key of the name in any case: a record that lists two is not taken to hold one dead.
+            keys = [item["key"] for item in entry["keys"] if item["key"].lower() == key.lower()]
+            if entry["outcome"] == "readable" and keys:
+                for found in keys:
+                    stored = databricks_stored(host, name, found)
+                    facts.edge(Edge(node.id, facts.node(stored), "in-secret"))
+                    joined.add(stored.id)
                 held.append(host)
                 continue
-            facts.edge(Edge(node.id, scope_ids[scope], "in-scope"))
+            facts.edge(Edge(node.id, scope_ids[name], "in-scope"))
             if entry["outcome"] == "not-readable":
                 missing.append(
                     ("not-visible", host, "the scope exists and this login could not read it")
@@ -1010,7 +1019,7 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
                 )
 
     dead: list[dict[str, str]] = []
-    for host, probe, scopes, scope_ids in workspaces:
+    for host, probe, scopes, scope_ids, _ in workspaces:
         for name, entry in scopes.items():
             for item in entry["keys"]:
                 stored = databricks_stored(host, name, item["key"])
