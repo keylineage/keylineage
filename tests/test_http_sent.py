@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from conftest import edges, write_tree
+from test_invariants import check
 
 from keylineage.model import Facts
 from keylineage.readers.http_sent import OTHER, held, send, url_of
@@ -340,3 +341,84 @@ def test_empty_text_is_left_out_so_a_url_still_starts_with_its_variable():
         "API_BASE",
     )
     assert url_of([("text", ""), ("named", "")]) == (None, [], "")
+
+
+# Calls of each kind the Go, Rust and Java readers know, to endpoints and to computed URLs
+# (`operation:http:*`, `METHOD($NAME)`), so the graph they give is held to every invariant.
+INVARIANT_TREE = {
+    "go/main.go": """
+        package main
+
+        import (
+            "fmt"
+            "net/http"
+            "os"
+
+            "github.com/go-resty/resty/v2"
+        )
+
+        const path = "/v1/items"
+
+        func main() {
+            req, _ := http.NewRequest("POST", "https://g.example.com"+path, nil)
+            req.Header.Set("Authorization", "Bearer "+os.Getenv("GO_TOKEN"))
+            other, _ := http.NewRequest(method(), fmt.Sprintf("%s/v1/chat", os.Getenv("GO_BASE")), nil)
+            other.Header.Set("X-Api-Key", os.Getenv("GO_KEY"))
+            resty.New().R().SetAuthToken(os.Getenv("GO_RESTY")).Get("https://g.example.com/v2/x")
+            basic, _ := http.NewRequest("GET", "https://g.example.com/v3/x", nil)
+            basic.SetBasicAuth("sk_live_GOWRITTEN0123456789", "")
+        }
+    """,
+    "rs/src/main.rs": """
+        const PATH: &str = "/v1/items";
+
+        async fn run() {
+            let c = reqwest::Client::new();
+            c.get(format!("https://r.example.com{}", PATH))
+                .bearer_auth(std::env::var("RS_TOKEN").unwrap())
+                .send()
+                .await;
+            c.request(method(), std::env::var("RS_URL").unwrap())
+                .header("X-Api-Key", std::env::var("RS_KEY").unwrap())
+                .send()
+                .await;
+        }
+    """,
+    "java/src/A.java": """
+        import java.net.URI;
+        import java.net.http.HttpRequest;
+
+        class A {
+            static final String BASE = "https://j.example.com";
+
+            void f() {
+                HttpRequest.newBuilder(URI.create(BASE + "/v1/chat"))
+                    .header("Authorization", "Bearer " + System.getenv("JAVA_TOKEN"))
+                    .build();
+                HttpRequest.newBuilder(URI.create(System.getenv("JAVA_URL")))
+                    .header("X-Api-Key", System.getenv("JAVA_KEY"))
+                    .method(verb(), null)
+                    .build();
+            }
+        }
+    """,
+}
+
+
+def test_the_graph_the_go_rust_and_java_readers_give_keeps_every_invariant(tmp_path):
+    root = write_tree(tmp_path, INVARIANT_TREE)
+    document = scan(root)
+    check(document, root)
+    sent = {(e["src"], e["dst"]) for e in edges(document, "sent-to")}
+    # Not vacuous: each reader sends a key to an endpoint and one to a computed URL.
+    assert {
+        ("env:.:GO_TOKEN", "endpoint:POST:g.example.com/v1/items"),
+        ("env:.:GO_KEY", "operation:http:*($GO_BASE)"),
+        ("env:.:RS_TOKEN", "endpoint:GET:r.example.com/v1/items"),
+        ("env:.:RS_KEY", "operation:http:*($RS_URL)"),
+        ("env:.:JAVA_TOKEN", "endpoint:GET:j.example.com/v1/chat"),
+        ("env:.:JAVA_KEY", "operation:http:*($JAVA_URL)"),
+    } <= sent, sorted(sent)
+    assert ("file:go/main.go", "endpoint:GET:g.example.com/v3/x") in {
+        (e["src"], e["dst"]) for e in edges(document, "value-in-code")
+    }
