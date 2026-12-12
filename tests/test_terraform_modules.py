@@ -218,6 +218,38 @@ def test_calls_deeper_than_max_module_depth_are_not_followed(tmp_path):
     assert any("deeper than can be read" in line for line in unresolved(document))
 
 
+def test_nested_counts_are_read_within_a_total_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(terraform, "MAX_MODULE_READS", 50)
+    files = {
+        f"{name}/main.tf": f'module "x" {{\n  source = "../{after}"\n  count = 20\n}}\n'
+        for name, after in (("a", "b"), ("b", "c"), ("c", "d"))
+    }
+    files["d/main.tf"] = (
+        'resource "aws_ssm_parameter" "p" {\n  name = "/app/db"\n  type = "SecureString"\n}\n'
+    )
+    document = read(tmp_path, files)
+
+    assert any("called more times than can be read" in line for line in unresolved(document))
+    evidence = sum(len(e["evidence"]) for e in document["edges"])
+    assert evidence <= 50
+
+
+def test_each_root_module_has_its_own_read_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(terraform, "MAX_MODULE_READS", 50)
+    call = 'module "x" {\n  source = "../shared"\n  count = 30\n}\n'
+    files = {"prod/main.tf": call, "staging/main.tf": call}
+    files["shared/main.tf"] = (
+        'resource "aws_ssm_parameter" "p" {\n  name = "/app/db"\n  type = "SecureString"\n}\n'
+    )
+    document = read(tmp_path, files)
+
+    # 31 reads each: 62 in all, over 50, but neither root module is past its own budget.
+    assert not any("called more times than can be read" in line for line in unresolved(document))
+    # Every instance is read; the two root modules' evidence for one instance is the same item.
+    evidence = sum(len(e["evidence"]) for e in document["edges"])
+    assert evidence == 30
+
+
 @pytest.mark.parametrize(
     ("source", "found"),
     [
