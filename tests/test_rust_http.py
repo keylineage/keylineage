@@ -1,0 +1,505 @@
+"""Rust: where a key a reqwest call carries goes (issue #54)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from conftest import edges, write_tree
+
+from keylineage.scan import scan, to_json
+
+SECRET = "sk_live_0123456789abcdefXYZ"
+ITEMS = "endpoint:GET:api.example.com/v1/items"
+
+
+def scanned(tmp_path: Path, body: str, head: str = "") -> dict:
+    """Scan one `src/main.rs` whose `run` function has `body`."""
+    source = (
+        "use std::env;\n"
+        "use reqwest::Client;\n"
+        f"{head}"
+        "async fn run() -> Result<(), reqwest::Error> {\n"
+        f"{body}"
+        "    Ok(())\n"
+        "}\n"
+    )
+    return scan(write_tree(tmp_path, {"src/main.rs": source}))
+
+
+def sent(document: dict) -> list[tuple[str, str, str, int]]:
+    """Each `sent-to` and `value-in-code` edge: (source, target, how, line)."""
+    return sorted(
+        (edge["src"], edge["dst"], edge["attrs"].get("through", edge["kind"]), place["line"])
+        for edge in document["edges"]
+        if edge["kind"] in ("sent-to", "value-in-code")
+        for place in edge["evidence"]
+    )
+
+
+def gaps(document: dict) -> list[tuple[int, str, str]]:
+    return sorted(
+        (u["line"], u["reason"], u["text"])
+        for u in document["unresolved"]
+        if u["reader"] == "rust.key-sent"
+    )
+
+
+def test_a_bearer_token_read_from_the_environment_goes_to_the_endpoint_on_its_host(tmp_path):
+    document = scanned(
+        tmp_path,
+        '    let key = env::var("API_KEY").unwrap();\n'
+        "    let client = Client::new();\n"
+        "    client\n"
+        '        .get("https://api.example.com/v1/items")\n'
+        "        .bearer_auth(&key)\n"
+        "        .send()\n"
+        "        .await?;\n",
+    )
+
+    assert sent(document) == [("env:.:API_KEY", ITEMS, "reqwest get(bearer_auth)", 7)]
+    assert [(e["src"], e["dst"]) for e in edges(document, "on")] == [
+        (ITEMS, "host:api.example.com")
+    ]
+    assert gaps(document) == []
+
+
+def test_each_verb_and_request_with_a_method_name_its_endpoint(tmp_path):
+    document = scanned(
+        tmp_path,
+        '    let key = std::env::var("API_KEY")?;\n'
+        "    let c = reqwest::blocking::Client::new();\n"
+        '    c.post("https://api.example.com/v1/a").bearer_auth(&key).send()?;\n'
+        '    c.put("https://api.example.com/v1/a").bearer_auth(&key).send()?;\n'
+        '    c.patch("https://api.example.com/v1/a").bearer_auth(&key).send()?;\n'
+        '    c.delete("https://api.example.com/v1/a").bearer_auth(&key).send()?;\n'
+        '    c.head("https://api.example.com/v1/a").bearer_auth(&key).send()?;\n'
+        '    c.request(reqwest::Method::OPTIONS, "https://api.example.com/v1/b").bearer_auth(&key).send()?;\n'
+        '    c.request(method, "https://api.example.com/v1/c").bearer_auth(&key).send()?;\n'
+        '    c.request(Method::from_bytes(b"X").unwrap()).bearer_auth(&key).send()?;\n',
+    )
+
+    assert [dst for _, dst, _, _ in sent(document)] == [
+        "endpoint:*:api.example.com/v1/c",
+        "endpoint:DELETE:api.example.com/v1/a",
+        "endpoint:HEAD:api.example.com/v1/a",
+        "endpoint:OPTIONS:api.example.com/v1/b",
+        "endpoint:PATCH:api.example.com/v1/a",
+        "endpoint:POST:api.example.com/v1/a",
+        "endpoint:PUT:api.example.com/v1/a",
+        "operation:http:*",
+    ]
+    # A request whose URL is not given at all has no endpoint.
+    assert gaps(document) == [
+        (13, "a key is sent to a URL that is not written out", "reqwest request(bearer_auth)")
+    ]
+
+
+def test_a_header_named_as_a_keys_carries_one_and_any_other_header_does_not(tmp_path):
+    document = scanned(
+        tmp_path,
+        '    let key = env::var("API_KEY").unwrap();\n'
+        "    Client::new()\n"
+        '        .get("https://api.example.com/v1/items")\n'
+        '        .header("X-Api-Key", key.trim())\n'
+        '        .header("X-Request-Id", env::var("REQUEST_ID").unwrap())\n'
+        '        .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", key))\n'
+        "        .header(header_name, key.clone())\n"
+        '        .header("Proxy-Authorization")\n'
+        "        .header(PROXY_AUTHORIZATION, key.clone())\n"
+        "        .send()\n"
+        "        .await?;\n",
+    )
+
+    assert sent(document) == [
+        ("env:.:API_KEY", ITEMS, "reqwest get(header authorization)", 6),
+        ("env:.:API_KEY", ITEMS, "reqwest get(header proxy-authorization)", 6),
+        ("env:.:API_KEY", ITEMS, "reqwest get(header x-api-key)", 6),
+    ]
+
+
+def test_basic_auth_carries_its_password_and_a_user_read_from_the_environment(tmp_path):
+    document = scanned(
+        tmp_path,
+        "    let c = Client::new();\n"
+        '    c.get("https://api.example.com/v1/a").basic_auth(env::var("USER_NAME")?, Some(env::var("PASS")?)).send().await?;\n'
+        '    c.get("https://api.example.com/v1/b").basic_auth("admin", Some(env::var("PASS")?)).send().await?;\n'
+        '    c.get("https://api.example.com/v1/c").basic_auth(env::var("TOKEN")?, None::<&str>).send().await?;\n'
+        '    c.get("https://api.example.com/v1/d").basic_auth("token", None).send().await?;\n'
+        '    c.get("https://api.example.com/v1/e").basic_auth("user", password).send().await?;\n'
+        '    c.get("https://api.example.com/v1/f").basic_auth("user", Some()).send().await?;\n'
+        '    c.get("https://api.example.com/v1/g").basic_auth().send().await?;\n',
+    )
+
+    assert sent(document) == [
+        ("env:.:PASS", "endpoint:GET:api.example.com/v1/a", "reqwest get(basic_auth(password))", 5),
+        ("env:.:PASS", "endpoint:GET:api.example.com/v1/b", "reqwest get(basic_auth(password))", 6),
+        ("env:.:TOKEN", "endpoint:GET:api.example.com/v1/c", "reqwest get(basic_auth(user))", 7),
+        (
+            "env:.:USER_NAME",
+            "endpoint:GET:api.example.com/v1/a",
+            "reqwest get(basic_auth(user))",
+            5,
+        ),
+    ]
+    assert gaps(document) == [
+        (
+            9,
+            "the key passed here is computed or comes from further away",
+            "reqwest get(basic_auth(password))",
+        ),
+        (
+            10,
+            "the key passed here is computed or comes from further away",
+            "reqwest get(basic_auth(password))",
+        ),
+    ]
+
+
+def test_a_query_pair_named_as_a_keys_carries_one(tmp_path):
+    document = scanned(
+        tmp_path,
+        '    let key = env::var("API_KEY").unwrap();\n'
+        "    let c = Client::new();\n"
+        '    c.get("https://api.example.com/v1/items").query(&[("api_key", key), ("page", page)]).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").query(&[(name, key)]).query(&params).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").query(&[("token", key, 1)]).send().await?;\n',
+    )
+
+    assert sent(document) == [("env:.:API_KEY", ITEMS, "reqwest get(query[api_key])", 6)]
+    assert gaps(document) == []
+
+
+def test_reqwest_get_carries_a_key_only_in_its_query(tmp_path):
+    document = scanned(
+        tmp_path,
+        '    let token = env::var("TOKEN").unwrap();\n'
+        '    reqwest::get(format!("https://api.example.com/v1/items?token={}", token)).await?;\n'
+        '    reqwest::blocking::get(format!("https://api.example.com/v1/items?page={}", token))?;\n'
+        '    reqwest::blocking::get(format!("https://api.example.com/v1/b?api_key={}", token))?;\n'
+        '    reqwest::get("https://api.example.com/v1/items").await?;\n'
+        "    reqwest::get().await?;\n"
+        "    let c = reqwest::blocking::Client::new();\n"
+        '    c.get("https://api.example.com/v1/sent").send().bearer_auth(&token);\n',
+    )
+
+    assert sent(document) == [
+        (
+            "env:.:TOKEN",
+            "endpoint:GET:api.example.com/v1/b",
+            "reqwest::blocking::get(query[api_key])",
+            7,
+        ),
+        ("env:.:TOKEN", ITEMS, "reqwest::get(query[token])", 5),
+    ]
+    assert gaps(document) == []
+
+
+def test_default_headers_of_a_built_client_go_with_each_request_unless_it_sets_its_own(tmp_path):
+    document = scanned(
+        tmp_path,
+        '    let key = env::var("API_KEY").unwrap();\n'
+        "    let mut headers = HeaderMap::new();\n"
+        '    headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {key}")).unwrap());\n'
+        '    headers.append(header::HeaderName::from_static("x-api-key"), env::var(KEY_NAME).unwrap().parse().unwrap());\n'
+        '    headers.insert("x-trace", HeaderValue::from_static("trace"));\n'
+        '    headers.insert(HeaderName::from_str(name).unwrap(), HeaderValue::from_static("x"));\n'
+        '    headers.insert(HeaderName::from_static(a, b), HeaderValue::from_static("x"));\n'
+        "    headers.insert(PROXY_AUTHORIZATION, key.parse::<HeaderValue>().unwrap());\n"
+        "    headers.insert(KEY_HEADER, HeaderValue::from_str(&key).unwrap());\n"
+        "    headers.insert(CONTENT_TYPE, ct);\n"
+        '    headers.insert("X-Session-Token", ct);\n'
+        "    headers.insert(header::USER_AGENT);\n"
+        '    other_map.insert("X-Leak-Token", key.clone());\n'
+        "    let client = Client::builder()\n"
+        "        .timeout(t)\n"
+        "        .default_headers(headers)\n"
+        "        .build()\n"
+        '        .expect("a client");\n'
+        '    client.get("https://api.example.com/v1/items").send().await?;\n'
+        '    client.get("https://api.example.com/v1/own").header("X-Api-Key", key.as_str()).send().await?;\n'
+        '    client.get("https://api.example.com/v1/bearer").bearer_auth(&key).send().await?;\n',
+        head=(
+            "use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, PROXY_AUTHORIZATION};\n"
+            'const KEY_NAME: &str = "NAMED_KEY";\n'
+            'const KEY_HEADER: &str = "X-Other-Token";\n'
+        ),
+    )
+
+    own, bearer = "endpoint:GET:api.example.com/v1/own", "endpoint:GET:api.example.com/v1/bearer"
+    shared = [
+        ("env:.:API_KEY", "header proxy-authorization"),
+        ("env:.:API_KEY", "header x-other-token"),
+        ("env:.:NAMED_KEY", "header x-api-key"),
+    ]
+    assert sent(document) == sorted(
+        [
+            *((key, bearer, f"reqwest get({how})", 27) for key, how in shared),
+            ("env:.:API_KEY", bearer, "reqwest get(bearer_auth)", 27),
+            *((key, ITEMS, f"reqwest get({how})", 25) for key, how in shared),
+            ("env:.:API_KEY", ITEMS, "reqwest get(header authorization)", 25),
+            *(
+                (key, own, f"reqwest get({how})", 26)
+                for key, how in shared
+                if key != "env:.:NAMED_KEY"
+            ),
+            ("env:.:API_KEY", own, "reqwest get(header authorization)", 26),
+            ("env:.:API_KEY", own, "reqwest get(header x-api-key)", 26),
+        ]
+    )
+    # `ct` is followed nowhere: a gap on each call the client makes.
+    assert [text for _, _, text in gaps(document)] == ["reqwest get(header x-session-token)"] * 3
+
+
+def test_default_headers_that_cannot_be_read_are_listed(tmp_path):
+    document = scanned(
+        tmp_path,
+        '    let key = env::var("API_KEY").unwrap();\n'
+        "    let made = Client::builder().default_headers(make_headers()).build().unwrap();\n"
+        '    made.get("https://api.example.com/v1/items").bearer_auth(&key).send().await?;\n'
+        "    let twice = HeaderMap::new();\n"
+        "    let twice = HeaderMap::new();\n"
+        "    let other = Vec::new();\n"
+        "    let b = reqwest::ClientBuilder::new().default_headers(&twice).default_headers().build()?;\n"
+        '    b.get("https://api.example.com/v1/b").send().await?;\n'
+        "    let v = reqwest::ClientBuilder::new().default_headers(other).build()?;\n"
+        '    v.get("https://api.example.com/v1/v").send().await?;\n'
+        # A builder that is not reqwest's makes no client.
+        "    let n = Other::builder().default_headers(&twice).build()?;\n"
+        '    n.get("https://api.example.com/v1/n").bearer_auth(&key).send().await?;\n',
+    )
+
+    assert sent(document) == [("env:.:API_KEY", ITEMS, "reqwest get(bearer_auth)", 6)]
+    assert gaps(document) == [
+        (
+            6,
+            "an HTTP call passes headers that cannot be read statically",
+            "reqwest default_headers(...)",
+        ),
+        (
+            11,
+            "an HTTP call passes headers that cannot be read statically",
+            "reqwest default_headers(...)",
+        ),
+        (
+            13,
+            "an HTTP call passes headers that cannot be read statically",
+            "reqwest default_headers(...)",
+        ),
+    ]
+
+
+def test_a_client_is_made_given_or_held_and_anything_else_is_no_client(tmp_path):
+    document = scanned(
+        tmp_path,
+        '    let key = env::var("API_KEY").unwrap();\n'
+        "    let a = (reqwest::Client::default());\n"
+        '    a.get("https://api.example.com/v1/a").bearer_auth(&key).send().await?;\n'
+        '    (&shared).get("https://api.example.com/v1/b").bearer_auth(&key).send().await?;\n'
+        '    owned.clone().get("https://api.example.com/v1/c").bearer_auth(&key).send().await?;\n'
+        '    plain.get("https://api.example.com/v1/d").bearer_auth(&key).send().await?;\n'
+        '    map.get("https://api.example.com/v1/e").bearer_auth(&key).send().await?;\n'
+        '    self.client.get("https://api.example.com/v1/f").bearer_auth(&key).send().await?;\n'
+        '    make().get("https://api.example.com/v1/g").bearer_auth(&key).send().await?;\n'
+        '    Client::builder().get("https://api.example.com/v1/h").bearer_auth(&key).send().await?;\n'
+        '    a.json("https://api.example.com/v1/i").bearer_auth(&key).send().await?;\n'
+        "    a.get.bearer_auth(&key);\n"
+        "    let b = ();\n"
+        '    b.get("https://api.example.com/v1/j").bearer_auth(&key).send().await?;\n',
+        head="fn other(shared: &Client, owned: reqwest::blocking::Client, plain: u32, (x, y): (u8, u8), map: HashMap) {}\n",
+    )
+    # The parameters are of another function: only the made client is one here.
+    assert [dst for _, dst, _, _ in sent(document)] == ["endpoint:GET:api.example.com/v1/a"]
+
+
+def test_a_client_given_as_a_parameter_is_one(tmp_path):
+    source = (
+        "use reqwest::Client;\n"
+        "async fn run(shared: &Client, owned: &mut reqwest::blocking::Client, plain: u32, (x, y): (u8, u8), &self) {\n"
+        '    let key = std::env::var("API_KEY").unwrap();\n'
+        "    let (x2, y2) = (1, 2);\n"
+        '    shared.get("https://api.example.com/v1/a").bearer_auth(&key).send().await;\n'
+        '    owned.get("https://api.example.com/v1/b").bearer_auth(&key).send();\n'
+        '    plain.get("https://api.example.com/v1/c").bearer_auth(&key).send();\n'
+        '    missing.get("https://api.example.com/v1/d").bearer_auth(&key).send();\n'
+        "}\n"
+        'static S: () = (|| { other.get("https://api.example.com/v1/e").bearer_auth(&k).send(); })();\n'
+    )
+    source += (
+        'static T: () = Client::new().get("https://api.example.com/v1/t").bearer_auth(K).send();\n'
+    )
+    document = scan(write_tree(tmp_path, {"src/lib.rs": source}))
+
+    assert [dst for _, dst, _, _ in sent(document)] == [
+        "endpoint:GET:api.example.com/v1/a",
+        "endpoint:GET:api.example.com/v1/b",
+    ]
+    # A key named outside any function is followed nowhere.
+    assert [(line, text) for line, _, text in gaps(document)] == [(11, "reqwest get(bearer_auth)")]
+
+
+def test_a_key_written_out_is_recorded_by_its_place_and_never_its_text(tmp_path):
+    document = scanned(
+        tmp_path,
+        f'    let token = "{SECRET}";\n'
+        "    Client::new()\n"
+        '        .get("https://api.example.com/v1/items")\n'
+        '        .header("Authorization", format!("Bearer {}", token))\n'
+        f'        .header("X-Api-Key", r"{SECRET}")\n'
+        f'        .header("X-Auth-Token", "line\\n{SECRET}")\n'
+        "        .send()\n"
+        "        .await?;\n",
+    )
+
+    assert sent(document) == [("file:src/main.rs", ITEMS, "value-in-code", 6)] * 3
+    assert SECRET not in to_json(document)
+
+
+def test_a_url_that_is_computed_is_unresolved_and_goes_to_the_http_operation(tmp_path):
+    document = scanned(
+        tmp_path,
+        '    let base = env::var("BASE_URL").unwrap();\n'
+        '    let key = env::var("API_KEY").unwrap();\n'
+        "    let c = Client::new();\n"
+        '    c.get(format!("{base}/v1")).bearer_auth(&key).send().await?;\n'
+        "    c.get(url).bearer_auth(&key).send().await?;\n"
+        '    c.get(reqwest::Url::parse("https://api.example.com/v1/items").unwrap()).bearer_auth(&key).send().await?;\n',
+    )
+
+    assert sent(document) == [
+        ("env:.:API_KEY", ITEMS, "reqwest get(bearer_auth)", 9),
+        ("env:.:API_KEY", "operation:http:GET", "reqwest get(bearer_auth)", 8),
+        ("env:.:API_KEY", "operation:http:GET($BASE_URL)", "reqwest get(bearer_auth)", 7),
+    ]
+    assert gaps(document) == [
+        (7, "a key is sent to a URL that is not written out", "reqwest get(bearer_auth)"),
+        (8, "a key is sent to a URL that is not written out", "reqwest get(bearer_auth)"),
+    ]
+
+
+def test_a_key_that_cannot_be_followed_is_unresolved(tmp_path):
+    document = scanned(
+        tmp_path,
+        '    let twice = env::var("A_KEY").unwrap();\n'
+        '    let twice = env::var("B_KEY").unwrap();\n'
+        '    let assigned = env::var("C_KEY").unwrap();\n'
+        "    assigned = other;\n"
+        '    let added = env::var("D_KEY").unwrap();\n'
+        '    added += "x";\n'
+        "    let c = Client::new();\n"
+        '    c.get("https://api.example.com/v1/items").bearer_auth(&twice).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(&assigned).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(&added).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(lookup("K")).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(env::var(name).unwrap()).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(env::var("not a name").unwrap()).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(key.len()).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(a - b).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(String::from(a, b)).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(&mut ()).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(println!("{}", k)).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(c.get("x")).send().await?;\n',
+    )
+
+    assert sent(document) == []
+    assert [line for line, _, _ in gaps(document)] == list(range(11, 23))
+
+
+def test_a_key_is_followed_through_lets_wrappers_and_concatenation(tmp_path):
+    document = scanned(
+        tmp_path,
+        '    let a = String::from(dotenvy::var("A_KEY").unwrap());\n'
+        '    let b = a.to_owned() + &(env::var_os("B_KEY").unwrap().into_string().unwrap());\n'
+        '    let c = format!("{0}:{1}:{name:?}:{{}}:{2}", b, &a, name = &a);\n'
+        '    let d = format!("{}{}", env::var("X").unwrap(), b);\n'
+        '    let e = format!(r"{x}", x = a);\n'
+        "    let f = format!(TEMPLATE, a);\n"
+        '    let g = format!("{unclosed", a);\n'
+        "    let h = format!();\n"
+        '    let i = format!("{} {}", a);\n'
+        '    let j = format!("{5}", a);\n'
+        '    let k = format!("{}", CONST_KEY);\n'
+        "    let l = Client::new();\n"
+        '    l.get("https://api.example.com/v1/items")\n'
+        '        .header("X-A-Token", c)\n'
+        '        .header("X-B-Token", d)\n'
+        '        .header("X-C-Token", e)\n'
+        '        .header("X-D-Token", f)\n'
+        '        .header("X-E-Token", g)\n'
+        '        .header("X-F-Token", i)\n'
+        '        .header("X-G-Token", j)\n'
+        '        .header("X-H-Token", h)\n'
+        '        .header("X-I-Token", k)\n'
+        '        .header("X-J-Token", format!("{{abc}}"))\n'
+        '        .header("X-K-Token", format!("{}", &a))\n'
+        "        .send()\n"
+        "        .await?;\n",
+        head='const CONST_KEY: &str = "not-a-secret-but-written";\n',
+    )
+
+    assert sent(document) == [
+        ("env:.:A_KEY", ITEMS, "reqwest get(header x-a-token)", 17),
+        ("env:.:A_KEY", ITEMS, "reqwest get(header x-b-token)", 17),
+        ("env:.:A_KEY", ITEMS, "reqwest get(header x-c-token)", 17),
+        ("env:.:A_KEY", ITEMS, "reqwest get(header x-f-token)", 17),
+        ("env:.:A_KEY", ITEMS, "reqwest get(header x-k-token)", 17),
+        ("env:.:B_KEY", ITEMS, "reqwest get(header x-a-token)", 17),
+        ("env:.:B_KEY", ITEMS, "reqwest get(header x-b-token)", 17),
+        ("file:src/main.rs", ITEMS, "value-in-code", 17),
+        ("file:src/main.rs", ITEMS, "value-in-code", 17),
+    ]
+    assert [text for _, _, text in gaps(document)] == [
+        "reqwest get(header x-d-token)",
+        "reqwest get(header x-e-token)",
+        "reqwest get(header x-g-token)",
+        "reqwest get(header x-h-token)",
+    ]
+
+
+def test_a_chain_of_lets_longer_than_the_bound_is_not_followed(tmp_path):
+    lets = '    let k0 = env::var("API_KEY").unwrap();\n' + "".join(
+        f"    let k{n} = k{n - 1};\n" for n in range(1, 10)
+    )
+    document = scanned(
+        tmp_path,
+        lets
+        + "    let c = Client::new();\n"
+        + '    c.get("https://api.example.com/v1/a").bearer_auth(&k5).send().await?;\n'
+        + '    c.get("https://api.example.com/v1/b").bearer_auth(&k9).send().await?;\n',
+    )
+
+    assert [dst for _, dst, _, _ in sent(document)] == ["endpoint:GET:api.example.com/v1/a"]
+    assert [text for _, _, text in gaps(document)] == ["reqwest get(bearer_auth)"]
+
+
+def test_a_deep_expression_is_cut_off_not_overflowed(tmp_path):
+    deep = " + ".join(["a"] * 3000)
+    document = scanned(
+        tmp_path,
+        '    let a = env::var("API_KEY").unwrap();\n'
+        f"    let deep = {deep};\n"
+        '    Client::new().get("https://api.example.com/v1/items").bearer_auth(deep).send().await?;\n',
+    )
+
+    assert [dst for _, dst, _, _ in sent(document)] == [ITEMS]
+
+
+def test_a_client_a_request_and_a_builder_are_followed_only_so_far(tmp_path):
+    parens = "(" * 70 + "Client::new()" + ")" * 70
+    lets = "    let c0 = Client::new();\n" + "".join(
+        f"    let c{n} = c{n - 1};\n" for n in range(1, 9)
+    )
+    long_builder = "Client::builder()" + ".timeout(t)" * 70 + ".build()?"
+    long_request = '.get("https://api.example.com/v1/long")' + ".timeout(t)" * 70
+    document = scanned(
+        tmp_path,
+        '    let key = env::var("API_KEY").unwrap();\n'
+        + lets
+        + f"    let built = {long_builder};\n"
+        + f'    {parens}.get("https://api.example.com/v1/parens").bearer_auth(&key).send().await?;\n'
+        + '    c5.get("https://api.example.com/v1/near").bearer_auth(&key).send().await?;\n'
+        + '    c8.get("https://api.example.com/v1/far").bearer_auth(&key).send().await?;\n'
+        + '    built.get("https://api.example.com/v1/built").bearer_auth(&key).send().await?;\n'
+        + f"    c0{long_request}.bearer_auth(&key).send().await?;\n",
+    )
+
+    assert [dst for _, dst, _, _ in sent(document)] == ["endpoint:GET:api.example.com/v1/near"]
