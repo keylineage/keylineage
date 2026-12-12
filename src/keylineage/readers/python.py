@@ -9,6 +9,10 @@ Three things are read, all from the syntax tree and never by running anything:
   `OpenAI(api_key=...)`, ...) or an HTTP call with a literal URL and a key in its headers. The
   key argument is followed back to a read: in the call itself, or through one variable assigned
   once in the same function or at module level. Anything further is unresolved, not guessed.
+  A key written `os.getenv("A") or os.getenv("B")` is followed down every branch: the
+  environment picks which one is sent, so each read is recorded as sent. A literal after a
+  read is a fallback, like the default of `os.getenv`, and not a value in the code. Each server
+  of a list given as one (`nats.connect(servers=[...])`) is looked at for a key.
 - **A literal passed as a key.** Recorded as a value in the code, by place only.
 - **Settings classes.** A class of the file that inherits from pydantic's `BaseSettings` reads
   each of its fields from the environment, under the name the class's own rule gives: a prefix,
@@ -130,6 +134,9 @@ HTTP_STDLIB_SINKS = frozenset(
 CONN_STRING_PARAMS = frozenset(
     {"host", "url", "dsn", "conninfo", "broker", "backend", "servers", "address"}
 )
+# The connection parameters a list may be given to, each element a server: all but `address`,
+# whose tuple is one `(host, port)` pair.
+_SERVER_LIST_PARAMS = CONN_STRING_PARAMS - {"address"}
 _URI_CRED_LITERAL = re.compile(
     r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}://[^/\s:@]{0,128}:[^/\s@]+@"
 )
@@ -1023,6 +1030,16 @@ def _dedupe_reads(
     return out
 
 
+def _reached_branches(node: ast.BoolOp) -> list[ast.expr]:
+    """The branches of an `or` that may give its value: up to and with the first written non-empty constant."""
+    reached: list[ast.expr] = []
+    for branch in node.values:
+        reached.append(branch)
+        if isinstance(branch, ast.Constant) and branch.value:
+            break
+    return reached
+
+
 def _agree_all(
     f: _File,
     candidates: list[tuple[ast.expr, _Scope]],
@@ -1076,11 +1093,13 @@ def _follow_all(
     if isinstance(node, ast.Await):
         return _follow_all(f, node.value, scope, depth + 1, seen, var_hops)
     if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
-        for branch in node.values:
-            res = _follow_all(f, branch, scope, depth + 1, seen, var_hops + 1)
-            if res:
-                return res
-        return []
+        # `os.getenv("A") or os.getenv("B")`: which name is sent depends on the environment, so
+        # every branch is followed and each read found is kept. A literal branch finds no read.
+        # A branch after a written non-empty constant is never reached and is not followed.
+        either: list[tuple[str, Node | None, str]] = []
+        for branch in _reached_branches(node):
+            either.extend(_follow_all(f, branch, scope, depth + 1, seen, var_hops + 1))
+        return _dedupe_reads(either)
     if isinstance(node, ast.IfExp):
         branches = [b for b in (node.body, node.orelse) if not _is_none(b)]
         return _agree_all(f, [(b, scope) for b in branches], depth + 1, seen)
@@ -1652,6 +1671,9 @@ def _const_key(f: _File, node: ast.expr, scope: _Scope) -> bool:
         left = _const_str(f, node.left, scope, 1)
         right = _const_str(f, node.right, scope, 1)
         return left is not None and right is not None and bool(left + right)
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        # `"..." or os.getenv("B")`: a written non-empty first branch is always the value.
+        return _const_key(f, node.values[0], scope)
     return False
 
 
@@ -1724,14 +1746,6 @@ def _trace_all(
     if _const_key(f, key, scope):
         return "literal"
     return None
-
-
-def _trace(
-    f: _File, key: ast.expr, scope: _Scope, in_header: bool = False
-) -> tuple[Node, str] | str | None:
-    """A key argument as "literal", "empty", the first read it leads to with how that is written, or None."""
-    traced = _trace_all(f, key, scope, in_header)
-    return traced[0] if isinstance(traced, list) else traced
 
 
 def _sent_all(
@@ -2166,13 +2180,16 @@ def _session_keys(f: _File, raw_keys: list[tuple[str, ast.expr, _Scope]]) -> tup
     """Convert raw `(label, expr, scope)` pairs into AST-free `SessionKey` records without mutating `f.facts`."""
     out: list[SessionKey] = []
     for label, value, value_scope in raw_keys:
-        traced = _trace(f, value, value_scope, in_header=True)
+        traced = _trace_all(f, value, value_scope, in_header=True)
         if traced == "empty":
             continue
         if traced == "literal":
             out.append(SessionKey(label, "literal"))
-        elif isinstance(traced, tuple):
-            out.append(SessionKey(label, "read", traced[0], traced[1]))
+        elif isinstance(traced, list):
+            # One key per read: `os.getenv("A") or os.getenv("B")` may send either.
+            out.extend(
+                SessionKey(label, "read", node_read, written) for node_read, written in traced
+            )
         else:
             out.append(SessionKey(label, "unresolved"))
     return tuple(out)
@@ -3975,35 +3992,35 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
                 _reaches(f, node, scope, provider(name), None, name, sent_id)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             # A route that uses a name given a secret elsewhere (a module constant) reads that secret too.
+            # A name given `os.getenv("A") or os.getenv("B")` reads both.
             served = _routes_at(f, scope)
-            traced = _follow(f, node, scope) if served else None
-            if traced is not None and traced[1] is not None:
-                for served_route, via in served:
+            for _, read, written in _follow_all(f, node, scope) if served else ():
+                for served_route, via in served if read is not None else ():
                     f.facts.edge(
                         Edge(
                             f.facts.node(served_route),
-                            f.facts.node(traced[1]),
+                            f.facts.node(read),  # type: ignore[arg-type]
                             "reads",
                             "",
                             attrs(how=via),
                         ),
-                        f.evidence(node, READER_ROUTE, f"{node.id} = <{traced[2]}>"),
+                        f.evidence(node, READER_ROUTE, f"{node.id} = <{written}>"),
                     )
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
             # And so does a route that uses a field of a settings class.
             served = _routes_at(f, scope)
-            traced = _follow(f, node, scope) if served else None
-            for served_route, via in served if traced is not None else ():
-                f.facts.edge(
-                    Edge(
-                        f.facts.node(served_route),
-                        f.facts.node(traced[1]),  # type: ignore[index, arg-type]
-                        "reads",
-                        "",
-                        attrs(how=via),
-                    ),
-                    f.evidence(node, READER_ROUTE, f"<{traced[2]}>"),  # type: ignore[index]
-                )
+            for _, read, written in _follow_all(f, node, scope) if served else ():
+                for served_route, via in served if read is not None else ():
+                    f.facts.edge(
+                        Edge(
+                            f.facts.node(served_route),
+                            f.facts.node(read),  # type: ignore[arg-type]
+                            "reads",
+                            "",
+                            attrs(how=via),
+                        ),
+                        f.evidence(node, READER_ROUTE, f"<{written}>"),
+                    )
 
 
 # --- Uniform per-file IR emission (consumed by `crossfile.py`) ------------------------------------------------
@@ -4262,13 +4279,22 @@ def _ir_extract_expr(
             f, unwrapped_auth[0], unwrapped_auth[1], in_header, conn_string, depth + 1
         )
     if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
-        for branch in expr.values:
-            b_src, b_ref, b_dyn = _ir_extract_expr(
-                f, branch, scope, in_header, conn_string, depth + 1
-            )
-            if b_src or b_ref:
-                return b_src, b_ref, b_dyn
-        return (), (), True
+        # Every branch may be the one sent: the sources and references of all of them are kept.
+        # A literal branch counts only where no other branch finds anything, so that the fallback
+        # of `os.getenv("A") or "..."` is no more a value in the code than `os.getenv("A", "...")`.
+        either_src: set[IrSource] = set()
+        literal_src: set[IrSource] = set()
+        either_ref: set[tuple[str, str, str]] = set()
+        for branch in _reached_branches(expr):
+            b_src, b_ref, _ = _ir_extract_expr(f, branch, scope, in_header, conn_string, depth + 1)
+            for item in b_src:
+                (literal_src if item.kind == "literal" else either_src).add(item)
+            either_ref.update(b_ref)
+        if not either_src and not either_ref:
+            either_src = literal_src
+        if not either_src and not either_ref:
+            return (), (), True
+        return tuple(sorted(either_src)), tuple(sorted(either_ref)), False
     if (
         isinstance(expr, ast.Call)
         and isinstance(expr.func, ast.Attribute)
@@ -4381,6 +4407,11 @@ def _sink_arg_exprs(
             and not isinstance(arg_expr.elts[1].value, str)
         ):
             # `("host", 5432)`: a port or a None is not a key.
+            continue
+        if param in _SERVER_LIST_PARAMS and isinstance(arg_expr, ast.Tuple | ast.List | ast.Set):
+            # `nats.connect(servers=[url_with_creds, other])`, `MongoClient([uri, uri])`: a list
+            # of servers, and any one of them may carry a key, so each is looked at.
+            extracted.extend((param, elt) for elt in arg_expr.elts)
             continue
         if isinstance(arg_expr, ast.Tuple | ast.List) and len(arg_expr.elts) == 2:
             # Handle `(user, password)` auth tuples (e.g. Neo4j `auth=(u, p)`, Elasticsearch `basic_auth=(u, p)`).
