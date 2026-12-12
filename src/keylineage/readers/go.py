@@ -5,26 +5,41 @@
   `.` puts `Getenv` in the file's own names, and is read that way too.
 - **A name kept in a constant.** A `const` at the top of the file given a string written out
   stands for that string. A name that is neither is listed as unresolved.
-- **Keys sent over HTTP.** `net/http`: a request made by `http.NewRequest(method, url, body)` or `http.NewRequestWithContext(ctx, method, url,
-  body)` and bound to a variable carries what the same function puts on it:
-  `req.Header.Set(name, v)`, `req.Header.Add(name, v)`, `req.Header[name] = []string{v}` for a
-  header named as a key's (`Authorization`, `X-API-Key`), and `req.SetBasicAuth(user, password)`.
-  `http.Get`, `Head`, `Post` and `PostForm`, called on the package, on `http.DefaultClient`, or on
-  an `http.Client` made in the code, carry a key only in their URL's query. go-resty
-  (`github.com/go-resty/resty/v2`, and `resty.dev/v3`): a client made by
-  `resty.New()`, given `SetAuthToken`, `SetBasicAuth`, `SetHeader`, `SetHeaders`,
-  `SetQueryParam`, `SetQueryParams` and `SetBaseURL` (or `SetHostURL`), and a request made by its
-  `R()` and given the same, sent by `Get`, `Post`, `Put`, `Patch`, `Delete`, `Head`, `Options` or
-  `Execute(method, url)`. What a request sets replaces what its client sets under the same name.
-  A client or request is followed through a variable bound once, and a `Set...` call made on that
-  variable anywhere in the scope it is bound in counts, as resty changes the client it is called
-  on. The key and the URL are followed through `os.Getenv`, `os.LookupEnv`, `syscall.Getenv`,
-  constants and variables bound once in the same function or file, `+`, `fmt.Sprintf` with `%s`
-  and `%v`, `strings.TrimSpace` and `string(...)`. Where each key goes is said by
-  `http_sent`: an endpoint on its host when the URL's host is written out, else an unresolved
-  entry and the `http` operation. A key header set on a request that is not one made here is
-  listed as unresolved. The call forms of both libraries are written from memory of their API
-  (2026-12-12), not read from their source: a form that is wrong is a miss, never a wrong target.
+- **Keys sent over HTTP.** `net/http`: a request made by `http.NewRequest(method, url, body)` or
+  `http.NewRequestWithContext(ctx, method, url, body)` and bound to a variable carries what the
+  code puts on that variable: `req.Header.Set(name, v)`, `req.Header.Add(name, v)`,
+  `req.Header[name] = []string{v}` for a header named as a key's (`Authorization`, `X-API-Key`),
+  and `req.SetBasicAuth(user, password)`, which sets `Authorization`. `http.Get`, `Head`, `Post`
+  and `PostForm`, called on the package, on `http.DefaultClient`, or on an `http.Client` made in
+  the code, carry a key only in their URL's query. go-resty (`github.com/go-resty/resty/v2`, and
+  `resty.dev/v3`): a client made by `resty.New()`, given `SetAuthToken`, `SetBasicAuth`,
+  `SetHeader`, `SetHeaders`, `SetQueryParam`, `SetQueryParams` and `SetBaseURL` (or
+  `SetHostURL`), and a request made by its `R()` and given the same, sent by `Get`, `Post`, `Put`,
+  `Patch`, `Delete`, `Head`, `Options` or `Execute(method, url)`. What a request sets replaces
+  what its client sets in the same slot (a header's name, the token, the login, a parameter).
+- **Which calls count, and in what order.** A client or request is followed through a variable
+  given it once. A call on that variable counts where the name is that same variable: a closure
+  that gives the name again (`:=`, `var`, a parameter) has a variable of its own. Calls count in
+  the order they are written (the calls of one chain by where each name is written): `Set`,
+  `Header[...] =`, `SetBasicAuth` and resty's setters replace what their slot held, `Add` adds to
+  it, and `Header.Del` empties it, where the call is in the variable's own block. A call in
+  another block (a branch, a loop, a closure, another function) may run or not: it adds to what
+  the slot held and removes nothing, so no key that may be sent is lost. A resty setter in the
+  client's own block written after the call that sends does not count for that call.
+- **Values.** The key and the URL are followed through `os.Getenv`, `os.LookupEnv`,
+  `syscall.Getenv`, constants and variables given once (in the function, a function around it,
+  or the file), `+`, `fmt.Sprintf` with `%s` and `%v`, `strings.TrimSpace` and `string(...)`.
+  Text written at the place stays the URL's; a string reached through a name, or as a format's
+  argument, is a name's text: `http_sent` keeps it only where it starts a URL (a base kept in a
+  constant), and makes it `{}` anywhere after, so what a constant holds is never part of an
+  endpoint. In a key it is a key written out, recorded by its place. Each value is taken apart
+  once for each way it is reached, and one of more than MAX_PIECES pieces is not followed, so a
+  file cannot make the work grow beyond its size times a bound.
+- **Where each key goes** is said by `http_sent`: an endpoint on its host when the URL's host is
+  written out, else an unresolved entry and the `http` operation. A key header set on a request
+  that is not one made here is listed as unresolved. The call forms of both libraries are written
+  from memory of their API (2026-12-12), not read from their source: a form that is wrong is a
+  miss, never a wrong target.
 
 Not read yet: a struct filled from the environment (`envconfig`, `env` struct tags), a function of
 the repository that reads for its caller, other HTTP clients, and routes (a Go handler is no route
@@ -69,6 +84,9 @@ _FUNCTIONS = frozenset({"function_declaration", "method_declaration", "func_lite
 MAX_HOPS = 6  # how many variables a value is followed through
 MAX_NESTING = 64  # how deeply one value's expression is taken apart
 MAX_CHAIN = 64  # how many calls one chain of a client's calls is followed through
+MAX_PIECES = 64  # a value put together from more pieces than this is not followed
+# what a value is that is written out: in the code at the place, or through a name or a format's argument
+_WRITTEN = frozenset({"text", "named"})
 # a `fmt.Sprintf` verb: its flags, width and precision, then its letter (or `%`)
 _VERB = re.compile(r"%[-+# 0]*(?:[0-9]+|\*)?(?:\.(?:[0-9]+|\*)?)?(.)", re.DOTALL)
 
@@ -240,6 +258,13 @@ def _selector(call: Syntax) -> tuple[Syntax | None, str]:
     return called.child_by_field_name("operand"), _text(called.child_by_field_name("field"))
 
 
+def _written_at(call: Syntax) -> int:
+    """Where a call's own name is written: `b` in `a.b(...)`. The calls of a chain all start where it starts."""
+    called = call.child_by_field_name("function")
+    field = called.child_by_field_name("field") if called is not None else None
+    return field.start_byte if field is not None else call.start_byte
+
+
 def _paired(left: list[Syntax], right: list[Syntax]) -> list[tuple[Syntax, Syntax | None]]:
     """Each name on the left with what it is given: in pairs, or the first given the one call on the right (`req, err := f()`)."""
     if len(left) == len(right):
@@ -249,21 +274,35 @@ def _paired(left: list[Syntax], right: list[Syntax]) -> list[tuple[Syntax, Synta
     return [(name, None) for name in left]
 
 
+# what one setting puts on a request or a client: its slot (`header x-api-key`, `auth token`), and the keys in it
+Setting = tuple[str, list[tuple[str, list[Piece]]]]
+
+
+def _put(
+    slots: dict[str, list[tuple[str, list[Piece]]]], settings: list[Setting], sure: bool
+) -> None:
+    """Put settings in their slots: one that surely runs replaces what the slot held; one that may not run adds to it."""
+    for slot, keys in settings:
+        if sure:
+            slots[slot] = list(keys)
+        else:
+            slots.setdefault(slot, []).extend(keys)
+
+
 class _Resty:
-    """A resty client or request as the code makes it: its keys (the client's, then the request's) and the client's base URL."""
+    """A resty client or request as the code makes it: its keys (the client's, then the request's), by slot, and the client's base URL."""
 
     def __init__(self) -> None:
         self.request = False
-        self.client_keys: list[tuple[str, list[Piece]]] = []
-        self.request_keys: list[tuple[str, list[Piece]]] = []
+        self.client: dict[str, list[tuple[str, list[Piece]]]] = {}
+        self.own: dict[str, list[tuple[str, list[Piece]]]] = {}
         self.base: list[Piece] | None = None
 
     def keys(self) -> list[tuple[str, list[Piece]]]:
-        """What a request carries: the request's own keys, and the client's that the request does not set itself."""
-        own = {label.lower() for label, _ in self.request_keys}
+        """What a request carries: the request's own keys, and the client's in a slot the request does not set itself."""
         return [
-            *(key for key in self.client_keys if key[0].lower() not in own),
-            *self.request_keys,
+            *(key for slot, keys in self.client.items() if slot not in self.own for key in keys),
+            *(key for keys in self.own.values() for key in keys),
         ]
 
 
@@ -284,6 +323,9 @@ class _Http:
         self.calls: list[Syntax] = []
         self.assignments: list[Syntax] = []
         self.attached: set[int] = set()  # each header call put on a request made here, by its start
+        self.memo: dict[
+            tuple[int, int, int], list[Piece]
+        ] = {}  # (node, hops, nesting) -> its pieces
 
     # --- names ---------------------------------------------------------------------------------
 
@@ -386,19 +428,44 @@ class _Http:
                 return None
             scope = self.scope_of(scope)
 
+    def bound_in(self, name: Syntax) -> Syntax | None:
+        """The function (or the file) a name is given in, as seen where it is used: the nearest one that gives it."""
+        scope = self.scope_of(name)
+        while _text(name) not in self.bindings(scope):
+            if scope is self.root:
+                return None
+            scope = self.scope_of(scope)
+        return scope
+
+    def block_of(self, node: Syntax) -> Syntax:
+        """The block a statement is in, or the file: one in a block of its own (a branch, a loop, a closure) may not run."""
+        outer = node.parent
+        while outer is not None and outer.type != "block":
+            outer = outer.parent
+        return outer if outer is not None else self.root
+
     def written(self, node: Syntax | None) -> str | None:
         """A string written out, or a constant or variable of the code given one. None for anything else."""
         found = self.pieces(node)
         return (
-            "".join(text for _, text in found) if all(kind == "text" for kind, _ in found) else None
+            "".join(text for _, text in found)
+            if all(kind in _WRITTEN for kind, _ in found)
+            else None
         )
 
     # --- values --------------------------------------------------------------------------------
 
     def pieces(self, node: Syntax | None, hops: int = 0, nesting: int = 0) -> list[Piece]:
-        """A string as the code puts it together, in pieces."""
+        """A string as the code puts it together, in pieces: each value is taken apart once for each way it is reached, and one of more than MAX_PIECES pieces is not followed."""
         if node is None or nesting > MAX_NESTING:
             return [OTHER]
+        key = (node.id, hops, nesting)
+        if key not in self.memo:
+            found = self._pieces(node, hops, nesting)
+            self.memo[key] = found if len(found) <= MAX_PIECES else [OTHER]
+        return self.memo[key]
+
+    def _pieces(self, node: Syntax, hops: int, nesting: int) -> list[Piece]:
         if node.type in ("interpreted_string_literal", "raw_string_literal"):
             text = _string(node)
             return [("text", text)] if text is not None else [OTHER]
@@ -411,7 +478,12 @@ class _Http:
         if node.type == "identifier" and hops < MAX_HOPS:
             # A name is the nearest one given: in the function, a function around it, then the file (a `const` too).
             found = self.bound(node)
-            return self.pieces(found[0], hops + 1, nesting + 1) if found is not None else [OTHER]
+            given = self.pieces(found[0], hops + 1, nesting + 1) if found is not None else [OTHER]
+            # What a name holds is never text of the place: a string written out in full is one named piece,
+            # which a URL keeps only where it starts it (a base in a constant), and a key counts as written out.
+            if all(kind == "text" for kind, _ in given):
+                return [("named", "".join(text for _, text in given))]
+            return given
         if node.type == "call_expression":
             return self._call(node, hops, nesting)
         return [OTHER]
@@ -428,21 +500,27 @@ class _Http:
         ) == 1:
             return self.pieces(given[0], hops, nesting + 1)
         if path == "fmt.Sprintf" and given:
-            form = self.written(given[0])
-            if form is None:
+            format_pieces = self.pieces(given[0], hops, nesting + 1)
+            if not all(kind in _WRITTEN for kind, _ in format_pieces):
                 return [OTHER]
+            form = "".join(text for _, text in format_pieces)
+            # The format is the place's own text when it is written there; an argument's string never is.
+            kind = "text" if all(kind == "text" for kind, _ in format_pieces) else "named"
             found: list[Piece] = []
             rest, at = list(given[1:]), 0
             for verb in _VERB.finditer(form):
-                found.append(("text", form[at : verb.start()]))
+                found.append((kind, form[at : verb.start()]))
                 at = verb.end()
                 if verb[1] == "%":
-                    found.append(("text", "%"))
+                    found.append((kind, "%"))
                 elif verb[1] in "sv" and "*" not in verb[0] and rest:
-                    found.extend(self.pieces(rest.pop(0), hops, nesting + 1))
+                    found.extend(
+                        ("named" if part == "text" else part, text)
+                        for part, text in self.pieces(rest.pop(0), hops, nesting + 1)
+                    )
                 else:
                     return [*found, OTHER]
-            found.append(("text", form[at:]))
+            found.append((kind, form[at:]))
             return found
         return [OTHER]
 
@@ -450,10 +528,10 @@ class _Http:
         """The keys a basic login carries: its password, and its user when that is read from somewhere, or the password is empty."""
         found: list[tuple[str, list[Piece]]] = []
         secret, name = self.pieces(password), self.pieces(user)
-        has_secret = any(kind != "text" or text for kind, text in secret)
+        has_secret = any(kind not in _WRITTEN or text for kind, text in secret)
         if has_secret:
             found.append(("basic auth(password)", secret))
-        if any(kind != "text" or text for kind, text in name) and (
+        if any(kind not in _WRITTEN or text for kind, text in name) and (
             not has_secret or any(kind == "read" for kind, _ in name)
         ):
             found.append(("basic auth(user)", name))
@@ -492,34 +570,37 @@ class _Http:
 
     # --- resty ---------------------------------------------------------------------------------
 
-    def configure(self, made: _Resty, field: str, given: list[Syntax]) -> None:
-        """What one `Set...` call puts on a resty client or request."""
-        keys = made.request_keys if made.request else made.client_keys
+    def configure(self, made: _Resty, field: str, given: list[Syntax], sure: bool = True) -> None:
+        """What one `Set...` call puts on a resty client or request: what it sets replaces what was set in its slot before, where the call surely runs."""
+        settings: list[Setting] = []
         first, second = [*given, None, None][:2]
         if field == "SetAuthToken" and first is not None:
-            keys.append(("auth token", self.pieces(first)))
+            settings.append(("auth token", [("auth token", self.pieces(first))]))
         elif field == "SetBasicAuth":
-            keys.extend(self.basic(first, second))
+            settings.append(("basic auth", self.basic(first, second)))
         elif field in ("SetHeader", "SetHeaderVerbatim"):
             name = self.written(first)
             if name is not None and is_key_header(name):
-                keys.append((f"header {name}", self.pieces(second)))
+                settings.append(
+                    (f"header {name.lower()}", [(f"header {name}", self.pieces(second))])
+                )
         elif field == "SetQueryParam":
             name = self.written(first)
             if name is not None and is_key_param(name):
-                keys.append((f"query[{name}]", self.pieces(second)))
+                settings.append((f"query[{name}]", [(f"query[{name}]", self.pieces(second))]))
         elif field in ("SetHeaders", "SetQueryParams"):
             header = field == "SetHeaders"
             for name, value in self.entries(first):
                 if (is_key_header if header else is_key_param)(name):
-                    keys.append(
-                        (f"header {name}" if header else f"query[{name}]", self.pieces(value))
-                    )
+                    label = f"header {name}" if header else f"query[{name}]"
+                    slot = f"header {name.lower()}" if header else label
+                    settings.append((slot, [(label, self.pieces(value))]))
         elif field in ("SetBaseURL", "SetHostURL") and not made.request and first is not None:
             made.base = self.pieces(first)
+        _put(made.own if made.request else made.client, settings, sure)
 
-    def resty(self, node: Syntax | None, hops: int = 0) -> _Resty | None:
-        """The resty client or request an expression is, with what the code puts on it. None for anything else."""
+    def resty(self, node: Syntax | None, before: int, hops: int = 0) -> _Resty | None:
+        """The resty client or request an expression is, with what the code puts on it before `before`. None for anything else."""
         steps: list[tuple[str, list[Syntax]]] = []
         made: _Resty | None = None
         while node is not None and len(steps) < MAX_CHAIN:
@@ -542,14 +623,21 @@ class _Http:
                 if node is not None and node.type == "identifier" and hops < MAX_HOPS
                 else None
             )
-            made = self.resty(found[0], hops + 1) if found is not None else None
+            made = self.resty(found[0], before, hops + 1) if found is not None else None
             if made is None or found is None:
                 return None
-            for call in self.calls:
-                if found[1].start_byte <= call.start_byte < found[1].end_byte and self._on(
-                    call, _text(node)
-                ):
-                    self.configure(made, _selector(call)[1], _arguments(call))
+            # What the code sets on the same variable, in the order it is written: a call in the variable's own
+            # block, after the call that sends, does not count; one in another block (a branch, a loop, another
+            # function) may run or not, so it adds to what was set and replaces nothing.
+            home = self.block_of(found[0])
+            # Calls of one chain start where it starts: each is placed by where its own name is written.
+            for call in sorted(
+                (call for call in self.calls if self._same(self._on(call), node, found[1])),
+                key=_written_at,
+            ):
+                sure = self.block_of(call) == home
+                if not sure or call.start_byte < before:
+                    self.configure(made, _selector(call)[1], _arguments(call), sure)
         for field, given in reversed(steps):
             if field == "R" and not made.request:
                 made.request = True
@@ -559,18 +647,18 @@ class _Http:
                 return None
         return made
 
-    def _on(self, call: Syntax, name: str) -> bool:
-        """Whether a `Set...` call is made on the variable `name`, directly or through other `Set...` calls."""
+    def _on(self, call: Syntax) -> Syntax | None:
+        """The variable a `Set...` call is made on, directly or through other `Set...` calls. None for anything else."""
         operand, field = _selector(call)
         for _ in range(MAX_CHAIN):
             if not field.startswith("Set") or operand is None:
-                return False
+                return None
             if operand.type == "identifier":
-                return _text(operand) == name
+                return operand
             if operand.type != "call_expression":
-                return False
+                return None
             operand, field = _selector(operand)
-        return False
+        return None
 
     # --- the calls ------------------------------------------------------------------------------
 
@@ -588,7 +676,7 @@ class _Http:
             elif not package and field in _SENDS and operand is not None and self.client(operand):
                 self.send(call, f"http.Client.{field}", _SENDS[field], given[:1], [])
             elif not package and field in _RESTY_VERBS | {"Execute"}:
-                made = self.resty(operand)
+                made = self.resty(operand, call.start_byte)
                 if made is None or not made.request:
                     continue
                 execute = field == "Execute"
@@ -644,6 +732,15 @@ class _Http:
             and _text(kind.child_by_field_name("name")) == "Client"
         )
 
+    def _same(self, node: Syntax | None, name: Syntax, scope: Syntax) -> bool:
+        """Whether an expression is the variable `name` given in `scope`, not another of the same name a closure gives."""
+        return (
+            node is not None
+            and node.type == "identifier"
+            and _text(node) == _text(name)
+            and self.bound_in(node) == scope
+        )
+
     def _header(self, node: Syntax | None) -> Syntax | None:
         """What `X.Header` is the header of: `X`. None for anything else."""
         if node is None or node.type != "selector_expression":
@@ -683,7 +780,6 @@ class _Http:
 
     def request(self, call: Syntax, made_by: str, given: list[Syntax]) -> None:
         """A request `http.NewRequest` makes, with what the code puts on the variable it is bound to."""
-        keys: list[tuple[str, list[Piece]]] = []
         holder = call.parent.parent if call.parent is not None else None
         names = (
             holder.child_by_field_name("left")
@@ -701,45 +797,49 @@ class _Http:
             else None
         )
         found = self.bound(first) if first is not None and first.type == "identifier" else None
-        # The name the request is bound to, given it once: what the code puts on it is the request's.
+        slots: dict[str, list[tuple[str, list[Piece]]]] = {}
+        # The name the request is bound to, given it once: what the code puts on it is the request's, in the order
+        # it is written. `Set` (and `Header[...] =`, and `SetBasicAuth`, which sets `Authorization`) replaces what the
+        # header held, `Add` adds to it and `Del` empties it, where the call is in the request's own block; one in
+        # another block (a branch, a loop, a closure) may not run, so it adds and removes nothing.
         if first is not None and found is not None:
-            name = _text(first)
+            home = self.block_of(call)
+            events: list[tuple[int, Syntax, str, list[Setting]]] = []
             for other in self.calls:
                 operand, field = _selector(other)
-                inside = found[1].start_byte <= other.start_byte < found[1].end_byte
                 arguments = _arguments(other)
                 owner = self._header(operand)
-                if (
-                    inside
-                    and owner is not None
-                    and owner.type == "identifier"
-                    and _text(owner) == name
-                    and field in ("Set", "Add")
-                    and len(arguments) == 2
-                ):
-                    header = self.written(arguments[0])
+                if self._same(owner, first, found[1]) and field in ("Set", "Add", "Del"):
+                    header = self.written(arguments[0]) if arguments else None
                     if header is not None and is_key_header(header):
-                        keys.append((f"header {header}", self.pieces(arguments[1])))
+                        value = self.pieces(arguments[1]) if len(arguments) == 2 else []
+                        keys = [] if field == "Del" else [(f"header {header}", value)]
+                        events.append((other.start_byte, other, field, [(header.lower(), keys)]))
                         self.attached.add(other.start_byte)
                 elif (
-                    inside
+                    self._same(operand, first, found[1])
                     and field == "SetBasicAuth"
-                    and operand is not None
-                    and operand.type == "identifier"
-                    and _text(operand) == name
                     and len(arguments) == 2
                 ):
-                    keys.extend(self.basic(arguments[0], arguments[1]))
+                    basic = self.basic(arguments[0], arguments[1])
+                    events.append((other.start_byte, other, "Set", [("authorization", basic)]))
             for statement in self.assignments:
                 indexed = self._indexed(statement)
-                if (
-                    indexed is not None
-                    and found[1].start_byte <= statement.start_byte < found[1].end_byte
-                    and indexed[0].type == "identifier"
-                    and _text(indexed[0]) == name
-                ):
-                    keys.append((f"header {indexed[1]}", self.pieces(indexed[2])))
+                if indexed is not None and self._same(indexed[0], first, found[1]):
+                    setting = (
+                        indexed[1].lower(),
+                        [(f"header {indexed[1]}", self.pieces(indexed[2]))],
+                    )
+                    events.append((statement.start_byte, statement, "Set", [setting]))
                     self.attached.add(statement.start_byte)
+            for _, at_node, field, settings in sorted(events, key=lambda event: event[0]):
+                sure = self.block_of(at_node) == home
+                if field == "Del":
+                    if sure:
+                        _put(slots, settings, True)
+                    continue
+                _put(slots, settings, sure and field == "Set")
+        keys = [key for held in slots.values() for key in held]
         at = _MAKES[made_by]
         method = self.method(given[at]) if len(given) > at else "*"
         self.send(call, f"http.{made_by}", method, given[at + 1 : at + 2], keys)
@@ -757,17 +857,13 @@ class _Http:
         if not url:
             return
         pieces = self.pieces(url[0])
-        absolute = (
-            pieces is not None
-            and pieces[0][0] == "text"
-            and pieces[0][1].startswith(("https://", "http://"))
-        )
+        absolute = pieces[0][0] in _WRITTEN and pieces[0][1].startswith(("https://", "http://"))
         written_base = (
             "".join(text for _, text in base)
-            if base is not None and all(kind == "text" for kind, _ in base)
+            if base is not None and all(kind in _WRITTEN for kind, _ in base)
             else None
         )
-        if base is not None and pieces is not None and not absolute and written_base is None:
+        if base is not None and not absolute and written_base is None:
             pieces, written_base = [*base, *pieces], None
         send(
             self.facts,
