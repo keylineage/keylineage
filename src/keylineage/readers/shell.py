@@ -763,6 +763,27 @@ def _direct_expansions(node: Syntax) -> list[Syntax]:
     return found
 
 
+def _note_unnamed(script: _Script, value: Syntax, line: int, through: str) -> bool:
+    """Say unresolved for each `$1`, `$*` or `${ARR[0]}` in a credential position; whether there was one.
+
+    These are parameters the script is given or makes, with no name to bind, so the credential is not a literal.
+    """
+    found = False
+    for expansion in _direct_expansions(value):
+        if _name_of(expansion)[0] is None:
+            found = True
+            script.facts.unresolved.add(
+                Unresolved(
+                    script.rel,
+                    line,
+                    READER_KEY,
+                    "the key is held in a variable the script makes",
+                    bounded(f"{through} {_text(expansion)}"),
+                )
+            )
+    return found
+
+
 def _has_command_substitution(node: Syntax) -> bool:
     work: list[tuple[Syntax, int]] = [(node, 0)]
     while work:
@@ -1259,6 +1280,8 @@ def _emit_key_send(
             emitted = True
         if _has_command_substitution(val):
             has_cmd_sub = True
+        if _note_unnamed(script, val, val_line, through):
+            emitted = True
         names = [
             (var_name, kind)
             for var_name, kind in (_name_of(exp) for exp in _direct_expansions(val))
@@ -2318,6 +2341,8 @@ def _curl(script: _Script, command: Syntax, made: set[str], bindings: _Bindings)
             for var_name, kind in (_name_of(expansion) for expansion in _direct_expansions(value))
             if var_name is not None
         ]
+        if _note_unnamed(script, value, at, how) and not names:
+            continue
         if not names and embedded_stores:
             continue
         if not names and _has_command_substitution(value):

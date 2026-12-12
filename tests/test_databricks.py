@@ -1571,3 +1571,14 @@ def test_a_stated_copy_in_a_workspace_no_probe_listed_it_in_is_asked_by_that_wor
         f"--store 'databricks:[{DEV}]etl/k'" in command
         and "--databricks-profile dev-profile" in command
     )
+
+
+def test_a_key_is_not_called_absent_from_a_scope_that_set_a_key_aside(tmp_path):
+    tool = Tool(scopes=[{"name": "a"}], denied=(), slow=())
+    record = probed(tool, pause_seconds=0)
+    record["scopes"][0]["keys_not_plain"] = 1
+    graph = joined(tmp_path, ["a/-legacy"], record)
+
+    assert [(g["kind"], g["node"]) for g in graph["gaps"]] == [
+        ("not-probed", "databricks:a/-legacy")
+    ]

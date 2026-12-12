@@ -19,6 +19,8 @@ from . import crossfile, deadcode, entra, serving
 from .copies import READER as COPIES_READER
 from .copies import TAG, kind_of, label
 from .model import (
+    AWS_SECRET_NAME,
+    AZURE_SECRET_NAME,
     CONFIG_SHAPES,
     MARKER_KEY,
     PROBE_NAME,
@@ -947,6 +949,15 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
                 )
             elif entry["outcome"] == "not-asked":
                 missing.append(("not-probed", host, "the scope was listed and not asked"))
+            elif entry.get("keys_not_plain") and not PROBE_NAME.fullmatch(key):
+                # The probe sets aside a listed key that is not plain, so it cannot say this one is absent.
+                missing.append(
+                    (
+                        "not-probed",
+                        host,
+                        "its key is one the probe does not record, so it was not looked for",
+                    )
+                )
             else:
                 missing.append(("not-in-store", host, "the scope was read and has no such key"))
         if held and missing:
@@ -1510,8 +1521,13 @@ def _apply_aws(
     )  # by every name a secret answers to: (region, entry)
     parameters: dict[str, list[tuple[str, dict]]] = defaultdict(list)
     listed_regions: dict[str, set[str]] = {"secrets": set(), "parameters": set()}
+    set_aside: set[str] = (
+        set()
+    )  # the regions whose listing of secrets set a name aside as not plain
     for region in probe["regions"]:
         name = region["region"]
+        if region["secrets"].get("names_not_plain"):
+            set_aside.add(name)
         store = facts.node(
             Node(
                 f"aws-store:{account}/{name}",
@@ -1626,7 +1642,22 @@ def _apply_aws(
             continue
         arn = _SECRET_ARN.fullmatch(written) if is_secret else None
         asked = sorted(listed_regions["secrets" if is_secret else "parameters"])
-        if arn is not None and arn[2] == account and arn[1] in asked:
+        if (
+            arn is not None
+            and arn[2] == account
+            and arn[1] in asked
+            and arn[1] in set_aside
+            and not AWS_SECRET_NAME.fullmatch(written.partition(":secret:")[2])
+        ):
+            # The probe sets aside a listed name that is not plain, so it cannot say this one is absent.
+            gaps.append(
+                {
+                    "kind": "not-probed",
+                    "node": node.id,
+                    "detail": f"referenced by its ARN; {arn[1]} was listed, and its name is one the probe does not record, so it was not looked for",
+                }
+            )
+        elif arn is not None and arn[2] == account and arn[1] in asked:
             gaps.append(
                 {
                     "kind": "not-in-store",
@@ -1795,6 +1826,19 @@ def _apply_azure(facts: Facts, probe: dict) -> list[dict[str, str]]:
                     "node": node.id,
                     "detail": "referenced; the vault keeps it deleted"
                     + (f", to be purged {purge}" if purge else ""),
+                }
+            )
+        elif (
+            vault["secrets"]["outcome"] == "listed"
+            and vault["secrets"].get("names_not_plain")
+            and not AZURE_SECRET_NAME.fullmatch(found["name"])
+        ):
+            # The probe sets aside a listed name that is not plain, so it cannot say this one is absent.
+            gaps.append(
+                {
+                    "kind": "not-probed",
+                    "node": node.id,
+                    "detail": "referenced; its name is one the probe does not record, so it was not looked for",
                 }
             )
         elif vault["secrets"]["outcome"] == "listed":

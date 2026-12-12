@@ -229,3 +229,21 @@ def test_a_hook_below_the_repository_s_top_is_not_its_and_a_hook_s_words_name_a_
     assert "env:.:VENDORED" not in {n["id"] for n in document["nodes"]}
     # The hook names DB_URL, as a word: the binding is named by the repository's scripts, not "bound, not named".
     assert not any(g["kind"] == "bound-not-named" for g in document["gaps"])
+
+
+def test_plugins_written_as_a_mapping_are_read_like_the_list_form(tmp_path):
+    pipeline = """\
+steps:
+  - label: test
+    command: make test
+    plugins:
+      seek-oss/aws-sm#v2.3.1:
+        env:
+          API_KEY: prod/api-key
+      docker#v5.0.0:
+        image: x
+"""
+    document = scan(write_tree(tmp_path / "t", {".buildkite/pipeline.yml": pipeline}))
+    assert edges(document, "sets") == [
+        ("file:.buildkite/pipeline.yml", "API_KEY", "aws-sm:prod/api-key")
+    ]

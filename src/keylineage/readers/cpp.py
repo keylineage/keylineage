@@ -294,6 +294,17 @@ def _walk(root: Syntax, stop: frozenset[str] = frozenset()) -> list[Syntax]:
     return found
 
 
+def _too_deep(root: Syntax) -> bool:
+    """Whether `_walk` stops short of a node under `root`: something sits below `MAX_DEPTH`."""
+    work: list[tuple[Syntax, int]] = [(root, 0)]
+    while work:
+        node, depth = work.pop()
+        if depth >= MAX_DEPTH and node.named_children:
+            return True
+        work.extend((child, depth + 1) for child in node.named_children)
+    return False
+
+
 def _env_reads(f: _File, nodes: list[Syntax]) -> int:
     """Each environment read the tree gives as a call; how many there were."""
     calls = 0
@@ -768,6 +779,14 @@ def _named_in_text(root: Syntax, data: bytes) -> int:
 def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
     root = _parsed(rel, data)
     f = _File(rel, repository, facts, root)
+    if _too_deep(root):
+        facts.notes.add(
+            Note(
+                rel,
+                "cpp-partly-parsed",
+                f"nested deeper than {MAX_DEPTH} levels; what is below that was not read",
+            )
+        )
     calls = _env_reads(f, _walk(root))
     named = _named_in_text(root, data) if root.has_error else calls
     if named > calls:

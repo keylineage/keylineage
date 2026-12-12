@@ -304,6 +304,9 @@ def test_deep_nesting_is_read_to_a_bound(tmp_path):
     )
     document = scanned(tmp_path, {"deep.cpp": deep})
     assert [dst.removeprefix("env:.:") for dst, _ in reads(document)] == ["SHALLOW"]
+    assert [(n["kind"], n["file"]) for n in document["notes"]] == [
+        ("cpp-partly-parsed", "deep.cpp")
+    ]
 
 
 # --- store reads ---------------------------------------------------------------------------------------------------

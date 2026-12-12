@@ -37,7 +37,9 @@ DEFAULT_MAX_REQUESTS = 1000
 OUTCOMES = ("listed", "not-listed", "not-asked")
 
 HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
-OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
+OWNER = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})"
+)  # `_` is in an Enterprise Managed User login
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 ENVIRONMENT = re.compile(
     r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}"

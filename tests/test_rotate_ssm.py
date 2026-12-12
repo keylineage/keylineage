@@ -964,7 +964,7 @@ def test_an_aws_probe_asks_nothing_of_aws_where_an_endpoint_is_named(tmp_path, m
     monkeypatch.delenv("AWS_ENDPOINT_URL")
     assert main(argv) != 0
     assert (
-        "the aws profile default names a services section of endpoints (services): keylineage's aws commands go "
+        "the aws profile this shell selects names a services section of endpoints (services): keylineage's aws commands go "
         "only to AWS's own endpoint; use a profile that names none to act on AWS"
     ) in capsys.readouterr().err
     assert [c[-1] for c in asked] == ["endpoint_url", "services"]
@@ -1045,7 +1045,7 @@ def test_a_probe_is_stopped_by_the_endpoint_of_a_service_it_calls_only(
         str(tmp_path / "p.json"),
     ]
     main(argv)
-    assert "is set" not in capsys.readouterr().err and asked[:3] == [("aws", "--profile", "default", "configure", "get", s) for s in ("endpoint_url", "services", "data_path")]  # fmt: skip
+    assert "is set" not in capsys.readouterr().err and asked[:3] == [("aws", "configure", "get", s) for s in ("endpoint_url", "services", "data_path")]  # fmt: skip
     argv[1] = "aws-secret-reads"
     assert main(argv) != 0
     assert "AWS_ENDPOINT_URL_CLOUDTRAIL is set" in capsys.readouterr().err

@@ -37,6 +37,9 @@ VAULT_MAX_DEPTH = (
 NOT_DOTS = r"(?!\.\.?(?:/|\Z))"
 # A name a probe records as it is listed: a secret's key, a scope, one part of a Vault path. Anything else is set aside.
 PROBE_NAME = re.compile(NOT_DOTS + r"[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127}")
+# The same, for a secret of AWS Secrets Manager and one of Azure Key Vault.
+AWS_SECRET_NAME = re.compile(r"[A-Za-z0-9/_+=.@][A-Za-z0-9/_+=.@-]{0,511}")
+AZURE_SECRET_NAME = re.compile(r"[0-9A-Za-z][0-9A-Za-z-]{0,126}")
 
 Attrs = tuple[tuple[str, str], ...]
 
