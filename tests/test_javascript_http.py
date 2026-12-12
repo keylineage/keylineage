@@ -7,6 +7,7 @@ from pathlib import Path
 
 from conftest import edges, write_tree
 
+from keylineage.readers import javascript
 from keylineage.scan import scan, to_json
 
 SECRET = "sk_live_0123456789abcdefABCDEF"
@@ -150,16 +151,40 @@ def test_a_headers_with_a_name_not_written_or_handed_on_cannot_be_read(tmp_path)
         fetch("https://f.example.com/v1", { headers: empty });
         """,
     )
-    # A key header that is read is sent, and then nothing is said of what else the headers may hold.
-    assert sent(document) == [
-        ("env:.:API_KEY", "endpoint:GET:d.example.com/v1", 14, "fetch(headers[Authorization]")
-    ]
+    # A header set under a name not written out may be any of them: nothing set by name is taken to be there.
+    assert sent(document) == []
     assert gaps(document) == [
         (4, OPAQUE, "fetch(headers)"),
         (7, OPAQUE, "fetch(headers)"),
         (10, OPAQUE, "fetch(headers)"),
+        (14, OPAQUE, "fetch(headers)"),
         (16, OPAQUE, "fetch(headers)"),
     ]
+
+
+def test_a_headers_changed_other_than_by_set_or_append_carries_nothing_it_was_given(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        const deleted = new Headers({ "X-Api-Key": process.env.GIVEN_KEY });
+        deleted.set("Authorization", process.env.SET_KEY);
+        deleted.delete("Authorization");
+        fetch("https://a.example.com/v1", { headers: deleted });
+        const asked = new Headers();
+        asked.set("Authorization", process.env.ASKED_KEY);
+        if (asked.has("Authorization") && asked.get("Accept") === null) {
+          asked.forEach(() => 1);
+        }
+        fetch("https://b.example.com/v1", { headers: asked });
+        const other = new Headers();
+        other.merge("Authorization", process.env.OTHER_KEY);
+        fetch("https://c.example.com/v1", { headers: other });
+        """,
+    )
+    assert sent(document) == [
+        ("env:.:ASKED_KEY", "endpoint:GET:b.example.com/v1", 10, "fetch(headers[Authorization]")
+    ]
+    assert gaps(document) == [(4, OPAQUE, "fetch(headers)"), (13, OPAQUE, "fetch(headers)")]
 
 
 def test_fetch_of_a_request_sends_what_the_request_was_given(tmp_path):
@@ -463,3 +488,154 @@ def test_node_http_and_https_send_what_their_options_carry(tmp_path):
         (16, COMPUTED, "https.request(auth=...)"),
     ]
     assert ("endpoint:GET:d.example.com/{}", "host:d.example.com") in on(document)
+
+
+# --- what is written to again, and what is nested too deep ---------------------------------------
+
+
+def test_what_a_helper_returned_and_is_then_written_to_is_not_followed(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import OpenAI from "openai";
+        function authHeaders() { return { Authorization: process.env.OLD_KEY }; }
+        const written = authHeaders();
+        written.Authorization = process.env.NEW_KEY;
+        fetch("https://a.example.com/v1", { headers: written });
+        const deleted = authHeaders();
+        delete deleted.Authorization;
+        fetch("https://b.example.com/v1", { headers: deleted });
+        const assigned = authHeaders();
+        Object.assign(assigned, { Authorization: process.env.NEW_KEY });
+        fetch("https://c.example.com/v1", { headers: assigned });
+        const untouched = authHeaders();
+        fetch("https://d.example.com/v1", { headers: untouched });
+        function makeCfg() { return { apiKey: process.env.OLD_OPENAI }; }
+        const cfg = makeCfg();
+        cfg.apiKey = process.env.NEW_OPENAI;
+        new OpenAI(cfg).chat.completions.create({});
+        new OpenAI(makeCfg()).models.list();
+        """,
+    )
+    assert sent(document) == [
+        ("env:.:OLD_KEY", "endpoint:GET:d.example.com/v1", 13, "fetch(headers[Authorization]"),
+        ("env:.:OLD_OPENAI", "operation:openai:models.list", 18, "openai(apiKey"),
+    ]
+    assert gaps(document) == [
+        (5, OPAQUE, "fetch(headers)"),
+        (8, OPAQUE, "fetch(headers)"),
+        (11, OPAQUE, "fetch(headers)"),
+    ]
+
+
+def test_a_spread_in_property_written_again_is_not_what_was_spread_in(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        const base = { "X-Api-Key": process.env.OLD_KEY };
+        const renamed = { ...base };
+        renamed["X-Api-Key"] = process.env.NEW_KEY;
+        fetch("https://a.example.com/v1", { headers: renamed });
+        const assigned = { ...base };
+        Object.assign(assigned, { Authorization: "none" });
+        fetch("https://b.example.com/v1", { headers: assigned });
+        const own = { Authorization: process.env.OWN_KEY, "X-Api-Key": process.env.KEPT_KEY };
+        own.Authorization = process.env.NEW_KEY;
+        fetch("https://c.example.com/v1", { headers: own });
+        const other = { ...base };
+        other.Accept = "json";
+        fetch("https://d.example.com/v1", { headers: other });
+        const rewrittenBase = { Authorization: process.env.BASE_KEY };
+        rewrittenBase.Authorization = process.env.NEW_KEY;
+        fetch("https://e.example.com/v1", { headers: { ...rewrittenBase } });
+        """,
+    )
+    # What is still known is sent; a key header that is not known is said to be, where no other is sent.
+    assert sent(document) == [
+        ("env:.:KEPT_KEY", "endpoint:GET:c.example.com/v1", 10, "fetch(headers[X-Api-Key]"),
+        ("env:.:OLD_KEY", "endpoint:GET:d.example.com/v1", 13, "fetch(headers[X-Api-Key]"),
+    ]
+    assert gaps(document) == [
+        (4, OPAQUE, "fetch(headers)"),
+        (7, OPAQUE, "fetch(headers)"),
+        (16, OPAQUE, "fetch(headers)"),
+    ]
+
+
+def test_spreads_nested_deeper_than_followed_are_said_to_be_unread(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        const superagent = require("superagent");
+        const o0 = { "X-Api-Key": process.env.K };
+        const o1 = { ...o0 };
+        const o2 = { ...o1 };
+        const o3 = { ...o2 };
+        const o4 = { ...o3 };
+        const o5 = { ...o4 };
+        fetch("https://a.example.com/v1", { headers: o5 });
+        fetch("https://b.example.com/v1", { headers: o3 });
+        superagent.get("https://c.example.com/v1").set(o5);
+        const loopA = { ...loopB };
+        const loopB = { ...loopA };
+        fetch("https://d.example.com/v1", { headers: loopA });
+        """,
+    )
+    assert sent(document) == [
+        ("env:.:K", "endpoint:GET:b.example.com/v1", 9, "fetch(headers[X-Api-Key]")
+    ]
+    assert gaps(document) == [
+        (8, OPAQUE, "fetch(headers)"),
+        (10, OPAQUE, "superagent.get(headers)"),
+        (13, OPAQUE, "fetch(headers)"),
+    ]
+
+
+def test_spreads_of_spreads_are_each_looked_through_once(tmp_path, monkeypatch):
+    """Five levels of an object spreading the one below in thirty times: each literal is read once for each number of hops left, not once for each way down to it."""
+    calls = []
+    looked = javascript._entries
+
+    def counted(*given, **named):
+        calls.append(1)
+        return looked(*given, **named)
+
+    monkeypatch.setattr(javascript, "_entries", counted)
+    lines = ['const o0 = { "X-Api-Key": process.env.K };']
+    lines += [f"const o{i} = {{ {', '.join([f'...o{i - 1}'] * 30)} }};" for i in range(1, 6)]
+    lines += [
+        'fetch("https://a.example.com/v1", { headers: o5 });',
+        'fetch("https://b.example.com/v1", { headers: o4 });',
+    ]
+    document = scanned(tmp_path, "\n".join(lines) + "\n")
+
+    assert (
+        len(calls) < 1_000
+    )  # each of the 6 literals at most at each of 5 hops, 30 spreads each; not 30**4
+    assert gaps(document) == [(7, OPAQUE, "fetch(headers)")]
+    assert sent(document) == [
+        ("env:.:K", "endpoint:GET:b.example.com/v1", 8, "fetch(headers[X-Api-Key]")
+    ]
+
+
+def test_a_node_host_that_holds_more_than_a_host_is_not_written_out(tmp_path):
+    document = scanned(
+        tmp_path,
+        f"""
+        const https = require("https");
+        https.request({{ hostname: "api.example.com/{SECRET}", headers: {{ "X-Api-Key": process.env.K1 }} }});
+        https.request({{ host: "user:{SECRET}@api.example.com", path: "/p", headers: {{ "X-Api-Key": process.env.K2 }} }});
+        https.request({{ hostname: "api.example.com?{SECRET}", headers: {{ "X-Api-Key": process.env.K3 }} }});
+        https.request({{ hostname: "api.example.com#{SECRET}", headers: {{ "X-Api-Key": process.env.K4 }} }});
+        https.request({{ hostname: "api.example.com {SECRET}", headers: {{ "X-Api-Key": process.env.K5 }} }});
+        https.request({{ hostname: "api.example.com", headers: {{ "X-Api-Key": process.env.K6 }} }});
+        """,
+    )
+    assert sent(document) == [
+        *[
+            (f"env:.:K{n}", "operation:http:GET", n + 1, "https.request(headers[X-Api-Key]")
+            for n in range(1, 6)
+        ],
+        ("env:.:K6", "endpoint:GET:api.example.com/", 7, "https.request(headers[X-Api-Key]"),
+    ]
+    assert SECRET not in to_json(document)

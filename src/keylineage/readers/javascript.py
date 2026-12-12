@@ -17,15 +17,20 @@ anything:
   followed back to a read through `||`, `??`, `.trim()`, `String()`, type assertions, names bound
   once, a property of an object literal bound once, and a field of `this` given once in its
   class. Anything further is unresolved, not guessed.
-- **Headers, however they are put together.** An object literal, and the objects it spreads in;
-  what a function of the same file returns when it takes nothing and returns once (`headers:
-  authHeaders()`, `() => ({ ... })`); a `new Headers(...)` with each key header that `.set` or
-  `.append` put on it anywhere in the file, before the call or after it (one whose name is not
-  written out, or that is handed to anything as an argument, cannot be read, and is said to be);
-  and `fetch(new Request(url, init))`. superagent's `.set(...)`, `.auth(user, password)`,
+- **Headers, however they are put together.** An object literal, and the objects it spreads in
+  (each literal looked through once for each number of hops left; one nested deeper than
+  MAX_HOPS, or a property it holds written again after it, makes the headers ones that cannot be
+  read); what a function of the same file returns when it takes nothing and returns once
+  (`headers: authHeaders()`, `() => ({ ... })`), unless what it returned is written to through
+  the name it is given; a `new Headers(...)` with each key header that `.set` or `.append` put
+  on it anywhere in the file, before the call or after it (one given a header whose name is not
+  written out, changed by any other method than those two and the ones that only ask it
+  (`.delete`), or handed to anything as an argument, cannot be read: nothing it was given is
+  taken to be on it, and it is said to be); and `fetch(new Request(url, init))`. superagent's `.set(...)`, `.auth(user, password)`,
   `.auth(token, { type: "bearer" })` and `.query({...})`, on the request or through a name it is
   given; Node's `request(url, options)` and `request(options)`, whose `protocol`, `hostname` (or
-  `host`) and `path` name the URL, and whose `auth: "user:password"` is a key as a whole.
+  `host`) and `path` name the URL (a host written with a `/`, `?`, `#`, `@` or a space in it is
+  no host, and the URL is not written out), and whose `auth: "user:password"` is a key as a whole.
 - **A literal passed as a key.** Recorded as a value in the code, by place only.
 - **A schema over the environment.** `z.object({...}).parse(process.env)`, envalid's
   `cleanEnv(process.env, {...})` and t3-env's `createEnv({...})` read each name the schema writes
@@ -287,6 +292,10 @@ REQUEST_MAKERS = frozenset(
     {"Request", "node-fetch:Request", "undici:Request", "cross-fetch:Request"}
 )
 HEADERS_SETTERS = ("set", "append")
+# what a `Headers` is asked that changes nothing on it; any other method (`delete`, ...) may
+HEADERS_READERS = frozenset({"get", "has", "forEach", "entries", "keys", "values", "getSetCookie"})
+# what a host written out never holds: a path, a query, a fragment, a login, or white space
+_NOT_A_HOST = re.compile(r"[/?#@\s]")
 SUPERAGENT = "superagent"
 # superagent's verbs, as its README writes them: `del` is its DELETE
 SUPERAGENT_VERBS = {**{verb: verb.upper() for verb in VERBS}, "del": "DELETE"}
@@ -447,8 +456,13 @@ class _File:
         self.pairs: dict[int, dict[str, Syntax]] = {}
         self.touched: list[tuple[Syntax, _Scope]] = []  # what is written through, other than by `=`
         self.class_methods: set[int] = set()  # the methods written in a class body
-        # by object literal: the properties written again after it, or None when any of them may have been
+        # by object literal: the properties written again after it, or None when any of them may have been;
+        # by call: that what it returns is written to through the name it is given
         self.rewritten: dict[int, set[str] | None] = {}
+        # by (object literal, hops left): what it holds, and whether it may hold what cannot be read
+        self.held: dict[tuple[int, int], tuple[dict[str, tuple[Syntax, _Scope]], bool]] = {}
+        # by function: what its one `return` gives, None when it is not one this reader follows
+        self.returns: dict[int, Syntax | None] = {}
         self.sessions: dict[int, _Session] = {}  # by the call that made the session
         self.uses: dict[
             int, list[tuple[str, Syntax, _Scope]]
@@ -578,30 +592,47 @@ def _key_name(child: Syntax) -> str | None:
 
 def _entries(
     f: _File, written: tuple[Syntax, _Scope], hops: int = MAX_HOPS
-) -> dict[str, tuple[Syntax, _Scope]]:
-    """What an object literal holds by name, with the scope each value was written in: its own properties, and those of each object it spreads in, the later winning as they do when run."""
+) -> tuple[dict[str, tuple[Syntax, _Scope]], bool]:
+    """What an object literal holds by name, with the scope each value was written in, and whether it may hold more than that.
+
+    It holds its own properties and those of each object it spreads in, the later winning as they
+    do when run, less each property written again after it. It may hold what this reader cannot
+    read when it spreads in something that is not an object literal, or one nested deeper than
+    MAX_HOPS, or when a property it holds is written again (any of them, after
+    `Object.assign(...)`). Each literal is looked through once for each number of hops left, so
+    spreads of spreads cost no more than the literals as written.
+    """
+    known = f.held.get((written[0].id, hops))
+    if known is not None:
+        return known
     pairs = _pairs(f, written[0])
+    again = f.rewritten.get(written[0].id, set())
     found: dict[str, tuple[Syntax, _Scope]] = {}
+    hidden, names = again is None, set()
     for child in _named(written[0]):
         if child.type == "spread_element":
             spread = _named(child)
             inner = _object(f, spread[0], written[1]) if spread and hops > 0 else None
-            found.update(_entries(f, inner, hops - 1) if inner is not None else {})
+            held, unread = _entries(f, inner, hops - 1) if inner is not None else ({}, True)
+            found.update(held)
+            hidden = hidden or unread
             continue
         name = _key_name(child)
+        names.add(name)
         if name is not None and name in pairs:
             found.pop(name, None)  # a name written again goes where it is written last
             found[name] = pairs[name], written[1]
-    return found
+    for name in again if again is not None else ():
+        hidden = hidden or name in names or name in found
+        found.pop(name, None)
+    result = ({} if again is None else found), hidden
+    f.held[(written[0].id, hops)] = result
+    return result
 
 
-def _spreads_opaque(f: _File, written: tuple[Syntax, _Scope]) -> bool:
-    """Whether an object literal spreads in something that is not an object this reader can read."""
-    return any(
-        child.type == "spread_element"
-        and _object(f, _named(child)[0] if _named(child) else None, written[1]) is None
-        for child in _named(written[0])
-    )
+def _unreadable(f: _File, written: tuple[Syntax, _Scope]) -> bool:
+    """Whether an object literal may hold, under some name, what this reader cannot read (`_entries`)."""
+    return _entries(f, written)[1]
 
 
 def _returned(f: _File, call: Syntax, scope: _Scope) -> tuple[Syntax, _Scope] | None:
@@ -622,16 +653,26 @@ def _returned(f: _File, call: Syntax, scope: _Scope) -> tuple[Syntax, _Scope] | 
         else None
     )
     inner = f.scopes.get(function.id) if function is not None else None
-    if function is None or inner is None or "generator" in function.type:
+    if function is None or inner is None:
         return None
+    if function.id not in f.returns:
+        f.returns[function.id] = _one_return(function)
+    value = f.returns[function.id]
+    return (value, inner) if value is not None else None
+
+
+def _one_return(function: Syntax) -> Syntax | None:
+    """What a function that takes nothing gives back by its one `return`, or as an arrow function's body. None for anything else."""
     parameters = _field(function, "parameters") or _field(function, "parameter")
     body = _field(function, "body")
-    if body is None or (
-        parameters is not None and (parameters.type in NAMES or _named(parameters))
+    if (
+        body is None
+        or "generator" in function.type
+        or (parameters is not None and (parameters.type in NAMES or _named(parameters)))
     ):
         return None
     if body.type != "statement_block":
-        return body, inner
+        return body
     returns: list[Syntax] = []
     work, seen = list(_named(body)), 0
     while work and seen < MAX_BODY_NODES:
@@ -642,7 +683,7 @@ def _returned(f: _File, call: Syntax, scope: _Scope) -> tuple[Syntax, _Scope] | 
         elif node.type not in FUNCTIONS and node.type not in CLASSES:
             work.extend(_named(node))
     value = _named(returns[0]) if len(returns) == 1 and not work else []
-    return (value[0], inner) if value else None
+    return value[0] if value else None
 
 
 def _once(node: Syntax, scope: _Scope) -> tuple[Syntax, _Scope] | None:
@@ -669,13 +710,14 @@ def _object(
     elif field is not None and not field[1][1]:
         node, scope = _unwrap(field[1][0]), field[0]
     if node.type == "call_expression":
-        returned = _returned(f, node, scope) if hops > 0 else None
+        # What a helper returns, once it is written to through the name it is given, is not what the helper wrote.
+        returned = _returned(f, node, scope) if hops > 0 and node.id not in f.rewritten else None
         return None if returned is None else _object(f, returned[0], returned[1], hops - 1)
     return (node, scope) if node.type == "object" and not node.has_error else None
 
 
 def _literal(node: Syntax, scope: _Scope) -> Syntax | None:
-    """The object literal an expression stands for, through any number of names bound once and fields of `this`: what a write through it changes."""
+    """The object literal, or the call, an expression stands for, through any number of names bound once and fields of `this`: what a write through it changes."""
     seen: set[int] = set()
     while True:
         node = _unwrap(node)
@@ -691,11 +733,11 @@ def _literal(node: Syntax, scope: _Scope) -> Syntax | None:
         elif field is not None and not field[1][1]:
             node, scope = field[1][0], field[0]
         else:
-            return node if node.type == "object" else None
+            return node if node.type in ("object", "call_expression") else None
 
 
 def _rewrite(f: _File, target: Syntax, scope: _Scope) -> None:
-    """A write through `holder.name` or `holder[...]`: that property of the literal the holder stands for, or any of them."""
+    """A write through `holder.name` or `holder[...]`: that property of the literal the holder stands for, or any of them; or to what a call returned."""
     literal = (
         _literal(_part(target, "object"), scope)
         if target.type in ("member_expression", "subscript_expression")
@@ -752,6 +794,8 @@ def _dict(f: _File, node: Syntax | None, scope: _Scope) -> tuple[Syntax, _Scope]
     if found is not None:
         return found
     made = _headers_of(f, node, scope)
+    if made is not None and made[0].id in f.opaque_header_objects:
+        return None  # what it was given may have been taken off it again
     if made is None:
         made = _made(node, scope)
         if (
@@ -1488,7 +1532,7 @@ def _opaque_headers(f: _File, options: tuple[Syntax, _Scope] | None) -> bool:
         return True
     resolved = _dict(f, headers_expr, options[1])
     if resolved is not None:
-        return _spreads_opaque(f, resolved)
+        return _unreadable(f, resolved)
     # `new Headers()` given nothing holds only what `.set` and `.append` put on it, and those are read.
     return not (made is not None and not _arguments(made[0]))
 
@@ -1517,11 +1561,12 @@ def _keys_in(
             if options is not None and argument
             else None
         )
-        for name, (value, value_scope) in _entries(f, written).items() if written else ():
+        for name, (value, value_scope) in _entries(f, written)[0].items() if written else ():
             if check(name):
                 found.append((f"{argument}[{name}]", value, value_scope))
     made = _headers_of(f, given.get("headers"), options[1]) if options is not None else None
-    for name, value, value_scope in f.header_sets.get(made[0].id, []) if made else ():
+    known = made is not None and made[0].id not in f.opaque_header_objects
+    for name, value, value_scope in f.header_sets.get(made[0].id, []) if known else ():  # type: ignore[index]
         found.append((f"headers[{name}]", value, value_scope))
     if auth_whole:
         whole = given.get("auth")
@@ -1667,17 +1712,20 @@ def _http(
 def _find_headers(f: _File) -> None:
     """What `.set` and `.append` put on each `new Headers(...)` of the file, wherever they stand, and which cannot be read.
 
-    A header whose name is not written out, or a `Headers` handed to anything as an argument
-    (which may put headers on it this reader does not see), makes that `Headers` one that cannot
-    be read.
+    A header whose name is not written out, a method that may change it other than these two
+    (`.delete`), or a `Headers` handed to anything as an argument (which may put headers on it,
+    or take them off, where this reader does not see), makes that `Headers` one that cannot be
+    read: nothing it was given is taken to be on it, as for an object written to under a name
+    not written out.
     """
     for node, scope in f.calls:
         target, method = _method(node)
         arguments = _arguments(node)
-        made = _headers_of(f, target, scope) if method in HEADERS_SETTERS else None
+        made = _headers_of(f, target, scope) if method not in ("", *HEADERS_READERS) else None
+        setter = method in HEADERS_SETTERS
         name = _constant(arguments[0], scope) if made is not None and arguments else None
         value = _at(arguments, 1)
-        if made is not None and (name is None or value is None):
+        if made is not None and (not setter or name is None or value is None):
             f.opaque_header_objects.add(made[0].id)
         elif made is not None and is_key_header(name):  # type: ignore[arg-type]
             f.header_sets.setdefault(made[0].id, []).append((name, value, scope))  # type: ignore[arg-type]
@@ -1741,9 +1789,9 @@ def _superagent(f: _File, node: Syntax, scope: _Scope, verb: str) -> None:
             written = _object(f, one, call_scope)
             check, label = (is_key_header, "headers") if name == "set" else (is_key_param, "query")
             opaque_headers = opaque_headers or (
-                name == "set" and (written is None or _spreads_opaque(f, written))
+                name == "set" and (written is None or _unreadable(f, written))
             )
-            for key, (value, value_scope) in _entries(f, written).items() if written else ():
+            for key, (value, value_scope) in _entries(f, written)[0].items() if written else ():
                 keys += [(f"{label}[{key}]", value, value_scope)] if check(key) else []
         elif name == "auth":
             keys += _superagent_auth(f, one, two, call_scope)
@@ -1801,6 +1849,8 @@ def _node_http(f: _File, node: Syntax, scope: _Scope, module: str, verb: str) ->
         named = given.get("hostname") or given.get("host")
         scheme = _constant(given["protocol"], alone[1]) if "protocol" in given else None
         written_host = _constant(named, alone[1]) if named is not None else None
+        if written_host is not None and _NOT_A_HOST.search(written_host):
+            written_host = None  # not a host: what is written there is not put in an endpoint
         path, in_query = _url(given["path"], alone[1]) if "path" in given else ("/", [])
         text = (
             f"{(scheme or NODE_HTTP[module] + ':').rstrip(':')}://{written_host}{path or '/{}'}"
