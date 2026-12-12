@@ -90,6 +90,8 @@ READER_DEFAULT = "python.default-read"
 MAX_HOPS = 4
 MAX_DOTTED = 12
 MAX_NESTED = 3  # how many models deep the names under a nested delimiter are written out
+# What a `model_config` may be called as, to be read from its keywords: any other call is not written out.
+CONFIG_MAKERS = frozenset({"SettingsConfigDict", "ConfigDict", "dict"})
 _MAX_HOPS = 50  # how far a name or an expression is followed through other expressions before it is called unresolved
 # What a `model_config` may be called as, to be read from its keywords: any other call is not written out.
 CONFIG_MAKERS = frozenset({"SettingsConfigDict", "ConfigDict", "dict"})
@@ -786,16 +788,18 @@ def _source(f: _File, node: ast.expr, scope: _Scope) -> tuple[str, Node | None, 
 
     None when the expression is not a read this reader knows.
     """
-    if isinstance(node, ast.Subscript) and f.dotted(node.value) == "os.environ":
+    if isinstance(node, ast.Subscript) and f.dotted(node.value, scope) == "os.environ":
         name = _text(node.slice)
         if name is None or not _ENV_NAME.fullmatch(name):
             return "computed", None, "os.environ[...]"
         return "read", env(f.repository, name), f"os.environ[{name}]"
     if not isinstance(node, ast.Call):
         return None
+    # Resolved by its imports alone: a client held in a name (`client.secrets.kv...`) is still the client's call.
     called = f.dotted(node.func)
     method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
-    if called in ("os.getenv", "os.environ.get"):
+    # Only the environment must not be taken from a name that shadows `os` (a parameter named `os`).
+    if called in ("os.getenv", "os.environ.get") and f.dotted(node.func, scope) == called:
         name = _text(_argument(node, "key", 0))
         if name is None or not _ENV_NAME.fullmatch(name):
             return "computed", None, f"{called}(...)"
@@ -2771,7 +2775,7 @@ def _declared(
             written_methods = (
                 [(_text(e) or "").upper() for e in listed.elts]
                 if isinstance(listed, ast.List | ast.Tuple | ast.Set)
-                else ["GET"]
+                else ([] if listed is not None else ["GET"])
             )
             methods = [m for m in written_methods if _METHOD.fullmatch(m)]
         if (
@@ -4225,6 +4229,17 @@ def _sink_arg_exprs(
             if matched:
                 extracted.append((param, matched[0]))
                 continue
+            if dict_entries:
+                # A written config with no such entry passes no key: nothing is guessed or listed.
+                continue
+        if (
+            isinstance(arg_expr, ast.Tuple | ast.List)
+            and len(arg_expr.elts) == 2
+            and isinstance(arg_expr.elts[1], ast.Constant)
+            and not isinstance(arg_expr.elts[1].value, str)
+        ):
+            # `("host", 5432)`: a port or a None is not a key.
+            continue
         if isinstance(arg_expr, ast.Tuple | ast.List) and len(arg_expr.elts) == 2:
             # Handle `(user, password)` auth tuples (e.g. Neo4j `auth=(u, p)`, Elasticsearch `basic_auth=(u, p)`).
             extracted.append((param, arg_expr.elts[1]))

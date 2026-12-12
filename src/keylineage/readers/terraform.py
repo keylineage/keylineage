@@ -1112,6 +1112,7 @@ def read_modules(
 
     owners = _github_owners(parsed, called, github_owners, facts)
     reads = [0]  # how many times a module has been read from the root module being read
+    visited: set[str] = set()
 
     def visit(
         directory: str,
@@ -1120,6 +1121,7 @@ def read_modules(
         stack: tuple[str, ...],
         env_given: dict[str, object] | None = None,
     ) -> None:
+        visited.add(directory)
         values = values_of(directory, given, env_given)
         values.github = owners.get(stack[0], Owner())  # a provider is the root module's
         values.root_dir, values.read = stack[0], read
@@ -1178,6 +1180,29 @@ def read_modules(
             reads[0] = (
                 0  # its own budget: a root module read earlier never cuts this one's calls short
             )
+            visit(directory, None, "", (directory,))
+    calls_of = {
+        directory: {
+            child
+            for call in module.calls.values()
+            if (child := _local_source(directory, call)) in parsed
+        }
+        for directory, module in parsed.items()
+    }
+
+    def in_cycle(directory: str) -> bool:
+        pending, seen = list(calls_of[directory]), set[str]()
+        while pending:
+            current = pending.pop()
+            if current == directory:
+                return True
+            pending.extend(calls_of[current] - seen)
+            seen.add(current)
+        return False
+
+    for directory in sorted(parsed):
+        # Modules that only call each other have no root: read each as one, and the cycle is noted.
+        if directory not in visited and in_cycle(directory):
             visit(directory, None, "", (directory,))
 
 

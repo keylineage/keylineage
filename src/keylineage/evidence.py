@@ -248,14 +248,14 @@ def audit_otel(
         document: A graph document, as `scan` writes it.
         repository: Only the findings about this repository; empty for all.
         include_non_secrets: Whether non-secret configuration in secret stores is included in normal groups.
-        generated_at: Optional ISO-8601 UTC timestamp; defaults to current UTC time.
+        generated_at: Optional ISO-8601 UTC timestamp. Without it the records carry time `0`, which
+            OTLP reads as unset, so the same graph always produces the same bytes.
 
     Returns:
         OTLP/JSON formatted text with one log record per finding.
     """
     report = structured(document, repository, include_non_secrets)
-    stamp = generated_at or _now_utc()
-    time_nano = _iso_to_unix_nano(stamp, stamp)
+    time_nano = _iso_to_unix_nano(generated_at, generated_at) if generated_at else "0"
     log_records: list[dict[str, Any]] = []
     for item in report["findings"]:
         sev_num, sev_text = _OTEL_SEVERITY.get(str(item.get("severity", "note")), (9, "INFO"))

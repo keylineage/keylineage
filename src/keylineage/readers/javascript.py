@@ -1093,6 +1093,20 @@ def _trace(
     return None
 
 
+def _header_reads(f: _File, key: Syntax, scope: _Scope) -> list[tuple[Node, str]]:
+    """Every read a header value is built from, in order (`a + ":" + b`, a template with two substitutions)."""
+    reads: list[tuple[Node, str]] = []
+    for part in _parts(_unwrap(key)):
+        found = _follow(f, part, scope)
+        if (
+            found is not None
+            and found[1] is not None
+            and found[1].id not in {r[0].id for r in reads}
+        ):
+            reads.append((found[1], found[2]))
+    return reads
+
+
 def _sent(
     f: _File,
     at: Syntax,
@@ -1126,16 +1140,17 @@ def _sent(
             f"{how}=...)",
         )
         return None
-    f.facts.edge(
-        Edge(
-            f.facts.node(traced[0]),
-            f.facts.node(target),
-            "sent-to",
-            "",
-            attrs(through=bounded(how)),
-        ),
-        f.evidence(at, READER_KEY, f"{how}=<{traced[1]}>)"),
-    )
+    for read, shown in (_header_reads(f, key, scope) if in_header else []) or [traced]:
+        f.facts.edge(
+            Edge(
+                f.facts.node(read),
+                f.facts.node(target),
+                "sent-to",
+                "",
+                attrs(through=bounded(how)),
+            ),
+            f.evidence(at, READER_KEY, f"{how}=<{shown}>)"),
+        )
     return traced[0].id
 
 
