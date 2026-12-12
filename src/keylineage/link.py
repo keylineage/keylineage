@@ -268,7 +268,14 @@ def _resolve_remote_refs(facts: Facts) -> None:
     cluster: dict[tuple[str, str], list[StoreDef]] = defaultdict(list)
     for store in facts.stores:
         if store.kind == "ClusterSecretStore":
-            cluster[(store.repository, store.name)].append(store)
+            # A cluster store is one object in the cluster, whatever number of units read its file: a
+            # Kustomize base that staging and prod both take in is read once for each, and the two reads
+            # (the same file, line and content, only the unit differs) are one definition, not two stores
+            # with one name. Two files, or one file that differs, stay candidates. A namespaced store needs
+            # no such care: it is looked up in its own unit, and a unit reads each file once.
+            same = cluster[(store.repository, store.name)]
+            if replace(store, unit="") not in [replace(s, unit="") for s in same]:
+                same.append(store)
         else:
             local[(store.unit, store.namespace, store.name)].append(store)
 

@@ -4447,6 +4447,8 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("evidence: audit structured detail not scrubbed", "src/keylineage/audit.py", '                detail = scrubbed(_show(gap.get("detail") or heading))', '                detail = _show(gap.get("detail") or heading)'),
     ("evidence: audit json/sarif/csv/otel saved outputs scanned as sources", "src/keylineage/scan.py", '        "audit",\n        "pr-check",\n        "evidence",', '        "suggestions",'),
     ("skill markdown: the evidence is the whole line, values and all", SCAN, '                        Evidence(rel, line_no, "skill.markdown", bounded(word)),', '                        Evidence(rel, line_no, "skill.markdown", bounded(line)),'),
+    ("cluster store: a base two overlays take in is two stores", L, '            if replace(store, unit="") not in [replace(s, unit="") for s in same]:\n', "            if True:\n"),
+    ("cluster store: two files that define it alike are one store", L, '            if replace(store, unit="") not in [replace(s, unit="") for s in same]:\n', "            if not same:\n"),
 ]
 
 
