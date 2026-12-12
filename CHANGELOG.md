@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Security
+- **Kustomize: a ClusterSecretStore in a base that several overlays take in is one store** (`link.py`): each overlay read the base once, and the two reads of one definition were "more than one store has this name", so every ExternalSecret through it was left unjoined and the entry behind it became a dead candidate. Reads of the same file, line and content are now one store; two files that define the same name are still ambiguous.
 - **Agent skill Markdown: no line of the file in the evidence** (`scan.py`): an env name found in a `SKILL.md` wrote the whole line it was on, and any value quoted next to it, into the evidence `reader` field, and from there into the graph and the `ui` page. The reader is now `skill.markdown` and the text is the env name alone.
 
 ### Fixed
