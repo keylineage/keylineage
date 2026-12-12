@@ -233,6 +233,79 @@ def test_base_shared_by_staging_and_prod_overlays_keeps_both_links(tmp_path: Pat
             clean_plan(document, [entry])
 
 
+CLUSTER_STORE = (
+    "apiVersion: external-secrets.io/v1beta1\nkind: ClusterSecretStore\nmetadata:\n  name: aws-store\n"
+    "spec:\n  provider:\n    aws:\n      service: SecretsManager\n      region: us-east-1\n"
+)
+CLUSTER_ES = (
+    "apiVersion: external-secrets.io/v1beta1\nkind: ExternalSecret\nmetadata:\n  name: api-secrets\n"
+    "spec:\n  secretStoreRef:\n    name: aws-store\n    kind: ClusterSecretStore\n"
+    "  target:\n    name: api-secrets\n  data:\n"
+    "    - secretKey: openai\n      remoteRef:\n        key: prod/openai\n"
+)
+
+
+def test_a_cluster_store_in_a_base_two_overlays_take_in_is_one_store(tmp_path: Path):
+    """The base is read once for each overlay: one definition is one store, and its entry is in use."""
+    write_tree(
+        tmp_path,
+        {
+            "src/app.py": APP_CODE,
+            "k8s/base/kustomization.yaml": (
+                "resources:\n  - deployment.yaml\n  - store.yaml\n  - es.yaml\n"
+            ),
+            "k8s/base/deployment.yaml": BASE_DEPLOYMENT,
+            "k8s/base/store.yaml": CLUSTER_STORE,
+            "k8s/base/es.yaml": CLUSTER_ES,
+            "k8s/overlays/staging/kustomization.yaml": "resources:\n  - ../../base\n",
+            "k8s/overlays/prod/kustomization.yaml": "resources:\n  - ../../base\n",
+        },
+    )
+    probe = _aws_probe(("prod/openai", "2026-11-01T00:00:00Z", "2026-11-28T00:00:00Z"))
+    document = scan(str(tmp_path), probes=[probe])
+
+    assert document["unresolved"] == []
+    assert sorted(
+        (e["src"], e["dst"]) for e in document["edges"] if e["kind"] == "synced-from"
+    ) == [
+        ("k8s-secret:k8s/overlays/prod:_/api-secrets#openai", "aws-sm:prod/openai"),
+        ("k8s-secret:k8s/overlays/staging:_/api-secrets#openai", "aws-sm:prod/openai"),
+    ]
+    assert _reaches_files(document, "aws-sm:prod/openai") == {"file:src/app.py"}
+    assert document["gaps"] == []
+    assert "1 store entry in use, 0 dead candidates" in audit(document)
+    with pytest.raises(PlanError, match="not a dead candidate"):
+        clean_plan(document, ["aws-sm:prod/openai"])
+
+
+def test_two_files_that_define_one_cluster_store_alike_are_still_two_candidates(tmp_path: Path):
+    """Each overlay's own copy of a cluster store is a definition of its own: the name stays ambiguous."""
+    write_tree(
+        tmp_path,
+        {
+            "k8s/base/kustomization.yaml": "resources:\n  - es.yaml\n",
+            "k8s/base/es.yaml": CLUSTER_ES,
+            "k8s/overlays/staging/kustomization.yaml": "resources:\n  - ../../base\n  - store.yaml\n",
+            "k8s/overlays/staging/store.yaml": CLUSTER_STORE,
+            "k8s/overlays/prod/kustomization.yaml": "resources:\n  - ../../base\n  - store.yaml\n",
+            "k8s/overlays/prod/store.yaml": CLUSTER_STORE,
+        },
+    )
+    document = scan(str(tmp_path))
+
+    assert [(u["file"], u["reason"], u["candidates"]) for u in document["unresolved"]] == [
+        (
+            "k8s/base/es.yaml",
+            "more than one store has this name",
+            ["k8s/overlays/prod/store.yaml:7", "k8s/overlays/staging/store.yaml:7"],
+        )
+    ]
+    assert [e["dst"] for e in document["edges"] if e["kind"] == "synced-from"] == [
+        "external:k8s/overlays/prod:ClusterSecretStore/aws-store:prod/openai",
+        "external:k8s/overlays/staging:ClusterSecretStore/aws-store:prod/openai",
+    ]
+
+
 def test_only_dead_shows_last_retrieved_and_never_retrieved_dates(tmp_path: Path):
     """Store entries in `only-dead` display `last retrieved` or `never retrieved` when probed."""
     write_tree(

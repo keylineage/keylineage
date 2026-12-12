@@ -1206,3 +1206,26 @@ def test_a_folder_of_another_language_named_like_the_sdk_does_not_shadow_it(tmp_
     assert [e["src"] for e in edges(document, "sent-to", "provider:hubspot")] == [
         "env:.:HUBSPOT_TOKEN"
     ]
+
+
+def test_a_key_held_in_a_variable_read_under_a_computed_name_starts_no_edge(tmp_path):
+    # `os.getenv` given a name that is not one is a computed read: it names no node, so the key the
+    # call sends is unresolved, not sent from an id that is not a node.
+    root = write_tree(
+        tmp_path,
+        {
+            "app.py": (
+                "import os\n\nimport requests\n\n"
+                'key = os.getenv("{{BAD_KEY")\n\n\n'
+                "def send() -> None:\n"
+                '    requests.post("https://api.example.com/runs", headers={"X-API-Key": key}, timeout=10)\n'
+            )
+        },
+    )
+    graph = scan(root)
+    ids = {node["id"] for node in graph["nodes"]}
+    assert all(edge["src"] in ids and edge["dst"] in ids for edge in graph["edges"])
+    assert not [edge for edge in graph["edges"] if edge["kind"] == "sent-to"]
+    assert ("app.py", 9, "the key passed here is computed or comes from further away") in {
+        (item["file"], item["line"], item["reason"]) for item in graph["unresolved"]
+    }

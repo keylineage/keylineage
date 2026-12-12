@@ -12,9 +12,10 @@ from keylineage.audit import audit, findings
 from keylineage.clean import UNREAD_FILES, PlanError, plan
 from keylineage.cli import main
 from keylineage.model import MARKER_KEY
-from keylineage.readers import cpp
+from keylineage.readers import cpp, shell
 from keylineage.scan import scan
 from keylineage.unbind import patch
+from keylineage.walk import MAX_FILE_BYTES
 
 HELM_DEPLOYMENT = """{{- if .Values.enabled }}
 apiVersion: apps/v1
@@ -332,6 +333,109 @@ def test_unread_code_blocks_bound_not_named_and_unbind_while_non_store_language_
     py_gaps = {(g["kind"], g["node"]) for g in py_doc["gaps"]}
     assert ("file-not-read", "aws-sm:prod/my") in py_gaps
     assert ("file-not-read", "aws-sm:prod/orphan") in py_gaps
+
+
+def _vault_probe(path: str) -> dict:
+    return {
+        "kind": "vault-kv",
+        "file": "vault.json",
+        "server": "dev",
+        "complete": True,
+        "mounts": [
+            {
+                "mount": "secret",
+                "version": "2",
+                "folders": [
+                    {"path": "", "outcome": "listed"},
+                    {"path": "app/", "outcome": "listed"},
+                ],
+                "secrets": [{"path": path, "credential": ""}],
+            }
+        ],
+    }
+
+
+STORE_READS = (
+    "aws secretsmanager get-secret-value --secret-id prod/api\nvault kv get -mount=secret app/db\n"
+)
+STORE_ENTRIES = ("aws-sm:prod/api", "vault:[secret]app/db")
+
+
+def _store_entry_gaps(doc: dict) -> dict[str, str]:
+    return {g["node"]: g["kind"] for g in doc["gaps"] if g["node"] in STORE_ENTRIES}
+
+
+@pytest.mark.parametrize(
+    "note", ["too-large", "not-utf8", "symlink-not-followed", "unreadable", "shell-partly-parsed"]
+)
+def test_a_shell_script_not_read_in_full_leaves_the_store_entries_it_may_read_not_known(
+    tmp_path: Path, note: str
+):
+    """The shell reader reads store entries, and `written.read` finds an address in any file, so a script not
+    read, or one whose read was lost to a syntax error, leaves AWS and Vault entries "not known", not dead."""
+    root = Path(write_tree(tmp_path / "tree", {"README.md": "x\n"}))
+    script = root / "deploy.sh"
+    if note == "too-large":
+        script.write_text(STORE_READS + "#" * (MAX_FILE_BYTES + 16) + "\n")
+    elif note == "not-utf8":
+        script.write_bytes(b"# caf\xe9\n" + STORE_READS.encode())
+    elif note == "symlink-not-followed":
+        outside = tmp_path / "outside.sh"
+        outside.write_text(STORE_READS)
+        script.symlink_to(outside)
+    elif note == "unreadable":
+        script.write_text(STORE_READS)
+        script.chmod(0)
+    else:
+        # The arithmetic left open swallows the function that holds both reads.
+        script.write_text("echo $(( \nf() {\n" + STORE_READS + "}\n")
+    probes = [_aws_probe("prod/api"), _vault_probe("app/db")]
+    try:
+        doc = scan(str(root), probes=probes)
+    finally:
+        if note == "unreadable":
+            script.chmod(0o644)
+    assert [(n["file"], n["kind"]) for n in doc["notes"]] == [("deploy.sh", note)]
+    assert _store_entry_gaps(doc) == dict.fromkeys(STORE_ENTRIES, "file-not-read")
+    assert "0 dead candidates" in audit(doc)
+
+    # Read in full, the same script reads both entries, so neither is a gap.
+    script.unlink()
+    script.write_text(STORE_READS)
+    assert _store_entry_gaps(scan(str(root), probes=probes)) == {}
+
+
+def test_a_shell_script_never_parsed_leaves_the_store_entries_it_may_read_not_known(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(shell, "_on_own_stack", lambda size, work: False)
+    doc = scan(
+        write_tree(tmp_path, {"deploy.sh": STORE_READS}),
+        probes=[_aws_probe("prod/api"), _vault_probe("app/db")],
+    )
+    assert [n["kind"] for n in doc["notes"]] == ["shell-not-parsed"]
+    assert _store_entry_gaps(doc) == dict.fromkeys(STORE_ENTRIES, "file-not-read")
+
+
+@pytest.mark.parametrize("rel", ["main.go", "src/main.rs", "Main.java"])
+def test_a_go_rust_or_java_file_not_read_leaves_the_store_entries_it_may_name_not_known(
+    tmp_path: Path, rel: str
+):
+    """`written.read` finds an ARN in a Go, Rust or Java file as in any other, so one that could not be read at
+    all leaves the store entries "not known". A partly parsed one does not (it is pinned above): its text was read."""
+    arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/api-AbCdEf"
+    probes = [_aws_probe("prod/api"), _vault_probe("app/db")]
+    root = Path(write_tree(tmp_path, {"README.md": "x\n"}))
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / rel).write_bytes(b"// caf\xe9\n// " + arn.encode() + b"\n")
+    doc = scan(str(root), probes=probes)
+    assert [(n["file"], n["kind"]) for n in doc["notes"]] == [(rel, "not-utf8")]
+    assert _store_entry_gaps(doc) == dict.fromkeys(STORE_ENTRIES, "file-not-read")
+
+    (root / rel).write_text("// " + arn + "\n")
+    assert _store_entry_gaps(scan(str(root), probes=probes)) == {
+        "vault:[secret]app/db": "no-reference-read"
+    }
 
 
 def test_unparsed_k8s_template_downgrades_no_consumer_read_and_prevents_only_dead_cascade(
