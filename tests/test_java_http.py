@@ -613,6 +613,8 @@ class Custody {{
         HttpRequest.newBuilder().uri(URI.create("https://h.example.com" + TOKEN)).header("X-Api-Key", key).build();
         String TOKEN_URL = "https://api.example.com/{SECRET}/%s";
         HttpRequest.newBuilder().uri(URI.create(String.format(TOKEN_URL, "x"))).header("X-Api-Key", key).build();
+        String v = String.format("https://api.example.com/v15/%s", "orders");
+        HttpRequest.newBuilder(URI.create(v)).header("X-Api-Key", key).build();
     }}
 }}
 """
@@ -634,6 +636,8 @@ def test_what_a_name_or_a_format_holds_is_never_part_of_an_endpoint_or_its_evide
         # Text that looks like no key is kept out all the same: by where it came from, not by its look.
         ("endpoint:GET:api.example.com/v13/{}", 30, "HttpRequest(header X-Api-Key)"),
         ("endpoint:GET:api.example.com/v14/{}", 31, "HttpRequest(header X-Api-Key)"),
+        # A local given a format: its argument stays a computed part, however plain it looks.
+        ("endpoint:GET:api.example.com/v15/{}", 45, "HttpRequest(header X-Api-Key)"),
         ("endpoint:GET:api.example.com/v2/{}", 16, "HttpRequest(header X-Api-Key)"),
         ("endpoint:GET:api.example.com/v3/{}", 18, "HttpRequest(header X-Api-Key)"),
         ("endpoint:GET:api.example.com/v4/{}", 17, "HttpRequest(header X-Api-Key)"),
