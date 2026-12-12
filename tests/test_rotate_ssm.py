@@ -1030,8 +1030,14 @@ def test_an_aws_probe_keeps_aws_ca_bundle_and_a_plan_does_not(tmp_path, monkeypa
 
     monkeypatch.setattr(probe, "run_tool", run)
     monkeypatch.delenv("AWS_PROFILE", raising=False)
-    monkeypatch.setenv("AWS_CA_BUNDLE", "/etc/proxy/ca.pem")
+    monkeypatch.delenv("AWS_CA_BUNDLE", raising=False)
     argv = ["probe", "aws-secrets", "--region", "us-east-1", "--pause", "0", "--out", str(tmp_path / "p.json")]  # fmt: skip
+    # No CA in the shell, none in the profile: nothing is said of one.
+    assert main(argv) == 0
+    assert "note: aws trusted" not in capsys.readouterr().out
+    assert [c[-1] for c in asked if c[1:3] == ("configure", "get")][-1] == "ca_bundle"
+    asked.clear()
+    monkeypatch.setenv("AWS_CA_BUNDLE", "/etc/proxy/ca.pem")
     assert main(argv) == 0
     assert "note: aws trusted the CA bundle in AWS_CA_BUNDLE, as behind" in capsys.readouterr().out
     # Given in this shell, the profile's is not asked: the shell's is the one the tool trusts.
