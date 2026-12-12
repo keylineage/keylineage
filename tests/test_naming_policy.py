@@ -242,3 +242,11 @@ def test_default_policy_matches_empty_naming_table():
     assert policy.separator == "__"
     assert policy.default_schema == Schema(("provider", "instance", "role"), ("sub_category",))
     assert policy.raw_toml == "[naming]\n"
+
+
+def test_a_key_rule_value_that_is_no_segment_is_refused_when_the_policy_is_read():
+    # `role = "9lives"` was only refused by `naming check`, naming no key (keylineage#86, item 15).
+    with pytest.raises(PolicyError, match=r"^\[naming\.keys\.'OLD_KEY'\] role: segment '9lives'"):
+        load_policy_bytes(
+            b'[naming]\n[naming.keys."OLD_KEY"]\nprovider = "openai"\nrole = "9lives"\n'
+        )
