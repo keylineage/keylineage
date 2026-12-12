@@ -740,11 +740,12 @@ def _can_write(path: str) -> None:
     os.close(descriptor)
 
 
-def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str, ...]) -> None:
+def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str, ...]) -> str:
     """Refuse an aws probe before its first aws command where this shell or the profile names an endpoint.
 
     The probe's aws goes to AWS's own endpoint (`http.aws_environment`): where its user names a stand-in, AWS itself
-    is not asked unawares (`http.aws_place_refusal`).
+    is not asked unawares (`http.aws_place_refusal`). A CA bundle refuses no probe, which sends and reads no value:
+    the line returned says the probe trusts one, for the summary; empty where it trusts none.
     """
     if profile and (not aws_probe.PROFILE.fullmatch(profile) or profile.startswith("-")):
         raise ValueError("profile must be a plain profile name")
@@ -760,10 +761,26 @@ def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str,
         first = next(iter(error.strip().splitlines()), "")
         return code, out.decode("utf-8", "replace").strip(), bounded(first) or f"exit code {code}"
 
-    refused = http.aws_place_refusal([profile], ask, os.environ, services)
+    refused = http.aws_place_refusal([profile], ask, os.environ, services, values=False)
     # No aws command runs where aws is missing: the probe says so itself, in its record, as every other tool's does.
     if refused and not missing:
         raise ValueError(refused)
+    if refused:
+        return ""
+    if os.environ.get(http.AWS_CA):
+        given = f"the CA bundle in {http.AWS_CA}"
+    else:
+        setting, _ = http.AWS_CA_SETTING
+        code, said, _ = ask(profile, setting)
+        # A question with no plain answer names no CA here: it refuses nothing, and no line is written.
+        if code != 0 or not said:
+            return ""
+        which = f"the aws profile {profile}" if profile else "the aws profile this shell selects"
+        given = f"the CA bundle {which} names ({setting})"
+    return (
+        f"note: aws trusted {given}, as behind a proxy that intercepts TLS: whoever holds that CA "
+        "could read what this probe lists, and change it. No value was sent or read.\n"
+    )
 
 
 def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict, str]:
@@ -775,7 +792,7 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
     if args.what == aws_reads.KIND:
         pause = aws_reads.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         profile, chosen = _aws_profile(args)
-        _aws_place(profile, run_tool, ("CLOUDTRAIL", "EC2", "STS"))
+        trusted = _aws_place(profile, run_tool, ("CLOUDTRAIL", "EC2", "STS"))
         regions = aws_probe.enabled_regions(profile, run_tool) if args.all_regions else args.region
         if not regions:
             raise ValueError(
@@ -791,7 +808,7 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
             args.max_events,
             pause,
         ) | {"profile_from": chosen}
-        shown = aws_reads.summary(document)
+        shown = aws_reads.summary(document) + trusted
     elif args.what == vault_audit.KIND:
         if not args.log:
             raise ValueError("vault-audit reads the log a file audit device wrote: give --log FILE")
@@ -830,12 +847,12 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
     elif args.what == aws_probe.KIND:
         pause = aws_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         profile, chosen = _aws_profile(args)
-        _aws_place(profile, run_tool, ("EC2", "SECRETS_MANAGER", "SSM", "STS"))
+        trusted = _aws_place(profile, run_tool, ("EC2", "SECRETS_MANAGER", "SSM", "STS"))
         regions = aws_probe.enabled_regions(profile, run_tool) if args.all_regions else args.region
         document = aws_probe.probe_aws(profile, regions, run_tool, now, time.sleep, pause) | {
             "profile_from": chosen
         }
-        shown = aws_probe.summary(document)
+        shown = aws_probe.summary(document) + trusted
     elif args.what == github_probe.KIND:
         pause = github_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         bound = (
