@@ -13,7 +13,10 @@ Three things are read, all from the syntax tree and never by running anything:
 - **Settings classes.** A class of the file that inherits from pydantic's `BaseSettings` reads
   each of its fields from the environment, under the name the class's own rule gives: a prefix,
   an alias, any letter case unless it says otherwise, and the fields of a model of the file
-  under a nested delimiter. `settings.field` is then followed like any other read.
+  under a nested delimiter, however its type is written (`"Db"`, `Optional[Db]`, `Db | None`).
+  A field that may hold a model the file does not write out, such as one imported from another
+  file, is unresolved: the names below its delimiter are not known here. `settings.field` is
+  then followed like any other read.
 - **A client's own default.** A known client made with no key reads one from the environment
   by a name its library fixes (`OpenAI()` reads `OPENAI_API_KEY`).
 
@@ -28,6 +31,7 @@ A file the parser refuses, or nests too deeply to parse, is noted and skipped.
 from __future__ import annotations
 
 import ast
+import builtins
 import ipaddress
 import re
 import string
@@ -92,6 +96,14 @@ MAX_DOTTED = 12
 MAX_NESTED = 3  # how many models deep the names under a nested delimiter are written out
 # What a `model_config` may be called as, to be read from its keywords: any other call is not written out.
 CONFIG_MAKERS = frozenset({"SettingsConfigDict", "ConfigDict", "dict"})
+# What a field's type is written inside of, and is still that type: the first argument of `Annotated`, each of
+# `Union`, and the one of `Optional` and `Final`.
+TYPE_WRAPPERS = frozenset({"Optional", "Annotated", "Union", "Final"})
+# The packages, besides the standard library, whose types a field may hold that are never a model with fields of
+# its own: pydantic's own types (`SecretStr`, `HttpUrl`, ...) and what typing is extended by.
+NO_MODELS = frozenset(
+    {"pydantic", "pydantic_settings", "pydantic_core", "typing_extensions", "annotated_types"}
+)
 _MAX_HOPS = 50  # how far a name or an expression is followed through other expressions before it is called unresolved
 # What a `model_config` may be called as, to be read from its keywords: any other call is not written out.
 CONFIG_MAKERS = frozenset({"SettingsConfigDict", "ConfigDict", "dict"})
@@ -690,6 +702,9 @@ class _File:
         self.models: dict[
             str, _Model
         ] = {}  # the pydantic models written at the top of the file, by name
+        self.classes: dict[
+            str, ast.ClassDef
+        ] = {}  # every class written once at the top of the file, a model or not, by name
         self.returns: dict[
             str, ast.expr
         ] = {}  # by function at the top of the file: what it says it returns
@@ -3244,8 +3259,9 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
 # when `env_prefix_target` says so; a field without one, or any field when the class validates by name, is read under
 # the prefix and its own name. Names are compared in lower case unless `case_sensitive` is set. With a nested
 # delimiter, a field that is a model is also read one name for each field of that model (`sources/providers/env.py`,
-# `explode_env_vars`). In pydantic 1 (`env_settings.py`, `Config.prepare_field`) a field is read under what `env`
-# names, without the prefix, and otherwise under the prefix and its own name; an alias changes nothing.
+# `explode_env_vars`), and one that may be one of several, for each field of each (`next_field`). In pydantic 1
+# (`env_settings.py`, `Config.prepare_field`) a field is read under what `env` names, without the prefix, and
+# otherwise under the prefix and its own name; an alias changes nothing.
 
 
 class _Field:
@@ -3401,6 +3417,7 @@ def _find_models(f: _File, visited: list[tuple[ast.AST, _Scope]], module: _Scope
         for node, scope in visited
         if isinstance(node, ast.ClassDef) and scope is module and node.name in module.once
     ]
+    f.classes = {node.name: node for node in classes}
     for node in sorted(classes, key=lambda found: found.lineno):
         version, parent = -1, None
         for base in node.bases:
@@ -3536,26 +3553,87 @@ def _settings_read(f: _File, at: ast.AST, shown: str, name: str, any_case: bool)
     return [read]
 
 
-def _model_in(f: _File, annotation: ast.expr | None) -> _Model | None:
-    """The model of this file an annotation names: itself, or inside `Optional[...]`, `Annotated[...]` or `... | None`."""
-    for _ in range(MAX_HOPS):
-        if isinstance(annotation, ast.Subscript) and f.dotted(annotation.value).rsplit(".", 1)[
-            -1
-        ] in ("Optional", "Annotated"):
-            annotation = (
-                annotation.slice.elts[0]
-                if isinstance(annotation.slice, ast.Tuple) and annotation.slice.elts
-                else annotation.slice
+def _imported_may_be_model(f: _File, name: str) -> bool | None:
+    """Whether a name the top of the file imports may be a model. None when the top of the file does not import it.
+
+    It may not when it comes from the standard library or a package of `NO_MODELS`, and otherwise it may: from
+    another file of the repository, most likely.
+    """
+    origin = f.imported[name][0] if name in f.imported else f.imports.get(name)
+    if origin is None:
+        return None
+    return origin.split(".", 1)[0] not in sys.stdlib_module_names | NO_MODELS
+
+
+def _models_in(f: _File, annotation: ast.expr | None, hops: int = 0) -> tuple[list[_Model], bool]:
+    """The models of this file a field's type names, and whether it may also hold a model that is not one of them.
+
+    The type is looked into through each of `TYPE_WRAPPERS`, through `... | ...`, through a type written as text
+    (`"Db"`, as a forward reference is) and through a name the top of the file gives a type once (`Db2 = Db`).
+    `Page[Db]` is `Page`: a generic model is the model it is written with. What else it may hold that is a model is
+    a type imported from anywhere but the standard library and `NO_MODELS`; a class of the file that is not a model
+    but has a base that may be one, or that a decorator of pydantic's makes a dataclass; any other name the file
+    does not say is a builtin; and a type written more deeply than `MAX_HOPS` is followed.
+    """
+    models: list[_Model] = []
+    maybe = False
+    work: list[tuple[ast.expr | None, int]] = [(annotation, hops)]
+    while work:
+        node, depth = work.pop()
+        if node is None or (isinstance(node, ast.Constant) and not isinstance(node.value, str)):
+            continue  # `None`, or `...` in `Annotated`'s place: no type at all
+        if depth > MAX_HOPS:
+            maybe = True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                work.append((ast.parse(node.value.strip(), mode="eval").body, depth + 1))
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                maybe = True
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            work += [(node.left, depth + 1), (node.right, depth + 1)]
+        elif isinstance(node, ast.Subscript):
+            head = f.dotted(node.value).rsplit(".", 1)[-1]
+            inner = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            work += (
+                [(one, depth + 1) for one in inner[: 1 if head == "Annotated" else None]]
+                if head in TYPE_WRAPPERS
+                else [(node.value, depth + 1)]
             )
-        elif (
-            isinstance(annotation, ast.BinOp)
-            and isinstance(annotation.op, ast.BitOr)
-            and (_is_none(annotation.left) or _is_none(annotation.right))
-        ):
-            annotation = annotation.right if _is_none(annotation.left) else annotation.left
+        elif isinstance(node, ast.Name) and node.id in f.models:
+            models += [f.models[node.id]] if f.models[node.id] not in models else []
+        elif isinstance(node, ast.Name) and node.id in f.classes:
+            made = f.classes[node.id]
+            maybe |= any(
+                f.dotted(one.func if isinstance(one, ast.Call) else one).startswith("pydantic.")
+                for one in made.decorator_list
+            )
+            for base in made.bases:
+                above, may = _models_in(f, base, depth + 1)
+                maybe |= bool(above) or may
+        elif isinstance(node, ast.Name | ast.Attribute):
+            root: ast.expr = node
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            name = root.id if isinstance(root, ast.Name) else ""
+            imported = _imported_may_be_model(f, name) if name else True
+            given = f.module.bound.get(name) if node is root else None
+            if imported is not None:
+                maybe |= imported
+            elif given is not None:
+                work.append((given, depth + 1))  # a name the top of the file gives a type once
+            else:
+                # Bound at the top of the file in a way that is not followed, or not bound there and not a builtin
+                # (a `from ... import *`, or a class written inside the settings class): it may be a model.
+                maybe |= name in f.module.bound or not hasattr(builtins, name)
         else:
-            break
-    return f.models.get(annotation.id) if isinstance(annotation, ast.Name) else None
+            maybe = True  # a call, or anything else a type is not written as
+    return models, maybe
+
+
+def _model_in(f: _File, annotation: ast.expr | None) -> _Model | None:
+    """The one model of this file an annotation names, as `_models_in` finds it, when it may hold no other model."""
+    models, maybe = _models_in(f, annotation)
+    return models[0] if len(models) == 1 and not maybe else None
 
 
 def _nested(
@@ -3568,17 +3646,31 @@ def _nested(
     any_case: bool,
     levels: int,
 ) -> None:
-    """A field that holds a model of this file: each field of that model is read under the name above it, the delimiter and its own."""
-    inner = _model_in(f, annotation) if levels else None
-    for field in inner.fields.values() if inner is not None else ():
-        path = f"{shown}.{field.name}"
-        if _aliases(f, field.maker, 2) != []:
-            f.unresolved(at, READER_SETTINGS, "the name is computed", path)
-            continue
-        names = [f"{name}{delimiter}{field.name}" for name in above]
-        for name in names:
-            _settings_read(f, at, path, name, any_case)
-        _nested(f, at, path, names, field.annotation, delimiter, any_case, levels - 1)
+    """A field that holds a model of this file: each field of that model is read under the name above it, the delimiter and its own.
+
+    A field that may hold a model this file does not write out (one imported from another file, say) is unresolved:
+    the names it is read under below the delimiter are not known here, and a binding of one is not passed over in silence.
+    """
+    if not levels:
+        return
+    models, maybe = _models_in(f, annotation)
+    if maybe:
+        f.unresolved(
+            at,
+            READER_SETTINGS,
+            "the names it is read under below the nested delimiter are not written out",
+            shown,
+        )
+    for inner in models:
+        for field in inner.fields.values():
+            path = f"{shown}.{field.name}"
+            if _aliases(f, field.maker, 2) != []:
+                f.unresolved(at, READER_SETTINGS, "the name is computed", path)
+                continue
+            names = [f"{name}{delimiter}{field.name}" for name in above]
+            for name in names:
+                _settings_read(f, at, path, name, any_case)
+            _nested(f, at, path, names, field.annotation, delimiter, any_case, levels - 1)
 
 
 def _read_settings(f: _File) -> None:
