@@ -1835,8 +1835,15 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('item35: clean plan accepts --accept-unread for unchosen entry', 'src/keylineage/clean.py', '    for entry in accepted_unread:\n        if entry not in entries:', '    for entry in ():\n        if entry not in entries:'),
     ('item35: clean plan omits accept_unread from plan hash inputs', 'src/keylineage/clean.py', '        ("accept_unread", ", ".join(accepted_unread)),\n', ''),
     ('item35: a C or C++ file that lost a read silences the clouds', 'src/keylineage/link.py', '        "cpp-partly-parsed",\n        "cpp-not-parsed",\n    }', '        "cpp-not-parsed",\n    }'),
-    ('item35: a C or C++ file never parsed leaves the clouds dead', 'src/keylineage/link.py', '"javascript-not-parsed", "cpp-not-parsed"}\n)', '"javascript-not-parsed"}\n)'),
-    ('item35: an unopened C or C++ file silences GitHub Actions', 'src/keylineage/link.py', '        elif is_python(rel) or is_javascript(rel) or is_c_family(rel):', '        elif is_python(rel) or is_javascript(rel):'),
+    ('item35: a C or C++ file never parsed leaves the clouds dead', 'src/keylineage/link.py', '        "cpp-not-parsed",\n        "shell-partly-parsed",', '        "shell-partly-parsed",'),
+    ('item35: an unopened C or C++ file silences GitHub Actions', 'src/keylineage/link.py', '            or is_javascript(rel)\n            or is_c_family(rel)\n', '            or is_javascript(rel)\n'),
+    # A shell, Go, Rust or Java file not read in full leaves the store entries it may read not known
+    ('unread code: a partly parsed shell script leaves the clouds dead', 'src/keylineage/link.py', '        "shell-partly-parsed",\n        "shell-not-parsed",\n    }\n)', '        "shell-not-parsed",\n    }\n)'),
+    ('unread code: a shell script never parsed leaves the clouds dead', 'src/keylineage/link.py', '        "shell-not-parsed",\n    }\n)', '    }\n)'),
+    ('unread code: an unopened shell file leaves the clouds dead', 'src/keylineage/link.py', 'in any file.\n            code_repo_files[repo].add(rel)\n            for k in _CLOUD_STORES:', 'in any file.\n            code_repo_files[repo].add(rel)\n            for k in (() if is_shell(rel) else _CLOUD_STORES):'),
+    ('unread code: an unopened Go file leaves the clouds dead', 'src/keylineage/link.py', 'in any file.\n            code_repo_files[repo].add(rel)\n            for k in _CLOUD_STORES:', 'in any file.\n            code_repo_files[repo].add(rel)\n            for k in (() if is_go(rel) else _CLOUD_STORES):'),
+    ('unread code: an unopened Rust file leaves the clouds dead', 'src/keylineage/link.py', 'in any file.\n            code_repo_files[repo].add(rel)\n            for k in _CLOUD_STORES:', 'in any file.\n            code_repo_files[repo].add(rel)\n            for k in (() if is_rust(rel) else _CLOUD_STORES):'),
+    ('unread code: an unopened Java file leaves the clouds dead', 'src/keylineage/link.py', 'in any file.\n            code_repo_files[repo].add(rel)\n            for k in _CLOUD_STORES:', 'in any file.\n            code_repo_files[repo].add(rel)\n            for k in (() if is_java(rel) else _CLOUD_STORES):'),
     # C and C++ (item 34)
     ('cpp: a .cpp file is not routed', 'src/keylineage/walk.py', '        or ext in CODE_EXTS | SHELL_EXTS | C_FAMILY_EXTS\n', '        or ext in CODE_EXTS | SHELL_EXTS\n'),
     ('cpp: an extension is taken in any case', 'src/keylineage/walk.py', '    return posixpath.splitext(rel)[1] in C_FAMILY_EXTS', '    return posixpath.splitext(rel)[1].lower() in C_FAMILY_EXTS'),

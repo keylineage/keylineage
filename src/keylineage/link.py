@@ -175,9 +175,20 @@ _CODE_NOTES = frozenset(
         "cpp-not-parsed",
     }
 )
-# C and C++ read the AWS and Azure SDKs' stores too; a partly parsed C or C++ file is noted only for a lost environment read
+# The notes of a code reader that reads store entries from the syntax tree, so what it did not parse may hold a store
+# read. C and C++ read the AWS and Azure SDKs' stores too; a partly parsed C or C++ file is noted only for a lost
+# environment read. The shell reader reads every cloud store's command line (`aws secretsmanager get-secret-value`,
+# `vault kv get`, ...), so the read lost to a syntax error is a store's. The Go, Rust and Java readers read no store
+# from the tree: what they did not parse still went through `written.read`, which reads the whole text.
 _CODE_STORE_NOTES = frozenset(
-    {"python-not-parsed", "javascript-partly-parsed", "javascript-not-parsed", "cpp-not-parsed"}
+    {
+        "python-not-parsed",
+        "javascript-partly-parsed",
+        "javascript-not-parsed",
+        "cpp-not-parsed",
+        "shell-partly-parsed",
+        "shell-not-parsed",
+    }
 )
 _CONFIG_NOTES = frozenset(
     {
@@ -3323,12 +3334,20 @@ def _unread_scopes(
             code_repo_files[repo].add(rel)
             for k in _CLOUD_STORES:
                 store_files[k].add(rel)
-        elif is_python(rel) or is_javascript(rel) or is_c_family(rel):
+        elif (
+            is_python(rel)
+            or is_javascript(rel)
+            or is_c_family(rel)
+            or is_rust(rel)
+            or is_go(rel)
+            or is_java(rel)
+            or is_shell(rel)
+        ):
+            # A code file not read at all (too large, not UTF-8, a link, unreadable): its reader never saw it, and
+            # neither did `written.read`, which finds an ARN, a vault path or a Key Vault URI in any file.
             code_repo_files[repo].add(rel)
             for k in _CLOUD_STORES:
                 store_files[k].add(rel)
-        elif is_rust(rel) or is_go(rel) or is_java(rel) or is_shell(rel):
-            code_repo_files[repo].add(rel)
         elif terraform.is_terraform(rel) or terraform.is_tfvars(rel):
             for k in _ALL_STORES:
                 store_files[k].add(rel)
