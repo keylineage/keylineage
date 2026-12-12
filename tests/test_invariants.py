@@ -52,7 +52,7 @@ ID_GRAMMAR = {
     "host": re.compile(r"host:[a-z0-9.-]+"),
     "endpoint": re.compile(r"endpoint:(?:[A-Z]+|\*):[a-z0-9.-]+/[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]*"),
     "operation": re.compile(
-        r"operation:[a-z0-9.-]+:[A-Za-z_][A-Za-z0-9_.]*(?:\(\$[A-Za-z_][A-Za-z0-9_]*\))?"
+        r"operation:[a-z0-9.-]+:(?:[A-Za-z_][A-Za-z0-9_.]*|\*)(?:\(\$[A-Za-z_][A-Za-z0-9_]*\))?"
     ),
     "pinecone-index": re.compile(r"pinecone-index:(?:name:)?[a-z0-9.-]+"),
     "entra-app": re.compile(r"entra-app:[A-Za-z0-9_.-]+"),
