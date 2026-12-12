@@ -26,6 +26,15 @@ What each call takes was read in each library's own documentation on 2026-12-12:
   through a variable or a field given once, a string constant, `+`, `String.format` and
   `.formatted` (`%s`), `.concat`, `.trim()`, `.strip()` and `Objects.requireNonNull`.
   Where each goes, and what is not followed, is said by `http_sent`.
+- **What a name holds is not shown.** Text found through a variable, a field or a constant, and
+  what a format's `%s` or a `concat` is given, is a named piece (`http_sent`): it starts a URL only
+  where it is the URL's first piece (a base URL kept in a constant), and anywhere else is a computed
+  part of the path. A Spring base URL is put in front of a path only when it is such a start, then
+  text. A method is named only when it is one (`GET`, ... `OPTIONS`), and a header only when its
+  name is a header's (letters, digits and hyphens); anything else a constant holds is not shown.
+- **Bounds.** A key is followed through at most MAX_HOPS names; a value, or what it is made from,
+  is taken apart at most MAX_NEST deep, and only once for each way it is reached; one of more than
+  MAX_PIECES pieces is computed.
 
 Not read: an interceptor or filter that adds a header, an `HttpHeaders` given from elsewhere (its
 headers are listed as unknown), and `RequestEntity`.
@@ -40,7 +49,7 @@ from dataclasses import dataclass, field, replace
 from tree_sitter import Node as Syntax
 
 from ..model import Facts, Unresolved, bounded
-from .http_sent import OTHER, Piece, send
+from .http_sent import METHODS, OTHER, Piece, send
 from .python import _ENV_NAME, is_key_header
 
 READER_KEY = "java.key-sent"
@@ -48,6 +57,7 @@ MAX_HOPS = 6  # how many names a value is followed through
 MAX_NEST = 64  # how deep one value is taken apart
 MAX_LINKS = 256  # how many calls of one chain are read
 MAX_SCAN = 100_000  # how many nodes of one method or class are read for its names
+MAX_PIECES = 64  # how many pieces one value may have: one with more is computed
 # what holds the names a method's own code gives: its body, apart from a class declared in it
 CALLABLES = frozenset(
     {
@@ -98,6 +108,8 @@ REST = {
 # what leaves a string as it was, to follow a key through
 SAME = frozenset({"trim", "strip", "toString", "intern"})
 _TEMPLATE = re.compile(r"\{[^{}]*\}")
+# a header's name: a token of letters, digits and hyphens (a constant holding anything else names no header)
+_HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}")
 # a conversion of `String.format`: what is between `%` and its letter (a flag, a width, a position), and the letter
 _CONVERSION = re.compile(r"%([^a-zA-Z%]{0,32})([a-zA-Z%])")
 
@@ -150,6 +162,18 @@ def _chain(node: Syntax) -> tuple[Syntax, list[Syntax]]:
         links.append(node)
         node = node.child_by_field_name("object")  # type: ignore[assignment]
     return node, links[::-1]
+
+
+def _named(pieces: list[Piece]) -> list[Piece]:
+    """Pieces found through a name, or given to a format: their text is not written where they are used."""
+    return [("named", written) if kind == "text" else (kind, written) for kind, written in pieces]
+
+
+def _written(pieces: list[Piece] | tuple[Piece, ...]) -> str | None:
+    """The text of pieces that are all text, written or found through a name; None when a piece is computed or read."""
+    if any(kind not in ("text", "named") for kind, _ in pieces):
+        return None
+    return "".join(written for _, written in pieces)
 
 
 @dataclass(frozen=True)
@@ -210,6 +234,7 @@ class Source:
     okhttp: bool
     value_reads: Callable[[Syntax], list[str] | None]
     _names: dict[int, _Names] = field(default_factory=dict)
+    _pieced: dict[tuple[int, int, int], tuple[Piece, ...]] = field(default_factory=dict)
 
     # --- names ----------------------------------------------------------------------------------
 
@@ -369,9 +394,28 @@ class Source:
     # --- values ---------------------------------------------------------------------------------
 
     def _pieces(self, node: Syntax | None, hops: int = 0, depth: int = 0) -> list[Piece]:
-        """A string as the code puts it together, in pieces (`http_sent`)."""
+        """A string as the code puts it together, in pieces (`http_sent`).
+
+        Each value is taken apart once for each way it is reached (kept by its node, its hops and
+        its depth), so a value built from another many times over costs no more than the nodes it
+        has; one of more than MAX_PIECES pieces is computed.
+        """
         if node is None or depth > MAX_NEST:
             return [OTHER]
+        key = (node.id, hops, depth)
+        known = self._pieced.get(key)
+        if known is None:
+            # An empty piece says nothing, and would let a named piece after it start the URL.
+            found = [
+                piece
+                for piece in self._pieces_of(node, hops, depth)
+                if piece[1] or piece[0] in ("read", "other")
+            ]
+            known = tuple(found) if len(found) <= MAX_PIECES else (OTHER,)
+            self._pieced[key] = known
+        return list(known)
+
+    def _pieces_of(self, node: Syntax, hops: int, depth: int) -> list[Piece]:
         written = _string(node)
         if written is not None:
             return [("text", written)]
@@ -404,7 +448,7 @@ class Source:
         if kind == "reads" and found:
             return [("read", name) for name in found]  # type: ignore[attr-defined]
         if kind == "given" and hops < MAX_HOPS:
-            return self._pieces(found, hops + 1, depth + 1)  # type: ignore[arg-type]
+            return _named(self._pieces(found, hops + 1, depth + 1))  # type: ignore[arg-type]
         return [OTHER]
 
     def _call(self, node: Syntax, hops: int, depth: int) -> list[Piece]:
@@ -429,7 +473,9 @@ class Source:
         if name in SAME and not given and target is not None:
             return self._pieces(target, hops, depth + 1)
         if name == "concat" and len(given) == 1 and target is not None:
-            return self._pieces(target, hops, depth + 1) + self._pieces(given[0], hops, depth + 1)
+            return self._pieces(target, hops, depth + 1) + _named(
+                self._pieces(given[0], hops, depth + 1)
+            )
         if held in ("Objects", "java.util.Objects") and name == "requireNonNull" and given:
             return self._pieces(given[0], hops, depth + 1)
         if (held in ("URI", "java.net.URI") and name == "create") or (
@@ -437,8 +483,7 @@ class Source:
         ):
             return self._pieces(given[0], hops, depth + 1) if len(given) == 1 else [OTHER]
         if held in ("String", "java.lang.String") and name == "format" and given:
-            form = self._pieces(given[0], hops, depth + 1)
-            if any(kind != "text" for kind, _ in form) and len(given) > 1:
+            if _written(self._pieces(given[0], hops, depth + 1)) is None and len(given) > 1:
                 return self._format(given[1], given[2:], hops, depth)
             return self._format(given[0], given[1:], hops, depth)
         if name == "formatted" and target is not None:
@@ -446,36 +491,36 @@ class Source:
         return [OTHER]
 
     def _env(self, named: Syntax, hops: int, depth: int) -> list[Piece]:
-        written = self._pieces(named, hops, depth + 1)
-        text = "".join(piece for kind, piece in written if kind == "text")
-        if all(kind == "text" for kind, _ in written) and _ENV_NAME.fullmatch(text):
+        text = _written(self._pieces(named, hops, depth + 1))
+        if text is not None and _ENV_NAME.fullmatch(text):
             return [("read", text)]
         return [OTHER]
 
     def _format(self, form: Syntax, given: list[Syntax], hops: int, depth: int) -> list[Piece]:
-        """`String.format(form, ...)`: each `%s` is the next argument; any other conversion is computed."""
+        """`String.format(form, ...)`: each `%s` is the next argument, as text found through it; any other conversion is computed."""
         written = self._pieces(form, hops, depth + 1)
-        text = "".join(piece for _, piece in written)
+        text = _written(written)
         # A form that is computed, or that names its arguments by position (`%1$s`, `%<s`), is not followed.
-        if any(kind != "text" for kind, _ in written) or any(
+        if text is None or any(
             "$" in found[1] or "<" in found[1] for found in _CONVERSION.finditer(text)
         ):
             return [OTHER]
+        own = "text" if all(kind == "text" for kind, _ in written) else "named"
         pieces: list[Piece] = []
         at, rest = 0, list(given)
         for found in _CONVERSION.finditer(text):
-            pieces.append(("text", text[at : found.start()]))
+            pieces.append((own, text[at : found.start()]))
             at = found.end()
             if found[2] in ("%", "n"):
-                pieces.append(("text", "%" if found[2] == "%" else "\n"))
+                pieces.append((own, "%" if found[2] == "%" else "\n"))
                 continue
             value = rest.pop(0) if rest else None
             pieces.extend(
-                self._pieces(value, hops, depth + 1)
+                _named(self._pieces(value, hops, depth + 1))
                 if found[2] == "s" and not found[1]
                 else [OTHER]
             )
-        pieces.append(("text", text[at:]))
+        pieces.append((own, text[at:]))
         return pieces
 
     def _header_name(self, node: Syntax) -> str | None:
@@ -484,10 +529,8 @@ class Source:
             "HttpHeaders"
         ):
             return HEADER_CONSTANTS.get(_text(node.child_by_field_name("field")))
-        written = self._pieces(node)
-        if all(kind == "text" for kind, _ in written):
-            return "".join(piece for _, piece in written)
-        return None
+        written = _written(self._pieces(node))
+        return written if written is not None and _HEADER_NAME.fullmatch(written) else None
 
     def _basic(
         self, user: Syntax | None, password: Syntax | None
@@ -530,8 +573,10 @@ class Source:
 
     # --- what a value is ------------------------------------------------------------------------
 
-    def _thing(self, node: Syntax, hops: int = 0) -> _Thing | None:
-        """What a value is, with everything the calls on it give it, in order."""
+    def _thing(self, node: Syntax, hops: int = 0, depth: int = 0) -> _Thing | None:
+        """What a value is, with everything the calls on it give it, in order. Nested too deep, nothing."""
+        if depth > MAX_NEST:
+            return None
         root, links = _chain(node)
         made = None
         if root.type == "method_invocation":
@@ -541,7 +586,7 @@ class Source:
         if made is not None:
             links = links[1:]
         else:
-            made = self._start(root, hops)
+            made = self._start(root, hops, depth)
         for link in links:
             if made is None:
                 return None
@@ -565,11 +610,11 @@ class Source:
             )
         return None
 
-    def _start(self, root: Syntax, hops: int) -> _Thing | None:
+    def _start(self, root: Syntax, hops: int, depth: int) -> _Thing | None:
         if root.type == "parenthesized_expression" and root.named_children:
-            return self._thing(root.named_children[0], hops)
+            return self._thing(root.named_children[0], hops, depth + 1)
         if root.type == "object_creation_expression":
-            return self._new(root, hops)
+            return self._new(root, hops, depth)
         if root.type == "identifier":
             kind, found = self._resolve(root, _text(root))
         elif root.type == "field_access" and _text(root.child_by_field_name("object")) == "this":
@@ -581,7 +626,7 @@ class Source:
             made_kind, library = TYPED[found]
             made = _Thing(made_kind, library, opaque=made_kind == "headers")
         elif kind == "given" and hops < MAX_HOPS:
-            made = self._thing(found, hops + 1)  # type: ignore[arg-type]
+            made = self._thing(found, hops + 1, depth + 1)  # type: ignore[arg-type]
         local = self._callable(root)
         if made is None or root.type != "identifier" or local is None:
             return made
@@ -595,7 +640,7 @@ class Source:
                 made = after
         return made
 
-    def _new(self, node: Syntax, hops: int) -> _Thing | None:
+    def _new(self, node: Syntax, hops: int, depth: int) -> _Thing | None:
         kind, given = _type(node.child_by_field_name("type")), _arguments(node)
         if kind == "Request.Builder" and self.okhttp:
             return _Thing("okhttp", "OkHttp Request")
@@ -609,7 +654,7 @@ class Source:
         held = given[1] if len(given) > 1 else given[0]
         if held.type == "null_literal":
             return _Thing("entity")
-        made = self._thing(held, hops + 1) if hops < MAX_HOPS else None
+        made = self._thing(held, hops + 1, depth + 1) if hops < MAX_HOPS else None
         if made is not None and made.kind == "headers":
             return _Thing("entity", headers=made.headers, opaque=made.opaque)
         return _Thing("entity", opaque=len(given) > 1)
@@ -716,18 +761,18 @@ class Source:
         return replace(made, headers=_set(made.headers, auth))
 
     def _method(self, node: Syntax) -> str:
-        """A method as an argument gives it: `HttpMethod.POST`, or a string. `*` when it is computed."""
-        if node.type == "field_access":
-            return _text(node.child_by_field_name("field")).upper()
-        written = self._pieces(node)
-        if all(kind == "text" for kind, _ in written):
-            return "".join(piece for _, piece in written).upper()
-        return "*"
+        """A method as an argument gives it: `HttpMethod.POST`, or a string. `*` when it is computed, or no method."""
+        written = (
+            _text(node.child_by_field_name("field"))
+            if node.type == "field_access"
+            else _written(self._pieces(node))
+        )
+        return written.upper() if written is not None and written.upper() in METHODS else "*"
 
     def _template(self, node: Syntax) -> list[Piece]:
         """A URI template's pieces, each of its variables (`{id}`) a computed part."""
         return [
-            (kind, _TEMPLATE.sub("{}", written)) if kind == "text" else (kind, written)
+            (kind, _TEMPLATE.sub("{}", written)) if kind in ("text", "named") else (kind, written)
             for kind, written in self._pieces(node)
         ]
 
@@ -766,16 +811,17 @@ class Source:
         )
         url, base = made.url, made.base
         how = f"{made.library} {made.method.lower() if made.method != '*' else 'method'}"
+        # A base is put in front of a path as written only when it is all text, or a name's text then text
+        # (as `http_sent.url_of` takes a URL); anything else is joined to the path, piece by piece.
+        first = base[0][0] if base else ""
+        own = first in ("text", "named") and all(kind == "text" for kind, _ in base[1:])  # type: ignore[index]
         if base is None or (
-            url is not None
-            and url[:1]
-            and url[0][0] == "text"
-            and url[0][1].startswith(("http://", "https://"))
+            url and url[0][0] in ("text", "named") and url[0][1].startswith(("http://", "https://"))
         ):
             self._send(at, how, sent, url, None)
         elif url is None:
             self._send(at, how, sent, base, None)
-        elif all(kind == "text" for kind, _ in base):
+        elif own:
             self._send(at, how, sent, url, "".join(written for _, written in base))
         else:
             self._send(at, how, sent, (*base, *url), None)
