@@ -926,6 +926,7 @@ def _merge_facts(target: Facts, source: Facts) -> None:
         target.config_words.setdefault(repository, set()).update(words)
     target.expansions.update(source.expansions)
     target.inherits.update(source.inherits)
+    target.unnamed_secret_reads.update(source.unnamed_secret_reads)
     target.places.update(source.places)
     target.workflow_envs.extend(source.workflow_envs)
     target.workflow_usage.update(source.workflow_usage)

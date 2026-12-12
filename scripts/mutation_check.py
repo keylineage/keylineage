@@ -4460,6 +4460,21 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("skill markdown: the evidence is the whole line, values and all", SCAN, '                        Evidence(rel, line_no, "skill.markdown", bounded(word)),', '                        Evidence(rel, line_no, "skill.markdown", bounded(line)),'),
     ("cluster store: a base two overlays take in is two stores", L, '            if replace(store, unit="") not in [replace(s, unit="") for s in same]:\n', "            if True:\n"),
     ("cluster store: two files that define it alike are one store", L, '            if replace(store, unit="") not in [replace(s, unit="") for s in same]:\n', "            if not same:\n"),
+    # A workflow read that names no one secret may read any of its repository's: none of them is dead.
+    ("actions secrets: a stored secret one may read is still dead", L, '            if may:\n                shown', '            if False:\n                shown'),
+    ("actions secrets: a reusable workflow's is this repository's with no local caller", L, '        if own == repository and (not received or (repository, file) in facts.inherits)', '        if own == repository'),
+    ("actions secrets: one is given every environment's secrets", L, '                        or environment == "*"\n                        or level.casefold() == f"environment {environment}".casefold()\n', '                        or True\n'),
+    ("actions secrets: one is given no environment's secrets", L, '                        or environment == "*"\n                        or level.casefold() == f"environment {environment}".casefold()\n', ''),
+    ("actions secrets: any environment is not any", L, '                        or environment == "*"\n', ''),
+    ("actions secrets: an environment's name is compared in its case", L, '                        or level.casefold() == f"environment {environment}".casefold()\n', '                        or level == f"environment {environment}"\n'),
+    ("actions secrets: a computed environment is taken as one named", GHA, '    if "job" not in context or context["environment"] == "computed":', '    if "job" not in context:'),
+    ("actions secrets: the workflow's env is given no environment's", GHA, '    if "job" not in context or context["environment"] == "computed":', '    if context.get("environment") == "computed":'),
+    ("actions secrets: toJSON(secrets) and secrets[...] are not recorded", GHA, '                    facts.unnamed_secret_reads.add(\n                        (repository, _environment_of(context), rel, line, received)\n                    )\n', ''),
+    ("actions secrets: secrets inherit to another repository is not recorded", GHA, '                facts.unnamed_secret_reads.add((repository, "*", rel, line, received))\n', ''),
+    ("actions secrets: secrets inherit to another repository is given no environment's", GHA, '                facts.unnamed_secret_reads.add((repository, "*", rel, line, received))\n', '                facts.unnamed_secret_reads.add((repository, "", rel, line, received))\n'),
+    ("actions secrets: secrets inherit to another repository is not unresolved", GHA, '            elif called:\n                # A workflow of another repository, which is not read, is given every secret of this one; a job it\n                # runs may name any environment of this repository, and is given that environment\'s secrets too.\n                line = index.line_of(node.start_mark.index)\n                facts.unresolved.add(', '            elif called:\n                # A workflow of another repository, which is not read, is given every secret of this one; a job it\n                # runs may name any environment of this repository, and is given that environment\'s secrets too.\n                line = index.line_of(node.start_mark.index)\n                set().add('),
+    ("actions secrets: secrets inherit with no workflow called reads every secret", GHA, '            elif called:\n', '            else:\n'),
+    ("actions secrets: not merged from a worker", SCAN, '    target.unnamed_secret_reads.update(source.unnamed_secret_reads)\n', ''),
 ]
 
 
