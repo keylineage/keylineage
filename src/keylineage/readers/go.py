@@ -109,6 +109,13 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
     while work:
         node, depth = work.pop()
         if depth > MAX_DEPTH:
+            facts.notes.add(
+                Note(
+                    rel,
+                    "go-partly-parsed",
+                    f"nested deeper than {MAX_DEPTH} levels; what is below that was not read",
+                )
+            )
             continue
         work.extend((child, depth + 1) for child in node.named_children)
         if node.type != "call_expression" or node.has_error:

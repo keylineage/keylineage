@@ -169,6 +169,7 @@ def test_deep_nesting_is_not_walked_past_its_bound(tmp_path):
     deep = "(" * 300 + 'System.getenv("TOO_DEEP")' + ")" * 300
     document = scan(write_tree(tmp_path, {"A.java": f"class A {{ Object k = {deep}; }}\n"}))
     assert reads(document, "java.env-read") == []
+    assert [(n["kind"], n["file"]) for n in document["notes"]] == [("java-partly-parsed", "A.java")]
 
 
 def test_reads_in_a_file_of_its_own_keep_its_line(tmp_path: Path):

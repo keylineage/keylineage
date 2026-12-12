@@ -29,7 +29,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 
 from .copies import label
-from .model import MARKER_KEY, bounded, read_json, texts
+from .model import AWS_SECRET_NAME, MARKER_KEY, bounded, read_json, texts
 from .probe import MAX_OUTPUT_BYTES, NO_ANSWER, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
 
 KIND = "aws-secrets"
@@ -38,7 +38,8 @@ OUTCOMES = ("listed", "not-listed", "not-asked")
 
 PROFILE = re.compile(r"[A-Za-z0-9_.@+=-]{1,64}")
 REGION = re.compile(r"[a-z]{2}(?:-gov|-iso[a-z]?)?-[a-z]+-[0-9]")
-SECRET_NAME = re.compile(r"[A-Za-z0-9/_+=.@][A-Za-z0-9/_+=.@-]{0,511}")
+
+SECRET_NAME = AWS_SECRET_NAME
 ARN = re.compile(
     r"arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]{1,512}"
 )
@@ -87,6 +88,21 @@ def _listing(output: bytes) -> list | None:
     return [] if found is None else found if isinstance(found, list) else None
 
 
+def profile_words(profile: str) -> tuple[str, ...]:
+    """The `aws` words that name a profile: none when none was chosen, so the tool's own credential chain applies.
+
+    An explicit `--profile` makes the tool ignore credentials held in the environment, so one is passed only where
+    the user named one (`--profile`, or `AWS_PROFILE`).
+
+    Args:
+        profile: The chosen profile, or an empty string.
+
+    Returns:
+        `--profile` and the name, or nothing.
+    """
+    return ("--profile", profile) if profile else ()
+
+
 def enabled_regions(profile: str, run: Runner) -> list[str]:
     """Every region the account has enabled, as `ec2 describe-regions` lists them (it lists only those, by default).
 
@@ -97,13 +113,12 @@ def enabled_regions(profile: str, run: Runner) -> list[str]:
     Returns:
         The names of the regions the account has enabled.
     """
-    if not PROFILE.fullmatch(profile) or profile.startswith("-"):
+    if profile and (not PROFILE.fullmatch(profile) or profile.startswith("-")):
         raise ValueError("profile must be a plain profile name")
     code, output, error = run(
         (
             "aws",
-            "--profile",
-            profile,
+            *profile_words(profile),
             "--output",
             "json",
             "ec2",
@@ -144,7 +159,7 @@ def probe_aws(
     Returns:
         The record of what each region answered, and when it was asked.
     """
-    if not PROFILE.fullmatch(profile) or profile.startswith("-"):
+    if profile and (not PROFILE.fullmatch(profile) or profile.startswith("-")):
         raise ValueError("profile must be a plain profile name")
     if not 0 <= pause_seconds <= 3600:
         raise ValueError("pause must be between 0 and 3600 seconds")
@@ -169,7 +184,7 @@ def probe_aws(
         document["complete"] = not document["problems"]
         return document
 
-    base = ("aws", "--profile", profile, "--output", "json")
+    base = ("aws", *profile_words(profile), "--output", "json")
     code, output, error = run((*base, "sts", "get-caller-identity", "--query", "Arn"))
     if code in (127, REFUSED):
         document["problems"].append(not_run("aws", code, error))
@@ -179,13 +194,13 @@ def probe_aws(
     account = ACCOUNT.match(arn)
     if account is None:
         document["problems"].append(
-            f"could not tell who is logged in ({_said(error, code)}); run: aws login, or aws sso login --profile {profile}"
+            f"could not tell who is logged in ({_said(error, code)}); run: aws login, or aws sso login{' --profile ' + profile if profile else ''}"
         )
         return finish()
     document["account"], document["as"] = account[1], bounded(arn)
     chosen = sorted(set(regions))
     if not chosen:
-        code, output, error = run(("aws", "--profile", profile, "configure", "get", "region"))
+        code, output, error = run(("aws", *profile_words(profile), "configure", "get", "region"))
         region = output.decode("utf-8", "replace").strip()
         if code != 0 or not REGION.fullmatch(region):
             document["problems"].append(
@@ -328,7 +343,7 @@ def summary(document: dict) -> str:
     """
     who = f" as {document['as']}" if document["as"] else ""
     lines = [
-        f"{document['profile']} ({document['kind']}, account {document['account'] or 'not known'}){who}: {len(document['regions'])} regions"
+        f"{document['profile'] or 'the environment'} ({document['kind']}, account {document['account'] or 'not known'}){who}: {len(document['regions'])} regions"
     ]
     lines += [f"  problem: {problem}" for problem in document["problems"]]
     for region in document["regions"]:
@@ -383,7 +398,9 @@ def load(path: str) -> dict:
         )
     # The profile goes on a command line again when an entry is removed (`clean.py`): as plain as when it was asked.
     profile = document.get("profile")
-    if not isinstance(profile, str) or not PROFILE.fullmatch(profile) or profile.startswith("-"):
+    if not isinstance(profile, str) or (
+        profile and (not PROFILE.fullmatch(profile) or profile.startswith("-"))
+    ):
         raise ValueError("the probe's profile is not a plain profile name")
     regions = document.get("regions")
     if not (

@@ -294,8 +294,11 @@ def test_a_secret_is_removed_only_from_the_one_region_and_server_its_probe_named
     with pytest.raises(PlanError, match="listed by no probe that says its account and region"):
         plan(graph([AWS], [dead(AWS["id"])]), [AWS["id"]])
     nameless = AWS_STORE | {"attrs": {"region": "eu-west-1", "profile": ""}}
-    with pytest.raises(PlanError, match="did not record the profile and region it asked"):
+    with pytest.raises(PlanError, match=r"ran with no profile .*; probe again with --profile"):
         plan(aws_graph([dead(AWS["id"])], nameless), [AWS["id"]])
+    regionless = AWS_STORE | {"attrs": {"region": "", "profile": "prod"}}
+    with pytest.raises(PlanError, match="did not record the profile and region it asked"):
+        plan(aws_graph([dead(AWS["id"])], regionless), [AWS["id"]])
     # A probe that recorded no address, or (before the namespace was recorded) no namespace: where it asked is not known.
     for unplaced in (
         {"mount": "secret", "kv_version": "2", "namespace": "/"},

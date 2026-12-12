@@ -124,9 +124,15 @@ def _steps(index: _Index, node: dict, number: int, environ: Mapping[str, str] | 
         profile, region, account = (
             str(stores[0].get(field, "")) for field in ("profile", "region", "account")
         )
-        if not profile or not region:
+        if not region or "profile" not in stores[0]:
             raise PlanError(
                 f"{bounded(node['id'])}: its probe did not record the profile and region it asked; probe again"
+            )
+        if not profile:
+            # A probe run with no profile used the shell's own credentials, which a removal cannot name again.
+            raise PlanError(
+                f"{bounded(node['id'])}: its probe ran with no profile (the shell's own credentials), so the removal "
+                "has none to run under; probe again with --profile"
             )
         _plain(
             node,

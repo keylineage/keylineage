@@ -404,7 +404,7 @@ def test_the_probe_command_writes_its_record_and_the_audit_takes_it(aws, tmp_pat
         == 0
     )
     assert capsys.readouterr().out.startswith(
-        f"default (aws-secrets, account {ACCOUNT}) as arn:aws:iam::{ACCOUNT}:user/operator: 1 regions"
+        f"the environment (aws-secrets, account {ACCOUNT}) as arn:aws:iam::{ACCOUNT}:user/operator: 1 regions"
     )
     root = write_tree(tmp_path / "tree", {"template.yaml": TEMPLATE})
     assert main(["audit", root, "--probe", str(out)]) == 0
@@ -426,3 +426,36 @@ def test_a_missing_aws_is_said_in_a_record_and_exits_3_as_every_other_missing_to
 
     assert "problem: aws is not installed or cannot be run" in capfd.readouterr().out
     assert json.loads(record.read_text())["complete"] is False
+
+
+def test_no_profile_chosen_passes_none_so_environment_credentials_apply():
+    commands: list[tuple[str, ...]] = []
+
+    def run(command):
+        commands.append(tuple(command))
+        if "get-caller-identity" in command:
+            return 0, f'"arn:aws:iam::{ACCOUNT}:user/operator"'.encode(), ""
+        return 0, b"[]", ""
+
+    document = probe_aws("", ["us-east-1"], run, Clock().now, Clock().sleep, 0)
+    assert document["profile"] == "" and document["account"] == ACCOUNT
+    assert commands and all("--profile" not in command for command in commands)
+
+
+def test_a_reference_is_not_called_absent_from_a_listing_that_set_a_name_aside(aws, tmp_path):
+    path = tmp_path / "aws.json"
+    record = json.loads(
+        to_json(probe_aws("default", ["us-east-1"], run_tool, Clock().now, Clock().sleep, 0))
+    )
+    record["regions"][0]["secrets"]["names_not_plain"] = 1
+    path.write_text(json.dumps(record))
+    template = f"""
+Resources:
+  Task:
+    Properties:
+      A: "{{{{resolve:secretsmanager:{ARN}-legacy-AbCdEf}}}}"
+"""
+    document = scan(
+        write_tree(tmp_path / "tree", {"template.yaml": template}), probes=[load(str(path))]
+    )
+    assert gaps(document)[f"aws-sm:{ARN}-legacy-AbCdEf"] == ("not-probed", "")
