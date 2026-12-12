@@ -1,8 +1,12 @@
 """Where a key an HTTP call carries goes, the same for each reader whose syntax tree is not Python's or JavaScript's.
 
 A reader (Go, Rust, Java) puts a string together as pieces, in the order the code joins them:
-text as written (`("text", "Bearer ")`), the value of an environment variable it read
-(`("read", "API_KEY")`), and anything it cannot follow (`("other", "")`). It hands this module the
+text as written (`("text", "Bearer ")`), text it found through a name or a format's argument
+(`("named", "https://api.example.com")`, a constant's value), the value of an environment
+variable it read (`("read", "API_KEY")`), and anything it cannot follow (`("other", "")`).
+A named piece is the URL's own text only where it starts the URL (a base URL kept in a constant),
+as the Python and JavaScript readers take it; anywhere else in a URL it is a computed part, `{}`, so
+what a constant holds never becomes part of an endpoint. In a key it is a key written out. It hands this module the
 call's method, its URL's pieces, and the pieces of each key the call carries, under a label that
 says where the key is put (`header Authorization`, `bearer_auth`, `query[api_key]`). From these:
 
@@ -29,8 +33,8 @@ from .python import _ENV_NAME, _QUERY_KEY, _place, endpoint, env, host, is_key_p
 from .python import provider as provider_node
 from .shell import _writes_key
 
-# A piece of a string as the code puts it together: ("text", what is written), ("read", a variable's name), or
-# ("other", "") for anything else.
+# A piece of a string as the code puts it together: ("text", what is written), ("named", the text a name or a
+# format's argument holds), ("read", a variable's name), or ("other", "") for anything else.
 Piece = tuple[str, str]
 OTHER: Piece = ("other", "")
 METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
@@ -51,7 +55,7 @@ def url_of(pieces: Sequence[Piece] | None) -> tuple[str | None, list[tuple[str, 
         return None, [], ""
     text, keys = "", []
     for kind, written in pieces:
-        if kind == "text":
+        if kind == "text" or (kind == "named" and not text):
             text += written
             continue
         named = _QUERY_KEY.search(text)
@@ -60,7 +64,8 @@ def url_of(pieces: Sequence[Piece] | None) -> tuple[str | None, list[tuple[str, 
         text += "{}"
     kind, written = pieces[0]
     starts = written if kind == "read" else ""
-    return (text if any(kind == "text" for kind, _ in pieces) else None), keys, starts
+    written_out = any(kind == "text" for kind, _ in pieces) or pieces[0][0] == "named"
+    return (text if written_out else None), keys, starts
 
 
 def send(
@@ -97,7 +102,7 @@ def send(
         reads = sorted(
             {name for kind, name in pieces if kind == "read" and _ENV_NAME.fullmatch(name)}
         )
-        literal = all(kind == "text" for kind, _ in pieces)
+        literal = all(kind in ("text", "named") for kind, _ in pieces)
         sent = f"{how}({label})"
         if literal and not _writes_key("".join(written for _, written in pieces)):
             continue

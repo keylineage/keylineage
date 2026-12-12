@@ -1900,7 +1900,10 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     # Issue #54: the HTTP key emitter Go, Rust and Java share; Shell and C++ endpoints on their host; a computed read sent nowhere.
     ('http-sent: a parameter before any `?` is a query key', 'src/keylineage/readers/http_sent.py', 'if named is not None and "?" in text and is_key_param(named[1]):', 'if named is not None and is_key_param(named[1]):'),
     ('http-sent: any query parameter is a key', 'src/keylineage/readers/http_sent.py', 'if named is not None and "?" in text and is_key_param(named[1]):', 'if named is not None and "?" in text:'),
-    ('http-sent: a URL of no text is a URL', 'src/keylineage/readers/http_sent.py', '    return (text if any(kind == "text" for kind, _ in pieces) else None), keys, starts', '    return text, keys, starts'),
+    ('http-sent: a URL of no text is a URL', 'src/keylineage/readers/http_sent.py', '    written_out = any(kind == "text" for kind, _ in pieces) or pieces[0][0] == "named"', '    written_out = True'),
+    ('http-sent: a URL a name starts is no URL', 'src/keylineage/readers/http_sent.py', '    written_out = any(kind == "text" for kind, _ in pieces) or pieces[0][0] == "named"', '    written_out = any(kind == "text" for kind, _ in pieces)'),
+    ('http-sent: what a name holds is part of a path', 'src/keylineage/readers/http_sent.py', '        if kind == "text" or (kind == "named" and not text):', '        if kind in ("text", "named"):'),
+    ('http-sent: a key a name holds is no key written out', 'src/keylineage/readers/http_sent.py', '        literal = all(kind in ("text", "named") for kind, _ in pieces)', '        literal = all(kind == "text" for kind, _ in pieces)'),
     ('http-sent: a method not known is kept', 'src/keylineage/readers/http_sent.py', '    method = method.upper() if method.upper() in METHODS else "*"', '    method = method.upper()'),
     ('http-sent: a path is not put under its base', 'src/keylineage/readers/http_sent.py', '    place = _place(text, url[1])', '    place = _place(text, None)'),
     ('http-sent: a computed URL does not say the variable it starts with', 'src/keylineage/readers/http_sent.py', '        call = f"{method}(${starts})" if _ENV_NAME.fullmatch(starts) else method', '        call = method'),

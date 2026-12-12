@@ -257,3 +257,34 @@ def test_shell_and_cpp_endpoints_are_on_their_host(tmp_path):
         ("endpoint:GET:e.example.com/v1", "host:e.example.com", [("a.cpp", 5)]),
         ("endpoint:PUT:b.example.com/v1", "host:b.example.com", [("run.sh", 3)]),
     ]
+
+
+def test_text_found_through_a_name_starts_a_url_but_is_never_part_of_its_path():
+    base = ("named", "https://api.example.com/v1")
+    secret = ("named", SECRET)
+    assert url_of([base, ("text", "/items")]) == ("https://api.example.com/v1/items", [], "")
+    assert url_of([("text", "https://api.example.com/v1/"), secret, ("text", "/x")]) == (
+        "https://api.example.com/v1/{}/x",
+        [],
+        "",
+    )
+    assert url_of([base]) == ("https://api.example.com/v1", [], "")
+    assert url_of([("text", "https://h.example.com/x?api_key="), secret])[1] == [
+        ("query[api_key]", [secret])
+    ]
+
+    facts = Facts()
+    send(
+        facts,
+        WHERE,
+        "http.Get",
+        "GET",
+        ([("text", "https://api.example.com/v1/"), secret, ("text", "?token="), secret], None),
+        [("header X-Api-Key", [secret])],
+    )
+
+    assert [(kind, dst) for kind, _, dst, _, _ in recorded(facts)] == [
+        ("on", "host:api.example.com"),
+        ("value-in-code", "endpoint:GET:api.example.com/v1/{}"),
+    ]
+    assert SECRET not in repr(recorded(facts)) + repr(gaps(facts))
