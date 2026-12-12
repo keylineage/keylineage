@@ -176,12 +176,15 @@ def test_a_headers_changed_other_than_by_set_or_append_carries_nothing_it_was_gi
           asked.forEach(() => 1);
         }
         fetch("https://b.example.com/v1", { headers: asked });
+        const other = new Headers();
+        other.merge("Authorization", process.env.OTHER_KEY);
+        fetch("https://c.example.com/v1", { headers: other });
         """,
     )
     assert sent(document) == [
         ("env:.:ASKED_KEY", "endpoint:GET:b.example.com/v1", 10, "fetch(headers[Authorization]")
     ]
-    assert gaps(document) == [(4, OPAQUE, "fetch(headers)")]
+    assert gaps(document) == [(4, OPAQUE, "fetch(headers)"), (13, OPAQUE, "fetch(headers)")]
 
 
 def test_fetch_of_a_request_sends_what_the_request_was_given(tmp_path):

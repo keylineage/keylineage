@@ -4590,7 +4590,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('js http #54: an object assigned to is read as holding what it wrote', JS, '    hidden, names = again is None, set()\n', '    hidden, names = False, set()\n'),
     ('js http #54: what a helper returned is followed after it is written to', JS, 'if hops > 0 and node.id not in f.rewritten else None', 'if hops > 0 else None'),
     ("js http #54: a write through a helper's result is not seen", JS, '            return node if node.type in ("object", "call_expression") else None', '            return node if node.type == "object" else None'),
-    ("js http #54: a Headers' delete changes nothing", JS, '        if made is not None and (not setter or name is None or value is None):', '        if made is not None and (name is None or value is None):'),
+    ("js http #54: a Headers changed by another method is read as set on", JS, '        if made is not None and (not setter or name is None or value is None):', '        if made is not None and (name is None or value is None):'),
     ('js http #54: asking a Headers is changing it', JS, '"get", "has", "forEach",', '"get", "forEach",'),
     ('js http #54: what was set on a Headers that cannot be read is carried', JS, '    known = made is not None and made[0].id not in f.opaque_header_objects\n', '    known = made is not None\n'),
     ('js http #54: what a Headers that cannot be read was made with is carried', JS, '    if made is not None and made[0].id in f.opaque_header_objects:\n        return None  # what it was given may have been taken off it again\n', ''),
