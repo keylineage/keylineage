@@ -68,7 +68,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0          # the base commit must be present
-      - uses: keylineage/keylineage/ci/github@v0.2.1
+      - uses: keylineage/keylineage/ci/github@v0.2.2
 ```
 
 | Input | Default | Meaning |
@@ -95,7 +95,7 @@ jobs:
         with:
           fetch-depth: 0
       - id: keylineage
-        uses: keylineage/keylineage/ci/github@v0.2.1
+        uses: keylineage/keylineage/ci/github@v0.2.2
         with:
           sarif: "true"
       - uses: github/codeql-action/upload-sarif@v3
@@ -128,7 +128,7 @@ installs keylineage from `KEYLINEAGE_SOURCE`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `KEYLINEAGE_REF` | `0.2.1` | The release of keylineage to install, pinned. |
+| `KEYLINEAGE_REF` | `0.2.2` | The release of keylineage to install, pinned. |
 | `KEYLINEAGE_SOURCE` | `keylineage==${KEYLINEAGE_REF}` | What pip installs. |
 | `KEYLINEAGE_GITLAB_TOKEN` | unset | A project access token with the `api` scope, stored masked. It posts the note. Without it there is no note, and the comment is the job's artifact. |
 | `KEYLINEAGE_KINDS` | all three | The kinds to report. |

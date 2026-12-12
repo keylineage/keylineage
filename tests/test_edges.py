@@ -960,7 +960,7 @@ def test_the_module_runs_as_a_program(monkeypatch, capsys):
         runpy.run_module("keylineage", run_name="__main__")
 
     assert stopped.value.code == 0
-    assert capsys.readouterr().out == "keylineage 0.2.1\n"
+    assert capsys.readouterr().out == "keylineage 0.2.2\n"
 
 
 def test_usage_errors_exit_with_two(capsys):
