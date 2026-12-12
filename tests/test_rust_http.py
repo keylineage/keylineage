@@ -270,12 +270,8 @@ def test_default_headers_that_cannot_be_read_are_listed(tmp_path):
     )
 
     assert sent(document) == [("env:.:API_KEY", ITEMS, "reqwest get(bearer_auth)", 6)]
+    # Line 6 carries a key in its Authorization header: headers not read there are no gap of their own.
     assert gaps(document) == [
-        (
-            6,
-            "an HTTP call passes headers that cannot be read statically",
-            "reqwest default_headers(...)",
-        ),
         (
             11,
             "an HTTP call passes headers that cannot be read statically",
@@ -445,6 +441,7 @@ def test_a_key_is_followed_through_lets_wrappers_and_concatenation(tmp_path):
         ("env:.:A_KEY", ITEMS, "reqwest get(header x-k-token)", 17),
         ("env:.:B_KEY", ITEMS, "reqwest get(header x-a-token)", 17),
         ("env:.:B_KEY", ITEMS, "reqwest get(header x-b-token)", 17),
+        ("env:.:X", ITEMS, "reqwest get(header x-b-token)", 17),
         ("file:src/main.rs", ITEMS, "value-in-code", 17),
         ("file:src/main.rs", ITEMS, "value-in-code", 17),
     ]
@@ -620,3 +617,226 @@ def test_a_deeply_nested_expression_is_cut_off_not_overflowed(tmp_path):
 
     assert sent(document) == []
     assert [text for _, _, text in gaps(document)] == ["reqwest get(bearer_auth)"]
+
+
+def test_a_name_s_text_stays_in_a_url_by_the_python_reader_s_rule(tmp_path):
+    """A base URL, a safe host after `https://` or a `/`-path a name holds stays; a name that says it holds a key never."""
+    document = scanned(
+        tmp_path,
+        "    let c = Client::new();\n"
+        '    let host = "h2.example.com";\n'
+        '    let mixed = String::from("https://h3.example.com") + "/v1/" + &env::var("SEG").unwrap();\n'
+        '    c.get(format!("https://h.example.com{}", PATH)).bearer_auth(env::var("A_KEY").unwrap()).send().await?;\n'
+        '    c.get(format!("https://{}/v1", host)).bearer_auth(env::var("A_KEY").unwrap()).send().await?;\n'
+        '    c.get(format!("https://h.example.com{}", API_TOKEN)).bearer_auth(env::var("A_KEY").unwrap()).send().await?;\n'
+        '    c.get(format!("https://h.example.com/v1?q={}", PATH)).bearer_auth(env::var("A_KEY").unwrap()).send().await?;\n'
+        '    c.get(&mixed).bearer_auth(env::var("A_KEY").unwrap()).send().await?;\n'
+        '    let api_token = "/v9/items";\n'
+        '    c.get(format!("https://h.example.com{}", api_token)).bearer_auth(env::var("A_KEY").unwrap()).send().await?;\n'
+        '    let batch = String::from("https://h4.example.com") + "/v1:batch";\n'
+        '    c.get(&batch).bearer_auth(env::var("A_KEY").unwrap()).send().await?;\n',
+        head=(
+            'const PATH: &str = "/v1/items";\nconst API_TOKEN: &str = "/sk_live_RSPATHTOKEN0123";\n'
+        ),
+    )
+
+    # A name that says it holds a key is never part of a URL: the URL is not written out.
+    assert sorted((dst, line) for _, dst, _, line in sent(document)) == [
+        ("endpoint:GET:h.example.com/v1", 12),
+        ("endpoint:GET:h.example.com/v1/items", 9),
+        ("endpoint:GET:h2.example.com/v1", 10),
+        ("endpoint:GET:h3.example.com/v1/{}", 13),
+        ("endpoint:GET:h4.example.com/v1:batch", 17),
+        ("operation:http:GET", 11),
+        ("operation:http:GET", 15),
+    ]
+    assert "RSPATHTOKEN" not in to_json(document)
+
+
+def test_a_header_or_query_name_that_is_no_token_is_never_recorded(tmp_path):
+    """A constant used as a header's name may hold anything: only a header token is ever recorded."""
+    document = scanned(
+        tmp_path,
+        '    let key = env::var("API_KEY").unwrap();\n'
+        "    let c = Client::new();\n"
+        '    c.get("https://api.example.com/v1/items").header(HDR, &key).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").header("x token", &key).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").header(HeaderName::from_static("x:token"), &key).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").query(&[("x=sk_live_RSQUERY0123&api_key", &key)]).send().await?;\n'
+        "    let mut h = HeaderMap::new();\n"
+        "    h.insert(HDR, key.parse().unwrap());\n"
+        "    let d = Client::builder().default_headers(h).build()?;\n"
+        '    d.get("https://api.example.com/v1/items").send().await?;\n',
+        head='use reqwest::header::{HeaderMap, HeaderName};\nconst HDR: &str = "x-token-sk_live_RSHEADER0123";\n',
+    )
+
+    assert sent(document) == []
+    assert [(line, why) for line, why, _ in gaps(document)] == [
+        (8, "an HTTP call passes headers that cannot be read statically"),
+        (9, "an HTTP call passes headers that cannot be read statically"),
+        (10, "an HTTP call passes headers that cannot be read statically"),
+        (15, "an HTTP call passes headers that cannot be read statically"),
+    ]
+    assert "RSHEADER" not in to_json(document)
+    assert "RSQUERY" not in to_json(document)
+
+
+def test_a_name_bound_by_a_pattern_or_a_parameter_is_not_followed_to_a_let_of_it(tmp_path):
+    """`for token in ...`, a `match` arm, `if let`, `while let`, a closure's or function's parameter: not the `let`."""
+    lines = [
+        "for token in tokens.iter() {{ {call} }}",
+        "match t {{ Some(token) => {{ {call} }} _ => {{}} }}",
+        "if let Some(token) = t {{ {call} }}",
+        "if let Pair {{ token, .. }} = t {{ {call} }}",
+        "while let Some(token) = t.next() {{ {call} }}",
+        "let (token, _) = pair; {call}",
+        # a closure is a function of its own: its parameter is a binding there, as a `let` after it is
+        'let f = |token, x: u8| {{ let c = Client::new(); {call} let token = env::var("ADMIN_TOKEN").unwrap(); }};',
+    ]
+    call = 'c.get("https://api.example.com/v1/items").bearer_auth(token).send();'
+    for line in lines:
+        document = scanned(
+            tmp_path,
+            '    let token = env::var("ADMIN_TOKEN").unwrap();\n'
+            "    let c = Client::new();\n"
+            f"    {line.format(call=call)}\n",
+        )
+        assert sent(document) == [], line
+        assert [why for _, why, _ in gaps(document)] == [
+            "the key passed here is computed or comes from further away"
+        ], line
+
+
+def test_a_parameter_is_one_more_binding_of_its_name(tmp_path):
+    source = (
+        "use std::env;\nuse reqwest::Client;\n"
+        "async fn run(token: String, c: Client) {\n"
+        '    let token = env::var("ADMIN_TOKEN").unwrap();\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(&token).send().await;\n'
+        "}\n"
+        "async fn other((token, _): (String, u8), c: &Client) {\n"
+        '    let token = env::var("ADMIN_TOKEN").unwrap();\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(&token).send().await;\n'
+        "}\n"
+    )
+    document = scan(write_tree(tmp_path, {"src/main.rs": source}))
+
+    assert sent(document) == []
+    assert [line for line, _, _ in gaps(document)] == [5, 9]
+
+
+def test_request_headers_are_read_and_those_that_cannot_be_read_are_listed(tmp_path):
+    document = scanned(
+        tmp_path,
+        "    let mut defaults = HeaderMap::new();\n"
+        '    defaults.insert("x-api-key", env::var("OLD_KEY").unwrap().parse().unwrap());\n'
+        '    defaults.insert("x-other-key", env::var("KEPT_KEY").unwrap().parse().unwrap());\n'
+        "    let c = Client::builder().default_headers(defaults).build()?;\n"
+        "    let mut own = HeaderMap::with_capacity(2);\n"
+        '    own.insert("x-api-key", env::var("NEW_KEY").unwrap().parse().unwrap());\n'
+        "    let n = own.len();\n"
+        '    c.get("https://api.example.com/v1/own").headers(own).send().await?;\n'
+        "    let plain = Client::new();\n"
+        '    plain.get("https://api.example.com/v1/made").headers(make()).send().await?;\n'
+        '    plain.get("https://api.example.com/v1/named").header(name, "v").send().await?;\n'
+        "    let mut more = HeaderMap::new();\n"
+        "    more.extend(other);\n"
+        '    plain.get("https://api.example.com/v1/extended").headers(more).send().await?;\n'
+        "    let mut lent = HeaderMap::new();\n"
+        "    fill(&mut lent);\n"
+        '    plain.get("https://api.example.com/v1/lent").headers(lent).send().await?;\n'
+        "    let mut computed = HeaderMap::new();\n"
+        '    computed.insert(name, "v".parse().unwrap());\n'
+        "    let mut read = HeaderMap::new();\n"
+        '    read.insert("x-trace", "1".parse().unwrap());\n'
+        '    let _ = read.get("x-trace");\n'
+        '    plain.get("https://api.example.com/v1/read").headers(read).send().await?;\n'
+        '    plain.get("https://api.example.com/v1/computed").headers(computed).send().await?;\n'
+        "    let mut twice = HeaderMap::new();\n"
+        '    twice.insert("x-api-key", env::var("FIRST_KEY").unwrap().parse().unwrap());\n'
+        '    plain.get("https://api.example.com/v1/twice").header("X-Api-Key", env::var("LAST_KEY").unwrap()).headers(twice).bearer_auth(env::var("B_KEY").unwrap()).bearer_auth(env::var("C_KEY").unwrap()).send().await?;\n',
+        head="use reqwest::header::HeaderMap;\n",
+    )
+
+    # `.header` and `bearer_auth` append (both bearer tokens go); `.headers(map)` replaces its names.
+    assert [(src, dst, how) for src, dst, how, _ in sent(document)] == [
+        ("env:.:B_KEY", "endpoint:GET:api.example.com/v1/twice", "reqwest get(bearer_auth)"),
+        ("env:.:C_KEY", "endpoint:GET:api.example.com/v1/twice", "reqwest get(bearer_auth)"),
+        (
+            "env:.:FIRST_KEY",
+            "endpoint:GET:api.example.com/v1/twice",
+            "reqwest get(header x-api-key)",
+        ),
+        (
+            "env:.:KEPT_KEY",
+            "endpoint:GET:api.example.com/v1/own",
+            "reqwest get(header x-other-key)",
+        ),
+        ("env:.:NEW_KEY", "endpoint:GET:api.example.com/v1/own", "reqwest get(header x-api-key)"),
+    ]
+    assert gaps(document) == [
+        (line, "an HTTP call passes headers that cannot be read statically", text)
+        for line, text in [
+            (14, "reqwest headers(...)"),
+            (15, "reqwest header(...)"),
+            (18, "reqwest headers(...)"),
+            (21, "reqwest headers(...)"),
+            (28, "reqwest headers(...)"),
+        ]
+    ]
+
+
+def test_a_format_argument_that_is_an_expression_is_followed(tmp_path):
+    document = scanned(
+        tmp_path,
+        "    let c = Client::new();\n"
+        '    c.post(format!("{}/v1/b", env::var("BASE_URL").unwrap())).bearer_auth(env::var("A_KEY").unwrap()).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(format!("Bearer {}", String::from(env::var("B_KEY").unwrap()))).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(format!("{}", format!("{}", env::var("C_KEY").unwrap()))).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(format!("{}", env::var("E_KEY").unwrap() junk)).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(format!("{t}", t = env::var("D_KEY").unwrap())).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").bearer_auth(format!("{t}", t = )).send().await?;\n',
+    )
+
+    assert sent(document) == [
+        ("env:.:A_KEY", "operation:http:POST($BASE_URL)", "reqwest post(bearer_auth)", 5),
+        ("env:.:B_KEY", ITEMS, "reqwest get(bearer_auth)", 6),
+        ("env:.:C_KEY", ITEMS, "reqwest get(bearer_auth)", 7),
+        ("env:.:D_KEY", ITEMS, "reqwest get(bearer_auth)", 9),
+    ]
+    assert [line for line, _, _ in gaps(document)] == [5, 8, 10]
+
+
+def test_a_basic_auth_user_with_no_password_is_the_key(tmp_path):
+    document = scanned(
+        tmp_path,
+        "    let c = Client::new();\n"
+        f'    c.get("https://api.example.com/v1/items").basic_auth("{SECRET}", None::<&str>).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").basic_auth(USER, None::<&str>).send().await?;\n'
+        f'    c.get("https://api.example.com/v1/items").basic_auth("{SECRET}", Some("")).send().await?;\n'
+        f'    c.get("https://api.example.com/v1/items").basic_auth("{SECRET}", Some(env::var("PW").unwrap())).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").basic_auth(env::var("U_KEY").unwrap(), Some("x")).send().await?;\n',
+        head=f'const USER: &str = "{SECRET}";\n',
+    )
+
+    assert sent(document) == [
+        ("env:.:PW", ITEMS, "reqwest get(basic_auth(password))", 9),
+        ("env:.:U_KEY", ITEMS, "reqwest get(basic_auth(user))", 10),
+        ("file:src/main.rs", ITEMS, "value-in-code", 6),
+        ("file:src/main.rs", ITEMS, "value-in-code", 7),
+        ("file:src/main.rs", ITEMS, "value-in-code", 8),
+        ("file:src/main.rs", ITEMS, "value-in-code", 10),
+    ]
+    assert SECRET not in to_json(document)
+
+
+def test_a_format_argument_with_a_comment_in_it_is_no_expression(tmp_path):
+    document = scanned(
+        tmp_path,
+        "    let c = Client::new();\n"
+        '    c.get("https://api.example.com/v1/items").bearer_auth(format!("{}", env::var("E_KEY").unwrap() // a note\n'
+        "    )).send().await?;\n",
+    )
+
+    assert sent(document) == []
+    assert [line for line, _, _ in gaps(document)] == [5]
