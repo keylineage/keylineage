@@ -40,8 +40,13 @@
   and a URL are followed through `let` bindings of the same function given once, `.unwrap()`,
   `.expect(...)`, `?`, `&`, `.clone()`, `.trim()`, `.to_string()`, `.into()`, `.parse()`,
   `String::from`, `HeaderValue::from_str`, `+`, and `format!` with a template written out whose
-  arguments are names (`format!("Bearer {}", key)`, `format!("Bearer {key}")`). Where each key goes
-  is recorded as `http_sent` says. The calls are those of reqwest 0.12's `Client`, `ClientBuilder`
+  arguments are names (`format!("Bearer {}", key)`, `format!("Bearer {key}")`). Text a name holds
+  (a `let`, a `const` or `static`, a format's argument) is `named`: in a URL it is the URL's own
+  text only where it starts it (a base URL in a constant), and `{}` anywhere else, so a key put in
+  a path is never part of an endpoint. One value is followed through at most MAX_STEPS
+  expressions and kept as at most MAX_PIECES pieces, and a name used again in it is followed
+  once, so a name used many times in each of many `let`s costs no exponential time. Where each
+  key goes is recorded as `http_sent` says. The calls are those of reqwest 0.12's `Client`, `ClientBuilder`
   and `RequestBuilder` (docs.rs, read 2026-12-12).
 
 Not read yet: a client held in a struct's field (`self.client`), keys put on a request held in a
@@ -158,6 +163,10 @@ FORMATS = frozenset({"format", "std::format", "alloc::format"})
 MAX_HOPS = 6  # how many `let` bindings a value is followed through
 MAX_PIECES_DEPTH = 64  # how deep an expression is followed into
 MAX_CHAIN = 64  # how many calls of one chain are read
+MAX_PIECES = 64  # how many pieces one string is kept as
+MAX_STEPS = 2_000  # how many expressions are followed for one value: a name used many times in each of many lets is no exponential work
+# a format argument's index: ASCII digits only (`"²".isdigit()` is True, and `int` refuses it)
+_INDEX = re.compile(r"[0-9]{1,4}")
 _UPPER = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 
 
@@ -356,6 +365,9 @@ class _Http:
         self.rel, self.repository, self.facts = rel, repository, facts
         self.uses, self.constants = uses, constants
         self.bindings: dict[tuple[int, int], dict[str, list[Syntax | None]]] = {}
+        self.budget = MAX_STEPS
+        self.held: dict[tuple[int, int], list[Piece]] = {}
+        self.scope: Syntax | None = None
 
     def path(self, node: Syntax | None) -> str:
         """What a path written as a name stands for, by the file's `use`s; "" for anything else."""
@@ -372,11 +384,8 @@ class _Http:
         """The last two segments of the path a name stands for: `HeaderValue::from_str`."""
         return "::".join(self.path(node).split("::")[-2:])
 
-    def bound(self, name: str, at: Syntax) -> Syntax | None:
-        """What a name is given by the one `let` of it in the function around `at`, and nothing else gives it."""
-        function = at.parent
-        while function is not None and function.type not in ("function_item", "closure_expression"):
-            function = function.parent
+    def bound(self, name: str, function: Syntax | None) -> Syntax | None:
+        """What a name is given by the one `let` of it in `function`, and nothing else gives it."""
         if function is None:
             return None
         place = (function.start_byte, function.end_byte)
@@ -416,42 +425,65 @@ class _Http:
 
     # --- what a string is made of --------------------------------------------------------------
 
-    def name_pieces(self, name: str, at: Syntax, hops: int, depth: int) -> list[Piece]:
-        if name in self.constants:
-            return [("text", self.constants[name])]
-        value = self.bound(name, at)
-        return self.pieces(value, hops + 1, depth + 1) if value is not None else [OTHER]
+    def pieces(self, node: Syntax | None) -> list[Piece]:
+        """A string as the pieces the code puts it together from, with a budget of work of its own."""
+        # The names of one value are looked up in the function it is in, found once: a node's parent is
+        # found from the root, so looking for it from each name deep in a long expression is slow.
+        self.budget, self.held = MAX_STEPS, {}
+        self.scope = _function_of(node) if node is not None else None
+        return self.followed(node, 0, 0, False)
 
-    def pieces(self, node: Syntax | None, hops: int = 0, depth: int = 0) -> list[Piece]:
-        """A string as the pieces the code puts it together from."""
-        if node is None or hops > MAX_HOPS or depth > MAX_PIECES_DEPTH:
+    def name_pieces(self, name: str, hops: int, depth: int) -> list[Piece]:
+        """What a name holds: a constant's text, or what its one `let` gives it. Text found so is `named`."""
+        if name in self.constants:
+            return [("named", self.constants[name])]
+        value = self.bound(name, self.scope)
+        if value is None:
+            return [OTHER]
+        # A name used again in the same value is followed once: what it holds does not change.
+        place = (value.start_byte, hops)
+        if place not in self.held:
+            self.held[place] = self.followed(value, hops + 1, depth + 1, True)
+        return self.held[place]
+
+    def followed(self, node: Syntax | None, hops: int, depth: int, named: bool) -> list[Piece]:
+        """The pieces of one expression. `named`: it is what a name holds, so a string it is is no text of the expression it is used in."""
+        self.budget -= 1
+        if node is None or hops > MAX_HOPS or depth > MAX_PIECES_DEPTH or self.budget < 0:
             return [OTHER]
         kind = node.type
         if kind in ("string_literal", "raw_string_literal"):
-            return [("text", _string_text(node))]
+            return [("named" if named else "text", _string_text(node))]
         if kind == "identifier":
-            return self.name_pieces(_text(node), node, hops, depth)
+            return self.name_pieces(_text(node), hops, depth)
         if kind in ("try_expression", "parenthesized_expression", "reference_expression"):
             inner = node.named_children[-1] if node.named_children else None
-            return self.pieces(inner, hops, depth + 1)
-        if kind == "binary_expression" and _text(node.child_by_field_name("operator")) == "+":
-            return self.pieces(node.child_by_field_name("left"), hops, depth + 1) + self.pieces(
-                node.child_by_field_name("right"), hops, depth + 1
-            )
+            return self.followed(inner, hops, depth + 1, named)
+        if _added(node):
+            # `a + b + c` is one level: its operands are read in order, not each one deeper than the last.
+            operands, left = [], node
+            while _added(left):
+                operands.append(left.child_by_field_name("right"))
+                left = left.child_by_field_name("left")  # type: ignore[assignment]
+            operands.append(left)
+            found: list[Piece] = []
+            for operand in reversed(operands):
+                found.extend(self.followed(operand, hops, depth + 1, False))
+            return _capped(found)
         if kind == "macro_invocation" and self.path(node.child_by_field_name("macro")) in FORMATS:
             return self.format(node, hops, depth + 1)
         if kind == "call_expression":
-            return self.call_pieces(node, hops, depth)
+            return self.call_pieces(node, hops, depth, named)
         return [OTHER]
 
-    def call_pieces(self, node: Syntax, hops: int, depth: int) -> list[Piece]:
+    def call_pieces(self, node: Syntax, hops: int, depth: int, named: bool) -> list[Piece]:
         function = node.child_by_field_name("function")
         given = _arguments(node)
         if function is not None and function.type == "generic_function":
             function = function.child_by_field_name("function")  # `x.parse::<HeaderValue>()`
         if function is not None and function.type == "field_expression":
             if _text(function.child_by_field_name("field")) in KEEPS:
-                return self.pieces(function.child_by_field_name("value"), hops, depth + 1)
+                return self.followed(function.child_by_field_name("value"), hops, depth + 1, named)
             return [OTHER]
         if self.path(function) in READS:
             first = given[0] if given else None
@@ -462,11 +494,14 @@ class _Http:
             )
             return [("read", name)] if name is not None and _ENV_NAME.fullmatch(name) else [OTHER]
         if self.tail(function) in WRAPS and len(given) == 1:
-            return self.pieces(given[0], hops, depth + 1)
+            return self.followed(given[0], hops, depth + 1, named)
         return [OTHER]
 
     def format(self, macro: Syntax, hops: int, depth: int) -> list[Piece]:
-        """`format!("Bearer {}", key)`, `format!("Bearer {key}")`: its template's text, and each argument's pieces where it is put."""
+        """`format!("Bearer {}", key)`, `format!("Bearer {key}")`: its template's text, and each argument's pieces where it is put.
+
+        An argument is a name, so what it holds is `named`, never text of the template.
+        """
         trees = [child for child in macro.named_children if child.type == "token_tree"]
         tokens = trees[0].children[1:-1] if trees else []
         if not tokens or tokens[0].type not in ("string_literal", "raw_string_literal"):
@@ -503,17 +538,19 @@ class _Http:
             if not spec:
                 value = positional[index] if index < len(positional) else None
                 index += 1
-            elif spec.isdigit():
+            elif _INDEX.fullmatch(spec):
                 value = positional[int(spec)] if int(spec) < len(positional) else None
             elif spec in named:
                 value = named[spec]
             else:
                 # a name captured where it is written: `format!("Bearer {key}")`
-                found.extend(self.name_pieces(spec, macro, hops, depth))
+                found.extend(self.name_pieces(spec, hops, depth))
                 continue
-            found.extend(self.pieces(value, hops, depth + 1) if value is not None else [OTHER])
+            found.extend(
+                self.followed(value, hops, depth + 1, True) if value is not None else [OTHER]
+            )
         found.append(("text", text))
-        return [piece for piece in found if piece != ("text", "")]
+        return _capped([piece for piece in found if piece != ("text", "")])
 
     # --- a header's name -----------------------------------------------------------------------
 
@@ -567,7 +604,7 @@ class _Http:
             else:
                 break
         if node.type == "identifier":
-            value = self.bound(_text(node), node)
+            value = self.bound(_text(node), _function_of(node))
             if value is not None:
                 return self.client(value, hops + 1)
             return ([], False) if self.parameter_type(_text(node), node) in CLIENT_TYPES else None
@@ -610,7 +647,7 @@ class _Http:
         if node is None or node.type != "identifier":
             return None
         name = _text(node)
-        made = self.bound(name, node)
+        made = self.bound(name, _function_of(node))
         if (
             made is None
             or made.type != "call_expression"
@@ -773,6 +810,31 @@ class _Http:
             (self.pieces(url) if url is not None else None, None),
             keys,
         )
+
+
+def _function_of(at: Syntax) -> Syntax | None:
+    """The function, or closure, that `at` is in."""
+    function = at.parent
+    while function is not None and function.type not in ("function_item", "closure_expression"):
+        function = function.parent
+    return function
+
+
+def _added(node: Syntax | None) -> bool:
+    """Whether an expression is `a + b`."""
+    return (
+        node is not None
+        and node.type == "binary_expression"
+        and _text(node.child_by_field_name("operator")) == "+"
+    )
+
+
+def _capped(pieces: list[Piece]) -> list[Piece]:
+    """Pieces no longer than MAX_PIECES: a longer string keeps the variables read in it, and is computed."""
+    if len(pieces) <= MAX_PIECES:
+        return pieces
+    reads = sorted({piece for piece in pieces if piece[0] == "read"})
+    return [*reads[: MAX_PIECES - 1], OTHER]
 
 
 def _one_name(tokens: list[Syntax]) -> Syntax | None:

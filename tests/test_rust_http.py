@@ -6,6 +6,7 @@ from pathlib import Path
 
 from conftest import edges, write_tree
 
+from keylineage.readers import rust
 from keylineage.scan import scan, to_json
 
 SECRET = "sk_live_0123456789abcdefXYZ"
@@ -503,3 +504,112 @@ def test_a_client_a_request_and_a_builder_are_followed_only_so_far(tmp_path):
     )
 
     assert [dst for _, dst, _, _ in sent(document)] == ["endpoint:GET:api.example.com/v1/near"]
+
+
+def test_text_found_through_a_name_is_never_part_of_an_endpoint(tmp_path):
+    """A string a `let`, a `const` or a format argument holds is no text of the URL it is put in, but where it starts it."""
+    document = scanned(
+        tmp_path,
+        f'    let key = "{SECRET}";\n'
+        '    let url = format!("https://api.example.com/v1/{}/items", key);\n'
+        '    let written = "https://api.example.com/v1/written";\n'
+        "    let c = Client::new();\n"
+        '    c.get(&url).bearer_auth(env::var("API_KEY").unwrap()).send().await?;\n'
+        '    c.get(format!("https://api.example.com/v2/{TOK}/x")).bearer_auth(env::var("API_KEY").unwrap()).send().await?;\n'
+        '    c.get(format!("{BASE}/items")).bearer_auth(env::var("API_KEY").unwrap()).send().await?;\n'
+        '    c.get(BASE.to_string() + "/plus").bearer_auth(env::var("API_KEY").unwrap()).send().await?;\n'
+        '    c.get(written).bearer_auth(env::var("API_KEY").unwrap()).send().await?;\n'
+        '    let plus = BASE.to_string() + "/let";\n'
+        '    c.get(&plus).bearer_auth(env::var("API_KEY").unwrap()).send().await?;\n'
+        '    c.get("https://api.example.com/v1/k").header("X-Api-Key", key).send().await?;\n',
+        head=(
+            'const TOK: &str = "sk_live_RSCONSTSECRET123456";\n'
+            'const BASE: &str = "https://api.example.com/v1";\n'
+        ),
+    )
+
+    assert sorted(dst for _, dst, _, _ in sent(document)) == [
+        "endpoint:GET:api.example.com/v1/items",
+        "endpoint:GET:api.example.com/v1/k",
+        "endpoint:GET:api.example.com/v1/let",
+        "endpoint:GET:api.example.com/v1/plus",
+        "endpoint:GET:api.example.com/v1/written",
+        "endpoint:GET:api.example.com/v1/{}/items",
+        "endpoint:GET:api.example.com/v2/{}/x",
+    ]
+    # A key held in a name is a key written out: its place, never its text.
+    assert ("file:src/main.rs", "endpoint:GET:api.example.com/v1/k", "value-in-code", 17) in sent(
+        document
+    )
+    assert SECRET not in to_json(document)
+    assert "RSCONSTSECRET" not in to_json(document)
+
+
+def test_a_format_index_that_is_no_ascii_number_is_no_index(tmp_path):
+    document = scanned(
+        tmp_path,
+        '    let key = env::var("API_KEY").unwrap();\n'
+        "    let c = Client::new();\n"
+        '    c.get("https://api.example.com/v1/items").header("Authorization", format!("Bearer {²}", key)).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").header("X-Api-Key", format!("{99999}", key)).send().await?;\n'
+        '    c.get("https://api.example.com/v1/items").header("X-Auth-Token", format!("{0}", key)).send().await?;\n',
+    )
+
+    assert sent(document) == [("env:.:API_KEY", ITEMS, "reqwest get(header x-auth-token)", 8)]
+    assert [line for line, _, _ in gaps(document)] == [6, 7]
+
+
+def test_a_name_used_many_times_in_many_lets_is_followed_once_each(tmp_path, monkeypatch):
+    calls = []
+    followed = rust._Http.followed
+
+    def counted(self, *given):
+        calls.append(1)
+        return followed(self, *given)
+
+    monkeypatch.setattr(rust._Http, "followed", counted)
+    lets = '    let a0 = env::var("API_KEY").unwrap();\n' + "".join(
+        f"    let a{n} = {' + '.join([f'a{n - 1}'] * 60)};\n" for n in range(1, 6)
+    )
+    document = scanned(
+        tmp_path,
+        lets
+        + '    Client::new().get("https://api.example.com/v1/items").bearer_auth(a5).send().await?;\n',
+    )
+
+    assert [dst for _, dst, _, _ in sent(document)] == [ITEMS]
+    assert len(calls) < 1_000  # 60 ** 5 without each name followed once
+
+
+def test_a_value_too_long_to_follow_is_computed(tmp_path):
+    """Past MAX_STEPS expressions a value's later parts are not followed; past MAX_PIECES its text is not kept."""
+    late = " + ".join(['"x"'] * 2100) + " + a"
+    long_url = "BASE.to_string()" + ' + "/a"' * 70
+    document = scanned(
+        tmp_path,
+        '    let a = env::var("API_KEY").unwrap();\n'
+        f"    let late = String::new() + {late};\n"
+        "    let c = Client::new();\n"
+        '    c.get("https://api.example.com/v1/items").bearer_auth(late).send().await?;\n'
+        f"    c.get({long_url}).bearer_auth(a).send().await?;\n",
+        head='const BASE: &str = "https://api.example.com/v1";\n',
+    )
+
+    assert [dst for _, dst, _, _ in sent(document)] == ["operation:http:GET"]
+    assert [text for _, _, text in gaps(document)] == [
+        "reqwest get(bearer_auth)",
+        "reqwest get(bearer_auth)",
+    ]
+
+
+def test_a_deeply_nested_expression_is_cut_off_not_overflowed(tmp_path):
+    nested = "(" * 3000 + "a" + ")" * 3000
+    document = scanned(
+        tmp_path,
+        '    let a = env::var("API_KEY").unwrap();\n'
+        '    Client::new().get("https://api.example.com/v1/items")'
+        f".bearer_auth({nested}).send().await?;\n",
+    )
+
+    assert sent(document) == []
+    assert [text for _, _, text in gaps(document)] == ["reqwest get(bearer_auth)"]
