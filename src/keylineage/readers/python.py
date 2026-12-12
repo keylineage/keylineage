@@ -1605,7 +1605,7 @@ def _place(text: str | None, base: str | None) -> tuple[str, str] | None:
     string is left out, so nothing passed in it is ever recorded, and so is any `user:password@`.
     A path segment that holds a credential is put as `{}` (`_masked`), so no key written into a
     URL reaches an endpoint's id or its evidence. Every reader that names an endpoint (Python,
-    JavaScript, the shell, C and C++, and the files they share) places it here.
+    JavaScript, Go, Rust, Java, the shell, C and C++, and the files they share) places it here.
     """
     if text is None:
         return None

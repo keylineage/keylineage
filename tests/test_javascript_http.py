@@ -639,3 +639,83 @@ def test_a_node_host_that_holds_more_than_a_host_is_not_written_out(tmp_path):
         ("env:.:K6", "endpoint:GET:api.example.com/", 7, "https.request(headers[X-Api-Key]"),
     ]
     assert SECRET not in to_json(document)
+
+
+# --- where URLSearchParams, URL and Headers come from ----------------------------------------------
+
+
+def test_url_search_params_and_url_from_node_url_are_read_as_the_globals_are(tmp_path):
+    files = {
+        "required.js": """
+        const axios = require("axios");
+        const { URLSearchParams } = require("url");
+        axios.get("https://a.example.com/x", { params: new URLSearchParams({ api_key: process.env.KEY_A }) });
+        """,
+        "imported.mjs": """
+        import axios from "axios";
+        import { URLSearchParams as Params } from "node:url";
+        axios.get("https://b.example.com/x", { params: new Params({ api_key: process.env.KEY_B }) });
+        """,
+        "member.js": """
+        const axios = require("axios");
+        const url = require("url");
+        axios.get("https://c.example.com/x", { params: new url.URLSearchParams({ api_key: process.env.KEY_C }) });
+        """,
+        "global.js": """
+        const axios = require("axios");
+        axios.get("https://d.example.com/x", { params: new URLSearchParams({ api_key: process.env.KEY_D }) });
+        """,
+        "node.mjs": """
+        import https from "node:https";
+        import { URL as Address } from "url";
+        const { URL } = require("node:url");
+        https.request(new Address("https://e.example.com/v1"), { headers: { Authorization: process.env.KEY_E } });
+        https.request(new URL("/v2", "https://f.example.com/"), { headers: { Authorization: process.env.KEY_F } });
+        """,
+    }
+    document = scan(write_tree(tmp_path, files))
+    assert sent(document) == [
+        ("env:.:KEY_A", "endpoint:GET:a.example.com/x", 3, "axios.get(params[api_key]"),
+        ("env:.:KEY_B", "endpoint:GET:b.example.com/x", 3, "axios.get(params[api_key]"),
+        ("env:.:KEY_C", "endpoint:GET:c.example.com/x", 3, "axios.get(params[api_key]"),
+        ("env:.:KEY_D", "endpoint:GET:d.example.com/x", 2, "axios.get(params[api_key]"),
+        ("env:.:KEY_E", "endpoint:GET:e.example.com/v1", 4, "https.request(headers[Authorization]"),
+        ("env:.:KEY_F", "endpoint:GET:f.example.com/v2", 5, "https.request(headers[Authorization]"),
+    ]
+
+
+def test_a_headers_imported_from_a_package_not_named_is_known_by_its_name(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import { Headers } from "some-http-lib";
+        const headers = new Headers({ Authorization: process.env.API_KEY });
+        headers.set("X-Api-Key", process.env.OTHER_KEY);
+        fetch("https://api.example.com/v1", { headers });
+        """,
+        "app.mjs",
+    )
+    assert sent(document) == [
+        ("env:.:API_KEY", "endpoint:GET:api.example.com/v1", 4, "fetch(headers[Authorization]"),
+        ("env:.:OTHER_KEY", "endpoint:GET:api.example.com/v1", 4, "fetch(headers[X-Api-Key]"),
+    ]
+
+
+def test_a_new_url_whose_path_starts_computed_is_not_put_under_its_base(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        const https = require("https");
+        https.request(new URL(target + "/hook", "https://api.example.com/v1/"), { headers: { Authorization: process.env.API_KEY } });
+        https.request(new URL(`${target}`, "https://api.example.com/v1/"), { headers: { Authorization: process.env.API_KEY } });
+        """,
+    )
+    assert sent(document) == [
+        ("env:.:API_KEY", "operation:http:GET", 2, "https.request(headers[Authorization]"),
+        ("env:.:API_KEY", "operation:http:GET", 3, "https.request(headers[Authorization]"),
+    ]
+    assert gaps(document) == [
+        (2, NOT_WRITTEN, "https.request(headers[Authorization])"),
+        (3, NOT_WRITTEN, "https.request(headers[Authorization])"),
+    ]
+    assert on(document) == [("operation:http:GET", "provider:http")]
