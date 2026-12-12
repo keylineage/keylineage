@@ -1,0 +1,33 @@
+# The showcase: five repositories of a made-up organization (acme), and what its stores answered.
+# `keylineage ui showcase.workspace.toml --out showcase.html` makes the page keylineage.io shows;
+# scripts/build_showcase.sh makes it, and the `--diff` page beside it. The names are illustrative.
+keylineage = "workspace"
+version = 1
+probe = [
+  "probes/azure-entra.json",
+  "probes/azure-keyvault.json",
+  "probes/aws-secrets.json",
+  "probes/vault-kv.json",
+  "probes/github-actions-secrets.json",
+]
+serves = ["payments.acme.example/v1=github.com/acme/payments-api"]
+
+[[roots]]
+path = "repos/payments-api"
+as = "github.com/acme/payments-api"
+
+[[roots]]
+path = "repos/storefront"
+as = "github.com/acme/storefront"
+
+[[roots]]
+path = "repos/billing-worker"
+as = "github.com/acme/billing-worker"
+
+[[roots]]
+path = "repos/ml-search"
+as = "github.com/acme/ml-search"
+
+[[roots]]
+path = "repos/platform"
+as = "github.com/acme/platform"

@@ -88,6 +88,12 @@ type in the search box to find a name.
 With a box selected, **Path from here** and **Path to here** narrow the page to the paths between
 two nodes, and **Simulate delete** or **Simulate rotate** shows what that change would reach.
 
+To try the page without installing anything, [keylineage.io/demo/](https://keylineage.io/demo/)
+serves it for a made-up organization: five repositories, their Entra ID applications, External
+Secrets, Key Vault, AWS, Vault and GitHub Actions secrets, and a few keys nothing uses. Its
+[second page](https://keylineage.io/demo/diff) overlays one pull request with `ui --diff`. Both
+are built from `examples/showcase` by `scripts/build_showcase.sh`, at the release the site documents.
+
 ## 4. Save the graph and compare
 
 ```sh

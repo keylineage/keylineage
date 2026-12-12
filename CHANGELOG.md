@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **A showcase of the `ui` page** (`examples/showcase/`, `scripts/build_showcase.sh`, `tests/test_showcase.py`): five repositories of a made-up organization (Python, TypeScript, Go, Terraform, Helm), read as one workspace with the records of five probes (Entra ID with Graph and Azure RBAC permissions, Key Vault, AWS Secrets Manager and Parameter Store, Vault, GitHub Actions). It has External Secrets from two stores, dead candidates in five kinds of store, and a naming policy. A copy of one repository from before a pull request gives the `ui --diff` page. The script builds both pages with the commands a user runs, and fails if a page holds the checkout's path, the home or temporary folder, or the user or host name. keylineage.io builds its demo from it at each release. The tests check that the pages are the same bytes wherever and by whomever they are built, and that they still show what they are there to show.
+
 ## [0.2.3] - 2026-12-12
 
 ### Added

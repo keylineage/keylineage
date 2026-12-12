@@ -1,0 +1,8 @@
+{
+  "name": "@acme/storefront",
+  "private": true,
+  "dependencies": {
+    "algoliasearch": "^5.20.0",
+    "next": "^15.1.0"
+  }
+}

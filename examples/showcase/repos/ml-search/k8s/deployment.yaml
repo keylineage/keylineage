@@ -1,0 +1,22 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ml-search
+  namespace: ml
+spec:
+  template:
+    spec:
+      containers:
+        - name: search
+          image: registry.acme.example/ml-search:0.9.3
+          env:
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ml-search
+                  key: openai
+            - name: PINECONE__HELP_CENTRE__QUERY
+              valueFrom:
+                secretKeyRef:
+                  name: ml-search
+                  key: pinecone

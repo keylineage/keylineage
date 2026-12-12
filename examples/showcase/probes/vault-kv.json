@@ -1,0 +1,102 @@
+{
+  "$keylineage": "probe",
+  "address": "https://vault.acme.example",
+  "as": "oidc-platform-ops",
+  "complete": true,
+  "finished_at": "2026-12-12T18:00:41Z",
+  "kind": "vault-kv",
+  "metadata": true,
+  "mounts": [
+    {
+      "folders": [
+        {
+          "asked_at": "2026-12-12T18:00:41Z",
+          "command": [
+            "vault",
+            "kv",
+            "list",
+            "-format=json",
+            "-mount=secret",
+            "/"
+          ],
+          "exit_code": 0,
+          "outcome": "listed",
+          "path": "",
+          "said": ""
+        },
+        {
+          "asked_at": "2026-12-12T18:00:41Z",
+          "command": [
+            "vault",
+            "kv",
+            "list",
+            "-format=json",
+            "-mount=secret",
+            "ml/"
+          ],
+          "exit_code": 0,
+          "outcome": "listed",
+          "path": "ml/",
+          "said": ""
+        },
+        {
+          "asked_at": "2026-12-12T18:00:41Z",
+          "command": [
+            "vault",
+            "kv",
+            "list",
+            "-format=json",
+            "-mount=secret",
+            "platform/"
+          ],
+          "exit_code": 2,
+          "outcome": "not-listed",
+          "path": "platform/",
+          "said": "Error listing secret/metadata/platform: Error making API request. URL: GET https://vault.acme.example/v1/secret/metadata/platform?list=true Code: 403. Errors: * 1 error occurred: * permission denied"
+        }
+      ],
+      "mount": "secret",
+      "names_not_plain": 0,
+      "secrets": [
+        {
+          "created_at": "2024-04-22T13:00:00Z",
+          "credential": "",
+          "current_version": 1,
+          "path": "ml/cohere",
+          "said": "",
+          "state": "",
+          "updated_at": "2024-04-22T13:00:00Z",
+          "versions": 1
+        },
+        {
+          "created_at": "2025-02-03T10:00:00Z",
+          "credential": "",
+          "current_version": 4,
+          "path": "ml/openai",
+          "said": "",
+          "state": "",
+          "updated_at": "2026-09-30T10:00:00Z",
+          "versions": 1
+        },
+        {
+          "created_at": "2025-02-03T10:05:00Z",
+          "credential": "",
+          "current_version": 2,
+          "path": "ml/pinecone",
+          "said": "",
+          "state": "",
+          "updated_at": "2026-05-12T10:00:00Z",
+          "versions": 1
+        }
+      ],
+      "version": "2"
+    }
+  ],
+  "namespace": "",
+  "pause_seconds": 0.0,
+  "problems": [],
+  "requests": 6,
+  "schema": "1.0",
+  "server": "prod",
+  "started_at": "2026-12-12T18:00:41Z"
+}

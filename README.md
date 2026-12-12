@@ -8,6 +8,8 @@
 
 ![keylineage UI showing secret lineage from stores to endpoints for NIST_API_KEY](https://raw.githubusercontent.com/keylineage/keylineage/main/docs/images/ui-sample.jpg)
 
+Try the page itself on a made-up organization: [keylineage.io/demo/](https://keylineage.io/demo/), and [one pull request overlaid](https://keylineage.io/demo/diff) with `ui --diff`.
+
 ---
 
 ## Install
