@@ -3680,3 +3680,18 @@ def test_azure_entra_js_token_provider_default_cred_and_crossfile(tmp_path):
         "env:.:AZURE_CLIENT_SECRET",
         "entra-app:55555555-5555-5555-5555-555555555555",
     ) in sent_pairs
+
+
+def test_a_credential_written_into_a_url_path_never_reaches_an_endpoint_id(tmp_path: Path):
+    # Planted, fake values shaped as keys: the endpoint keeps its shape, each value put as `{}`.
+    document = scanned(
+        tmp_path,
+        'fetch("https://api.example.com/bot123456789:AAPLANTEDPLANTEDPLANTEDPLANTED0000/sendMessage?token=zz", { headers: { "X-Api-Key": process.env.URL_HDR_KEY } });\n'
+        'fetch("https://user:PLANTEDpass0rd@api.example.com/v1/tokens/ghp_PLANTEDPLANTEDPLANTEDPLANTED0001", { headers: { "X-Api-Key": process.env.GH_HDR_KEY } });\n',
+    )
+    assert sent(document) == [
+        ("env:.:GH_HDR_KEY", "endpoint:GET:api.example.com/v1/tokens/{}"),
+        ("env:.:URL_HDR_KEY", "endpoint:GET:api.example.com/{}/sendMessage"),
+    ]
+    for planted in ("AAPLANTED", "ghp_PLANTED", "PLANTEDpass"):
+        assert planted not in to_json(document)

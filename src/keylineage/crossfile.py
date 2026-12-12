@@ -954,8 +954,9 @@ class _FixpointSolver:
                 if self.taint_hop[src_key] + step > MAX_HOPS:
                     error = error or TOO_FAR
                 else:
-                    # A read whose name is computed is no key that reaches anything: its gap is listed where it is read.
-                    found.update(src for src in self.taint[src_key] if src.kind != "computed")
+                    # A computed source (`os.getenv(<not a name>)`) names no node: it is no key sent,
+                    # and the call is left to say what it is given is computed.
+                    found.update(s for s in self.taint[src_key] if s.kind != "computed")
         return sorted(found), error
 
     def _emit_to_target(

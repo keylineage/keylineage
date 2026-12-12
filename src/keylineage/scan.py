@@ -522,7 +522,12 @@ def _read_skill_markdown(
     repositories: frozenset[str],
     facts: Facts,
 ) -> int:
-    """Search agent skill Markdown files (e.g. `.github/skills/*/SKILL.md`) for matches of already-ingested env vars."""
+    """Search agent skill Markdown files (e.g. `.github/skills/*/SKILL.md`) for matches of already-ingested env vars.
+
+    Each match is evidence by the reader `skill.markdown`, and its text is the env name alone, never
+    the line it is on: prose in a skill is free to quote a value next to the name (`export KEY=...`),
+    and the graph, and every page made from it, must not carry that value.
+    """
     skill_files = [rel for rel in files if is_skill_md(rel)]
     if not skill_files:
         return 0
@@ -559,7 +564,7 @@ def _read_skill_markdown(
                             "",
                             attrs(how="skill-markdown"),
                         ),
-                        Evidence(rel, line_no, line, "skill.markdown"),
+                        Evidence(rel, line_no, "skill.markdown", bounded(word)),
                     )
     return read_count
 
@@ -921,6 +926,7 @@ def _merge_facts(target: Facts, source: Facts) -> None:
         target.config_words.setdefault(repository, set()).update(words)
     target.expansions.update(source.expansions)
     target.inherits.update(source.inherits)
+    target.unnamed_secret_reads.update(source.unnamed_secret_reads)
     target.places.update(source.places)
     target.workflow_envs.extend(source.workflow_envs)
     target.workflow_usage.update(source.workflow_usage)

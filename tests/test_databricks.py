@@ -1173,6 +1173,60 @@ def test_each_workspace_is_its_own_store_and_a_reference_joins_each_that_holds_i
     )
 
 
+def test_a_scope_or_key_written_in_another_case_meets_the_entry_as_the_probe_listed_it(tmp_path):
+    # Databricks does not tell scope names or key names apart by case, so a reference in other capitals is the same secret.
+    document = workspace(
+        DEV,
+        [
+            readable("ml-scope", "pinecone-key", "unused-key", "spare"),
+            {"scope": "Locked", "outcome": "not-readable", "keys": []},
+        ],
+    )
+    code = (
+        'a = dbutils.secrets.get(scope="ML-Scope", key="Unused-Key")\n'
+        'b = dbutils.secrets.get(scope="ml-scope", key="PINECONE-KEY")\n'
+        'c = dbutils.secrets.get(scope="ML-SCOPE", key="nowhere")\n'
+        'd = dbutils.secrets.get(scope="locked", key="x")\n'
+        'e = dbutils.secrets.get(scope="ghost", key="x")\n'
+    )
+    graph = scan(write_tree(tmp_path, {"job.py": code}), probes=[document])
+
+    links = sorted(
+        (e["kind"], e["src"], e["dst"])
+        for e in graph["edges"]
+        if e["kind"] in ("in-secret", "in-scope") and not e["src"].startswith("databricks:[")
+    )
+    assert links == [
+        ("in-scope", "databricks:ML-SCOPE/nowhere", f"databricks-scope:[{DEV}]ml-scope"),
+        ("in-scope", "databricks:locked/x", f"databricks-scope:[{DEV}]Locked"),
+        ("in-secret", "databricks:ML-Scope/Unused-Key", f"databricks:[{DEV}]ml-scope/unused-key"),
+        ("in-secret", "databricks:ml-scope/PINECONE-KEY", f"databricks:[{DEV}]ml-scope/pinecone-key"),
+    ]  # fmt: skip
+    assert [(g["kind"], g["node"], g["detail"]) for g in graph["gaps"]] == [
+        ("not-in-store", "databricks:ML-SCOPE/nowhere", "referenced; the scope was read and has no such key"),
+        ("scope-not-listed", "databricks:ghost/x", "referenced; the workspace's scope list has no such scope"),
+        ("not-visible", "databricks:locked/x", "referenced; the scope exists and this login could not read it"),
+        # Only the key nothing references in any case is a dead candidate.
+        ("no-reference-read", f"databricks:[{DEV}]ml-scope/spare", f"stored in {DEV}; nothing read references it"),
+    ]  # fmt: skip
+    # The entries and scopes keep the names the probe listed, whatever the references wrote.
+    assert sorted(n["id"] for n in graph["nodes"] if n["id"].startswith("databricks")) == sorted(
+        [
+            f"databricks-scope:[{DEV}]Locked",
+            f"databricks-scope:[{DEV}]ml-scope",
+            f"databricks:[{DEV}]ml-scope/pinecone-key",
+            f"databricks:[{DEV}]ml-scope/spare",
+            f"databricks:[{DEV}]ml-scope/unused-key",
+            "databricks:ML-SCOPE/nowhere",
+            "databricks:ML-Scope/Unused-Key",
+            "databricks:ghost/x",
+            "databricks:locked/x",
+            "databricks:ml-scope/PINECONE-KEY",
+        ]
+    )
+    assert to_json(graph) == to_json(scan(str(tmp_path), probes=[document]))
+
+
 def test_a_workspace_whose_probe_did_not_finish_says_nothing_of_what_it_did_not_list(tmp_path):
     graph = scan(
         write_tree(tmp_path, {"job.yaml": "a: '{{secrets/ml/k}}'\nb: '{{secrets/ghost/k}}'\n"}),

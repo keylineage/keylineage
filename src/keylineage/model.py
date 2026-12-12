@@ -1130,6 +1130,10 @@ class Facts:
     expansions: dict[str, set[str]] = field(default_factory=dict)
     # (repository, workflow file) for each reusable workflow a workflow of the same repository calls with `secrets: inherit`.
     inherits: set[tuple[str, str]] = field(default_factory=set)
+    # (repository, environment, workflow file, line, received) for each workflow read that may be of any secret of its
+    # repository: `toJSON(secrets)`, `secrets[...]` with a computed name, or `secrets: inherit` to a workflow of another
+    # repository. The environment is the one its job names, empty where the job names none, and `*` where it may be any.
+    unnamed_secret_reads: set[tuple[str, str, str, int, bool]] = field(default_factory=set)
     # Where a file sets a name and names no store: a workflow's env, a Compose file, a Dockerfile, a .env file.
     places: set[Place] = field(default_factory=set)
     # GitHub Actions workflow env: secret bindings and scope usage (for workflow-env-unused detection).

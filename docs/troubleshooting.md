@@ -92,6 +92,7 @@ the entry.
 | `backend-not-stated` | Named by an argocd-vault-plugin placeholder whose backend was not stated. | Pass `--avp-backend vault`. |
 | `mount-not-written` | Stored, and possibly meant by a reference that does not write its mount. | Check which mount the reference reads. The entry is not called dead while it may be meant. |
 | `vault-not-written` | Stored, and possibly meant by a reference that does not write its Key Vault. | Check which vault the deployment gives the reference. |
+| `name-not-written` | Stored, and possibly read by a workflow read that does not write the secret's name. | A workflow reads `toJSON(secrets)`, `secrets[...]` with a computed name, or passes `secrets: inherit` to another repository's workflow. Check what it reads; the entry is not called dead while it may be read. |
 | `version-not-known` | Stored, and possibly meant by a path under a mount whose KV version is not known. | Probe again with a login that can read the mount's version. |
 | `account-not-stated` | Held in some of the AWS accounts probed and not in others, and nothing says which it reads. | State which probe the directory reads: `--probe-for DIR=FILE`. |
 | `server-not-stated` | Held in some of the Vault servers probed and not in others, and nothing says which it reads. | State which probe the directory reads: `--probe-for DIR=FILE`. |

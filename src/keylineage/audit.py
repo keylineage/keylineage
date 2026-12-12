@@ -148,6 +148,10 @@ NOT_KNOWN = (
         "Stored, and possibly meant by a reference that does not write its Key Vault",
     ),
     (
+        "name-not-written",
+        "Stored, and possibly read by a workflow read that does not write the secret's name",
+    ),
+    (
         "version-not-known",
         "Stored, and possibly meant by a path under a mount whose KV version is not known",
     ),

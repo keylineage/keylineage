@@ -1230,3 +1230,26 @@ def test_a_key_read_under_a_computed_name_reaches_nothing_from_an_empty_source(t
     assert ("app.py", 4, "requests.post(headers[X-API-Key]=...)") in [
         (u["file"], u["line"], u["text"]) for u in document["unresolved"]
     ]
+
+
+def test_a_key_held_in_a_variable_read_under_a_computed_name_starts_no_edge(tmp_path):
+    # `os.getenv` given a name that is not one is a computed read: it names no node, so the key the
+    # call sends is unresolved, not sent from an id that is not a node.
+    root = write_tree(
+        tmp_path,
+        {
+            "app.py": (
+                "import os\n\nimport requests\n\n"
+                'key = os.getenv("{{BAD_KEY")\n\n\n'
+                "def send() -> None:\n"
+                '    requests.post("https://api.example.com/runs", headers={"X-API-Key": key}, timeout=10)\n'
+            )
+        },
+    )
+    graph = scan(root)
+    ids = {node["id"] for node in graph["nodes"]}
+    assert all(edge["src"] in ids and edge["dst"] in ids for edge in graph["edges"])
+    assert not [edge for edge in graph["edges"] if edge["kind"] == "sent-to"]
+    assert ("app.py", 9, "the key passed here is computed or comes from further away") in {
+        (item["file"], item["line"], item["reason"]) for item in graph["unresolved"]
+    }

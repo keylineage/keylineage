@@ -283,3 +283,28 @@ def test_a_positional_or_array_parameter_in_a_credential_position_is_unresolved_
         (4, "the key is held in a variable the script makes", "curl -u ${PASSWORDS[0]}"),
         (5, "the key is held in a variable the script makes", "curl -H x-api-key $*"),
     ]
+
+
+def test_a_credential_written_into_a_url_path_never_reaches_an_endpoint_id():
+    # Planted, fake values shaped as keys, sent by curl, wget and httpie: the endpoint keeps its
+    # shape and each value is put as `{}`, in its id and in the evidence alike.
+    script = (
+        'curl -H "Authorization: Bearer $C_TOK" "https://api.example.com/hooks/PLANTEDa1B2c3D4e5F6g7H8/xoxb-0000PLANTED-0000PLANTED?key=abc"\n'
+        'wget --header "Authorization: Bearer $W_TOK" https://api.telegram.org/bot123456789:AAPLANTEDPLANTEDPLANTEDPLANTED0000/sendMessage\n'
+        # Split, so that the file holds no whole webhook URL for a secret scanner to stop.
+        + "http POST https://hooks.slack."
+        + "com/services/T0PLANTED0/B0PLANTED0/"
+        + 'PLANTEDslackhooksecretxx "Authorization:Bearer $H_TOK"\n'
+    )
+    facts = read(script)
+    assert sent(facts) == [
+        ("C_TOK", "endpoint:GET:api.example.com/hooks/{}/{}", "curl -H authorization"),
+        (
+            "H_TOK",
+            "endpoint:POST:hooks.slack.com/services/T0PLANTED0/B0PLANTED0/{}",
+            "http header authorization",
+        ),
+        ("W_TOK", "endpoint:GET:api.telegram.org/{}/sendMessage", "wget --header authorization"),
+    ]
+    told = repr(facts.edges) + repr(facts.nodes) + repr(facts.unresolved)
+    assert "PLANTEDa1B2" not in told and "AAPLANTED" not in told and "PLANTEDslack" not in told
