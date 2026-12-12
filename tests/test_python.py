@@ -287,6 +287,116 @@ def test_the_key_is_followed_through_one_variable_and_the_usual_wrappers(tmp_pat
     assert document["unresolved"] == []
 
 
+def test_every_branch_of_an_or_is_sent_since_the_environment_picks_one(tmp_path):
+    # Which name of `os.getenv("A") or os.getenv("B")` is sent depends on the environment:
+    # both are recorded as reaching the sink, through a known client, an HTTP header, a
+    # variable, a session, a route and a cataloged sink alike. Nothing is picked.
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        import psycopg2
+        import requests
+        from fastapi import FastAPI
+        from openai import OpenAI
+
+        app = FastAPI()
+        ROUTE_KEY = os.getenv("ROUTE_A") or os.getenv("ROUTE_B")
+        session = requests.Session()
+        session.headers["Authorization"] = os.getenv("SESSION_A") or os.getenv("SESSION_B")
+
+        a = OpenAI(api_key=os.getenv("PRIMARY_KEY") or os.getenv("LEGACY_KEY"))
+        b = OpenAI(api_key=os.environ.get("ENVIRON_A") or os.environ["ENVIRON_B"])
+        c = OpenAI(api_key=os.getenv("CHAIN_A") or os.getenv("CHAIN_B") or os.getenv("CHAIN_C"))
+        requests.get("https://api.example.com/h", headers={"X-Api-Key": os.getenv("HDR_A") or os.getenv("HDR_B")})
+        token = os.getenv("VAR_A") or os.getenv("VAR_B")
+        requests.get("https://api.example.com/v", headers={"Authorization": f"Bearer {token}"})
+        psycopg2.connect(host="db.example.com", password=os.getenv("PG_A") or os.getenv("PG_B"))
+
+
+        @app.get("/r")
+        def route():
+            return requests.get("https://api.example.com/r", headers={"Authorization": ROUTE_KEY})
+
+
+        def through_session():
+            return session.get("https://api.example.com/s")
+        """,
+    )
+
+    assert sent(document) == [
+        ("env:.:CHAIN_A", "provider:openai"),
+        ("env:.:CHAIN_B", "provider:openai"),
+        ("env:.:CHAIN_C", "provider:openai"),
+        ("env:.:ENVIRON_A", "provider:openai"),
+        ("env:.:ENVIRON_B", "provider:openai"),
+        ("env:.:HDR_A", "endpoint:GET:api.example.com/h"),
+        ("env:.:HDR_B", "endpoint:GET:api.example.com/h"),
+        ("env:.:LEGACY_KEY", "provider:openai"),
+        ("env:.:PG_A", "provider:postgres"),
+        ("env:.:PG_B", "provider:postgres"),
+        ("env:.:PRIMARY_KEY", "provider:openai"),
+        ("env:.:ROUTE_A", "endpoint:GET:api.example.com/r"),
+        ("env:.:ROUTE_B", "endpoint:GET:api.example.com/r"),
+        ("env:.:SESSION_A", "endpoint:GET:api.example.com/s"),
+        ("env:.:SESSION_B", "endpoint:GET:api.example.com/s"),
+        ("env:.:VAR_A", "endpoint:GET:api.example.com/v"),
+        ("env:.:VAR_B", "endpoint:GET:api.example.com/v"),
+    ]
+    route_reads = sorted(e["dst"] for e in edges(document, "reads") if e["src"] == "route:.:GET:/r")
+    assert route_reads == ["env:.:ROUTE_A", "env:.:ROUTE_B"]
+    assert document["unresolved"] == []
+
+
+def test_an_or_from_names_of_other_files_sends_each_of_them(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import psycopg2
+        from config import PG_FIRST, PG_SECOND
+
+        psycopg2.connect(host="db.example.com", password=PG_FIRST or PG_SECOND)
+        """,
+        **{
+            "config.py": 'import os\nPG_FIRST = os.getenv("PG_FIRST")\nPG_SECOND = os.getenv("PG_SECOND")\n'
+        },
+    )
+
+    assert sent(document) == [
+        ("env:.:PG_FIRST", "provider:postgres"),
+        ("env:.:PG_SECOND", "provider:postgres"),
+    ]
+
+
+def test_a_literal_in_an_or_is_a_value_in_the_code_only_when_it_is_the_one_sent(tmp_path):
+    # A literal after a read is a fallback, like the default of `os.getenv("A", "...")`: not a
+    # value in the code. A written non-empty literal first is always the value: what follows
+    # it is never reached. No text of either literal is ever written out.
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        import psycopg2
+        from openai import OpenAI
+
+        a = OpenAI(api_key=os.getenv("FALLBACK_A") or "PLANTED-FALLBACK-ONE")
+        b = OpenAI(api_key="PLANTED-FIRST-ONE" or os.getenv("NEVER_SENT_A"))
+        psycopg2.connect(host="db.example.com", password=os.getenv("FALLBACK_B") or "PLANTED-FALLBACK-TWO")
+        psycopg2.connect(host="db.example.com", password="PLANTED-FIRST-TWO" or os.getenv("NEVER_SENT_B"))
+        """,
+    )
+
+    assert sent(document) == [
+        ("env:.:FALLBACK_A", "provider:openai"),
+        ("env:.:FALLBACK_B", "provider:postgres"),
+    ]
+    assert sorted(
+        (e["dst"], ev["line"]) for e in edges(document, "value-in-code") for ev in e["evidence"]
+    ) == [("provider:openai", 6), ("provider:postgres", 8)]
+    assert document["unresolved"] == []
+    assert "PLANTED" not in to_json(document)
+
+
 def test_a_name_is_looked_for_in_its_own_function_and_then_in_the_module_only(tmp_path):
     document = scanned(
         tmp_path,
@@ -2000,6 +2110,57 @@ def test_a_plain_connection_with_no_key_in_it_is_not_listed_as_unresolved(tmp_pa
     document = scanned(tmp_path, code)
 
     assert unresolved(document) == []
+
+
+def test_every_server_of_a_list_is_looked_at_for_a_key(tmp_path):
+    # A list of servers is no `(user, password)` pair: the first URL carries the key as much as
+    # the second, and a list of three is no more unresolved than one of two.
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        import nats
+        from pymongo import MongoClient
+
+        PLAIN = "nats://plain.example.com:4222"
+
+
+        async def connect():
+            first = f"nats://app:{os.environ['NATS_FIRST']}@a.example.com:4222"
+            await nats.connect(servers=[first, PLAIN])
+            await nats.connect(servers=(PLAIN, f"nats://app:{os.environ['NATS_SECOND']}@b.example.com"))
+            await nats.connect(servers=[PLAIN, f"nats://app:{os.environ['NATS_MIDDLE']}@c.example.com", PLAIN])
+            await nats.connect(servers=["nats://one.example.com", "nats://two.example.com"])
+
+
+        MongoClient([f"mongodb://app:{os.environ['MONGO_FIRST']}@m.example.com", "mongodb://n.example.com"])
+        """,
+    )
+
+    assert sent(document) == [
+        ("env:.:MONGO_FIRST", "provider:mongodb"),
+        ("env:.:NATS_FIRST", "provider:nats"),
+        ("env:.:NATS_MIDDLE", "provider:nats"),
+        ("env:.:NATS_SECOND", "provider:nats"),
+    ]
+    assert unresolved(document) == []
+
+
+def test_the_host_of_an_address_pair_is_not_a_key_sent(tmp_path):
+    # `address` takes one `(host, port)` pair, not a list of servers: its host is never a key.
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        import socket
+
+
+        def go(port):
+            socket.create_connection((os.environ["DB_HOST"], port))
+        """,
+    )
+
+    assert sent(document) == []
 
 
 # --- Expressions that nest or refer to themselves without end -----------------------------------------------------

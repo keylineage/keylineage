@@ -804,7 +804,7 @@ def test_every_kind_of_gap_the_linker_makes_has_its_place_in_the_audit():
         link_module.SEVERAL[kind][1] for kind in link_module.SEVERAL
     )  # held by some probes only
 
-    assert made == {group[0] for group in (*DEAD, *BROKEN, *NOT_KNOWN)} and len(made) == 34
+    assert made == {group[0] for group in (*DEAD, *BROKEN, *NOT_KNOWN)} and len(made) == 35
 
 
 def test_the_audit_never_holds_what_the_graph_does_not(estate, tmp_path):

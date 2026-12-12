@@ -37,6 +37,11 @@ Locations are repository-relative paths and line numbers. A graph keeps no absol
 tree checked out in two places gives the same bytes. A naming plan keeps no tree path either, so a
 reviewer can make the same plan and approve the same hash.
 
+An endpoint a key is sent to is named by the host and path written in the code (`endpoint:GET:api.example.com/v1/users/{}`).
+The query string and any `user:password@` are left out, and a path segment shaped like a key (a
+vendor token, a Telegram bot token, a Slack webhook's secret, a long random-looking run) is put as
+`{}`, the same as a part the code computes.
+
 A rotation plan holds the commands that rotate a credential, and the store identifiers they use. It
 never holds the new value: that moves between the vendor tools through an operating-system pipe.
 The value is written only to the stores the plan names: AWS Secrets Manager, Parameter Store (a

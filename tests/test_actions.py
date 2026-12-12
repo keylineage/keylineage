@@ -15,6 +15,7 @@ from conftest import edges, write_tree
 
 from keylineage import probes
 from keylineage.audit import audit
+from keylineage.clean import PlanError, plan
 from keylineage.cli import main
 from keylineage.github_probe import from_inventory, load, probe_github, split, summary
 from keylineage.probe import run_tool
@@ -23,6 +24,7 @@ from keylineage.readers.actions import is_workflow
 from keylineage.scan import scan, to_json
 
 REPO = "github.com/acme/api"
+RECEIVED_REASON = "a reusable workflow: the secret is whichever one its caller passes"
 
 CI = """
 name: ci
@@ -199,6 +201,15 @@ def test_a_local_caller_with_secrets_inherit_makes_the_received_names_this_repos
     assert [name for name, _, _ in reads(document)] == ["OUTER"] and edges(
         document, "sent-to"
     ) == []
+    # Handing every secret to a workflow that is not read is said, as `toJSON(secrets)` is.
+    assert [(u["line"], u["reason"], u["text"]) for u in document["unresolved"]] == [
+        (8, RECEIVED_REASON, "secrets.KEY (with password)"),
+        (
+            5,
+            "every secret is handed to a workflow of another repository",
+            "secrets: inherit to acme/shared/.github/workflows/called.yml@main",
+        ),
+    ]
 
 
 def test_the_line_of_a_reference_is_where_it_is_written_in_any_style_of_value(tmp_path):
@@ -873,6 +884,131 @@ def test_with_the_organisation_listed_a_secret_stored_nowhere_is_a_broken_refere
     assert "Broken references (2)" in audit(document)
     assert "Config in secrets" not in audit(document)
     assert "Broken references (2)" in audit(document, include_non_secrets=True)
+
+
+def joined_to(tmp_path: Path, workflows: dict[str, str]) -> dict:
+    """The tree's workflows, joined to a probe of acme/api: JOB_KEY and OLD_KEY stored, and API_TOKEN for production."""
+    document = probe_github("github.com", ["acme/api"], run_tool, Clock().now, Clock().sleep)
+    tmp_path.mkdir(exist_ok=True)
+    path = tmp_path / "gh.json"
+    path.write_text(to_json(document))
+    return scan(tree(tmp_path / "work", workflows), probes=[load(str(path))])
+
+
+def stored(document: dict) -> dict[str, str]:
+    """Each secret the repository stores, by name, with the kind of gap it is in."""
+    return {
+        g["node"].rsplit(":", 1)[-1]: g["kind"]
+        for g in document["gaps"]
+        if g["node"].startswith("gh-secret:") and g["node"].rsplit(":", 1)[-1] != "NAMED"
+    }
+
+
+def job(value: str, environment: str = "") -> str:
+    """A workflow with one job, which names `environment` (none when empty), and one step whose env holds `value`."""
+    named = f"    environment: {environment}\n" if environment else ""
+    return f'on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n{named}    steps:\n      - run: echo\n        env:\n          X: "{value}"\n'
+
+
+DEAD = "no-reference-read"
+UNNAMED = "name-not-written"
+
+
+@pytest.mark.parametrize(
+    ("workflow", "expected"),
+    [
+        # A read that names its secret leaves the rest dead.
+        (job("${{ secrets.NAMED }}"), {"JOB_KEY": DEAD, "OLD_KEY": DEAD, "API_TOKEN": DEAD}),
+        # One that may read any is given the repository's secrets, and not an environment's its job does not name.
+        (
+            job("${{ toJSON(secrets) }}"),
+            {"JOB_KEY": UNNAMED, "OLD_KEY": UNNAMED, "API_TOKEN": DEAD},
+        ),
+        (
+            job("${{ secrets[matrix.key] }}", "staging"),
+            {"JOB_KEY": UNNAMED, "OLD_KEY": UNNAMED, "API_TOKEN": DEAD},
+        ),
+        # The environment its job names, as GitHub compares names: in any case.
+        (
+            job("${{ secrets[matrix.key] }}", "Production"),
+            {"JOB_KEY": UNNAMED, "OLD_KEY": UNNAMED, "API_TOKEN": UNNAMED},
+        ),
+        (
+            job("${{ toJSON(secrets) }}", "{ name: production }"),
+            {"JOB_KEY": UNNAMED, "OLD_KEY": UNNAMED, "API_TOKEN": UNNAMED},
+        ),
+        # Any environment, where the job's is computed, and for the workflow's env, evaluated for each job.
+        (
+            job("${{ toJSON(secrets) }}", "${{ inputs.where }}"),
+            {"JOB_KEY": UNNAMED, "OLD_KEY": UNNAMED, "API_TOKEN": UNNAMED},
+        ),
+        (
+            "on: push\nenv:\n  ALL: ${{ toJSON(secrets) }}\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo\n",
+            {"JOB_KEY": UNNAMED, "OLD_KEY": UNNAMED, "API_TOKEN": UNNAMED},
+        ),
+        # A workflow of another repository given every secret may run a job in any environment.
+        (
+            "on: push\njobs:\n  call:\n    uses: acme/shared/.github/workflows/x.yml@v1\n    secrets: inherit\n",
+            {"JOB_KEY": UNNAMED, "OLD_KEY": UNNAMED, "API_TOKEN": UNNAMED},
+        ),
+        # `secrets: inherit` with no workflow called runs nothing, and reads nothing.
+        (
+            "on: push\njobs:\n  call:\n    runs-on: x\n    secrets: inherit\n    steps:\n      - run: echo\n",
+            {"JOB_KEY": DEAD, "OLD_KEY": DEAD, "API_TOKEN": DEAD},
+        ),
+    ],
+)
+def test_a_stored_secret_a_workflow_read_may_read_without_naming_it_is_not_called_dead(
+    gh, tmp_path, workflow, expected
+):
+    # `toJSON(secrets)`, `secrets[matrix.key]` and `secrets: inherit` to another repository once left every one dead.
+    document = joined_to(tmp_path, {".github/workflows/ci.yml": workflow})
+
+    assert stored(document) == expected
+
+
+def test_a_reusable_workflow_that_may_read_any_secret_reads_this_repositorys_only_where_a_local_caller_inherits(
+    gh, tmp_path
+):
+    called = "on: workflow_call\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo\n        env:\n          ALL: ${{ toJSON(secrets) }}\n"
+    alone = joined_to(tmp_path / "alone", {".github/workflows/called.yml": called})
+    assert stored(alone) == {"JOB_KEY": DEAD, "OLD_KEY": DEAD, "API_TOKEN": DEAD}
+
+    caller = (
+        "on: push\njobs:\n  call:\n    uses: ./.github/workflows/called.yml\n    secrets: inherit\n"
+    )
+    document = joined_to(
+        tmp_path / "called",
+        {".github/workflows/called.yml": called, ".github/workflows/caller.yml": caller},
+    )
+    assert stored(document) == {"JOB_KEY": UNNAMED, "OLD_KEY": UNNAMED, "API_TOKEN": DEAD}
+
+
+def test_a_secret_not_called_dead_says_which_reads_may_read_it_and_clean_plan_refuses_it(
+    gh, tmp_path
+):
+    workflows = {
+        f".github/workflows/{name}.yml": job("${{ toJSON(secrets) }}") for name in "abcd"
+    } | {".github/workflows/e.yml": job("${{ secrets[matrix.key] }}", "production")}
+    document = joined_to(tmp_path, workflows)
+
+    (old,) = [g for g in document["gaps"] if g["node"] == f"gh-secret:{REPO}:OLD_KEY"]
+    assert old == {
+        "kind": "name-not-written",
+        "node": f"gh-secret:{REPO}:OLD_KEY",
+        "detail": f"stored at repository; a workflow read that does not write the secret's name may read it: {REPO}/.github/workflows/a.yml:8 (+4 more)",
+        "written": "2021-03-04T05:06:07Z",
+    }
+    (token,) = [g for g in document["gaps"] if g["node"] == f"gh-secret:{REPO}:API_TOKEN"]
+    assert token["detail"].endswith(f"may read it: {REPO}/.github/workflows/e.yml:9")
+    text = audit(document)
+    assert "0 dead candidates" in text.splitlines()[0]
+    assert (
+        "  Stored, and possibly read by a workflow read that does not write the secret's name (3)\n"
+        in text
+    )
+    with pytest.raises(PlanError, match="not a dead candidate a probe found"):
+        plan(document, [f"gh-secret:{REPO}:OLD_KEY"])
 
 
 def test_the_probe_command_writes_its_record_and_the_audit_takes_it(gh, tmp_path, capsys):

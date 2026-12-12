@@ -654,3 +654,27 @@ def test_merge_facts_merges_sessions_made_and_session_uses():
     _merge_facts(target, source)
     assert target.sessions_made == [sm]
     assert target.session_uses == [su]
+
+
+def test_python_session_key_written_as_an_or_carries_each_read_to_another_file(tmp_path):
+    # `os.getenv("A") or os.getenv("B")`: the environment picks which is sent, so a call another
+    # file makes on the session carries both, not the first alone.
+    files = {
+        "app/http_client.py": (
+            "import os\n"
+            "import httpx\n"
+            "api = httpx.Client(\n"
+            '    base_url="https://api.example.com",\n'
+            '    headers={"Authorization": os.getenv("SESSION_PRIMARY") or os.getenv("SESSION_LEGACY")},\n'
+            ")\n"
+        ),
+        "app/worker.py": (
+            'from app.http_client import api\ndef run():\n    api.get("/v1/items")\n'
+        ),
+    }
+    doc = scan(write_tree(tmp_path, files))
+
+    assert [(src, file, line) for src, file, line, _ in sent_edges(doc, ENDPOINT)] == [
+        ("env:.:SESSION_LEGACY", "app/worker.py", 3),
+        ("env:.:SESSION_PRIMARY", "app/worker.py", 3),
+    ]

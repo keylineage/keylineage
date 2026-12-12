@@ -1915,7 +1915,8 @@ def _opened(f: _File, provider_name: str, call: str, use: Syntax, scope: _Scope)
     `pc.index("NAME", "HOST")` and `pc.index("NAME")` ("Target an index", 2026-12-01), or the same
     as an object (`{ name, host }`); each a string, or a name bound once to one. A host is kept
     over a name. One in another shape than Pinecone's, or computed, is unresolved, and the call
-    stays an operation on the client.
+    stays an operation on the client. The unresolved entry names the parts written as text
+    (`index(host, name)`), never what is written: a host may carry a password.
     """
     if provider_name != "pinecone" or call not in PINECONE_OPENS:
         return None
@@ -1941,7 +1942,7 @@ def _opened(f: _File, provider_name: str, call: str, use: Syntax, scope: _Scope)
             use.start_point[0] + 1,
             READER_KEY,
             "the Pinecone index it opens is not written as Pinecone names one",
-            bounded(f"{call}({', '.join(f'{k}={v}' for k, v in sorted(found.items())) or '...'})"),
+            bounded(f"{call}({', '.join(sorted(found)) or '...'})"),
         )
     )
     return None

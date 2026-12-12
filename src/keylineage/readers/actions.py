@@ -39,6 +39,13 @@ secrets in GitHub Actions", "Reusable workflows", "Automatic token authenticatio
   workflow whose only trigger is `workflow_call`, what `secrets.NAME` means is its caller's: such
   a reference is marked `received`, and the linker keeps it as a reference to this repository's
   secret only where a workflow of the same repository calls this one with `secrets: inherit`.
+  `secrets: inherit` to a workflow of another repository hands that workflow every secret of
+  this one; it is not read, so this is unresolved.
+
+A read that names no one secret (`toJSON(secrets)`, `secrets[matrix.key]`, or `secrets: inherit`
+to another repository) is unresolved, and is recorded as one that may be of any secret of the
+repository (`Facts.unnamed_secret_reads`), with the environment its job names: the linker then
+calls none of the repository's stored secrets it may be dead (`link._apply_github`).
 
 The workflow is composed to YAML nodes, never constructed, so each finding has its line, and a
 comment is never read: an expression is looked for only inside the text of a value.
@@ -325,6 +332,17 @@ def _values(
                 _values(value, (*path, key.value), found, inner, depth + 1, budget)
 
 
+def _environment_of(context: dict) -> str:
+    """Whose environment secrets a value may be given: the environment its job names, none (empty), or any (`*`).
+
+    A value outside any job (the workflow's `env:`) is evaluated for each job, and a job whose
+    environment is computed may run in any; either may be given any environment's secrets.
+    """
+    if "job" not in context or context["environment"] == "computed":
+        return "*"
+    return str(context["environment"])
+
+
 def _sets_for_code(path: tuple[object, ...]) -> bool:
     """Whether a value is under the `env:` of the workflow, a job, a step, or a job's container: what the steps' code runs with."""
     shape = tuple(
@@ -510,6 +528,20 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
                 facts.inherits.add(
                     (repository, called[2:] if repository == "." else f"{repository}/{called[2:]}")
                 )
+            elif called:
+                # A workflow of another repository, which is not read, is given every secret of this one; a job it
+                # runs may name any environment of this repository, and is given that environment's secrets too.
+                line = index.line_of(node.start_mark.index)
+                facts.unresolved.add(
+                    Unresolved(
+                        rel,
+                        line,
+                        READER,
+                        "every secret is handed to a workflow of another repository",
+                        bounded(f"secrets: inherit to {called}"),
+                    )
+                )
+                facts.unnamed_secret_reads.add((repository, "*", rel, line, received))
             continue
         written = text[node.start_mark.index : node.end_mark.index]
         cursor = 0
@@ -530,6 +562,9 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
                     )
                     facts.unresolved.add(
                         Unresolved(rel, line, READER, reason, bounded(f"{how}: secrets..."))
+                    )
+                    facts.unnamed_secret_reads.add(
+                        (repository, _environment_of(context), rel, line, received)
                     )
                     continue
                 if not SECRET_NAME.fullmatch(name) or (

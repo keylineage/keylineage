@@ -2430,6 +2430,20 @@ def _organisation_secrets(
         ]
 
 
+def _unnamed_reads(facts: Facts, repository: str) -> list[tuple[str, str, int]]:
+    """Each workflow read of a repository that may be of any of its secrets: (the environment, `*` for any; its file and line).
+
+    A reusable workflow's read is of its caller's secrets: it is this repository's only where a
+    workflow of the same repository calls it with `secrets: inherit`, as `_resolve_received` keeps
+    a named one.
+    """
+    return [
+        (environment, file, line)
+        for own, environment, file, line, received in facts.unnamed_secret_reads
+        if own == repository and (not received or (repository, file) in facts.inherits)
+    ]
+
+
 def _apply_github(
     facts: Facts,
     probe: dict,
@@ -2442,7 +2456,10 @@ def _apply_github(
     organisation lists it. When none does, it is absent only if all three were listed; a
     listing this login was refused (an organisation's, without `admin:org`) leaves it "not
     visible". A secret the repository or one of its environments stores and no workflow read
-    names is a dead candidate.
+    names is a dead candidate, unless a workflow read that names no one secret may read it
+    (`toJSON(secrets)`, `secrets[matrix.key]`, `secrets: inherit` to another repository's
+    workflow): then it is `name-not-written`, not known. Such a read is given the repository's
+    secrets, and those of the environment its job names (any, where that is not known).
 
     An organisation's secret is an entry of its own, one for the organisation, with the store
     its listing is (`_organisation_secrets` has pointed at it each reference it could). It is
@@ -2570,6 +2587,7 @@ def _apply_github(
                         "detail": "referenced; a place it may be stored was not asked",
                     }
                 )
+        unnamed = _unnamed_reads(facts, repository)
         for name, levels in sorted(where.items()):
             stored_id = github_secret(repository, name).id
             held = [
@@ -2579,11 +2597,37 @@ def _apply_github(
             ]
             if stored_id in referenced or not held:
                 continue
-            gap = {
-                "kind": "no-reference-read",
-                "node": stored_id,
-                "detail": f"stored at {', '.join(level for level, _ in held)}; no workflow read names it",
-            }
+            stored_at = ", ".join(level for level, _ in held)
+            # A job is given the repository's secrets, and those of the environment it names.
+            may = sorted(
+                {
+                    (file, line)
+                    for environment, file, line in unnamed
+                    if any(
+                        level == "repository"
+                        or environment == "*"
+                        or level.casefold() == f"environment {environment}".casefold()
+                        for level, _ in held
+                    )
+                }
+            )
+            if may:
+                shown = f"{may[0][0]}:{may[0][1]}" + (
+                    f" (+{len(may) - 1} more)" if len(may) > 1 else ""
+                )
+                gap = {
+                    "kind": "name-not-written",
+                    "node": stored_id,
+                    "detail": bounded(
+                        f"stored at {stored_at}; a workflow read that does not write the secret's name may read it: {shown}"
+                    ),
+                }
+            else:
+                gap = {
+                    "kind": "no-reference-read",
+                    "node": stored_id,
+                    "detail": f"stored at {stored_at}; no workflow read names it",
+                }
             written = max(when for _, when in held)
             gaps.append(gap | {"written": written} if written else gap)
     for owner in sorted(owners):
