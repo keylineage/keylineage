@@ -1899,6 +1899,15 @@ def _cli_sink(script: _Script, command: Syntax, bindings: _Bindings) -> None:
                 )
 
 
+def _on_host(script: _Script, target: Node, line: int, shown: str) -> None:
+    """An endpoint a key reached is on its host (`on`), as the Python and JavaScript readers say it."""
+    if target.id in script.facts.nodes:
+        script.facts.edge(
+            Edge(target.id, script.facts.node(host(dict(target.attrs)["host"])), "on"),
+            Evidence(script.rel, line, READER_KEY, bounded(shown)),
+        )
+
+
 def _wget(script: _Script, command: Syntax, bindings: _Bindings) -> None:
     """Where one `wget` sends a key in a header or HTTP login."""
     given: list[tuple[str, Syntax, str]] = []
@@ -1970,6 +1979,7 @@ def _wget(script: _Script, command: Syntax, bindings: _Bindings) -> None:
             line_node=val,
             literal_text=said,
         )
+    _on_host(script, target, line, f"{method} {place[0]}{place[1]}")
 
 
 def _httpie(script: _Script, command: Syntax, bindings: _Bindings) -> None:
@@ -2053,6 +2063,7 @@ def _httpie(script: _Script, command: Syntax, bindings: _Bindings) -> None:
             line_node=val,
             literal_text=said,
         )
+    _on_host(script, target, script.line(command), f"{method} {place[0]}{place[1]}")
 
 
 def _url_creds(script: _Script, command: Syntax, bindings: _Bindings) -> None:
@@ -2396,6 +2407,7 @@ def _curl(script: _Script, command: Syntax, made: set[str], bindings: _Bindings)
                         bounded(f"{how} <${name}> {method} {place[0]}{place[1]}"),
                     ),
                 )
+    _on_host(script, target, line, f"{method} {place[0]}{place[1]}")
 
 
 def _word(node: Syntax) -> str | None:

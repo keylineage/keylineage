@@ -246,7 +246,12 @@ curl -H "Authorization: $KEY_H" -X "$M" https://api.example.com/v7
 
 def test_a_key_written_out_in_a_header_is_recorded_where_it_is_and_never_what_it_is():
     facts = read('curl -H "Authorization: Bearer s3cr3t" https://api.example.com/\n')
-    (edge,) = facts.edges
+    edge, on = sorted(facts.edges, key=lambda e: e.kind, reverse=True)
+    assert (on.src, on.dst, on.kind) == (
+        "endpoint:GET:api.example.com/",
+        "host:api.example.com",
+        "on",
+    )
     assert (edge.src, edge.dst, edge.kind) == (
         "file:run.sh",
         "endpoint:GET:api.example.com/",
