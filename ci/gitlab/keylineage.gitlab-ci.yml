@@ -22,7 +22,7 @@ keylineage-pr-check:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   variables:
     GIT_DEPTH: "0"
-    KEYLINEAGE_REF: "0.2.1"
+    KEYLINEAGE_REF: "0.2.2"
     KEYLINEAGE_SOURCE: "keylineage==${KEYLINEAGE_REF}"
     KEYLINEAGE_KINDS: "no-binding-read not-in-store bound-not-named"
     KEYLINEAGE_FAIL: "true"

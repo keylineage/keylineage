@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-11
+
 ### Added
 - **`naming plan --end-state`** (`naming/end_state.py`, issue #48, PR #77): a read-only preview of a whole rename before it starts. It shows each environment variable before and after `introduce` and `retire`, the standardized twin of each Vault field and Databricks key, what would not change and why, and the old entries `naming purgeable` would then list. The edits are applied to a temporary copy, which is scanned into a graph marked `"projected": true` (`--graph-out FILE`) and compared with the tree by `diff`. No file is changed, no vendor tool runs, and no plan or hash is written. `--format {text,json}`.
 - **Microsoft Entra ID permissions** (PR #78): graph schema 1.10 adds `entra-app`, `azure-scope` and `azure-permission` nodes.
@@ -73,13 +75,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Terraform reader**: the `copied-from` edge of a GitHub Actions secret (and of an Entra application secret) written for a repository the scan also holds starts at the same id as the `manages` edge (`gh-secret:repos/app:NAME`), where it started at an id that is not a node.
 - **Terraform reader**: an Entra application without a literal `client_id` is named by its module's directory as well as its label (`entra-app:tf.billing/this`), so two modules that both use `azuread_application "this"` are two applications, each with its own permissions. Only a block in a file at the top of the scanned tree keeps `tf.LABEL`; one in a subdirectory gets a new id even when it is the only module (`infra/main.tf` gives `tf.infra/this`, where it gave `tf.this`), so a `diff` against a graph from before shows it as removed and added. The Entra probe still joins it by display name.
 - **Terraform reader**: modules are read at most `MAX_MODULE_READS` (4096) times from one root module, over every nested `count` and `for_each` together (each root module has its own budget, so a large tree of many root modules is read as before); a call past that is unresolved ("the modules are called more times than can be read"). Before, three nested calls with `count = 100` took about 45 seconds and held a million pieces of evidence on one edge.
-
-### Changed
-- **`--policy` is optional on `naming check`, `naming plan` and `naming purgeable`** (PR #83): without it the built-in default policy is used (`PROVIDER__INSTANCE__ROLE`, with an optional `__SUB_CATEGORY`), and stderr says so. A `--policy` path that does not exist is still an error.
-- **`naming plan` without `--policy` derives the missing segments** (`naming/check.py`, PR #85): for a key whose provider is proven, `instance` comes from the repository's name (or `DEFAULT`) and `role` from the existing variable name. The derived rules are written into the plan under its hash, so the plan can be previewed with `--end-state`, applied, and retired without a `naming.toml`.
-- **README**: a screenshot of the `ui` page (PR #76).
-
-### Fixed
 - **Kustomize `helmCharts` and `helmChartInflationGenerator`** (`readers/kustomize.py`): a kustomization that inflates a Helm chart is now an unapplied source, like `patches` or `generators`, so a Secret only the chart's workloads read is reported as `kustomization-not-applied` and not as a dead candidate.
 - **JavaScript reader: a header built from several reads** (`readers/javascript.py`): when a header value combined more than one environment read (a template with two substitutions, or parts joined with `+`), only the first read was recorded as sent to the endpoint. Every read in the header is now recorded.
 - A graph file with a wrong-typed value (a gap's `code` or `visibility`, an evidence item's `reader`, a note's `kind`, or `stated.same_key`) is refused with `the graph file's ... are not as keylineage writes them` and exit 1, not a traceback, in `audit`, `who-uses` and `ui`.
@@ -99,7 +94,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Python import resolution across files** (`crossfile.py`): a package (`clients/__init__.py`) is now taken before a module file of the same name (`clients.py`), as Python does. An absolute import that more than one folder above the importing file could answer is no longer joined to the nearest one; it is left unresolved.
 - **A folder of another language no longer hides a Python SDK** (`crossfile.py`): a folder named like an SDK that holds only non-Python files (for example `web/hubspot/index.ts`) was taken for a local Python package, so the SDK call lost its `sent-to` edge. Only folders holding Python files count as modules.
 - **`from . import module` in a file at the repository root** (`crossfile.py`): the module's clients are now joined; the lookup used to be for `/module.py`.
-- **Python reader: constructor overrides** (`readers/python.py`): a `@dataclass` or settings instance built with arguments (`Config(password=os.environ["PROD_PW"])`) is no longer treated as holding the class default for the fields those arguments may set. The field is left unresolved instead of resolving to the wrong name.
+
+### Changed
+- **`--policy` is optional on `naming check`, `naming plan` and `naming purgeable`** (PR #83): without it the built-in default policy is used (`PROVIDER__INSTANCE__ROLE`, with an optional `__SUB_CATEGORY`), and stderr says so. A `--policy` path that does not exist is still an error.
+- **`naming plan` without `--policy` derives the missing segments** (`naming/check.py`, PR #85): for a key whose provider is proven, `instance` comes from the repository's name (or `DEFAULT`) and `role` from the existing variable name. The derived rules are written into the plan under its hash, so the plan can be previewed with `--end-state`, applied, and retired without a `naming.toml`.
+- **README**: a screenshot of the `ui` page (PR #76).
 
 ## [0.2.1] - 2026-12-08
 
