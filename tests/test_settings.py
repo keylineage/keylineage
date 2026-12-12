@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from keylineage.scan import scan, to_json
 V2 = "from pydantic import AliasChoices, AliasPath, BaseModel, Field\nfrom pydantic_settings import BaseSettings, SettingsConfigDict\n"
 V1 = "from pydantic import BaseSettings, Field\n"
 NOT_WRITTEN = "the names this settings class reads are not written out"
+NESTED_NOT_WRITTEN = "the names it is read under below the nested delimiter are not written out"
 
 
 def scanned(tmp_path: Path, code: str, **others: str) -> dict:
@@ -573,13 +575,16 @@ def test_a_field_that_is_a_model_of_the_file_is_read_field_by_field_under_the_de
         for top in ("BUS", "CACHE", "DB", "QUEUE", "STORE")
         for rest in ("", "__HOST", "__PASSWORD", "__TLS", "__TLS__KEY")
     ]
+    # Each model a union may hold is read under it, as pydantic-settings looks for a key in each; a list is not.
+    either = [f"APP_EITHER__{rest}" for rest in ("HOST", "KEY", "PASSWORD", "TLS", "TLS__KEY")]
     assert names(document) == sorted(
-        [*under, "APP_EITHER", "APP_ELSEWHERE", "APP_NAMES", "APP_PLAIN"]
+        [*under, *either, "APP_EITHER", "APP_ELSEWHERE", "APP_NAMES", "APP_PLAIN"]
     )
     assert [
         (text, line) for name, _, line, text in read(document) if name == "env:.:APP_DB__TLS__KEY"
     ] == [("Settings.db.tls.key", 16)]
-    assert document["unresolved"] == []
+    # A name the file does not say is a builtin may be a model, whose names under the delimiter are not known.
+    assert unresolved(document) == [(21, NESTED_NOT_WRITTEN, "Settings.elsewhere")]
 
 
 @pytest.mark.parametrize(
@@ -612,29 +617,174 @@ class Settings(BaseSettings, env_nested_delimiter="_", case_sensitive=True):
 """,
     )
 
+    # `"Node"`, written as text, is the model as much as `Node` is.
+    paths = [path for depth in range(4) for path in product(("child", "next"), repeat=depth)]
     assert MAX_NESTED == 3
-    assert names(document) == [
-        "root",
-        "root_child",
-        "root_next",
-        "root_next_child",
-        "root_next_next",
-        "root_next_next_child",
-        "root_next_next_next",
-    ]
+    assert names(document) == sorted("_".join(["root", *path]) for path in paths)
     assert {(reason, text) for _, reason, text in unresolved(document)} == {
-        ("the name is computed", f"Settings.root.{'next.' * depth}value") for depth in range(3)
+        ("the name is computed", ".".join(["Settings.root", *path, "value"]))
+        for path in paths
+        if len(path) < 3
     }
 
 
-def test_a_model_wrapped_more_deeply_than_is_followed_is_one_name(tmp_path):
+def test_a_model_wrapped_more_deeply_than_is_followed_is_one_name_and_unresolved(tmp_path):
     wrapped = "Optional[" * 5 + "Db" + "]" * 5
     code = (
         V2
         + f"from typing import Optional\nclass Db(BaseModel):\n    password: str\nclass Settings(BaseSettings, env_nested_delimiter='__'):\n    deep: {wrapped}\n    near: Optional[Optional[Db]]\n"
     )
 
-    assert names(scanned(tmp_path, code)) == ["DEEP", "NEAR", "NEAR__PASSWORD"]
+    document = scanned(tmp_path, code)
+
+    assert names(document) == ["DEEP", "NEAR", "NEAR__PASSWORD"]
+    assert unresolved(document) == [(7, NESTED_NOT_WRITTEN, "Settings.deep")]
+
+
+WRITTEN_AS = (
+    V2
+    + """
+import typing as t
+from typing import Annotated, Final, Optional, Union
+{head}
+class Db(BaseModel):
+    password: str
+
+Alias = Optional[Db]
+
+class Settings(BaseSettings, env_nested_delimiter="__", env_prefix="B_"):
+    one: {annotation}
+"""
+)
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        '"Db"',
+        '" Db "',
+        'Optional["Db"]',
+        't.Optional["Db"]',
+        "Union[Db, None]",
+        "Union[None, Db]",
+        "Union[Db]",
+        "Db | None",
+        '"Db | None"',
+        'Annotated["Db", Field()]',
+        "Final[Db]",
+        "Alias",
+    ],
+)
+def test_a_model_of_the_file_written_as_text_or_inside_a_union_is_read_field_by_field(
+    tmp_path, annotation
+):
+    document = scanned(
+        tmp_path,
+        WRITTEN_AS.format(head="", annotation=annotation),
+        k8s_yaml=pod(B_ONE__PASSWORD="db-password"),
+    )
+
+    assert names(document) == ["B_ONE", "B_ONE__PASSWORD"]
+    assert document["unresolved"] == []
+    # What the workload binds is read, and so not dead.
+    assert "store entries in use, 0 dead candidates" in audit(document)
+
+
+@pytest.mark.parametrize(
+    ("head", "annotation"),
+    [
+        ("from shared import Other", "Other"),
+        ("from .shared import Other", "Optional[Other]"),
+        ("from shared import Other", 'Union["Other", None]'),
+        ("import shared", "shared.Other"),
+        ("import shared.models", "shared.models.Other | None"),
+        (
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from shared import Other",
+            '"Other"',
+        ),
+        ("from shared import *", "Other"),
+        ("from shared import Base\nclass Other(Base):\n    password: str", "Other"),
+        (
+            "from pydantic.dataclasses import dataclass\n@dataclass\nclass Other:\n    key: str",
+            "Other",
+        ),
+        ("from shared import make\nOther = make()", "Other"),
+        ("def Other(): ...", "Other"),
+        ("", "Db.Inner"),
+        ("", '"Db["'),
+    ],
+)
+def test_a_field_that_may_hold_a_model_the_file_does_not_write_out_is_unresolved(
+    tmp_path, head, annotation
+):
+    document = scanned(
+        tmp_path,
+        WRITTEN_AS.format(head=head, annotation=annotation),
+        shared_py="from pydantic import BaseModel\nclass Other(BaseModel):\n    password: str\n",
+    )
+
+    # The names below the delimiter are not known here, and a binding of one may be read: it is not passed over.
+    assert names(document) == ["B_ONE"]
+    assert [(reason, text) for _, reason, text in unresolved(document)] == [
+        (NESTED_NOT_WRITTEN, "Settings.one")
+    ]
+
+
+def test_a_union_reads_the_models_of_the_file_and_is_unresolved_for_what_else_it_may_hold(tmp_path):
+    document = scanned(
+        tmp_path,
+        V2
+        + """
+from shared import Other
+
+class Db(BaseModel):
+    password: str
+
+class Settings(BaseSettings, env_nested_delimiter="__"):
+    class Inner(BaseModel):
+        key: str
+
+    one: Db | Other
+    two: Inner
+""",
+    )
+
+    assert names(document) == ["ONE", "ONE__PASSWORD", "TWO"]
+    assert unresolved(document) == [
+        (13, NESTED_NOT_WRITTEN, "Settings.one"),
+        (14, NESTED_NOT_WRITTEN, "Settings.two"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "str",
+        "int | None",
+        '"str"',
+        "None",
+        "SecretStr",
+        "Optional[SecretStr]",
+        "Path",
+        "datetime.timedelta",
+        "list[Db]",
+        "dict[str, str]",
+        'Literal["a", "b"]',
+        "Json[list[int]]",
+        "Mode",
+        "Optional[Mode]",
+        "Text",
+        "Annotated[str, ...]",
+    ],
+)
+def test_a_field_that_cannot_hold_a_model_is_neither_read_below_the_delimiter_nor_unresolved(
+    tmp_path, annotation
+):
+    head = "import datetime\nfrom enum import Enum\nfrom pathlib import Path\nfrom typing import Literal\nfrom pydantic import Json, SecretStr\nclass Mode(str, Enum):\n    A = 'a'\nText = str"
+    document = scanned(tmp_path, WRITTEN_AS.format(head=head, annotation=annotation))
+
+    assert names(document) == ["B_ONE"]
+    assert document["unresolved"] == []
 
 
 def test_without_a_delimiter_and_under_pydantic_1_a_model_is_one_name(tmp_path):
