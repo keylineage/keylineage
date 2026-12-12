@@ -19,7 +19,7 @@ from keylineage.naming.plan import (
     render_diff,
     render_plan,
 )
-from keylineage.naming.policy import load_policy_bytes
+from keylineage.naming.policy import DEFAULT_POLICY_TOML, default_policy, load_policy_bytes
 from keylineage.naming.spans import (
     EditSpan,
     apply_spans,
@@ -879,3 +879,40 @@ def test_a_key_of_a_flow_mapping_is_not_a_block_to_copy_or_remove():
         ]
     spans, blockers = collect_file_spans(rel, text, ".", "OPENAI_API_KEY", "NEW", "atomic")
     assert blockers == [] and _apply_str(text, spans).startswith("env: {NEW: ")
+
+
+OPENAI_APP = 'import os\nfrom openai import OpenAI\n\nclient = OpenAI(api_key=os.environ["OPENAI_API_KEY"])\n'
+OPENAI_K8S = (
+    "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\nspec:\n  template:\n    spec:\n"
+    "      containers:\n      - name: api\n        env:\n        - name: OPENAI_API_KEY\n"
+    "          valueFrom:\n            secretKeyRef:\n              name: api-secrets\n              key: openai\n"
+)
+
+
+def _derived_plan(root: str, **kwargs):
+    return build_plan(root, default_policy(), DEFAULT_POLICY_TOML, derive_default=True, **kwargs)
+
+
+def test_a_file_not_read_in_full_that_may_name_the_key_blocks_it(tmp_path):
+    # A latin-1 worker.py that reads the old name was left reading it (keylineage#86, item 2).
+    root = write_tree(tmp_path / "t", {"app.py": OPENAI_APP, "k8s.yaml": OPENAI_K8S})
+    (tmp_path / "t" / "worker.py").write_bytes(
+        b'import os\n# caf\xe9\nk = os.environ["OPENAI_API_KEY"]\n'
+    )
+    (tmp_path / "t" / "notes.py").write_bytes(b"# caf\xe9, nothing named\n")
+    (tmp_path / "t" / ".github" / "workflows").mkdir(parents=True)
+    broken = tmp_path / "t" / ".github" / "workflows" / "ci.yml"
+    broken.write_text("on: push\nenv: [\n  OPENAI_API_KEY\n")
+    for mode in ("atomic", "introduce"):
+        plan = _derived_plan(root, mode=mode)
+        assert plan.files == () and [s["detail"] for s in plan.skipped] == [
+            ".github/workflows/ci.yml: not read in full (yaml-error) and may name OPENAI_API_KEY; "
+            "worker.py: not read in full (not-utf8) and may name OPENAI_API_KEY"
+        ]
+    # One that cannot name it does not block; one that cannot be read to tell does.
+    (tmp_path / "t" / "worker.py").write_bytes("OPENAI_API_KEY".encode("utf-16-le"))
+    assert spans_mod._may_name(root, "worker.py", "OPENAI_API_KEY")
+    assert spans_mod._may_name(root, "gone.py", "OPENAI_API_KEY")
+    (tmp_path / "t" / "worker.py").unlink()
+    broken.unlink()
+    assert len(_derived_plan(root, mode="atomic").files) == 2

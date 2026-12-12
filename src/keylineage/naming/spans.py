@@ -26,12 +26,13 @@ import yaml
 from tree_sitter import Language, Parser
 from tree_sitter import Node as Syntax
 
-from ..model import scrubbed
+from ..model import open_regular, scrubbed
 from ..readers import actions, mcp
 from ..readers.python import READER_DEFAULT
 from ..unbind import _item as _yaml_item
 from ..unbind import _parent as _yaml_parent
 from ..walk import (
+    MAX_FILE_BYTES,
     is_compose,
     is_dockerfile,
     is_dotenv,
@@ -73,6 +74,20 @@ _ENV_UNRESOLVED_READERS = frozenset(
     }
 )
 _BLOCKING_NOTES = frozenset({"too-large"})
+# A file noted as not read in full by these may still name the variable: it blocks the key when its
+# bytes hold the name, or cannot be read to tell (a directory that could not be listed always does).
+_UNREAD_NOTES = frozenset(
+    {
+        "not-utf8",
+        "unreadable",
+        "yaml-error",
+        "yaml-too-deep",
+        "dockerfile-not-read",
+        "mcp-config-not-read",
+        "terraform-not-read",
+        "run-not-read",
+    }
+)
 _DOC_EXTS = frozenset({".md", ".markdown", ".rst", ".txt"})
 _DOTENV_TEMPLATE = re.compile(r"(?i)(?:^|/)\.env\.(?:example|sample|template|dist)$")
 _SIMPLE_PLACEHOLDER = re.compile(r"^\s*(?:\$\{[^}]+\})?\s*$")
@@ -192,6 +207,16 @@ def _duplicate_block(
     orig = raw[s_byte:e_byte]
     dup = orig[: inner_s - s_byte] + new_name.encode("utf-8") + orig[inner_e - s_byte :]
     return dup if orig.endswith(b"\n") else b"\n" + dup
+
+
+def _may_name(root: str, rel: str, old_name: str) -> bool:
+    """Whether a file the scan did not read in full may name `old_name`: its bytes hold it, in UTF-8 or UTF-16, or cannot be read."""
+    try:
+        with open_regular(os.path.join(root, *rel.split("/")), follow=False) as handle:
+            data = handle.read(MAX_FILE_BYTES + 1)
+    except (OSError, ValueError):
+        return True
+    return any(old_name.encode(codec) in data for codec in ("utf-8", "utf-16-le", "utf-16-be"))
 
 
 def _parse_ts(lang_key: str, raw: bytes) -> Syntax:
@@ -1314,12 +1339,12 @@ def collect_key_plan_edits(
     for n in document.get("notes", []):
         n_file = str(n.get("file", ""))
         n_kind = str(n.get("kind", ""))
-        if (
-            n_file
-            and _in_closure(n_file)
-            and (n_kind.endswith(("-not-parsed", "-partly-parsed")) or n_kind in _BLOCKING_NOTES)
-        ):
+        if not n_file or not _in_closure(n_file):
+            continue
+        if n_kind.endswith(("-not-parsed", "-partly-parsed")) or n_kind in _BLOCKING_NOTES:
             blockers.append(f"{n_file}: incomplete parse ({n_kind})")
+        elif n_kind in _UNREAD_NOTES and _may_name(root, n_file, old_name):
+            blockers.append(f"{n_file}: not read in full ({n_kind}) and may name {old_name}")
 
     required_sites: set[tuple[str, int, str]] = set()
     live_code_reads: list[tuple[str, int]] = []
