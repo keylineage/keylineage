@@ -15,6 +15,7 @@ from keylineage.cli import BROKEN_PIPE, main
 from keylineage.model import SCHEMA
 from keylineage.scan import scan, to_json
 
+VAULT_RECORD = Path(__file__).parent.parent / "examples" / "sample.vault-probe.json"
 FILES = {
     "chart/Chart.yaml": "name: api\n",
     "chart/templates/pod.yaml": """
@@ -164,3 +165,17 @@ def test_a_closed_stdout_pipe_in_process_ends_with_the_sigpipe_status_and_points
 
     assert main(["audit", root]) == BROKEN_PIPE
     assert redirected == [(99, 1)]
+
+
+def test_a_graph_is_never_written_over_a_probe_record_it_reads(tmp_path, capsys):
+    root = write_tree(tmp_path / "repo", {"app.py": "import os\nKEY = os.environ['API_KEY']\n"})
+    record = tmp_path / "probe.json"
+    record.write_text(VAULT_RECORD.read_text(encoding="utf-8"))
+    kept = record.read_bytes()
+    link = tmp_path / "again.json"
+    link.hardlink_to(record)
+
+    for out in (record, link, tmp_path / "." / "probe.json"):
+        assert main(["scan", root, "--probe", str(record), "--json", str(out)]) == 1
+        assert "names the same file as an input" in capsys.readouterr().err
+    assert record.read_bytes() == kept

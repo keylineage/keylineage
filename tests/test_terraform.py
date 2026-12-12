@@ -770,3 +770,59 @@ resource "azurerm_key_vault_access_policy" "empty_perms" {
         "allows",
         "host:edge-sb.servicebus.windows.net",
     ) in edges
+
+
+def test_a_github_secret_for_a_scanned_repository_has_one_id_on_both_edges(tmp_path):
+    made = (
+        'resource "github_actions_secret" "s" {\n  repository = "app"\n  secret_name = "DB_PASSWORD"\n'
+        "  plaintext_value = data.aws_secretsmanager_secret_version.db.secret_string\n}\n"
+    )
+    document = scan(
+        write_tree(
+            tmp_path / "tree",
+            {
+                "repos/app/.git/HEAD": "",
+                "repos/app/app.py": "x = 1\n",
+                "repos/infra/.git/HEAD": "",
+                "repos/infra/main.tf": READS + made,
+                "repos/infra/locals.tf": LOCALS,
+            },
+        )
+    )
+
+    ids = {node["id"] for node in document["nodes"]}
+    (copy,) = [
+        e
+        for e in document["edges"]
+        if e["kind"] == "copied-from" and e["src"].startswith("gh-secret:")
+    ]
+    (manages,) = [e for e in document["edges"] if e["dst"].startswith("gh-secret:")]
+    assert copy["src"] == manages["dst"] == "gh-secret:repos/app:DB_PASSWORD"
+    assert copy["src"] in ids
+
+
+def test_entra_applications_of_two_modules_with_one_label_are_two_nodes(tmp_path):
+    def module(name: str, scope: str) -> str:
+        return (
+            'resource "azuread_application" "this" {\n'
+            f'  display_name = "{name}"\n'
+            "  required_resource_access {\n"
+            '    resource_app_id = "00000003-0000-0000-c000-000000000000"\n'
+            f'    resource_access {{\n      id = "{scope}"\n      type = "Role"\n    }}\n'
+            "  }\n}\n"
+        )
+
+    document = scan(
+        write_tree(
+            tmp_path / "t",
+            {
+                "billing/main.tf": module("billing", "19dbc75e-c2e2-444c-a770-ec69d8559fc7"),
+                "web/main.tf": module("web", "df021288-bdef-4463-88db-98f22de89214"),
+            },
+        )
+    )
+
+    apps = {
+        n["id"]: n["attrs"]["display_name"] for n in document["nodes"] if n["kind"] == "entra-app"
+    }
+    assert apps == {"entra-app:tf.billing/this": "billing", "entra-app:tf.web/this": "web"}
