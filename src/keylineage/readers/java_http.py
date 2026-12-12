@@ -1,43 +1,64 @@
 """Java code: where a key an HTTP call carries goes, from the syntax tree the Java reader parsed, never by running anything.
 
-What each call takes was read in each library's own documentation on 2026-12-12: the JDK's
-`java.net.http.HttpRequest.Builder` (Java 21), OkHttp 4.12's `Request.Builder` and
-`Credentials.basic`, and Spring Framework 6.2's `WebClient`, `RestClient`, `RestTemplate`,
-`HttpHeaders` and `HttpEntity`.
+What each call takes was written from memory of each library's API (2026-12-12), not read from
+its documentation: a wrong form is a miss. The calls are those of the JDK's
+`java.net.http.HttpRequest.Builder` (Java 21), OkHttp 4's `Request.Builder` and `Credentials.basic`,
+and Spring Framework 6's `WebClient`, `RestClient`, `RestTemplate`, `HttpHeaders` and `HttpEntity`.
 
 - **A request made.** `HttpRequest.newBuilder(...)` with `.uri(...)`, `.header`, `.setHeader`,
   `.headers(name, value, ...)` and its method (`.GET()`, `.POST(...)`, `.method("PATCH", ...)`),
   sent where it is `.build()`; OkHttp's `new Request.Builder()` (in a file that imports `okhttp3`)
-  with `.url(...)`, `.header`, `.addHeader` and its method, the same. A builder kept in a variable
-  given once is followed through the calls later statements make on it.
+  with `.url(...)`, `.header`, `.addHeader` and its method, the same.
+- **Statements on a variable or a field.** A builder, a request or an `HttpHeaders` kept in a
+  variable given once is followed through the calls statements make on it before it is used. A
+  statement right in the block that declares (or gives) the variable surely runs: it replaces a
+  header of the same name. One in any other block (an `if`, a loop, a `try`, a lambda) may not run:
+  it only adds, and a method it sets makes the method any (`*`). A field given once is followed
+  through the statements on it anywhere in its class (a constructor, another method, an inner
+  class), each of which may or may not run first: they only add.
 - **Spring's clients.** `WebClient` and `RestClient`, from `.builder()` with `.baseUrl(...)`,
   `.defaultHeader(...)` and `.defaultHeaders(h -> ...)`, or from `.create(url)`, kept in a variable
   or a field given once (or declared as one, with nothing known of it); a request made on one
   (`client.get()`, `.method(HttpMethod.X)`) with `.uri(...)`, `.header(...)` and
   `.headers(h -> ...)` is sent where it is `.retrieve()`d or `.exchange...`d. A header the request
-  sets replaces the client's default of the same name. `RestTemplate`'s `exchange`, `postFor...`,
+  sets replaces the client's default of the same name. In a `h -> ...` lambda, the calls on `h`
+  are read by the same rule (right in its block, surely; in an `if` or a loop in it, may); any other
+  use of `h` (handing it on) makes its headers unknown. `RestTemplate`'s `exchange`, `postFor...`,
   `put`, `patchForObject`, `getFor...` and `delete`, with the headers of the `HttpEntity` it is
   given: an `HttpHeaders` made in the code, with `setBearerAuth`, `setBasicAuth`, `set` and `add`.
-  A URI template's variables (`/items/{id}`) are computed parts of the path.
+- **Headers not known.** `addAll`, `putAll`, `setAll`, `remove`, `clear` (and a map's other ways
+  to change) on an `HttpHeaders`, a header whose name is computed or is no header's name, and an
+  `HttpHeaders` handed in: a call that carries no key known then lists "an HTTP call passes
+  headers that cannot be read statically".
+- **A URI template.** Its variables (`/items/{id}`) are computed parts of the path. A variable
+  right after `?name=` or `&name=` where the name is a key parameter's (`api_key`) is that query
+  key: the value handed for it (the `uriVariables`, in order, or by name from one `Map.of(...)`);
+  when it cannot be told which (a map not written out, nothing handed), the key is computed.
 - **A key.** Only a header named as a key's (`Authorization`, `X-Api-Key`; `HttpHeaders.AUTHORIZATION`),
-  a bearer token, and a basic login's password (its user, when that is read from the environment)
-  are keys. `Credentials.basic(user, password)` is a basic login. A key is followed back to a read:
+  a bearer token, a URI template's query key, and a basic login's password are keys; a basic
+  login's user is one when it is read from the environment, or when the password is empty.
+  `Credentials.basic(user, password)` is a basic login. A key is followed back to a read:
   `System.getenv("NAME")`, a field or a constructor's parameter with Spring's `@Value("${name}")`,
   through a variable or a field given once, a string constant, `+`, `String.format` and
   `.formatted` (`%s`), `.concat`, `.trim()`, `.strip()` and `Objects.requireNonNull`.
   Where each goes, and what is not followed, is said by `http_sent`.
-- **What a name holds is not shown.** Text found through a variable, a field or a constant, and
-  what a format's `%s` or a `concat` is given, is a named piece (`http_sent`): it starts a URL only
-  where it is the URL's first piece (a base URL kept in a constant), and anywhere else is a computed
-  part of the path. A Spring base URL is put in front of a path only when it is such a start, then
-  text. A method is named only when it is one (`GET`, ... `OPTIONS`), and a header only when its
-  name is a header's (letters, digits and hyphens); anything else a constant holds is not shown.
+- **What a name holds.** A variable, a field or a constant whose value is a string written out is
+  one piece of that name's (`http_sent.held`): a named piece, or one that is never written out when
+  the name says it holds a key. A value put together from more is its pieces: text written in it
+  stays text (`String w = "https://h/v2/" + id` is `h/v2/{}`). What a format's `%s` or a `concat` is
+  given is a named piece too. `http_sent` says where a named piece is the URL's own text (a base
+  URL, a host, a plain path) and where it is a computed part. A Spring base URL is put in front of
+  a path only when it starts with its scheme, then text. A method is named only when it is one
+  (`GET`, ... `OPTIONS`), and a header only when its name is a header's (letters, digits and
+  hyphens); anything else a constant holds is not shown.
 - **Bounds.** A key is followed through at most MAX_HOPS names; a value, or what it is made from,
   is taken apart at most MAX_NEST deep, and only once for each way it is reached; one of more than
-  MAX_PIECES pieces is computed.
+  MAX_PIECES pieces is computed. A name given more than MAX_STATEMENTS statements holds what is not
+  known (its headers are listed as unknown), and none of them is read.
 
-Not read: an interceptor or filter that adds a header, an `HttpHeaders` given from elsewhere (its
-headers are listed as unknown), and `RequestEntity`.
+Not read yet: an interceptor or filter that adds a header, `RequestEntity`, a key in a request's
+body (`BodyPublishers`, OkHttp's `RequestBody`, an `HttpEntity`'s body), and other clients (Apache
+HttpClient, Feign, Retrofit).
 """
 
 from __future__ import annotations
@@ -48,9 +69,10 @@ from dataclasses import dataclass, field, replace
 
 from tree_sitter import Node as Syntax
 
-from ..model import Facts, Unresolved, bounded
-from .http_sent import METHODS, OTHER, Piece, send
-from .python import _ENV_NAME, is_key_header
+from ..model import Facts, Unresolved, bounded, says_key
+from .http_sent import METHODS, OTHER, WRITTEN, Piece, send
+from .http_sent import held as held_by
+from .python import _ENV_NAME, _QUERY_KEY, is_key_header, is_key_param
 
 READER_KEY = "java.key-sent"
 MAX_HOPS = 6  # how many names a value is followed through
@@ -58,6 +80,9 @@ MAX_NEST = 64  # how deep one value is taken apart
 MAX_LINKS = 256  # how many calls of one chain are read
 MAX_SCAN = 100_000  # how many nodes of one method or class are read for its names
 MAX_PIECES = 64  # how many pieces one value may have: one with more is computed
+MAX_STATEMENTS = (
+    64  # how many statements on one name are read: with more, what it holds is not known
+)
 # what holds the names a method's own code gives: its body, apart from a class declared in it
 CALLABLES = frozenset(
     {
@@ -68,6 +93,8 @@ CALLABLES = frozenset(
     }
 )
 BODIES = frozenset({"class_body", "enum_body", "interface_body"})
+# what holds a run of statements: a statement right in one is a variable's own when it holds the declaration
+BLOCKS = frozenset({"block", "constructor_body", "switch_block_statement_group", "switch_rule"})
 GETENV = frozenset({"System", "java.lang.System"})
 HTTP_REQUEST = frozenset({"HttpRequest", "java.net.http.HttpRequest"})
 SPRING_CLIENTS = {
@@ -93,18 +120,38 @@ VERBS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
 JDK_VERBS = frozenset({"GET", "POST", "PUT", "DELETE", "HEAD"})
 OKHTTP_VERBS = frozenset({"get", "post", "put", "patch", "delete", "head"})
 SENDS = frozenset({"retrieve", "exchange", "exchangeToMono", "exchangeToFlux"})
-# RestTemplate's calls -> (the argument that is the request's entity, the method; None where an argument says it)
+# RestTemplate's calls -> (the argument that is the request's entity, the method, None where an argument
+# says it; and the first of the URI template's variables)
 REST = {
-    "exchange": (2, None),
-    "postForObject": (1, "POST"),
-    "postForEntity": (1, "POST"),
-    "postForLocation": (1, "POST"),
-    "put": (1, "PUT"),
-    "patchForObject": (1, "PATCH"),
-    "getForObject": (None, "GET"),
-    "getForEntity": (None, "GET"),
-    "delete": (None, "DELETE"),
+    "exchange": (2, None, 4),
+    "postForObject": (1, "POST", 3),
+    "postForEntity": (1, "POST", 3),
+    "postForLocation": (1, "POST", 2),
+    "put": (1, "PUT", 2),
+    "patchForObject": (1, "PATCH", 3),
+    "getForObject": (None, "GET", 2),
+    "getForEntity": (None, "GET", 2),
+    "delete": (None, "DELETE", 1),
 }
+# what changes Spring's HttpHeaders in a way not read: its headers are then not known
+UNREAD_HEADER_CALLS = frozenset(
+    {
+        "addAll",
+        "putAll",
+        "setAll",
+        "put",
+        "putIfAbsent",
+        "remove",
+        "clear",
+        "compute",
+        "computeIfAbsent",
+        "computeIfPresent",
+        "merge",
+        "replace",
+        "replaceAll",
+    }
+)
+_SCHEMES = ("https://", "http://")
 # what leaves a string as it was, to follow a key through
 SAME = frozenset({"trim", "strip", "toString", "intern"})
 _TEMPLATE = re.compile(r"\{[^{}]*\}")
@@ -171,9 +218,23 @@ def _named(pieces: list[Piece]) -> list[Piece]:
 
 def _written(pieces: list[Piece] | tuple[Piece, ...]) -> str | None:
     """The text of pieces that are all text, written or found through a name; None when a piece is computed or read."""
-    if any(kind not in ("text", "named") for kind, _ in pieces):
+    if any(kind not in WRITTEN for kind, _ in pieces):
         return None
     return "".join(written for _, written in pieces)
+
+
+def _starts(piece: Piece) -> bool:
+    """Whether a piece starts a URL written out, from its scheme: text, or a base URL a name holds."""
+    kind, written = piece
+    return kind in ("text", "named") and written.startswith(_SCHEMES)
+
+
+def _home(node: Syntax) -> Syntax | None:
+    """The run of statements (a block) the statement holding a node is right in."""
+    current = node
+    while current.parent is not None and current.parent.type not in BLOCKS:
+        current = current.parent
+    return current.parent
 
 
 @dataclass(frozen=True)
@@ -196,6 +257,30 @@ def _set(headers: tuple[Header, ...], given: tuple[Header, ...]) -> tuple[Header
     return (*(header for header in headers if header[0] not in names), *given)
 
 
+def _given(
+    made: _Thing, found: tuple[Header, ...] | None, adds: bool, defaults: bool = False
+) -> _Thing:
+    """A thing given headers: added to its own (or its defaults), or replacing those of their name. None: not known."""
+    if found is None:
+        return replace(made, opaque=True)
+    before = made.defaults if defaults else made.headers
+    after = (*before, *found) if adds else _set(before, found)
+    return replace(made, defaults=after) if defaults else replace(made, headers=after)
+
+
+def _may(before: _Thing, after: _Thing) -> _Thing:
+    """A thing a statement may or may not have changed: all it had, and what the statement adds; nothing it replaces."""
+    return replace(
+        before,
+        url=before.url if before.url is not None else after.url,
+        base=before.base if before.base is not None else after.base,
+        method=before.method if before.method == after.method else "*",
+        headers=(*before.headers, *(h for h in after.headers if h not in before.headers)),
+        defaults=(*before.defaults, *(h for h in after.defaults if h not in before.defaults)),
+        opaque=before.opaque or after.opaque,
+    )
+
+
 @dataclass
 class _Names:
     """The names one method, or one class's fields, declares: how often, of which type, and what each is given."""
@@ -204,7 +289,8 @@ class _Names:
     given: dict[str, list[Syntax]] = field(default_factory=dict)
     types: dict[str, str] = field(default_factory=dict)
     annotated: dict[str, list[str]] = field(default_factory=dict)  # name -> what its @Value reads
-    calls: dict[str, list[list[Syntax]]] = field(default_factory=dict)  # name -> statements on it
+    # name -> the calls each statement on it makes, the first first; in a class's, those on its fields
+    calls: dict[str, list[list[Syntax]]] = field(default_factory=dict)
 
     def declare(self, name: str, kind: Syntax | None, value: Syntax | None) -> None:
         self.declared[name] = self.declared.get(name, 0) + 1
@@ -301,6 +387,9 @@ class Source:
             if not in_class:
                 for name in self._bound_by(node):
                     names.declare(name, None, None)
+            body = node.named_children[-1] if node.type == "lambda_expression" else None
+            if body is not None and body.type == "method_invocation":
+                self._called(owner, names, body)  # `x -> headers.add(...)`
         elif node.type == "assignment_expression":
             left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
             given = right if _text(node.child_by_field_name("operator")) == "=" else node
@@ -321,13 +410,27 @@ class Source:
                 names.given.setdefault(target, []).append(given)  # type: ignore[arg-type]
         elif (
             node.type == "expression_statement"
-            and not in_class
             and node.named_children
             and node.named_children[0].type == "method_invocation"
         ):
-            root, links = _chain(node.named_children[0])
-            if root.type == "identifier":
-                names.calls.setdefault(_text(root), []).append(links)
+            self._called(owner, names, node.named_children[0])
+
+    def _called(self, owner: Syntax, names: _Names, call: Syntax) -> None:
+        """A statement's calls on a name: on a method's own names, or, read for a class, on one of its fields."""
+        root, links = _chain(call)
+        target = ""
+        if owner.type not in BODIES:
+            target = _text(root) if root.type == "identifier" else ""
+        elif root.type == "field_access" and _text(root.child_by_field_name("object")) == "this":
+            target = _text(root.child_by_field_name("field"))
+        elif root.type == "identifier":
+            local = self._callable(call)
+            if local is None or _text(root) not in self._names_of(local).declared:
+                target = _text(root)
+        found = names.calls.setdefault(target, []) if target else None
+        # One past the bound is kept, to say there are more than are read.
+        if found is not None and len(found) <= MAX_STATEMENTS:
+            found.append(links)
 
     @staticmethod
     def _bound_by(node: Syntax) -> list[str]:
@@ -439,17 +542,24 @@ class Source:
         return [OTHER]
 
     def _named(self, node: Syntax, hops: int, depth: int) -> list[Piece]:
+        """What a name holds: one piece of the name's (`http_sent.held`) when it is a string written out, else its value's pieces."""
         if node.type == "field_access":
             if _text(node.child_by_field_name("object")) != "this":
                 return [OTHER]
-            kind, found = self._resolve(node, _text(node.child_by_field_name("field")), True)
+            name = _text(node.child_by_field_name("field"))
+            kind, found = self._resolve(node, name, True)
         else:
-            kind, found = self._resolve(node, _text(node))
+            name = _text(node)
+            kind, found = self._resolve(node, name)
         if kind == "reads" and found:
-            return [("read", name) for name in found]  # type: ignore[attr-defined]
-        if kind == "given" and hops < MAX_HOPS:
-            return _named(self._pieces(found, hops + 1, depth + 1))  # type: ignore[arg-type]
-        return [OTHER]
+            return [("read", read) for read in found]  # type: ignore[attr-defined]
+        if kind != "given" or hops >= MAX_HOPS:
+            return [OTHER]
+        pieces = self._pieces(found, hops + 1, depth + 1)  # type: ignore[arg-type]
+        written = _written(pieces)
+        if all(kind == "text" for kind, _ in pieces) or (written is not None and says_key(name)):
+            return [held_by(name, written)]  # type: ignore[arg-type]
+        return pieces
 
     def _call(self, node: Syntax, hops: int, depth: int) -> list[Piece]:
         name, target, given = _name(node), node.child_by_field_name("object"), _arguments(node)
@@ -505,7 +615,8 @@ class Source:
             "$" in found[1] or "<" in found[1] for found in _CONVERSION.finditer(text)
         ):
             return [OTHER]
-        own = "text" if all(kind == "text" for kind, _ in written) else "named"
+        kinds = {kind for kind, _ in written}
+        own = "named-key" if "named-key" in kinds else ("named" if "named" in kinds else "text")
         pieces: list[Piece] = []
         at, rest = 0, list(given)
         for found in _CONVERSION.finditer(text):
@@ -524,21 +635,24 @@ class Source:
         return pieces
 
     def _header_name(self, node: Syntax) -> str | None:
-        """A header's name: a string written out, a constant holding one, or `HttpHeaders.AUTHORIZATION`."""
+        """A header's name: a string written out, a constant holding one, or `HttpHeaders.AUTHORIZATION`.
+
+        None when the name is computed, or is no header's (letters, digits and hyphens); "" for one of
+        `HttpHeaders`' other constants, none of which names a key's header.
+        """
         if node.type == "field_access" and _text(node.child_by_field_name("object")).endswith(
             "HttpHeaders"
         ):
-            return HEADER_CONSTANTS.get(_text(node.child_by_field_name("field")))
+            return HEADER_CONSTANTS.get(_text(node.child_by_field_name("field")), "")
         written = _written(self._pieces(node))
         return written if written is not None and _HEADER_NAME.fullmatch(written) else None
 
-    def _basic(
-        self, user: Syntax | None, password: Syntax | None
-    ) -> list[tuple[str, tuple[Piece, ...]]]:
-        """A basic login's keys: its password, and its user when the user is read from the environment."""
-        found = [("basic auth(password)", tuple(self._pieces(password)))]
+    def _basic(self, user: Syntax, password: Syntax) -> list[tuple[str, tuple[Piece, ...]]]:
+        """A basic login's keys: its password, and its user when the user is read or the password is empty."""
+        secret = tuple(self._pieces(password))
+        found = [("basic auth(password)", secret)]
         name = tuple(self._pieces(user))
-        if any(kind == "read" for kind, _ in name):
+        if any(kind == "read" for kind, _ in name) or not secret:
             found.append(("basic auth(user)", name))
         return found
 
@@ -560,10 +674,12 @@ class Source:
             return self._basic(_arguments(node)[0], _arguments(node)[1])
         return [(label, tuple(self._pieces(value)))]
 
-    def _headers(self, name: Syntax, values: list[Syntax]) -> tuple[Header, ...]:
-        """The headers one call sets: none when its name is not a key's."""
+    def _headers(self, name: Syntax, values: list[Syntax]) -> tuple[Header, ...] | None:
+        """The headers one call sets: none when its name is not a key's; None when its name cannot be read."""
         written = self._header_name(name)
-        if written is None or not is_key_header(written):
+        if written is None:
+            return None
+        if not is_key_header(written):
             return ()
         return tuple(
             (written.lower(), label, pieces)
@@ -627,18 +743,62 @@ class Source:
             made = _Thing(made_kind, library, opaque=made_kind == "headers")
         elif kind == "given" and hops < MAX_HOPS:
             made = self._thing(found, hops + 1, depth + 1)  # type: ignore[arg-type]
-        local = self._callable(root)
-        if made is None or root.type != "identifier" or local is None:
-            return made
-        for links in self._names_of(local).calls.get(_text(root), []):
-            if links[-1].end_byte > root.start_byte:
-                continue
+        if made is None:
+            return None
+        statements = self._statements_on(root, found if kind == "given" else None)
+        if len(statements) > MAX_STATEMENTS:
+            # More statements than are read: what it holds is not known, and none is read.
+            return replace(made, opaque=True)
+        for links, sure in statements:
+            after = made
             for link in links:
-                after = self._apply(made, link)
-                if after is None or after.kind != made.kind:
+                step = self._apply(after, link)
+                if step is None or step.kind != after.kind:
                     break
-                made = after
+                after = step
+            made = after if sure else _may(made, after)
         return made
+
+    def _statements_on(self, root: Syntax, given: object) -> list[tuple[list[Syntax], bool]]:
+        """The statements that call on a name before it is used, each with whether it surely runs.
+
+        A statement on a method's own variable surely runs when it is right in the block that declares
+        (or gives) the variable; one in any other block (an `if`, a loop, a lambda, a `try`) may not,
+        so it only adds. A statement on a field, anywhere in the class, may not either.
+        """
+        local = self._callable(root)
+        name = (
+            _text(root) if root.type == "identifier" else _text(root.child_by_field_name("field"))
+        )
+        if root.type == "identifier" and local is not None:
+            names = self._names_of(local)
+            if name in names.declared:
+                home = (
+                    _home(given) if isinstance(given, Syntax) else local.child_by_field_name("body")
+                )
+                return [
+                    (
+                        links,
+                        links[-1].parent is not None
+                        and links[-1].parent.type == "expression_statement"
+                        and home is not None
+                        and links[-1].parent.parent == home,
+                    )
+                    for links in names.calls.get(name, [])
+                    if links[-1].end_byte <= root.start_byte
+                ]
+        # A field's statements: in its class, and in each class within it down to the one it is used in.
+        calls: list[list[Syntax]] = []
+        body = self._body(root)
+        while body is not None:
+            names = self._names_of(body)
+            calls += names.calls.get(name, [])
+            body = None if name in names.declared else self._body(body)
+        return [
+            (links, False)
+            for links in calls
+            if links[-1].start_byte < root.start_byte or self._callable(links[-1]) != local
+        ]
 
     def _new(self, node: Syntax, hops: int, depth: int) -> _Thing | None:
         kind, given = _type(node.child_by_field_name("type")), _arguments(node)
@@ -660,24 +820,50 @@ class Source:
         return _Thing("entity", opaque=len(given) > 1)
 
     def _consumer(self, made: _Thing, given: list[Syntax], defaults: bool) -> _Thing:
-        """`.headers(h -> ...)`: each call the lambda makes on its parameter, in order. Anything else is not known."""
+        """`.headers(h -> ...)`: each call the lambda makes on its parameter, in order.
+
+        A statement right in the lambda's block surely runs; one in an `if`, a loop or another block
+        may not, so it only adds. Anything else done with the parameter (handing it on) is not known.
+        """
         if len(given) != 1 or given[0].type != "lambda_expression":
             return replace(made, opaque=True)
         bound, body = self._bound_by(given[0]), given[0].named_children[-1]
+        if len(bound) != 1:
+            return replace(made, opaque=True)
         held = _Thing("headers", headers=made.defaults if defaults else made.headers)
-        statements = (
-            [c.named_children[0] for c in body.named_children if c.type == "expression_statement"]
-            if body.type == "block"
-            else [body]
-        )
-        for statement in statements:
-            root, links = _chain(statement)
-            if bound == [_text(root)] and root.type == "identifier":
-                for link in links:
-                    held = self._header_call(held, _name(link), _arguments(link))
+        calls: list[tuple[Syntax, bool]] = []
+        roots: set[int] = set()
+        unread = False
+        work, seen = [body], 0
+        while work and seen < MAX_SCAN:
+            node = work.pop()
+            seen += 1
+            call = (
+                node.named_children[0]
+                if node.type == "expression_statement" and node.named_children
+                else node
+            )
+            if node is body or node.type == "expression_statement":
+                root, _ = _chain(call)
+                if (
+                    call.type == "method_invocation"
+                    and root.type == "identifier"
+                    and _text(root) == bound[0]
+                ):
+                    calls.append((call, node is body or node.parent == body))
+                    roots.add(root.id)
+            if node.type == "identifier" and _text(node) == bound[0] and node.id not in roots:
+                unread = True
+            work.extend(reversed(node.named_children))
+        for call, sure in calls:
+            after = held
+            for link in _chain(call)[1]:
+                after = self._header_call(after, _name(link), _arguments(link))
+            held = after if sure else _may(held, after)
+        found = replace(made, opaque=made.opaque or held.opaque or unread or bool(work))
         if defaults:
-            return replace(made, defaults=held.headers)
-        return replace(made, headers=held.headers)
+            return replace(found, defaults=held.headers)
+        return replace(found, headers=held.headers)
 
     def _apply(self, made: _Thing, call: Syntax) -> _Thing | None:
         """What a call on a thing gives: the same thing with more given, another thing, or None."""
@@ -688,9 +874,7 @@ class Source:
             if name == "baseUrl" and given:
                 return replace(made, base=tuple(self._pieces(given[0])))
             if name == "defaultHeader" and given:
-                return replace(
-                    made, defaults=_set(made.defaults, self._headers(given[0], given[1:]))
-                )
+                return _given(made, self._headers(given[0], given[1:]), False, defaults=True)
             if name == "defaultHeaders":
                 return self._consumer(made, given, True)
             return replace(made, kind="client") if name == "build" else made
@@ -704,9 +888,15 @@ class Source:
             if name in SENDS:
                 return None
             if name == "uri" and given:
-                return replace(made, url=tuple(self._template(given[0])))
+                handed = (
+                    given[1:]
+                    if not (len(given) == 2 and given[1].type == "lambda_expression")
+                    else []
+                )
+                url, keys = self._template(given[0], handed)
+                return replace(made, url=tuple(url), headers=(*made.headers, *keys))
             if name == "header" and given:
-                return replace(made, headers=(*made.headers, *self._headers(given[0], given[1:])))
+                return _given(made, self._headers(given[0], given[1:]), True)
             return self._consumer(made, given, False) if name == "headers" else made
         if made.kind == "headers":
             return self._header_call(made, name, given)
@@ -719,17 +909,13 @@ class Source:
         if name in ("uri", "url") and given:
             return replace(made, url=tuple(self._pieces(given[0])))
         if name in ("header", "addHeader", "setHeader") and len(given) == 2:
-            found = self._headers(given[0], given[1:])
             # The JDK's `header` adds one; OkHttp's `header` replaces any of the name, as `setHeader` does.
             adds = name == "addHeader" or (name == "header" and made.kind == "jdk")
-            return replace(
-                made, headers=(*made.headers, *found) if adds else _set(made.headers, found)
-            )
+            return _given(made, self._headers(given[0], given[1:]), adds)
         if name == "headers" and made.kind == "jdk":
-            pairs = [
-                self._headers(given[at], [given[at + 1]]) for at in range(0, len(given) - 1, 2)
-            ]
-            return replace(made, headers=(*made.headers, *(h for pair in pairs for h in pair)))
+            for at in range(0, len(given) - 1, 2):
+                made = _given(made, self._headers(given[at], [given[at + 1]]), True)
+            return made
         if name == "headers":
             return replace(made, headers=(), opaque=True)
         if name in (JDK_VERBS if made.kind == "jdk" else OKHTTP_VERBS):
@@ -751,11 +937,9 @@ class Source:
                 for label, pieces in self._basic(given[0], given[1])
             )
         elif name in ("set", "add") and len(given) == 2:
-            found = self._headers(given[0], given[1:])
-            return replace(
-                made,
-                headers=(*made.headers, *found) if name == "add" else _set(made.headers, found),
-            )
+            return _given(made, self._headers(given[0], given[1:]), name == "add")
+        elif name in UNREAD_HEADER_CALLS:
+            return replace(made, opaque=True)
         else:
             return made
         return replace(made, headers=_set(made.headers, auth))
@@ -769,12 +953,78 @@ class Source:
         )
         return written.upper() if written is not None and written.upper() in METHODS else "*"
 
-    def _template(self, node: Syntax) -> list[Piece]:
-        """A URI template's pieces, each of its variables (`{id}`) a computed part."""
-        return [
-            (kind, _TEMPLATE.sub("{}", written)) if kind in ("text", "named") else (kind, written)
-            for kind, written in self._pieces(node)
-        ]
+    def _template(self, node: Syntax, handed: list[Syntax]) -> tuple[list[Piece], list[Header]]:
+        """A URI template's pieces, each of its variables (`{id}`) a computed part; and the keys of its query.
+
+        A variable right after `?name=` or `&name=`, where the name is a key parameter's, is that
+        query key: the value handed for it (`uriVariables`, in order, or by name from one `Map.of`),
+        or a key computed when none can be told.
+        """
+        pieces: list[Piece] = []
+        keys: list[Header] = []
+        so_far, at = "", 0
+        for index, (kind, written) in enumerate(self._pieces(node)):
+            if kind not in WRITTEN:
+                pieces.append((kind, written))
+                so_far += "{}"
+                continue
+            # The query of text written here, or of a base URL a constant holds, is read.
+            if not (
+                kind == "text" or (index == 0 and kind == "named" and written.startswith(_SCHEMES))
+            ):
+                at += len(_TEMPLATE.findall(written))
+                pieces.append((kind, _TEMPLATE.sub("{}", written)))
+                so_far += "{}"
+                continue
+            last = 0
+            for found in _TEMPLATE.finditer(written):
+                so_far += written[last : found.start()]
+                pieces.append(("text", written[last : found.start()]))
+                last = found.end()
+                param = _QUERY_KEY.search(so_far)
+                key = (
+                    param[1]
+                    if param is not None and "?" in so_far and is_key_param(param[1])
+                    else ""
+                )
+                value = self._variable(handed, at, found[0][1:-1]) if key else None
+                if key and value is None:
+                    # one that cannot be told is the URL's own query key, computed (`http_sent`)
+                    pieces.append(OTHER)
+                else:
+                    if value is not None:
+                        keys.append((f"?query[{key}]", f"query[{key}]", value))
+                    pieces.append(("text", "{}"))
+                so_far += "{}"
+                at += 1
+            so_far += written[last:]
+            pieces.append(("text", written[last:]))
+        return pieces, keys
+
+    def _variable(self, handed: list[Syntax], at: int, name: str) -> tuple[Piece, ...] | None:
+        """The value a URI template's variable is given: by name from the one `Map.of` handed, or the `at`th. None: not told."""
+        table = self._map_of(handed[0], 0) if len(handed) == 1 else None
+        if table is not None:
+            pairs = _arguments(table)
+            for key, value in zip(pairs[::2], pairs[1::2], strict=False):
+                if _string(key) == name:
+                    return tuple(_named(self._pieces(value)))
+            return None
+        # Any other map is no value of the key's: its pieces are computed.
+        return tuple(_named(self._pieces(handed[at]))) if at < len(handed) else None
+
+    def _map_of(self, node: Syntax, hops: int) -> Syntax | None:
+        """The `Map.of(...)` a value handed for a URI template's variables is, or is given through names."""
+        if node.type == "identifier" and hops < MAX_HOPS:
+            kind, found = self._resolve(node, _text(node))
+            return self._map_of(found, hops + 1) if kind == "given" else None  # type: ignore[arg-type]
+        if (
+            node.type == "method_invocation"
+            and _text(node.child_by_field_name("object")) in ("Map", "java.util.Map")
+            and _name(node) == "of"
+        ):
+            return node
+        return None
 
     # --- what is sent ---------------------------------------------------------------------------
 
@@ -811,13 +1061,11 @@ class Source:
         )
         url, base = made.url, made.base
         how = f"{made.library} {made.method.lower() if made.method != '*' else 'method'}"
-        # A base is put in front of a path as written only when it is all text, or a name's text then text
-        # (as `http_sent.url_of` takes a URL); anything else is joined to the path, piece by piece.
-        first = base[0][0] if base else ""
-        own = first in ("text", "named") and all(kind == "text" for kind, _ in base[1:])  # type: ignore[index]
-        if base is None or (
-            url and url[0][0] in ("text", "named") and url[0][1].startswith(("http://", "https://"))
-        ):
+        # A base is put in front of a path as written only when it is all text, or a base URL a name
+        # holds then text (as `http_sent.url_of` takes a URL; a name that says it holds a key is never
+        # written out); anything else is joined to the path, piece by piece.
+        own = bool(base) and _starts(base[0]) and all(kind == "text" for kind, _ in base[1:])  # type: ignore[index]
+        if base is None or (url and _starts(url[0])):
             self._send(at, how, sent, url, None)
         elif url is None:
             self._send(at, how, sent, base, None)
@@ -827,8 +1075,8 @@ class Source:
             self._send(at, how, sent, (*base, *url), None)
 
     def _rest(self, at: Syntax, name: str, given: list[Syntax]) -> None:
-        """A call of RestTemplate's: the URL, the method, and the headers of the entity given."""
-        entity_at, method = REST[name]
+        """A call of RestTemplate's: the URL, the method, the headers of the entity given, and the query keys of its template."""
+        entity_at, method, handed = REST[name]
         if not given or (name == "exchange" and len(given) < 4):
             return
         made = _Thing("rest", method=method or self._method(given[1]))
@@ -839,7 +1087,9 @@ class Source:
                 made = replace(made, headers=found.headers, opaque=found.opaque)
             elif name == "exchange":
                 made = replace(made, opaque=True)
-        self._send(at, f"RestTemplate {name}", made, tuple(self._template(given[0])), None)
+        url, keys = self._template(given[0], given[handed:])
+        made = replace(made, headers=(*made.headers, *keys))
+        self._send(at, f"RestTemplate {name}", made, tuple(url), None)
 
 
 def keys_sent(source: Source, nodes: list[Syntax]) -> None:
