@@ -7,11 +7,11 @@
       "secrets": [
         {
           "name": "STRIPE_SECRET_KEY",
-          "valueFrom": "arn:aws:secretsmanager:us-east-1:111122223333:secret:prod/billing/stripe-Xr4tQp"
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:111122223333:secret:prod/billing/stripe-FAKE01"
         },
         {
           "name": "DATABASE_URL",
-          "valueFrom": "arn:aws:secretsmanager:us-east-1:111122223333:secret:prod/billing/db-K2mN8v"
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:111122223333:secret:prod/billing/db-FAKE02"
         }
       ]
     }

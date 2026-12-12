@@ -2,7 +2,7 @@
   "$keylineage": "probe",
   "apps": [
     {
-      "app_id": "0b7f3c2a-9d14-4e6b-8a51-2c7e9f40d6b3",
+      "app_id": "deadbeef-0000-4000-8000-0000000000a1",
       "app_roles": {
         "asked_at": "2026-12-12T09:30:04Z",
         "command": [
@@ -11,7 +11,7 @@
           "--method",
           "GET",
           "--url",
-          "https://graph.microsoft.com/v1.0/servicePrincipals/8c3d5e7f-1a2b-4c6d-8e9f-0a1b2c3d4e5f/appRoleAssignments",
+          "https://graph.microsoft.com/v1.0/servicePrincipals/deadbeef-0000-4000-8000-0000000000a3/appRoleAssignments",
           "--query",
           "value[].{appRoleId:appRoleId,resourceDisplayName:resourceDisplayName,resourceId:resourceId}",
           "--output",
@@ -21,7 +21,7 @@
           {
             "app_role_id": "df021288-bdef-4463-88db-98f22de89214",
             "resource_display_name": "Microsoft Graph",
-            "resource_id": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4a5b"
+            "resource_id": "deadbeef-0000-4000-8000-000000000003"
           }
         ],
         "exit_code": 0,
@@ -32,11 +32,11 @@
         {
           "display_name": "helm-prod",
           "expires": "2027-03-02T11:20:00Z",
-          "key_id": "2e4f6a8b-0c1d-4e3f-a5b7-c9d1e3f5a7b9"
+          "key_id": "deadbeef-0000-4000-8000-0000000000a4"
         }
       ],
       "display_name": "payments-directory",
-      "object_id": "5a1e7c33-2f80-4b6d-9e14-7c2a3b4d5e61",
+      "object_id": "deadbeef-0000-4000-8000-0000000000a2",
       "rbac": {
         "asked_at": "2026-12-12T09:30:05Z",
         "command": [
@@ -45,7 +45,7 @@
           "assignment",
           "list",
           "--assignee",
-          "8c3d5e7f-1a2b-4c6d-8e9f-0a1b2c3d4e5f",
+          "deadbeef-0000-4000-8000-0000000000a3",
           "--all",
           "--query",
           "[].{roleDefinitionName:roleDefinitionName,scope:scope}",
@@ -55,7 +55,7 @@
         "entries": [
           {
             "role": "Key Vault Secrets User",
-            "scope": "/subscriptions/6f1c2b9e-3a47-4d58-9e60-1b2c3d4e5f60/resourceGroups/prod-shared/providers/Microsoft.KeyVault/vaults/acme-prod-kv"
+            "scope": "/subscriptions/deadbeef-0000-4000-8000-000000000002/resourceGroups/prod-shared/providers/Microsoft.KeyVault/vaults/acme-prod-kv"
           }
         ],
         "exit_code": 0,
@@ -70,10 +70,10 @@
         }
       ],
       "sign_in_audience": "AzureADMyOrg",
-      "sp_id": "8c3d5e7f-1a2b-4c6d-8e9f-0a1b2c3d4e5f"
+      "sp_id": "deadbeef-0000-4000-8000-0000000000a3"
     },
     {
-      "app_id": "3c5e7a9b-1d3f-4b5d-a7c9-e1f3a5b7c9d1",
+      "app_id": "deadbeef-0000-4000-8000-0000000000b1",
       "app_roles": {
         "asked_at": "2026-12-12T09:30:07Z",
         "command": [
@@ -82,55 +82,7 @@
           "--method",
           "GET",
           "--url",
-          "https://graph.microsoft.com/v1.0/servicePrincipals/0e2a4c6e-8a0c-4e2a-8c6e-0a2c4e6a8c0e/appRoleAssignments",
-          "--query",
-          "value[].{appRoleId:appRoleId,resourceDisplayName:resourceDisplayName,resourceId:resourceId}",
-          "--output",
-          "json"
-        ],
-        "entries": [],
-        "exit_code": 0,
-        "outcome": "listed",
-        "said": ""
-      },
-      "credentials": [],
-      "display_name": "legacy-sso",
-      "object_id": "9d1f3a5c-7e9b-4d1f-b3a5-c7e9b1d3f5a7",
-      "rbac": {
-        "asked_at": "2026-12-12T09:30:08Z",
-        "command": [
-          "az",
-          "role",
-          "assignment",
-          "list",
-          "--assignee",
-          "0e2a4c6e-8a0c-4e2a-8c6e-0a2c4e6a8c0e",
-          "--all",
-          "--query",
-          "[].{roleDefinitionName:roleDefinitionName,scope:scope}",
-          "--output",
-          "json"
-        ],
-        "entries": [],
-        "exit_code": 0,
-        "outcome": "listed",
-        "said": ""
-      },
-      "required_resource_access": [],
-      "sign_in_audience": "AzureADMyOrg",
-      "sp_id": "0e2a4c6e-8a0c-4e2a-8c6e-0a2c4e6a8c0e"
-    },
-    {
-      "app_id": "9e2d4f61-8a3b-4c7d-b5e9-3f1a2c4d6e80",
-      "app_roles": {
-        "asked_at": "2026-12-12T09:30:10Z",
-        "command": [
-          "az",
-          "rest",
-          "--method",
-          "GET",
-          "--url",
-          "https://graph.microsoft.com/v1.0/servicePrincipals/4a6c8e0f-2b4d-4f6a-9c8e-0b2d4f6a8c0e/appRoleAssignments",
+          "https://graph.microsoft.com/v1.0/servicePrincipals/deadbeef-0000-4000-8000-0000000000b3/appRoleAssignments",
           "--query",
           "value[].{appRoleId:appRoleId,resourceDisplayName:resourceDisplayName,resourceId:resourceId}",
           "--output",
@@ -140,7 +92,7 @@
           {
             "app_role_id": "7ab1d382-f21e-4acd-a863-ba3e13f7da61",
             "resource_display_name": "Microsoft Graph",
-            "resource_id": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4a5b"
+            "resource_id": "deadbeef-0000-4000-8000-000000000003"
           }
         ],
         "exit_code": 0,
@@ -151,20 +103,20 @@
         {
           "display_name": "terraform",
           "expires": "2026-11-01T00:00:00Z",
-          "key_id": "6c8e0a2b-4d6f-4a8c-9e0b-2d4f6a8c0e2b"
+          "key_id": "deadbeef-0000-4000-8000-0000000000b4"
         }
       ],
       "display_name": "acme-reporting",
-      "object_id": "7b9d1f3a-5c7e-4a9b-8d1f-3a5c7e9b1d3f",
+      "object_id": "deadbeef-0000-4000-8000-0000000000b2",
       "rbac": {
-        "asked_at": "2026-12-12T09:30:11Z",
+        "asked_at": "2026-12-12T09:30:08Z",
         "command": [
           "az",
           "role",
           "assignment",
           "list",
           "--assignee",
-          "4a6c8e0f-2b4d-4f6a-9c8e-0b2d4f6a8c0e",
+          "deadbeef-0000-4000-8000-0000000000b3",
           "--all",
           "--query",
           "[].{roleDefinitionName:roleDefinitionName,scope:scope}",
@@ -174,11 +126,11 @@
         "entries": [
           {
             "role": "Contributor",
-            "scope": "/subscriptions/6f1c2b9e-3a47-4d58-9e60-1b2c3d4e5f60"
+            "scope": "/subscriptions/deadbeef-0000-4000-8000-000000000002"
           },
           {
             "role": "Key Vault Secrets User",
-            "scope": "/subscriptions/6f1c2b9e-3a47-4d58-9e60-1b2c3d4e5f60/resourceGroups/prod-shared/providers/Microsoft.KeyVault/vaults/acme-prod-kv"
+            "scope": "/subscriptions/deadbeef-0000-4000-8000-000000000002/resourceGroups/prod-shared/providers/Microsoft.KeyVault/vaults/acme-prod-kv"
           }
         ],
         "exit_code": 0,
@@ -193,7 +145,55 @@
         }
       ],
       "sign_in_audience": "AzureADMyOrg",
-      "sp_id": "4a6c8e0f-2b4d-4f6a-9c8e-0b2d4f6a8c0e"
+      "sp_id": "deadbeef-0000-4000-8000-0000000000b3"
+    },
+    {
+      "app_id": "deadbeef-0000-4000-8000-0000000000c1",
+      "app_roles": {
+        "asked_at": "2026-12-12T09:30:10Z",
+        "command": [
+          "az",
+          "rest",
+          "--method",
+          "GET",
+          "--url",
+          "https://graph.microsoft.com/v1.0/servicePrincipals/deadbeef-0000-4000-8000-0000000000c3/appRoleAssignments",
+          "--query",
+          "value[].{appRoleId:appRoleId,resourceDisplayName:resourceDisplayName,resourceId:resourceId}",
+          "--output",
+          "json"
+        ],
+        "entries": [],
+        "exit_code": 0,
+        "outcome": "listed",
+        "said": ""
+      },
+      "credentials": [],
+      "display_name": "legacy-sso",
+      "object_id": "deadbeef-0000-4000-8000-0000000000c2",
+      "rbac": {
+        "asked_at": "2026-12-12T09:30:11Z",
+        "command": [
+          "az",
+          "role",
+          "assignment",
+          "list",
+          "--assignee",
+          "deadbeef-0000-4000-8000-0000000000c3",
+          "--all",
+          "--query",
+          "[].{roleDefinitionName:roleDefinitionName,scope:scope}",
+          "--output",
+          "json"
+        ],
+        "entries": [],
+        "exit_code": 0,
+        "outcome": "listed",
+        "said": ""
+      },
+      "required_resource_access": [],
+      "sign_in_audience": "AzureADMyOrg",
+      "sp_id": "deadbeef-0000-4000-8000-0000000000c3"
     }
   ],
   "apps_listing": {
@@ -223,6 +223,6 @@
   "problems": [],
   "schema": "1.0",
   "started_at": "2026-12-12T09:30:01Z",
-  "subscription": "6f1c2b9e-3a47-4d58-9e60-1b2c3d4e5f60",
-  "tenant": "4d2e8a51-7c3b-4f09-9b1e-6a5c3e2d1f80"
+  "subscription": "deadbeef-0000-4000-8000-000000000002",
+  "tenant": "deadbeef-0000-4000-8000-000000000001"
 }

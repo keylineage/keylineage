@@ -8,7 +8,7 @@
   "problems": [],
   "schema": "1.0",
   "started_at": "2026-12-12T18:00:40Z",
-  "subscription": "6f1c2b9e-3a47-4d58-9e60-1b2c3d4e5f60",
+  "subscription": "deadbeef-0000-4000-8000-000000000002",
   "vaults": [
     {
       "deleted": {
@@ -23,7 +23,7 @@
           "--query",
           "[].{name:name,deleted:deletedDate,purge:scheduledPurgeDate}",
           "--subscription",
-          "6f1c2b9e-3a47-4d58-9e60-1b2c3d4e5f60",
+          "deadbeef-0000-4000-8000-000000000002",
           "--output",
           "json"
         ],
@@ -51,7 +51,7 @@
           "--query",
           "[].{name:name,enabled:attributes.enabled,created:attributes.created,updated:attributes.updated,expires:attributes.expires,managed:managed,credential:tags.\"keylineage-credential\"}",
           "--subscription",
-          "6f1c2b9e-3a47-4d58-9e60-1b2c3d4e5f60",
+          "deadbeef-0000-4000-8000-000000000002",
           "--output",
           "json"
         ],
@@ -139,7 +139,7 @@
       "--query",
       "[?type=='Microsoft.KeyVault/vaults'].{name:name}",
       "--subscription",
-      "6f1c2b9e-3a47-4d58-9e60-1b2c3d4e5f60",
+      "deadbeef-0000-4000-8000-000000000002",
       "--output",
       "json"
     ],

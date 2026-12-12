@@ -249,3 +249,25 @@ def test_the_showcase_names_no_one_real():
         for host in hosts
     ), hosts
     assert set(re.findall(r"(?<![\w-])\d{12}(?![\w-])", text)) == {"111122223333"}
+
+
+# Ids that are Microsoft's, the same in every tenant, which the Entra join resolves by: Microsoft Graph's
+# application id, and the ids of its Directory.Read.All and User.Read.All permissions.
+MICROSOFT = {
+    "00000003-0000-0000-c000-000000000000",
+    "7ab1d382-f21e-4acd-a863-ba3e13f7da61",
+    "df021288-bdef-4463-88db-98f22de89214",
+}
+
+
+def test_every_made_up_id_looks_made_up():
+    """A GUID is deadbeef-..., an ARN's suffix is FAKEnn, and the AWS account is the documentation one."""
+    text = "\n".join(
+        path.read_text(encoding="utf-8") for path in sorted(SHOWCASE.rglob("*")) if path.is_file()
+    )
+    guids = set(re.findall(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", text))
+    assert {guid for guid in guids - MICROSOFT if not guid.startswith("deadbeef-")} == set()
+    assert len(guids - MICROSOFT) >= 10
+    suffixes = set(re.findall(r":secret:[^\s\"']+?-([A-Za-z0-9]{6})\b", text))
+    assert suffixes and all(re.fullmatch(r"FAKE\d\d", suffix) for suffix in suffixes), suffixes
+    assert set(re.findall(r"arn:aws:[a-z-]+:[a-z0-9-]*:(\d+):", text)) == {"111122223333"}

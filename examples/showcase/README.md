@@ -1,7 +1,11 @@
 # The showcase
 
 What keylineage.io serves at `/demo/`: the `ui` page of a made-up organization, `acme`. Every name,
-login, account and id here is illustrative. The commands that build it are the ones a user runs.
+login, account and id here is illustrative, and an id looks it: a GUID is `deadbeef-0000-4000-8000-…`,
+an ARN's suffix is `FAKE01`, and the AWS account is the documentation one, `111122223333`. The only
+real GUIDs are Microsoft's, the same in every tenant: Microsoft Graph's application id and the ids
+of two of its permissions, which keylineage resolves to their names. No file holds a secret value.
+The commands that build it are the ones a user runs.
 
 ```sh
 scripts/build_showcase.sh OUT_DIR     # from the top of the repository

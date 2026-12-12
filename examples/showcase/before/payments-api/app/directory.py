@@ -6,8 +6,8 @@ import requests
 from azure.identity import ClientSecretCredential
 
 credential = ClientSecretCredential(
-    "4d2e8a51-7c3b-4f09-9b1e-6a5c3e2d1f80",
-    "0b7f3c2a-9d14-4e6b-8a51-2c7e9f40d6b3",
+    "deadbeef-0000-4000-8000-000000000001",
+    "deadbeef-0000-4000-8000-0000000000a1",
     os.environ["AZURE_CLIENT_SECRET"],
 )
 
