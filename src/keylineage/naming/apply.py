@@ -274,8 +274,16 @@ def _verify_in_memory(
                     f"verification failed: retiring {r.old_name} altered {r.new_name} or left {r.old_name} present"
                 )
 
-    # 3. Zero new audit regressions
-    new_broken = _gap_keys(after_doc, "no-binding-read") - _gap_keys(before_doc, "no-binding-read")
+    # 3. Zero new audit regressions. A read that had no binding under the old name has none under the
+    # new one either: it is the same finding, by the variable's new node.
+    moved = {
+        f"env:{repository}:{r.old_name}": f"env:{repository}:{r.new_name}"
+        for r in plan.renames
+        for repository in closures.get(r.repository, frozenset({r.repository}))
+    }
+    broken_before = _gap_keys(before_doc, "no-binding-read")
+    broken_before |= {(moved[node], name) for node, name in broken_before if node in moved}
+    new_broken = _gap_keys(after_doc, "no-binding-read") - broken_before
     if new_broken:
         raise NamingPlanError(
             f"verification failed: rename introduced broken reference {sorted(new_broken)[0]}"

@@ -909,3 +909,45 @@ def test_naming_cli_defaults_to_default_policy_when_omitted(tmp_path, capsys):
         body = apply_mod._pr_body(default_plan, ".", default_plan.files, [])
         assert "keylineage naming plan <DIR> --mode retire --out retire-plan.json" in body
         assert "--policy naming.toml" not in body
+
+
+OPENAI_APP = 'import os\nfrom openai import OpenAI\n\nclient = OpenAI(api_key=os.environ["OPENAI_API_KEY"])\n'
+
+
+def test_a_read_with_no_binding_is_the_same_finding_under_its_new_name(tmp_path):
+    # With app.py alone, every plan failed apply: the read's no-binding-read gap was compared by
+    # node id, so under the new name it was a new broken reference (keylineage#86, item 10).
+    for mode in ("atomic", "introduce"):
+        root = write_tree(tmp_path / mode, {"app.py": OPENAI_APP})
+        plan = build_plan(
+            root, default_policy(), DEFAULT_POLICY_TOML, mode=mode, derive_default=True
+        )
+        assert [r.new_name for r in plan.renames] == ["OPENAI__DEFAULT__API_KEY"]
+        result = apply_plan(plan, approve=plan.digest(), root=root)
+        assert result.verified and result.files_written == ("app.py",)
+
+
+def test_introduce_blocks_a_shell_export_it_cannot_give_a_second_name(tmp_path):
+    # Introduce replaced `export OPENAI_API_KEY=` and apply then refused, dual-bind targets not matching.
+    script = (
+        'export OPENAI_API_KEY="$(vault kv get -field=key secret/openai)"\necho "$OPENAI_API_KEY"\n'
+    )
+    root = write_tree(
+        tmp_path / "t",
+        {
+            "run.sh": script,
+            "app.py": OPENAI_APP,
+        },
+    )
+    plan = build_plan(
+        root, default_policy(), DEFAULT_POLICY_TOML, mode="introduce", derive_default=True
+    )
+    assert plan.files == () and plan.skipped[0]["detail"] == (
+        "run.sh:1: shell export of OPENAI_API_KEY cannot be given a second name by introduce; "
+        "use --mode atomic or add the export by hand"
+    )
+    plan = build_plan(
+        root, default_policy(), DEFAULT_POLICY_TOML, mode="atomic", derive_default=True
+    )
+    assert apply_plan(plan, approve=plan.digest(), root=root).verified
+    assert (tmp_path / "t" / "run.sh").read_text().startswith("export OPENAI__DEFAULT__API_KEY=")

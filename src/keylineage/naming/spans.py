@@ -634,6 +634,7 @@ def _shell_spans(
     new_name: str,
     base_offset: int = 0,
     full_starts: Sequence[int] | None = None,
+    mode: str = "atomic",
 ) -> tuple[list[EditSpan], list[str]]:
     """Collect direct Bash AST `$OLD`, `${OLD...}`, and `export OLD=...` spans (refusing indirect `${!OLD}`).
 
@@ -681,7 +682,13 @@ def _shell_spans(
             for child in node.named_children:
                 if child.type == "variable_assignment":
                     lhs = child.child_by_field_name("name")
-                    if lhs is not None and _txt(lhs) == target:
+                    if lhs is not None and _txt(lhs) == target and mode == "introduce":
+                        # Both names must be bound while code moves; a second export would copy the value's text.
+                        blockers.append(
+                            f"{rel}:{_line_of_byte(starts, base_offset + lhs.start_byte)}: shell export of {old_name} "
+                            "cannot be given a second name by introduce; use --mode atomic or add the export by hand"
+                        )
+                    elif lhs is not None and _txt(lhs) == target:
                         s, e = base_offset + lhs.start_byte, base_offset + lhs.end_byte
                         spans.append(
                             EditSpan(
@@ -972,7 +979,13 @@ def _yaml_spans(
                 ):
                     s_b, e_b = char_map[v_node.start_mark.index], char_map[v_node.end_mark.index]
                     run_spans, run_blockers = _shell_spans(
-                        rel, raw[s_b:e_b], old_name, new_name, base_offset=s_b, full_starts=starts
+                        rel,
+                        raw[s_b:e_b],
+                        old_name,
+                        new_name,
+                        base_offset=s_b,
+                        full_starts=starts,
+                        mode=mode,
                     )
                     spans.extend(run_spans)
                     blockers.extend(run_blockers)
@@ -1264,7 +1277,7 @@ def collect_file_spans(
     elif is_java(rel):
         spans.extend(_java_spans(rel, raw, old_name, new_name))
     elif is_shell(rel):
-        s, b = _shell_spans(rel, raw, old_name, new_name)
+        s, b = _shell_spans(rel, raw, old_name, new_name, mode=mode)
         spans.extend(s)
         blockers.extend(b)
     elif (
