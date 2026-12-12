@@ -908,20 +908,25 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
 
     A scope and a key belong to a workspace, named by its host: the same names in two workspaces
     are two secrets. Every scope a probe recorded becomes a node, readable or not, and every key
-    it listed a store entry in it. A reference names a scope and a key and no workspace, so it is
-    joined to the entry of that name in each workspace that holds one. What does not meet is a gap:
+    it listed a store entry in it, each named as the probe listed it. A reference names a scope and
+    a key and no workspace, so it is joined to the entry of that name in each workspace that holds
+    one. Databricks does not tell scope names or key names apart by case, so neither does the join:
+    a reference written in another case than the workspace keeps meets the listed scope and the
+    listed key (`in-secret` to the entry as the probe named it). What does not meet is a gap:
     referenced and not visible, referenced and absent, stored and unreferenced. When some
     workspaces hold it and others do not, which one the code runs in is not stated, and that is
     not known rather than broken.
     """
     referenced = sorted(n for n in facts.nodes.values() if n.kind == "databricks")
     workspaces: list[
-        tuple[str, dict, dict[str, dict], dict[str, str]]
-    ] = []  # host, probe, scopes by name, scope node ids
+        tuple[str, dict, dict[str, dict], dict[str, str], dict[str, str]]
+    ] = []  # host, probe, scopes by name, scope node ids, each scope's name by its name in lower case
     gaps: list[dict[str, str]] = []
     for probe in probes:
         host = _told(probe.get("host") or probe.get("workspace"))
         scopes = {entry["scope"]: entry for entry in probe["scopes"]}
+        # Databricks keeps one scope of a name whatever its case, so the name in lower case finds it.
+        listed = {name.lower(): name for name in scopes}
         scope_ids = {
             name: facts.node(databricks_scope(
                 host, name,
@@ -934,7 +939,7 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
             ))
             for name, entry in scopes.items()
         }  # fmt: skip
-        workspaces.append((host, probe, scopes, scope_ids))
+        workspaces.append((host, probe, scopes, scope_ids, listed))
 
     joined: set[str] = set()
     several = len(workspaces) > 1
@@ -944,9 +949,9 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
         missing: list[
             tuple[str, str, str]
         ] = []  # the gap each workspace gives: kind, workspace, what it said
-        for host, probe, scopes, scope_ids in workspaces:
-            entry = scopes.get(scope)
-            if entry is None:
+        for host, probe, scopes, scope_ids, listed in workspaces:
+            name = listed.get(scope.lower())
+            if name is None:
                 if probe.get("complete") is True:
                     missing.append(
                         ("scope-not-listed", host, "the workspace's scope list has no such scope")
@@ -954,13 +959,17 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
                 else:
                     missing.append(("", host, "the probe did not finish"))
                 continue
-            stored = databricks_stored(host, scope, key)
-            if entry["outcome"] == "readable" and any(item["key"] == key for item in entry["keys"]):
-                facts.edge(Edge(node.id, facts.node(stored), "in-secret"))
-                joined.add(stored.id)
+            entry = scopes[name]
+            # Each listed key of the name in any case: a record that lists two is not taken to hold one dead.
+            keys = [item["key"] for item in entry["keys"] if item["key"].lower() == key.lower()]
+            if entry["outcome"] == "readable" and keys:
+                for found in keys:
+                    stored = databricks_stored(host, name, found)
+                    facts.edge(Edge(node.id, facts.node(stored), "in-secret"))
+                    joined.add(stored.id)
                 held.append(host)
                 continue
-            facts.edge(Edge(node.id, scope_ids[scope], "in-scope"))
+            facts.edge(Edge(node.id, scope_ids[name], "in-scope"))
             if entry["outcome"] == "not-readable":
                 missing.append(
                     ("not-visible", host, "the scope exists and this login could not read it")
@@ -1010,7 +1019,7 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
                 )
 
     dead: list[dict[str, str]] = []
-    for host, probe, scopes, scope_ids in workspaces:
+    for host, probe, scopes, scope_ids, _ in workspaces:
         for name, entry in scopes.items():
             for item in entry["keys"]:
                 stored = databricks_stored(host, name, item["key"])
@@ -2421,6 +2430,20 @@ def _organisation_secrets(
         ]
 
 
+def _unnamed_reads(facts: Facts, repository: str) -> list[tuple[str, str, int]]:
+    """Each workflow read of a repository that may be of any of its secrets: (the environment, `*` for any; its file and line).
+
+    A reusable workflow's read is of its caller's secrets: it is this repository's only where a
+    workflow of the same repository calls it with `secrets: inherit`, as `_resolve_received` keeps
+    a named one.
+    """
+    return [
+        (environment, file, line)
+        for own, environment, file, line, received in facts.unnamed_secret_reads
+        if own == repository and (not received or (repository, file) in facts.inherits)
+    ]
+
+
 def _apply_github(
     facts: Facts,
     probe: dict,
@@ -2433,7 +2456,10 @@ def _apply_github(
     organisation lists it. When none does, it is absent only if all three were listed; a
     listing this login was refused (an organisation's, without `admin:org`) leaves it "not
     visible". A secret the repository or one of its environments stores and no workflow read
-    names is a dead candidate.
+    names is a dead candidate, unless a workflow read that names no one secret may read it
+    (`toJSON(secrets)`, `secrets[matrix.key]`, `secrets: inherit` to another repository's
+    workflow): then it is `name-not-written`, not known. Such a read is given the repository's
+    secrets, and those of the environment its job names (any, where that is not known).
 
     An organisation's secret is an entry of its own, one for the organisation, with the store
     its listing is (`_organisation_secrets` has pointed at it each reference it could). It is
@@ -2561,6 +2587,7 @@ def _apply_github(
                         "detail": "referenced; a place it may be stored was not asked",
                     }
                 )
+        unnamed = _unnamed_reads(facts, repository)
         for name, levels in sorted(where.items()):
             stored_id = github_secret(repository, name).id
             held = [
@@ -2570,11 +2597,37 @@ def _apply_github(
             ]
             if stored_id in referenced or not held:
                 continue
-            gap = {
-                "kind": "no-reference-read",
-                "node": stored_id,
-                "detail": f"stored at {', '.join(level for level, _ in held)}; no workflow read names it",
-            }
+            stored_at = ", ".join(level for level, _ in held)
+            # A job is given the repository's secrets, and those of the environment it names.
+            may = sorted(
+                {
+                    (file, line)
+                    for environment, file, line in unnamed
+                    if any(
+                        level == "repository"
+                        or environment == "*"
+                        or level.casefold() == f"environment {environment}".casefold()
+                        for level, _ in held
+                    )
+                }
+            )
+            if may:
+                shown = f"{may[0][0]}:{may[0][1]}" + (
+                    f" (+{len(may) - 1} more)" if len(may) > 1 else ""
+                )
+                gap = {
+                    "kind": "name-not-written",
+                    "node": stored_id,
+                    "detail": bounded(
+                        f"stored at {stored_at}; a workflow read that does not write the secret's name may read it: {shown}"
+                    ),
+                }
+            else:
+                gap = {
+                    "kind": "no-reference-read",
+                    "node": stored_id,
+                    "detail": f"stored at {stored_at}; no workflow read names it",
+                }
             written = max(when for _, when in held)
             gaps.append(gap | {"written": written} if written else gap)
     for owner in sorted(owners):

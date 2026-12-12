@@ -57,8 +57,10 @@ A few specifics:
   not store is "not visible", never "missing". `keylineage` never asks for more scopes; if you want
   the organization's secrets, run `gh auth refresh -s admin:org` yourself.
 - **Databricks.** Each workspace is a profile in `~/.databrickscfg`; pick one with `--profile`. A
-  scope the login cannot read is recorded as "not visible". Databricks scopes have no tags, so no
-  copy of a credential can be recorded there automatically.
+  scope the login cannot read is recorded as "not visible". Databricks does not tell scope names or
+  key names apart by case, so neither does the join: `ML-Scope/API-Key` in the code is the
+  `ml-scope/api-key` the workspace lists. Databricks scopes have no tags, so no copy of a credential
+  can be recorded there automatically.
 
 ## Examples
 
