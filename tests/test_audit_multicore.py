@@ -10,6 +10,7 @@ import json
 import os
 import stat
 from collections.abc import Callable
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any
 
@@ -1236,6 +1237,33 @@ def test_worker_exception_propagates_without_silent_fallback(
 
     assert len(spy_pools) == 1
     assert spy_pools[0].shutdown_calls == [(True, True)]
+
+
+def test_a_worker_process_that_dies_is_one_line_on_the_command_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = write_tree(
+        tmp_path / "worker_died",
+        {f"f_{i}.py": f"import os\nos.environ['K_{i}']\n" for i in range(6)},
+    )
+
+    def dead_chunk(*args: Any, **kwargs: Any) -> Any:
+        raise BrokenProcessPool("terminated abruptly")
+
+    monkeypatch.setattr(
+        scan_module,
+        "_create_pool",
+        lambda max_workers: concurrent.futures.ThreadPoolExecutor(max_workers=max_workers),
+    )
+    monkeypatch.setattr(scan_module, "_read_files_chunk", dead_chunk)
+
+    assert main(["scan", root, "-j", "2"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("keylineage: a worker process ended abruptly")
+    assert "Traceback" not in captured.err
+    assert captured.err.count("\n") == 1
 
 
 def test_exception_between_stage_b_and_stage_c_still_shuts_down_pool(
