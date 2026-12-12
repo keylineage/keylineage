@@ -546,3 +546,40 @@ def test_agent_skill_symlinks_do_not_downgrade_unused_secrets_and_skill_md_match
         "env:repo-a:EXTRA_SECRET_TOKEN",
     ) in edges
     assert not any(n["id"] == "env:repo-a:UNRELATED_DOC_WORD" for n in doc["nodes"])
+
+
+def test_skill_markdown_evidence_is_the_env_name_not_the_line(tmp_path: Path) -> None:
+    """A skill's Markdown line that quotes values next to an env name puts neither value in the graph or the page.
+
+    The evidence is by the reader `skill.markdown` and says the name alone: the line it was on is
+    prose, free to hold `export STRIPE_KEY=<a key>` or a password, and the line once went in whole.
+    """
+    key = "sk_live_" + "Q7rPlanted" * 3
+    password = "hunter2-planted-Zx9"
+    root = write_tree(
+        tmp_path,
+        {
+            "src/app.py": 'import os\nkey = os.environ["STRIPE_KEY"]\n',
+            ".github/skills/deploy/SKILL.md": (
+                f"# Deploy\nRun with: export STRIPE_KEY={key} password={password} then go\n"
+            ),
+        },
+    )
+    doc = scan(root)
+    skill = [e for e in doc["edges"] if e["src"] == "file:.github/skills/deploy/SKILL.md"]
+    assert [(e["kind"], e["dst"]) for e in skill] == [("reads", "env:.:STRIPE_KEY")]
+    assert skill[0]["evidence"] == [
+        {
+            "file": ".github/skills/deploy/SKILL.md",
+            "line": 2,
+            "reader": "skill.markdown",
+            "text": "STRIPE_KEY",
+        }
+    ]
+    written = json.dumps(doc)
+    assert key not in written and password not in written
+    page = tmp_path / "page.html"
+    assert main(["ui", root, "--out", str(page)]) == 0
+    shown = page.read_text(encoding="utf-8")
+    assert "STRIPE_KEY" in shown
+    assert key not in shown and password not in shown

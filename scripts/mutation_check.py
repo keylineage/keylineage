@@ -4446,6 +4446,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("evidence: summary plans ignores period filter", "src/keylineage/evidence.py", '            "plans": len({(r["plan_file"], r["plan_hash"]) for r in records}),', '            "plans": len(plan_files),'),
     ("evidence: audit structured detail not scrubbed", "src/keylineage/audit.py", '                detail = scrubbed(_show(gap.get("detail") or heading))', '                detail = _show(gap.get("detail") or heading)'),
     ("evidence: audit json/sarif/csv/otel saved outputs scanned as sources", "src/keylineage/scan.py", '        "audit",\n        "pr-check",\n        "evidence",', '        "suggestions",'),
+    ("skill markdown: the evidence is the whole line, values and all", SCAN, '                        Evidence(rel, line_no, "skill.markdown", bounded(word)),', '                        Evidence(rel, line_no, "skill.markdown", bounded(line)),'),
 ]
 
 
