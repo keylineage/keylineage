@@ -885,6 +885,21 @@ def _derive_role(name: str, provider_seg: str, max_len: int) -> str:
     return _safe_segment("_".join(tokens), "KEY")[:max_len].rstrip("_")
 
 
+def _toml_string(text: str) -> str:
+    """`text` as a TOML basic string: a character outside the BMP as itself, where JSON would write a surrogate pair TOML refuses."""
+    escaped = "".join(
+        "\\\\"
+        if ch == "\\"
+        else '\\"'
+        if ch == '"'
+        else f"\\u{ord(ch):04x}"
+        if ord(ch) < 0x20 or ord(ch) == 0x7F
+        else ch
+        for ch in text
+    )
+    return f'"{escaped}"'
+
+
 def derive_default_policy(document: dict, include_bound_only: bool = False) -> Policy:
     """Derive a deterministic naming policy from a scanned graph using the default schema.
 
@@ -905,7 +920,7 @@ def derive_default_policy(document: dict, include_bound_only: bool = False) -> P
     base = default_policy()
     report = evaluate(document, base, include_bound_only=include_bound_only)
     providers: dict[str, str] = {}
-    key_rules: dict[str, tuple[str, str, str]] = {}
+    key_rules: dict[str, tuple[str, str, str, str]] = {}
 
     for item in report["items"]:
         provider = item["provider"]
@@ -919,29 +934,36 @@ def derive_default_policy(document: dict, include_bound_only: bool = False) -> P
         name = item["name"]
         fallback_instance = _derive_instance(repo)
         parts = name.split(base.separator)
+        sub = ""
         if item["status"] == "wrong-provider":
             instance = _safe_segment(parts[1], fallback_instance)[:32].rstrip("_")
-            max_role = MAX_NAME_LENGTH - len(prov_seg) - len(instance) - 4
+            # The optional sub-category is the name's too: `OPENAI__PROD__CHAT__V2` keeps its `V2`.
+            if len(parts) > 3:
+                sub = _safe_segment(base.separator.join(parts[3:]), "SUB")[:32].rstrip("_")
+            max_role = (
+                MAX_NAME_LENGTH - len(prov_seg) - len(instance) - 4 - (len(sub) + 2 if sub else 0)
+            )
             role = _safe_segment(parts[2], "KEY")[:max_role].rstrip("_")
         else:
             instance = fallback_instance
             max_role = MAX_NAME_LENGTH - len(prov_seg) - len(instance) - 4
             role = _derive_role(name, prov_seg, max_role)
-        key_label = f"{repo}:{name}" if repo not in ("", ".") else name
-        key_rules[key_label] = (provider, instance, role)
+        # Always by repository, the top of the tree's too: a bare name's rule is every repository's.
+        key_rules[f"{repo}:{name}" if repo else name] = (provider, instance, role, sub)
 
     if not providers:
         return base
 
     lines = [DERIVED_POLICY_HEADER.rstrip("\n"), "[naming]", "", "[naming.providers]"]
     for prov_id, prov_seg in sorted(providers.items()):
-        lines.append(f"{json.dumps(prov_id)} = {json.dumps(prov_seg)}")
-    for key_label, (prov_id, instance, role) in sorted(key_rules.items()):
+        lines.append(f"{_toml_string(prov_id)} = {_toml_string(prov_seg)}")
+    for key_label, (prov_id, instance, role, sub) in sorted(key_rules.items()):
         lines += [
             "",
-            f"[naming.keys.{json.dumps(key_label)}]",
-            f"provider = {json.dumps(prov_id)}",
-            f"instance = {json.dumps(instance)}",
-            f"role = {json.dumps(role)}",
+            f"[naming.keys.{_toml_string(key_label)}]",
+            f"provider = {_toml_string(prov_id)}",
+            f"instance = {_toml_string(instance)}",
+            f"role = {_toml_string(role)}",
+            *([f"sub_category = {_toml_string(sub)}"] if sub else []),
         ]
     return load_policy_bytes(("\n".join(lines) + "\n").encode("utf-8"))
