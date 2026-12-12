@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from conftest import write_tree
 
 from keylineage import cli
@@ -120,6 +121,30 @@ def test_a_graph_of_another_schema_is_refused(tmp_path: Path, capsys):
 
     assert main(["explain", str(graph), "x"]) == 1
     assert "schema" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"gaps": [{"kind": "k", "node": "n", "code": 5}]},
+        {"gaps": [{"kind": "k", "node": "n", "visibility": []}]},
+        {"nodes": [{"id": "n", "kind": "k", "evidence": [{"reader": []}]}]},
+        {"notes": [{"kind": []}]},
+        {"stated": {"same_key": 5}},
+        {"stated": {"same_key": {"reads": ["x"]}}},
+    ],
+)
+@pytest.mark.parametrize("command", [["audit"], ["who-uses"], ["ui"]])
+def test_a_graph_with_wrong_typed_values_is_an_error_not_a_traceback(
+    tmp_path: Path, capsys, edit: dict, command: list[str]
+):
+    document = {"$keylineage": "graph", "schema": SCHEMA, "nodes": [], **edit}
+    graph = tmp_path / "graph.json"
+    graph.write_text(json.dumps(document), encoding="utf-8")
+    extra = {"who-uses": ["x"], "ui": ["--out", str(tmp_path / "page.html")]}.get(command[0], [])
+
+    assert main([*command, str(graph), *extra]) == 1
+    assert "not as keylineage writes" in capsys.readouterr().err
 
 
 def test_closed_stdout_pipe_exits_quietly(tmp_path: Path) -> None:

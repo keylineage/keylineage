@@ -84,6 +84,9 @@ def test_every_way_of_reading_the_environment_is_one_read_of_that_name(tmp_path,
         "import os\nx = os.environ.items()",
         'from mylib import os\nx = os.getenv("API_KEY")',
         'x = {"API_KEY": 1}["API_KEY"]',
+        'def f(os):\n    return os.getenv("API_KEY")',
+        'def f(os):\n    return os.environ["API_KEY"]',
+        'import os\ndef f(os):\n    return os.environ.get("API_KEY")',
     ],
 )
 def test_what_only_looks_like_a_read_is_not_one(tmp_path, code):
@@ -970,13 +973,15 @@ def test_flask_routes_and_blueprints_are_read_the_same_way(tmp_path):
     )
 
     assert route_reads(document) == [
-        ("route:.:GET:/odd", "env:.:FLASK_KEY", "handler"),
         ("route:.:POST:/v1/orders", "env:.:FLASK_KEY", "depends on require_key"),
         ("route:.:POST:/v1/orders", "env:.:ORDERS_DB", "handler"),
         ("route:.:PUT:/v1/orders", "env:.:FLASK_KEY", "depends on require_key"),
         ("route:.:PUT:/v1/orders", "env:.:ORDERS_DB", "handler"),
     ]
-    assert [(u["line"], u["text"]) for u in document["unresolved"]] == [(32, "@route(...)")]
+    assert [(u["line"], u["text"]) for u in document["unresolved"]] == [
+        (27, "@route(...)"),
+        (32, "@route(...)"),
+    ]
 
 
 def test_dependencies_are_followed_a_few_levels_and_no_further(tmp_path):
@@ -1982,6 +1987,19 @@ def test_azure_entra_token_provider_default_cred_and_edge_cases(tmp_path):
         "env:.:AZURE_CLIENT_SECRET",
         "azure-scope:https://management.azure.com/.default",
     ) in sent_pairs
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'import socket\nsocket.create_connection(("db.example.com", 5432))\n',
+        'from confluent_kafka import Producer\nProducer({"bootstrap.servers": "k.example.com:9092"})\n',
+    ],
+)
+def test_a_plain_connection_with_no_key_in_it_is_not_listed_as_unresolved(tmp_path, code):
+    document = scanned(tmp_path, code)
+
+    assert unresolved(document) == []
 
 
 # --- Expressions that nest or refer to themselves without end -----------------------------------------------------

@@ -209,6 +209,22 @@ def test_a_module_that_calls_one_it_is_inside_is_not_followed_round(tmp_path):
     assert managed(document) == []
 
 
+def test_modules_that_only_call_each_other_are_read_and_the_cycle_is_noted(tmp_path):
+    document = read(
+        tmp_path,
+        {
+            "a/main.tf": 'module "b" { source = "../b" }\nmodule "c" { source = "../c" }\n',
+            "b/main.tf": 'module "a" { source = "../a" }\n'
+            'resource "aws_secretsmanager_secret" "s" { name = "app/cyc" }\n',
+            "c/main.tf": 'module "b" { source = "../b" }\n',
+        },
+    )
+    assert any("the module calls one it is inside" in entry for entry in unresolved(document))
+    assert ("aws-sm:app/cyc", "resource aws_secretsmanager_secret.s in module.b") in managed(
+        document
+    )
+
+
 def test_calls_deeper_than_max_module_depth_are_not_followed(tmp_path):
     depth = terraform.MAX_MODULE_DEPTH + 2
     files = {f"m{n}/main.tf": f'module "next" {{ source = "../m{n + 1}" }}\n' for n in range(depth)}

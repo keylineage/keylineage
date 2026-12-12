@@ -186,6 +186,22 @@ def test_two_removals_that_overlap_make_one_and_a_file_too_large_is_left(tmp_pat
     ]
 
 
+def test_removals_that_together_empty_a_key_are_refused(tmp_path):
+    deploy = (
+        "kind: Deployment\nspec:\n  containers:\n    - name: app\n      env:\n"
+        "        - name: A_DEAD\n          value: a\n        - name: B_DEAD\n          value: b\n"
+        "      image: x\n"
+    )
+    root = write_tree(tmp_path / "t", {"d.yaml": deploy})
+    text, refused = unbind.patch(
+        root, document(("d.yaml", "A_DEAD", 6, "env"), ("d.yaml", "B_DEAD", 8, "env"))
+    )
+    assert text == "" and refused == [
+        "d.yaml:6 A_DEAD (n:A_DEAD): not patched: together the removals in the file leave a key empty",
+        "d.yaml:8 B_DEAD (n:B_DEAD): not patched: together the removals in the file leave a key empty",
+    ]
+
+
 def test_the_command_writes_the_patch_and_says_what_it_left(tmp_path, capsys):
     root = write_tree(
         tmp_path / "t",
