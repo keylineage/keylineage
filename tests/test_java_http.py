@@ -6,6 +6,7 @@ from pathlib import Path
 
 from conftest import edges, write_tree
 
+from keylineage.readers import java_http
 from keylineage.scan import scan, to_json
 
 SECRET = "sk_live_0123456789abcdefghij"
@@ -563,4 +564,141 @@ def test_spring_and_builder_edges(tmp_path):
         (17, OPAQUE, "RestClient post(headers)"),
         (22, OPAQUE, "WebClient get(headers)"),
         (32, OPAQUE, "RestTemplate patchForObject(headers)"),
+    ]
+
+
+CUSTODY = f"""\
+import java.net.URI;
+import java.net.http.HttpRequest;
+import org.springframework.web.reactive.function.client.WebClient;
+
+class Custody {{
+    static final String TOK = "{SECRET}";
+    static final String BASE = "https://api.example.com";
+    static final String FORM = "https://api.example.com/v3/%s";
+    static final String METHOD = "{SECRET}";
+    static final String HEADER = "X-Token-{SECRET}";
+
+    void f(String id) {{
+        String key = System.getenv("K");
+        String u = String.format("https://api.example.com/v1/%s/items", "{SECRET}");
+        HttpRequest.newBuilder(URI.create(u)).header("X-Api-Key", key).build();
+        HttpRequest.newBuilder().uri(URI.create("https://api.example.com/v2/" + TOK)).header("X-Api-Key", key).build();
+        HttpRequest.newBuilder().uri(URI.create("https://api.example.com/v4/".concat(TOK))).header("X-Api-Key", key).build();
+        HttpRequest.newBuilder().uri(URI.create(String.format(FORM, TOK))).header("X-Api-Key", key).build();
+        HttpRequest.newBuilder().uri(URI.create(BASE + "/items")).header("X-Api-Key", key).build();
+        HttpRequest.newBuilder().uri(URI.create("" + TOK + "/x")).header("X-Api-Key", key).build();
+        WebClient.builder().baseUrl(BASE).build().get().uri("/v5").header("X-Api-Key", key).retrieve();
+        WebClient.builder().baseUrl(BASE + TOK).build().get().uri("/v6").header("X-Api-Key", key).retrieve();
+        WebClient.builder().baseUrl(BASE + id).build().get().uri("/v7").header("X-Api-Key", key).retrieve();
+        WebClient.builder().baseUrl("").build().get().uri("").header("X-Api-Key", key).retrieve();
+        WebClient.create(BASE).get().uri(BASE + "/v8").header("X-Api-Key", key).retrieve();
+        WebClient.create(BASE).method(METHOD).uri("/v9").header("X-Api-Key", key).retrieve();
+        WebClient.create(BASE).get().uri("/v10").header(HEADER, key).retrieve();
+        HttpRequest.newBuilder().uri(URI.create(String.format("https://api.example.com/v11/%s", "{SECRET}"))).header("X-Api-Key", key).build();
+        HttpRequest.newBuilder().uri(URI.create("https://api.example.com/v12/".concat("{SECRET}"))).header("X-Api-Key", key).build();
+    }}
+}}
+"""
+
+
+def test_what_a_name_or_a_format_holds_is_never_part_of_an_endpoint_or_its_evidence(tmp_path):
+    document = scanned(tmp_path, {"src/Custody.java": CUSTODY})
+
+    assert [(dst, line, how) for _, dst, line, how in sent(document)] == [
+        # A method a constant holds that is no method is any method, and its text is not shown.
+        ("endpoint:*:api.example.com/v9", 26, "WebClient method(header X-Api-Key)"),
+        # A base URL kept in a constant starts the URL: the path after it is written.
+        ("endpoint:GET:api.example.com/items", 19, "HttpRequest(header X-Api-Key)"),
+        # What a local, a constant, a format's argument or a `concat`'s holds is a computed part.
+        ("endpoint:GET:api.example.com/v1/{}{}", 15, "HttpRequest(header X-Api-Key)"),
+        ("endpoint:GET:api.example.com/v11/{}", 28, "HttpRequest(header X-Api-Key)"),
+        ("endpoint:GET:api.example.com/v12/{}", 29, "HttpRequest(header X-Api-Key)"),
+        ("endpoint:GET:api.example.com/v2/{}", 16, "HttpRequest(header X-Api-Key)"),
+        ("endpoint:GET:api.example.com/v3/{}", 18, "HttpRequest(header X-Api-Key)"),
+        ("endpoint:GET:api.example.com/v4/{}", 17, "HttpRequest(header X-Api-Key)"),
+        ("endpoint:GET:api.example.com/v5", 21, "WebClient get(header X-Api-Key)"),
+        ("endpoint:GET:api.example.com/v8", 25, "WebClient get(header X-Api-Key)"),
+        # An empty string before a constant does not make the constant the URL's start.
+        ("operation:http:GET", 20, "HttpRequest(header X-Api-Key)"),
+        # A base with a name or a computed part after its start is no base written out.
+        ("operation:http:GET", 22, "WebClient get(header X-Api-Key)"),
+        ("operation:http:GET", 23, "WebClient get(header X-Api-Key)"),
+        ("operation:http:GET", 24, "WebClient get(header X-Api-Key)"),
+    ]
+    # A header name a constant holds that is no header's name (line 27) names no header.
+    assert SECRET not in to_json(document)
+
+
+def test_a_value_nested_deeper_than_the_reader_goes_is_left_without_failing(tmp_path):
+    deep = (
+        "(" * 500 + 'HttpRequest.newBuilder().header("X-Api-Key", System.getenv("K"))' + ")" * 500
+    )
+    java = f"import java.net.http.HttpRequest;\nclass A {{ void f() {{ HttpRequest r = {deep}.build(); }} }}\n"
+    document = scanned(tmp_path, {"src/A.java": java})
+
+    assert sent(document) == [] and gaps(document) == []
+
+
+def test_a_key_nested_deeper_than_the_reader_goes_is_computed(tmp_path):
+    deep = "(" * (java_http.MAX_NEST + 8) + 'System.getenv("K")' + ")" * (java_http.MAX_NEST + 8)
+    java = (
+        "import java.net.http.HttpRequest;\nclass A { void f() {\n"
+        f'HttpRequest.newBuilder().header("X-Api-Key", {deep}).build();\n}}}}\n'
+    )
+    document = scanned(tmp_path, {"src/A.java": java})
+
+    assert sent(document) == [] and gaps(document) == [
+        (3, COMPUTED, "HttpRequest(header X-Api-Key)")
+    ]
+
+
+def _doubling(levels: int, copies: int) -> str:
+    """`a{i}` is `a{i-1}` joined to itself `copies` times, `levels` deep: a value of copies**levels pieces."""
+    lines = [
+        "import java.net.http.HttpRequest;",
+        "class A { void f() {",
+        'String a0 = System.getenv("K");',
+    ]
+    lines += [
+        f"String a{at} = {' + '.join([f'a{at - 1}'] * copies)};" for at in range(1, levels + 1)
+    ]
+    lines.append(
+        'HttpRequest.newBuilder().uri(java.net.URI.create("https://api.example.com/x"))'
+        f'.header("Authorization", a{levels}).build();'
+    )
+    return "\n".join([*lines, "}}", ""])
+
+
+def test_a_value_built_from_another_many_times_over_is_taken_apart_once_per_way_it_is_reached(
+    tmp_path, monkeypatch
+):
+    calls = []
+    taken_apart = java_http.Source._pieces_of
+    monkeypatch.setattr(
+        java_http.Source,
+        "_pieces_of",
+        lambda self, node, hops, depth: (
+            calls.append(node.id) or taken_apart(self, node, hops, depth)
+        ),
+    )
+    # 6**4 pieces, taken apart in far fewer steps than the 5,000 and more a walk of every way would take.
+    document = scanned(tmp_path / "some", {"src/A.java": _doubling(4, 6)})
+    assert len(calls) < 1_000
+    # More than MAX_PIECES pieces: no one key, though every piece is the same read.
+    assert sent(document) == [] and gaps(document) == [
+        (8, COMPUTED, "HttpRequest(header Authorization)")
+    ]
+    # 12**5 pieces, within the hops a name is followed: read in a few thousand steps, not in 12**5.
+    calls.clear()
+    document = scanned(tmp_path / "big", {"src/A.java": _doubling(5, 12)})
+
+    assert len(calls) < 5_000
+    assert sent(document) == [] and gaps(document) == [
+        (9, COMPUTED, "HttpRequest(header Authorization)")
+    ]
+    # 2**5 pieces: within MAX_PIECES, so the read is still followed.
+    document = scanned(tmp_path / "small", {"src/A.java": _doubling(5, 2)})
+    assert sent(document) == [
+        ("K", "endpoint:GET:api.example.com/x", 9, "HttpRequest(header Authorization)")
     ]
