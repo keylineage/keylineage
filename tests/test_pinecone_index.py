@@ -66,15 +66,13 @@ def test_the_index_a_python_client_opens_is_what_its_key_is_sent_to(tmp_path, ca
 @pytest.mark.parametrize(
     ("call", "said"),
     [
-        ('pc.Index(host="example.com")', "Index(host=example.com)"),
-        (
-            'pc.Index(host="user@a-b1c.svc.x.pinecone.io")',
-            "Index(host=user@a-b1c.svc.x.pinecone.io)",
-        ),
-        ('pc.Index("Bad_Name")', "Index(name=Bad_Name)"),
+        ('pc.Index(host="example.com")', "Index(host)"),
+        ('pc.Index(host="user@a-b1c.svc.x.pinecone.io")', "Index(host)"),
+        ('pc.Index(host="https://user:PLANTEDpass0rd@weird.example.com")', "Index(host)"),
+        ('pc.Index("Bad_Name")', "Index(name)"),
         ("pc.Index(host=compute())", "Index(...)"),
         ('h = "a"\nh = "b"\nidx = pc.Index(h)', "Index(...)"),
-        ('pc.Index("docs", host=compute())', "Index(name=docs)"),
+        ('pc.Index("docs", host=compute())', "Index(name)"),
     ],
 )
 def test_an_index_not_written_as_pinecone_names_one_is_unresolved_and_the_call_an_operation(
@@ -85,6 +83,7 @@ def test_an_index_not_written_as_pinecone_names_one_is_unresolved_and_the_call_a
     assert unresolved(document) == [
         f"the Pinecone index it opens is not written as Pinecone names one | {said}"
     ]
+    assert "PLANTED" not in str(document)  # no text of an argument is quoted
 
 
 def test_a_client_made_with_no_key_sends_its_default_key_to_the_index(tmp_path):
@@ -126,7 +125,8 @@ def test_the_index_a_javascript_client_opens_is_what_its_key_is_sent_to(tmp_path
 @pytest.mark.parametrize(
     ("call", "said"),
     [
-        ('pc.index("docs", "example.com");', "index(host=example.com, name=docs)"),
+        ('pc.index("docs", "example.com");', "index(host, name)"),
+        ('pc.index("docs", "https://user:PLANTEDpass0rd@weird.example.com");', "index(host, name)"),
         ("pc.index(name());", "index(...)"),
         ("pc.index({ host: compute() });", "index(...)"),
         ("pc.index(...args);", "index(...)"),
@@ -138,6 +138,7 @@ def test_a_javascript_index_not_written_as_pinecone_names_one_is_unresolved(tmp_
     assert [u for u in unresolved(document) if "Pinecone index" in u] == [
         f"the Pinecone index it opens is not written as Pinecone names one | {said}"
     ]
+    assert "PLANTED" not in str(document)  # no text of an argument is quoted
 
 
 def test_a_host_is_matched_whole_in_pinecones_shape():

@@ -9,6 +9,10 @@ Three things are read, all from the syntax tree and never by running anything:
   `OpenAI(api_key=...)`, ...) or an HTTP call with a literal URL and a key in its headers. The
   key argument is followed back to a read: in the call itself, or through one variable assigned
   once in the same function or at module level. Anything further is unresolved, not guessed.
+  A key written `os.getenv("A") or os.getenv("B")` is followed down every branch: the
+  environment picks which one is sent, so each read is recorded as sent. A literal after a
+  read is a fallback, like the default of `os.getenv`, and not a value in the code. Each server
+  of a list given as one (`nats.connect(servers=[...])`) is looked at for a key.
 - **A literal passed as a key.** Recorded as a value in the code, by place only.
 - **Settings classes.** A class of the file that inherits from pydantic's `BaseSettings` reads
   each of its fields from the environment, under the name the class's own rule gives: a prefix,
@@ -130,6 +134,9 @@ HTTP_STDLIB_SINKS = frozenset(
 CONN_STRING_PARAMS = frozenset(
     {"host", "url", "dsn", "conninfo", "broker", "backend", "servers", "address"}
 )
+# The connection parameters a list may be given to, each element a server: all but `address`,
+# whose tuple is one `(host, port)` pair.
+_SERVER_LIST_PARAMS = CONN_STRING_PARAMS - {"address"}
 _URI_CRED_LITERAL = re.compile(
     r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}://[^/\s:@]{0,128}:[^/\s@]+@"
 )
@@ -406,6 +413,15 @@ DEPENDS = ("Depends", "Security")
 MAX_DEPENDS = 3
 
 _URL_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]{0,400}")
+# What in a written path is a credential rather than the name of a resource (`_masked`): a Telegram
+# bot token (`bot<digits>:<secret>`, with or without its `bot`), the secret that ends a Slack incoming
+# webhook (`/services/T…/B…/<secret>`), and a long random-looking run of letters and digits: 20 or more
+# holding a digit and both cases, or 32 or more hex digits holding a letter and a digit. A word, a
+# version, a date or a UUID written with its hyphens is none of these.
+_BOT_TOKEN = re.compile(r"[0-9]{5,16}:[A-Za-z0-9_-]{30,}")
+_SLACK_HOOK = re.compile(r"(/services/T[A-Z0-9]{6,}/B[A-Z0-9]{6,}/)[^/]+")
+_RANDOM_RUN = re.compile(r"[A-Za-z0-9]{20,}")
+_HEX_RUN = re.compile(r"[0-9A-Fa-f]{32,}")
 _METHOD = re.compile(r"[A-Z]{1,12}")
 _QUERY_KEY = re.compile(r"[?&]([A-Za-z0-9_.-]{1,64})=$")
 _PERCENT_SPEC = re.compile(r"%(?:\((?P<name>[^)]+)\))?(?P<kind>[sdifrx%])")
@@ -1014,6 +1030,16 @@ def _dedupe_reads(
     return out
 
 
+def _reached_branches(node: ast.BoolOp) -> list[ast.expr]:
+    """The branches of an `or` that may give its value: up to and with the first written non-empty constant."""
+    reached: list[ast.expr] = []
+    for branch in node.values:
+        reached.append(branch)
+        if isinstance(branch, ast.Constant) and branch.value:
+            break
+    return reached
+
+
 def _agree_all(
     f: _File,
     candidates: list[tuple[ast.expr, _Scope]],
@@ -1067,11 +1093,13 @@ def _follow_all(
     if isinstance(node, ast.Await):
         return _follow_all(f, node.value, scope, depth + 1, seen, var_hops)
     if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
-        for branch in node.values:
-            res = _follow_all(f, branch, scope, depth + 1, seen, var_hops + 1)
-            if res:
-                return res
-        return []
+        # `os.getenv("A") or os.getenv("B")`: which name is sent depends on the environment, so
+        # every branch is followed and each read found is kept. A literal branch finds no read.
+        # A branch after a written non-empty constant is never reached and is not followed.
+        either: list[tuple[str, Node | None, str]] = []
+        for branch in _reached_branches(node):
+            either.extend(_follow_all(f, branch, scope, depth + 1, seen, var_hops + 1))
+        return _dedupe_reads(either)
     if isinstance(node, ast.IfExp):
         branches = [b for b in (node.body, node.orelse) if not _is_none(b)]
         return _agree_all(f, [(b, scope) for b in branches], depth + 1, seen)
@@ -1533,11 +1561,51 @@ def _url_env_name(f: _File, node: ast.expr | None, scope: _Scope) -> str:
     return ""
 
 
+def _credential_segment(segment: str) -> bool:
+    """Return whether one segment of a written path holds a credential, by its shape alone.
+
+    The segment is read percent-decoded, and each piece of it between computed parts (`{}`) on its
+    own. A piece holds a credential where a known vendor shape (`model._CREDENTIAL_SHAPES`) or a
+    Telegram bot token is found anywhere in it, or where it has a long random-looking run (`_RANDOM_RUN`,
+    `_HEX_RUN`).
+    """
+    for piece in urllib.parse.unquote(segment).split("{}"):
+        if any(pattern.search(piece) for _, pattern in _CREDENTIAL_SHAPES) or _BOT_TOKEN.search(
+            piece
+        ):
+            return True
+        if any(
+            any(ch.isdigit() for ch in run) and run != run.lower() and run != run.upper()
+            for run in _RANDOM_RUN.findall(piece)
+        ) or any(
+            any(ch.isdigit() for ch in run) and any(ch.isalpha() for ch in run)
+            for run in _HEX_RUN.findall(piece)
+        ):
+            return True
+    return False
+
+
+def _masked(path: str) -> str:
+    """A written path with each segment that holds a credential put as `{}`, as a computed part is.
+
+    A URL in code may carry its key in the path itself: a Telegram bot token, a Slack webhook's
+    secret, a token as a resource name. The endpoint is still the same endpoint; only what would
+    give the key away is left out, the same way on every run.
+    """
+    path = _SLACK_HOOK.sub(r"\1{}", path)
+    return "/".join(
+        "{}" if _credential_segment(segment) else segment for segment in path.split("/")
+    )
+
+
 def _place(text: str | None, base: str | None) -> tuple[str, str] | None:
     """The host and path a written URL names, or a written path under a session's written base.
 
     The host must be written out in full: a host with a computed part is no host. The query
-    string is left out, so nothing passed in it is ever recorded.
+    string is left out, so nothing passed in it is ever recorded, and so is any `user:password@`.
+    A path segment that holds a credential is put as `{}` (`_masked`), so no key written into a
+    URL reaches an endpoint's id or its evidence. Every reader that names an endpoint (Python,
+    JavaScript, the shell, C and C++, and the files they share) places it here.
     """
     if text is None:
         return None
@@ -1557,7 +1625,7 @@ def _place(text: str | None, base: str | None) -> tuple[str, str] | None:
         or not _URL_PATH.fullmatch(path)
     ):
         return None
-    return name, path
+    return name, _masked(path)
 
 
 def _chain(node: ast.AST) -> tuple[ast.AST | None, list[str]]:
@@ -1603,6 +1671,9 @@ def _const_key(f: _File, node: ast.expr, scope: _Scope) -> bool:
         left = _const_str(f, node.left, scope, 1)
         right = _const_str(f, node.right, scope, 1)
         return left is not None and right is not None and bool(left + right)
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        # `"..." or os.getenv("B")`: a written non-empty first branch is always the value.
+        return _const_key(f, node.values[0], scope)
     return False
 
 
@@ -1675,14 +1746,6 @@ def _trace_all(
     if _const_key(f, key, scope):
         return "literal"
     return None
-
-
-def _trace(
-    f: _File, key: ast.expr, scope: _Scope, in_header: bool = False
-) -> tuple[Node, str] | str | None:
-    """A key argument as "literal", "empty", the first read it leads to with how that is written, or None."""
-    traced = _trace_all(f, key, scope, in_header)
-    return traced[0] if isinstance(traced, list) else traced
 
 
 def _sent_all(
@@ -2117,13 +2180,16 @@ def _session_keys(f: _File, raw_keys: list[tuple[str, ast.expr, _Scope]]) -> tup
     """Convert raw `(label, expr, scope)` pairs into AST-free `SessionKey` records without mutating `f.facts`."""
     out: list[SessionKey] = []
     for label, value, value_scope in raw_keys:
-        traced = _trace(f, value, value_scope, in_header=True)
+        traced = _trace_all(f, value, value_scope, in_header=True)
         if traced == "empty":
             continue
         if traced == "literal":
             out.append(SessionKey(label, "literal"))
-        elif isinstance(traced, tuple):
-            out.append(SessionKey(label, "read", traced[0], traced[1]))
+        elif isinstance(traced, list):
+            # One key per read: `os.getenv("A") or os.getenv("B")` may send either.
+            out.extend(
+                SessionKey(label, "read", node_read, written) for node_read, written in traced
+            )
         else:
             out.append(SessionKey(label, "unresolved"))
     return tuple(out)
@@ -2499,7 +2565,8 @@ def _opened(f: _File, provider_name: str, call: str, use: ast.Call, scope: _Scop
     A host is kept over a name: Pinecone's own advice for production. Each is a literal written in
     the call, or a name bound once in scope to one. A host in another shape than Pinecone's, a name
     Pinecone would not take, or either one computed, opens no index that can be told, and is listed
-    as unresolved; the call stays an operation on the client.
+    as unresolved; the call stays an operation on the client. The unresolved entry names the
+    parameters written as text (`Index(host)`), never what is written: a host may carry a password.
     """
     if provider_name != "pinecone" or call not in PINECONE_OPENS:
         return None
@@ -2526,7 +2593,7 @@ def _opened(f: _File, provider_name: str, call: str, use: ast.Call, scope: _Scop
             use.lineno,
             READER_KEY,
             "the Pinecone index it opens is not written as Pinecone names one",
-            bounded(f"{call}({', '.join(f'{k}={v}' for k, v in sorted(found.items())) or '...'})"),
+            bounded(f"{call}({', '.join(sorted(found)) or '...'})"),
         )
     )
     return None
@@ -3925,35 +3992,35 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
                 _reaches(f, node, scope, provider(name), None, name, sent_id)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             # A route that uses a name given a secret elsewhere (a module constant) reads that secret too.
+            # A name given `os.getenv("A") or os.getenv("B")` reads both.
             served = _routes_at(f, scope)
-            traced = _follow(f, node, scope) if served else None
-            if traced is not None and traced[1] is not None:
-                for served_route, via in served:
+            for _, read, written in _follow_all(f, node, scope) if served else ():
+                for served_route, via in served if read is not None else ():
                     f.facts.edge(
                         Edge(
                             f.facts.node(served_route),
-                            f.facts.node(traced[1]),
+                            f.facts.node(read),  # type: ignore[arg-type]
                             "reads",
                             "",
                             attrs(how=via),
                         ),
-                        f.evidence(node, READER_ROUTE, f"{node.id} = <{traced[2]}>"),
+                        f.evidence(node, READER_ROUTE, f"{node.id} = <{written}>"),
                     )
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
             # And so does a route that uses a field of a settings class.
             served = _routes_at(f, scope)
-            traced = _follow(f, node, scope) if served else None
-            for served_route, via in served if traced is not None else ():
-                f.facts.edge(
-                    Edge(
-                        f.facts.node(served_route),
-                        f.facts.node(traced[1]),  # type: ignore[index, arg-type]
-                        "reads",
-                        "",
-                        attrs(how=via),
-                    ),
-                    f.evidence(node, READER_ROUTE, f"<{traced[2]}>"),  # type: ignore[index]
-                )
+            for _, read, written in _follow_all(f, node, scope) if served else ():
+                for served_route, via in served if read is not None else ():
+                    f.facts.edge(
+                        Edge(
+                            f.facts.node(served_route),
+                            f.facts.node(read),  # type: ignore[arg-type]
+                            "reads",
+                            "",
+                            attrs(how=via),
+                        ),
+                        f.evidence(node, READER_ROUTE, f"<{written}>"),
+                    )
 
 
 # --- Uniform per-file IR emission (consumed by `crossfile.py`) ------------------------------------------------
@@ -4212,13 +4279,22 @@ def _ir_extract_expr(
             f, unwrapped_auth[0], unwrapped_auth[1], in_header, conn_string, depth + 1
         )
     if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
-        for branch in expr.values:
-            b_src, b_ref, b_dyn = _ir_extract_expr(
-                f, branch, scope, in_header, conn_string, depth + 1
-            )
-            if b_src or b_ref:
-                return b_src, b_ref, b_dyn
-        return (), (), True
+        # Every branch may be the one sent: the sources and references of all of them are kept.
+        # A literal branch counts only where no other branch finds anything, so that the fallback
+        # of `os.getenv("A") or "..."` is no more a value in the code than `os.getenv("A", "...")`.
+        either_src: set[IrSource] = set()
+        literal_src: set[IrSource] = set()
+        either_ref: set[tuple[str, str, str]] = set()
+        for branch in _reached_branches(expr):
+            b_src, b_ref, _ = _ir_extract_expr(f, branch, scope, in_header, conn_string, depth + 1)
+            for item in b_src:
+                (literal_src if item.kind == "literal" else either_src).add(item)
+            either_ref.update(b_ref)
+        if not either_src and not either_ref:
+            either_src = literal_src
+        if not either_src and not either_ref:
+            return (), (), True
+        return tuple(sorted(either_src)), tuple(sorted(either_ref)), False
     if (
         isinstance(expr, ast.Call)
         and isinstance(expr.func, ast.Attribute)
@@ -4331,6 +4407,11 @@ def _sink_arg_exprs(
             and not isinstance(arg_expr.elts[1].value, str)
         ):
             # `("host", 5432)`: a port or a None is not a key.
+            continue
+        if param in _SERVER_LIST_PARAMS and isinstance(arg_expr, ast.Tuple | ast.List | ast.Set):
+            # `nats.connect(servers=[url_with_creds, other])`, `MongoClient([uri, uri])`: a list
+            # of servers, and any one of them may carry a key, so each is looked at.
+            extracted.extend((param, elt) for elt in arg_expr.elts)
             continue
         if isinstance(arg_expr, ast.Tuple | ast.List) and len(arg_expr.elts) == 2:
             # Handle `(user, password)` auth tuples (e.g. Neo4j `auth=(u, p)`, Elasticsearch `basic_auth=(u, p)`).
