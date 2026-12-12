@@ -1,0 +1,259 @@
+"""Where a key an HTTP call carries goes, as the Go, Rust and Java readers record it (`readers/http_sent.py`)."""
+
+from __future__ import annotations
+
+from conftest import edges, write_tree
+
+from keylineage.model import Facts
+from keylineage.readers.http_sent import OTHER, send, url_of
+from keylineage.scan import scan
+
+WHERE = ("app/main.go", ".", 7, "test.key-sent")
+SECRET = "sk_live_0123456789abcdef"
+
+
+def recorded(facts: Facts) -> list[tuple[str, str, str, dict, list[str]]]:
+    return sorted(
+        (
+            edge.kind,
+            edge.src,
+            edge.dst,
+            dict(edge.attrs),
+            sorted(f"{e.line}:{e.text}" for e in evidence),
+        )
+        for edge, evidence in facts.edges.items()
+    )
+
+
+def gaps(facts: Facts) -> list[tuple[int, str, str]]:
+    return sorted((u.line, u.reason, u.text) for u in facts.unresolved)
+
+
+def test_a_url_is_its_text_with_each_computed_part_marked_and_its_query_keys_listed():
+    assert url_of(None) == (None, [], "")
+    assert url_of([]) == (None, [], "")
+    assert url_of([("text", "https://api.example.com/v1/items/"), OTHER]) == (
+        "https://api.example.com/v1/items/{}",
+        [],
+        "",
+    )
+    assert url_of(
+        [
+            ("read", "BASE"),
+            ("text", "/v1?api_key="),
+            ("read", "API_KEY"),
+            ("text", "&page="),
+            OTHER,
+        ]
+    ) == ("{}/v1?api_key={}&page={}", [("query[api_key]", [("read", "API_KEY")])], "BASE")
+    # A parameter not named as a key's is no key; one before any `?` is no query.
+    assert url_of([("text", "https://h.example.com/x?page="), ("read", "P")])[1] == []
+    assert url_of([("text", "https://h.example.com/token="), ("read", "P")])[1] == []
+    # Nothing written: no text.
+    assert url_of([("read", "URL")]) == (None, [], "URL")
+
+
+def test_a_key_read_from_the_environment_is_sent_to_the_endpoint_on_its_host():
+    facts = Facts()
+    send(
+        facts,
+        WHERE,
+        "http.NewRequest",
+        "post",
+        ([("text", "https://api.example.com/v1/items")], None),
+        [("header Authorization", [("text", "Bearer "), ("read", "API_KEY")])],
+    )
+
+    assert recorded(facts) == [
+        (
+            "on",
+            "endpoint:POST:api.example.com/v1/items",
+            "host:api.example.com",
+            {},
+            ["7:POST api.example.com/v1/items"],
+        ),
+        (
+            "sent-to",
+            "env:.:API_KEY",
+            "endpoint:POST:api.example.com/v1/items",
+            {"through": "http.NewRequest(header Authorization)"},
+            ["7:http.NewRequest(header Authorization) <API_KEY> POST api.example.com/v1/items"],
+        ),
+    ]
+    assert gaps(facts) == []
+
+
+def test_a_path_is_put_under_a_base_written_out_and_a_method_not_known_is_any():
+    facts = Facts()
+    send(
+        facts,
+        WHERE,
+        "client.Execute",
+        "FETCH",
+        ([("text", "/v1/items")], "https://api.example.com/base/"),
+        [("bearer", [("read", "API_KEY")])],
+    )
+
+    assert [e[2] for e in recorded(facts)] == [
+        "host:api.example.com",
+        "endpoint:*:api.example.com/base/v1/items",
+    ]
+
+
+def test_a_key_written_out_is_a_value_in_the_code_by_its_place_only():
+    facts = Facts()
+    send(
+        facts,
+        WHERE,
+        "req.Header.Set",
+        "GET",
+        ([("text", "https://api.example.com/v1")], None),
+        [("header Authorization", [("text", f"Bearer {SECRET}")])],
+    )
+
+    assert recorded(facts)[1] == (
+        "value-in-code",
+        "file:app/main.go",
+        "endpoint:GET:api.example.com/v1",
+        {},
+        ["7:req.Header.Set(header Authorization) <a literal> GET api.example.com/v1"],
+    )
+    assert SECRET not in repr(recorded(facts))
+
+
+def test_a_scheme_word_alone_or_nothing_is_no_key():
+    facts = Facts()
+    send(
+        facts,
+        WHERE,
+        "req.Header.Set",
+        "GET",
+        ([("text", "https://api.example.com/v1")], None),
+        [("header Authorization", [("text", "Bearer ")]), ("header X-Api-Key", [])],
+    )
+
+    assert recorded(facts) == []
+    assert gaps(facts) == []
+
+
+def test_a_key_that_cannot_be_followed_is_unresolved_and_sent_nowhere():
+    facts = Facts()
+    send(
+        facts,
+        WHERE,
+        "req.Header.Set",
+        "GET",
+        ([("text", "https://api.example.com/v1")], None),
+        [
+            ("header Authorization", [("text", "Bearer "), OTHER]),
+            # A name no environment variable can have is not a read.
+            ("header X-Api-Key", [("read", "not a name")]),
+        ],
+    )
+
+    assert recorded(facts) == []
+    assert gaps(facts) == [
+        (
+            7,
+            "the key passed here is computed or comes from further away",
+            "req.Header.Set(header Authorization)",
+        ),
+        (
+            7,
+            "the key passed here is computed or comes from further away",
+            "req.Header.Set(header X-Api-Key)",
+        ),
+    ]
+
+
+def test_a_key_sent_to_a_url_not_written_out_is_unresolved_and_goes_to_the_http_operation():
+    facts = Facts()
+    send(
+        facts,
+        WHERE,
+        "http.Get",
+        "GET",
+        ([("read", "BASE_URL"), ("text", "/v1?token="), ("read", "API_TOKEN")], None),
+        [],
+    )
+    send(
+        facts,
+        WHERE,
+        "http.Get",
+        "GET",
+        ([OTHER, ("text", "/v1")], None),
+        [("header Authorization", [("text", SECRET)])],
+    )
+
+    assert recorded(facts) == [
+        (
+            "on",
+            "operation:http:GET",
+            "provider:http",
+            {},
+            ["7:http GET"],
+        ),
+        (
+            "on",
+            "operation:http:GET($BASE_URL)",
+            "provider:http",
+            {},
+            ["7:http GET($BASE_URL)"],
+        ),
+        (
+            "sent-to",
+            "env:.:API_TOKEN",
+            "operation:http:GET($BASE_URL)",
+            {"through": "http.Get(query[token])"},
+            ["7:http.Get(query[token]) <API_TOKEN> http GET($BASE_URL)"],
+        ),
+        (
+            "value-in-code",
+            "file:app/main.go",
+            "operation:http:GET",
+            {},
+            ["7:http.Get(header Authorization) <a literal> http GET"],
+        ),
+    ]
+    assert gaps(facts) == [
+        (7, "a key is sent to a URL that is not written out", "http.Get(header Authorization)"),
+        (7, "a key is sent to a URL that is not written out", "http.Get(query[token])"),
+    ]
+    assert SECRET not in repr(recorded(facts)) + repr(gaps(facts))
+
+
+def test_shell_and_cpp_endpoints_are_on_their_host(tmp_path):
+    document = scan(
+        write_tree(
+            tmp_path,
+            {
+                "run.sh": (
+                    "#!/bin/sh\n"
+                    'wget --header="Authorization: Bearer $API_KEY" https://a.example.com/v1\n'
+                    'http PUT https://b.example.com/v1 "Authorization:Bearer $API_KEY"\n'
+                    'curl -H "Authorization: Bearer $API_KEY" https://c.example.com/v1\n'
+                    # No key reaches it: no endpoint, and no host.
+                    'curl -H "Authorization: Bearer $(cat token)" https://d.example.com/v1\n'
+                ),
+                "a.cpp": (
+                    "#include <curl/curl.h>\n"
+                    "void f(CURL* c) {\n"
+                    '  const char* k = getenv("API_KEY");\n'
+                    '  std::string h = std::string("Authorization: Bearer ") + k;\n'
+                    "  curl_slist_append(nullptr, h.c_str());\n"
+                    '  curl_easy_setopt(c, CURLOPT_URL, "https://e.example.com/v1");\n'
+                    "}\n"
+                ),
+            },
+        )
+    )
+
+    assert sorted(
+        (edge["src"], edge["dst"], [(p["file"], p["line"]) for p in edge["evidence"]])
+        for edge in edges(document, "on")
+    ) == [
+        ("endpoint:GET:a.example.com/v1", "host:a.example.com", [("run.sh", 2)]),
+        ("endpoint:GET:c.example.com/v1", "host:c.example.com", [("run.sh", 4)]),
+        ("endpoint:GET:e.example.com/v1", "host:e.example.com", [("a.cpp", 5)]),
+        ("endpoint:PUT:b.example.com/v1", "host:b.example.com", [("run.sh", 3)]),
+    ]

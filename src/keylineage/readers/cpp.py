@@ -53,7 +53,7 @@ from ..model import (
     file_node,
 )
 from .javascript import MIN_STACK_BYTES, STACK_BYTES_PER_INPUT_BYTE, _on_own_stack
-from .python import _ENV_NAME, _place, endpoint, env, is_key_header
+from .python import _ENV_NAME, _place, endpoint, env, host, is_key_header
 from .shell import _writes_key
 from .written import _AWS_ID, _SM_ARN_WHOLE, _SSM_NAME, KV_NAME, KV_VAULT_URL
 
@@ -719,6 +719,10 @@ def _curl(f: _File, function: _Function) -> None:
                 ),
                 Evidence(f.rel, line, READER_KEY, bounded(f"curl {how} <{name}> {shown}")),
             )
+        f.facts.edge(
+            Edge(f.facts.node(target), f.facts.node(host(place[0])), "on"),
+            Evidence(f.rel, line, READER_KEY, bounded(shown)),
+        )
 
 
 # --- a file --------------------------------------------------------------------------------------------------------

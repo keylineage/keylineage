@@ -1206,3 +1206,27 @@ def test_a_folder_of_another_language_named_like_the_sdk_does_not_shadow_it(tmp_
     assert [e["src"] for e in edges(document, "sent-to", "provider:hubspot")] == [
         "env:.:HUBSPOT_TOKEN"
     ]
+
+
+def test_a_key_read_under_a_computed_name_reaches_nothing_from_an_empty_source(tmp_path):
+    """A read whose name is computed is a gap where it is read, never a `sent-to` from no node (found by the damaged-sample property)."""
+    files = {
+        "lib/keys.py": 'import os\nk = os.getenv("{{X")\nok = os.environ["GOOD_KEY"]\n',
+        "app.py": (
+            "import os, requests\n"
+            "from lib.keys import k, ok\n"
+            'here = os.getenv("{{Y")\n'
+            'requests.post("https://a.example.com/k", headers={"X-API-Key": k})\n'
+            'requests.post("https://a.example.com/ok", headers={"X-API-Key": ok})\n'
+            'requests.post("https://a.example.com/here", headers={"X-API-Key": here})\n'
+        ),
+    }
+    document = scan(write_tree(tmp_path, files))
+
+    assert all(edge["src"] and edge["dst"] for edge in document["edges"])
+    assert [(e["src"], e["dst"]) for e in edges(document, "sent-to")] == [
+        ("env:.:GOOD_KEY", "endpoint:POST:a.example.com/ok")
+    ]
+    assert ("app.py", 4, "requests.post(headers[X-API-Key]=...)") in [
+        (u["file"], u["line"], u["text"]) for u in document["unresolved"]
+    ]

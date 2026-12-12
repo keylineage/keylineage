@@ -18,6 +18,21 @@
     },
     {
       "attrs": {},
+      "dst": "host:api.resend.com",
+      "evidence": [
+        {
+          "file": "ci/smoke.sh",
+          "line": 5,
+          "reader": "shell.key-sent",
+          "text": "GET api.resend.com/domains"
+        }
+      ],
+      "kind": "on",
+      "name": "",
+      "src": "endpoint:GET:api.resend.com/domains"
+    },
+    {
+      "attrs": {},
       "dst": "host:api.smith.langchain.com",
       "evidence": [
         {
@@ -2310,6 +2325,13 @@
       },
       "id": "gh-secret:.:RESEND_API_KEY",
       "kind": "github-actions-secret"
+    },
+    {
+      "attrs": {
+        "name": "api.resend.com"
+      },
+      "id": "host:api.resend.com",
+      "kind": "host"
     },
     {
       "attrs": {
