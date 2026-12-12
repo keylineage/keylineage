@@ -135,6 +135,8 @@ svg.searching .node:not(.hit) { opacity: .22; }
   <div class="controls">
     <label class="toggle" id="config-in-secrets-wrap" hidden><input id="show-config-in-secrets" type="checkbox"><span id="config-in-secrets-label"></span></label>
     <label class="toggle" id="non-secret-wrap" hidden><input id="show-non-secrets" type="checkbox"><span id="non-secret-label"></span></label>
+    <label class="toggle" id="unlinked-wrap" hidden><input id="show-unlinked" type="checkbox"><span id="unlinked-label"></span></label>
+    <label class="toggle" title="A pick lays out only what it leads to and what leads to it"><input id="focus-pick" type="checkbox" checked><span>Focus the pick</span></label>
     <select id="diff-mode" aria-label="Diff overlay" hidden></select>
     <details id="repositories" class="picker" hidden><summary id="chosen"></summary><div class="choices"><button id="compare-all" class="link" type="button">Compare all</button> &middot; <button id="clear-repos" class="link" type="button">Clear</button><fieldset id="repository-list"><legend>Tick one to see it alone, or more to see what they share</legend></fieldset></div></details>
     <select id="naming" aria-label="Key naming" hidden></select>
@@ -186,6 +188,7 @@ const setters = new Set(allEdges.filter((edge) => edge.kind === "set-in" && !doe
 // What reads or sets a name: with the non-secrets hidden, one left with no link to anything shown is hidden with them.
 const readers = new Set(allNodes.filter((node) => ["workload", "nomad-task", "file", "route"].includes(node.kind)).map((node) => node.id));
 const DERIVED = new Set(["part-of", "in-scope", "in-mount", "in-secret", "in-store"]);
+const HELD = new Set(COLUMNS.filter(([title]) => title === "Stores" || title === "Kubernetes Secrets").flatMap(([, kinds]) => kinds));
 const GAP = 48, ROW = 30, TOP = 44, BOX = 22, LEFT = 12;
 const SVG = "http://www.w3.org/2000/svg";
 
@@ -251,6 +254,119 @@ function short(text, limit) {
   return text.length > limit ? text.slice(0, limit - 1) + "\u2026" : text;
 }
 
+// A box's label cut to fit. A unit in brackets at its end goes first: the box's tooltip and the panel still give it.
+// Then its end is kept, where a path's file or a Secret's key tells one box from the next, as far back as a `/` or a
+// ` \u00b7 ` leaves six letters of its start; failing that, the cut is made in the middle.
+function fit(text, limit) {
+  if (text.length <= limit) return text;
+  const bare = text.replace(/ \([^()]*\)$/, "");
+  if (bare.length <= limit) return bare;
+  let tail = "";
+  for (const match of bare.matchAll(/\/| \u00b7 /g)) {
+    if (match.index > 0 && match.index < bare.length - 1 && bare.length - match.index <= limit - 7) { tail = bare.slice(match.index); break; }
+  }
+  if (tail) return bare.slice(0, limit - 1 - tail.length) + "\u2026" + tail;
+  const head = Math.ceil((limit - 1) * 0.4);
+  return bare.slice(0, head) + "\u2026" + bare.slice(bare.length - (limit - 1 - head));
+}
+
+// What links to anything by more than its container: a part linked keeps the scope, mount or Secret it is in.
+function linkedIds(edges) {
+  const linked = new Set(), up = [];
+  for (const edge of edges) {
+    if (edge.src === edge.dst) continue;
+    if (DERIVED.has(edge.kind)) up.push(edge);
+    else { linked.add(edge.src); linked.add(edge.dst); }
+  }
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const edge of up) if (linked.has(edge.src) && !linked.has(edge.dst)) { linked.add(edge.dst); grew = true; }
+  }
+  return linked;
+}
+
+function diffShows(id) {
+  return Boolean(DIFF) && diffMode !== "off" && (diffAddedNodes.has(id) || diffRemovedNodes.has(id) || diffChangedNodes.has(id));
+}
+
+// A link that passes a column passes it in a row of its own, kept free of boxes: one row a column for all the links
+// that leave one node, so they run as one line until they part.
+const viaId = (left, at) => "\u0000via\u0000" + left + "\u0000" + at;
+
+// The row each node stands at, from the top of its column. Columns start in name order; then, sweeping left to right
+// and back, each node is moved toward the mean row of what it links to in other columns, so a link runs as level as
+// it can and links cross less. A column keeps a row between boxes, and what links nowhere is packed below the rest.
+// With several repositories shown each keeps together under its heading, in the order they had, and is packed.
+// Each column of `used` is left in its new order.
+function arrange(used, edges, headed) {
+  const row = new Map(), column = new Map(), near = new Map(), columns = used.map(([, members]) => [...members]);
+  columns.forEach((members, at) => members.forEach((node) => column.set(node.id, at)));
+  const link = (one, other) => {
+    for (const [a, b] of [[one, other], [other, one]]) {
+      if (!near.has(a)) near.set(a, new Set());
+      near.get(a).add(b);
+    }
+  };
+  for (const edge of edges) {
+    if (!column.has(edge.src) || !column.has(edge.dst) || column.get(edge.src) === column.get(edge.dst)) continue;
+    const [left, right] = column.get(edge.src) < column.get(edge.dst) ? [edge.src, edge.dst] : [edge.dst, edge.src];
+    let previous = left;
+    for (let at = column.get(left) + 1; at < column.get(right); at += 1) {
+      const id = viaId(left, at);
+      if (!column.has(id)) { column.set(id, at); columns[at].push({ id, via: left }); }
+      link(previous, id);
+      previous = id;
+    }
+    link(previous, right);
+  }
+  columns.forEach((members) => members.forEach((node, index) => row.set(node.id, index)));
+  const group = (node) => headed ? repositoryOf(node.via ? byId.get(node.via) : node) || "\uffff" : "";
+  const place = (members, want) => {
+    if (headed) {
+      let at = 0, previous = null;
+      for (const node of members) {
+        if (group(node) !== previous) { at += 0.8; previous = group(node); }
+        row.set(node.id, at);
+        at += 1;
+      }
+      return;
+    }
+    // Least squares under the rule of one row apart, by pooling neighbours that would stand too close (isotonic regression).
+    const linkedOnes = members.filter((node) => near.has(node.id)), pools = [];
+    linkedOnes.forEach((node, index) => {
+      pools.push({ sum: want.get(node.id) - index, count: 1 });
+      while (pools.length > 1 && pools[pools.length - 2].sum / pools[pools.length - 2].count >= pools[pools.length - 1].sum / pools[pools.length - 1].count) {
+        const top = pools.pop();
+        pools[pools.length - 1].sum += top.sum;
+        pools[pools.length - 1].count += top.count;
+      }
+    });
+    let index = 0;
+    for (const pool of pools) {
+      const at = Math.max(0, pool.sum / pool.count);
+      for (let one = 0; one < pool.count; one += 1, index += 1) row.set(linkedOnes[index].id, at + index);
+    }
+    let at = linkedOnes.length ? row.get(linkedOnes[linkedOnes.length - 1].id) + 1 : 0;
+    for (const node of members) if (!near.has(node.id)) row.set(node.id, at++);
+  };
+  for (let pass = 0; pass < 8; pass += 1) {
+    const order = used.map((_, at) => at);
+    if (pass % 2) order.reverse();
+    for (const at of order) {
+      const members = columns[at], want = new Map(), was = new Map(members.map((node, index) => [node.id, index]));
+      for (const node of members) {
+        const others = [...(near.get(node.id) || [])];
+        want.set(node.id, others.length ? others.reduce((sum, other) => sum + row.get(other), 0) / others.length : row.get(node.id));
+      }
+      members.sort((a, b) => group(a).localeCompare(group(b)) || (near.has(a.id) ? 0 : 1) - (near.has(b.id) ? 0 : 1)
+        || (near.has(a.id) ? want.get(a.id) - want.get(b.id) : 0) || was.get(a.id) - was.get(b.id));
+      place(members, want);
+    }
+  }
+  used.forEach((entry, at) => { entry[1] = columns[at].filter((node) => !node.via); });
+  return row;
+}
+
 const byId = new Map(allNodes.map((node) => [node.id, node]));
 const gapsOf = new Map();
 for (const gap of gaps) {
@@ -310,6 +426,9 @@ const diffSelect = document.getElementById("diff-mode");
 const pathFilterEl = document.getElementById("path-filter"), pathSummaryEl = document.getElementById("path-summary"), pathFromEl = document.getElementById("path-from"), pathToEl = document.getElementById("path-to");
 const pathApplyEl = document.getElementById("path-apply"), pathClearEl = document.getElementById("path-clear");
 const nonSecretWrap = document.getElementById("non-secret-wrap"), showNonSecretsBox = document.getElementById("show-non-secrets"), nonSecretLabel = document.getElementById("non-secret-label");
+const unlinkedWrap = document.getElementById("unlinked-wrap"), showUnlinkedBox = document.getElementById("show-unlinked"), unlinkedLabel = document.getElementById("unlinked-label");
+const focusPickBox = document.getElementById("focus-pick");
+let showUnlinked = false, focusPick = true, pickView = null, viewIds = new Set();
 const configInSecretsWrap = document.getElementById("config-in-secrets-wrap"), showConfigInSecretsBox = document.getElementById("show-config-in-secrets"), configInSecretsLabel = document.getElementById("config-in-secrets-label");
 let svg, nodeShapes = new Map(), edgeShapes = [], outOf = new Map(), into = new Map(), carrying = new Map(), current = "", namingMode = "", showNonSecrets = false, showConfigInSecrets = false, goneWithNonSecrets = new Set();
 let diffMode = DIFF ? "all" : "off";
@@ -427,6 +546,8 @@ function updateNonSecretControls(baseKeep) {
 }
 showNonSecretsBox.addEventListener("change", () => { showNonSecrets = showNonSecretsBox.checked; draw(); overview(); });
 showConfigInSecretsBox.addEventListener("change", () => { showConfigInSecrets = showConfigInSecretsBox.checked; draw(); overview(); });
+if (showUnlinkedBox) showUnlinkedBox.addEventListener("change", () => { showUnlinked = showUnlinkedBox.checked; draw(); if (selectedId) pick(selectedId, Boolean(blastState)); });
+if (focusPickBox) focusPickBox.addEventListener("change", () => { focusPick = focusPickBox.checked; draw(); if (selectedId) pick(selectedId, Boolean(blastState)); });
 
 const NAMING_LABELS = {
   rename: "Ready to rename",
@@ -813,7 +934,7 @@ function draw() {
   }
   const keep = filteredByNaming(baseKeep);
   narrowKeep(keep);
-  const nodes = allNodes.filter((node) => keep.has(node.id));
+  const inView = allNodes.filter((node) => keep.has(node.id));
   const edges = allEdges.filter((edge) => keep.has(edge.src) && keep.has(edge.dst) && !edgeHiddenByDiff(edge));
   outOf = new Map(); into = new Map(); carrying = new Map();
   for (const edge of edges) {
@@ -828,10 +949,37 @@ function draw() {
     into.get(edge.dst).push(edge);
   }
   document.getElementById("counts").textContent =
-    ((graph.files || {}).read || 0) + " files read \u00b7 " + nodes.length + " nodes \u00b7 " + edges.length + " links \u00b7 " +
+    ((graph.files || {}).read || 0) + " files read \u00b7 " + inView.length + " nodes \u00b7 " + edges.length + " links \u00b7 " +
     gaps.length + " gaps \u00b7 " + unresolved.length + " unresolved" +
     (lastPathResult ? " \u00b7 path filter active" : "") +
     (DIFF && diffMode !== "off" ? " \u00b7 diff +" + ((DIFF.summary || {}).nodes_added || 0) + "/-" + ((DIFF.summary || {}).nodes_removed || 0) : "");
+  viewIds = keep;
+  // A store entry or Kubernetes Secret that stands alone is left out unless asked for: one no name is bound to and
+  // nothing reads, and a scope, mount or Secret none of whose parts is. The picked node, a gap, a change the diff shows
+  // and what a path filter asked for stay.
+  const linked = linkedIds(edges);
+  const alone = new Set(lastPathResult ? [] : inView.filter((node) => HELD.has(node.kind) && !linked.has(node.id) && node.id !== selectedId
+    && !gapsOf.has(node.id) && !diffShows(node.id)).map((node) => node.id));
+  if (unlinkedWrap) {
+    unlinkedWrap.hidden = alone.size === 0;
+    unlinkedLabel.textContent = "Show unlinked (" + alone.size + ")";
+    showUnlinkedBox.checked = showUnlinked;
+  }
+  // With focus on, a pick lays out only what it leads to and what leads to it; the rest of the graph waits for the pick to end.
+  pickView = null;
+  if (focusPick && selectedId && keep.has(selectedId)) {
+    const [after, afterEdges] = reach(selectedId, outOf, "dst"), [before, beforeEdges] = reach(selectedId, into, "src");
+    pickView = { nodes: new Set([selectedId, ...after, ...before]), edges: new Set([...afterEdges, ...beforeEdges]) };
+    if (blastState && blastState.id === selectedId) {
+      const blast = blastRadius(selectedId, blastState.mode);
+      for (const id of [...blast.direct, ...blast.copyImpact, ...blast.maybeImpact]) if (keep.has(id)) pickView.nodes.add(id);
+      for (const edge of [...blast.directEdges, ...blast.copyEdges]) pickView.edges.add(edge);
+    }
+  }
+  const nodes = pickView ? inView.filter((node) => pickView.nodes.has(node.id))
+    : showUnlinked ? inView : inView.filter((node) => !alone.has(node.id));
+  const shownIds = new Set(nodes.map((node) => node.id));
+  const shownEdges = edges.filter((edge) => shownIds.has(edge.src) && shownIds.has(edge.dst) && (!pickView || pickView.edges.has(edge)));
   // One column per group that has nodes; within a column, a repository's nodes stay together.
   const order = (a, b) => ((repositoryOf(a) || "\uffff") + "\u0000" + label(a)).localeCompare((repositoryOf(b) || "\uffff") + "\u0000" + label(b));
   const inColumn = (node, title, kinds) => {
@@ -850,22 +998,20 @@ function draw() {
   const LETTERS = Math.max(12, Math.floor((WIDTH - 16) / 7.3));
   // With every repository shown, each column names the repository above its own boxes, and shared things come last.
   const headed = !current && repositories.length > 1;  // all, or several: each headed by its repository
-  const position = new Map(), headings = [];
+  const rows = arrange(used, shownEdges, headed), position = new Map(), headings = [];
   let tallest = 0;
   used.forEach(([, members], column) => {
-    let row = 0, previous = null;
+    let previous = null;
     for (const node of members) {
-      const own = repositoryOf(node);
+      const row = rows.get(node.id), own = repositoryOf(node);
       if (headed && own !== previous) {
-        headings.push([column, row, own ? last(own) : "shared"]);
-        row += 0.8;
+        headings.push([column, row - 0.8, own ? last(own) : "shared"]);
         previous = own;
       }
       position.set(node.id, { x: LEFT + column * (WIDTH + GAP), y: TOP + row * ROW, column });
-      row += 1;
     }
-    tallest = Math.max(tallest, row);
   });
+  for (const row of rows.values()) tallest = Math.max(tallest, row + 1);
   svg = make("svg", {
     width: LEFT * 2 + Math.max(1, used.length) * (WIDTH + GAP) - GAP, height: TOP + Math.max(1, tallest) * ROW + 10, role: "img",
     "aria-label": "Graph of what reads which secret and where it is stored",
@@ -875,7 +1021,7 @@ function draw() {
   used.forEach(([title], column) => svg.append(make("text", { class: "column-title", x: LEFT + column * (WIDTH + GAP), y: 20 }, title)));
   for (const [column, row, name] of headings) svg.append(make("text", { class: "repository-title", x: LEFT + column * (WIDTH + GAP) + 2, y: TOP + row * ROW + 14 }, short(name, LETTERS)));
   edgeShapes = [];
-  for (const edge of edges) {
+  for (const edge of shownEdges) {
     const from = position.get(edge.src), to = position.get(edge.dst);
     const y1 = from.y + BOX / 2, y2 = to.y + BOX / 2;
     let d;
@@ -883,9 +1029,19 @@ function draw() {
       const x = from.x + WIDTH, bulge = 26 + Math.min(40, Math.abs(y2 - y1) / 6);
       d = "M" + x + " " + y1 + " C" + (x + bulge) + " " + y1 + "," + (x + bulge) + " " + y2 + "," + x + " " + y2;
     } else {
-      const forward = from.column < to.column;
-      const x1 = forward ? from.x + WIDTH : from.x, x2 = forward ? to.x : to.x + WIDTH, middle = (x1 + x2) / 2;
-      d = "M" + x1 + " " + y1 + " C" + middle + " " + y1 + "," + middle + " " + y2 + "," + x2 + " " + y2;
+      // From the left end to the right, through the free row of each column between: curves across the gaps, straight through a column.
+      const forward = from.column < to.column, left = forward ? from : to, right = forward ? to : from;
+      const points = [[left.x + WIDTH, forward ? y1 : y2]];
+      for (let at = left.column + 1; at < right.column; at += 1) {
+        const x = LEFT + at * (WIDTH + GAP), y = TOP + rows.get(viaId(forward ? edge.src : edge.dst, at)) * ROW + BOX / 2;
+        points.push([x, y], [x + WIDTH, y]);
+      }
+      points.push([right.x, forward ? y2 : y1]);
+      d = "M" + points[0][0] + " " + points[0][1];
+      for (let at = 1; at < points.length; at += 1) {
+        const [px, py] = points[at - 1], [x, y] = points[at], middle = (px + x) / 2;
+        d += at % 2 ? " C" + middle + " " + py + "," + middle + " " + y + "," + x + " " + y : " L" + x + " " + y;
+      }
     }
     const ek = edgeKey(edge);
     const diffEdgeClass = DIFF && diffMode !== "off"
@@ -908,14 +1064,14 @@ function draw() {
       ? ((lastPathResult.fromHits.has(node.id) ? " path-from" : "") + (lastPathResult.toHits.has(node.id) ? " path-to" : "")) : "";
     const prefix = DIFF && diffMode !== "off" ? (diffAddedNodes.has(node.id) ? "+ " : diffRemovedNodes.has(node.id) ? "- " : "") : "";
     const group = make("g", { class: "node" + nonSecretClass + namingClass + (gapsOf.has(node.id) ? " gap" : "") + (marked.has(node.id) ? " shared" : "") + diffNodeClass + pathClass, tabindex: 0, role: "button", transform: "translate(" + at.x + "," + at.y + ")" });
-    group.append(make("rect", { width: WIDTH, height: BOX, rx: 6 }), make("text", { x: 8, y: 15 }, short(prefix + label(node), LETTERS)), make("title", {}, node.id));
+    group.append(make("rect", { width: WIDTH, height: BOX, rx: 6 }), make("text", { x: 8, y: 15 }, fit(prefix + label(node), LETTERS)), make("title", {}, node.id));
     group.addEventListener("click", () => pick(node.id));
     group.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(node.id); } });
     nodeLayer.append(group);
     nodeShapes.set(node.id, group);
   }
   canvas.replaceChildren(svg);
-  if (!nodes.length) {
+  if (!inView.length) {
     if (lastPathResult) {
       const box = make("div", { class: "empty" });
       const effFrom = pathFrom || searchPathFrom, effTo = pathTo || searchPathTo;
@@ -932,6 +1088,7 @@ function draw() {
       canvas.replaceChildren(make("p", { class: "empty" }, "No nodes match the active diff filter."));
     }
   }
+  else if (!nodes.length) canvas.replaceChildren(make("p", { class: "empty" }, "Nothing shown links to anything: tick \u201cShow unlinked\u201d to see it."));
   if (blastState && nodeShapes.has(blastState.id)) applyBlastHighlights(blastState.id, blastState.mode);
   search();
 }
@@ -1220,6 +1377,7 @@ function renderDiffOverview() {
 function overview() {
   selectedId = "";
   blastState = null;
+  if (pickView) draw();
   clearBlastClasses();
   for (const shape of nodeShapes.values()) shape.classList.remove("on");
   for (const [, shape] of edgeShapes) shape.classList.remove("on");
@@ -1816,6 +1974,11 @@ function pick(id, keepBlast) {
   if (!node) return;
   selectedId = id;
   if (!keepBlast) blastState = null;
+  if (focusPick || !nodeShapes.has(id)) {
+    draw();
+    canvas.scrollTop = 0;
+    canvas.scrollLeft = 0;
+  }
   if (!nodeShapes.has(id)) {
     if (!showNonSecrets) {
       if (configInSecretVisibleIds.has(id)) {

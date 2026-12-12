@@ -542,8 +542,9 @@ def test_blast_radius_simulation_distinguishes_delete_vs_rotate_copies_and_safe_
         "provider:openai",
     ):
         assert "blast-hit" in del_nodes[direct_hit], direct_hit
-    assert "blast-copy" not in del_nodes["vault:[secret]prod/openai#api_key"]
-    assert "blast-copy" not in del_nodes["file:service-b/worker.py"]
+    # With the pick focused, what a delete leaves untouched is not drawn at all.
+    assert "blast-copy" not in del_nodes.get("vault:[secret]prod/openai#api_key", [])
+    assert "blast-copy" not in del_nodes.get("file:service-b/worker.py", [])
     assert "Other copies of this credential" in result["delState"]["sideText"]
 
     # ROTATE on aws-sm:prod/openai: ALSO marks sibling copy and service-b consumers as blast-copy!
