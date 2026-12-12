@@ -584,11 +584,15 @@ def _secrets_manager(args: list[str], state: dict, save) -> int:
             return 2
         print(secrets[name].get("KmsKeyId", "alias/aws/secretsmanager"))
         return 0
+    if verb == "list-secret-version-ids":
+        print(f"{secrets[name].get('Version', 0):032d}")  # the id of the current version
+        return 0
     if verb == "get-secret-value":
         print(secrets[name]["Value"])
         return 0
     if verb == "put-secret-value":
         secrets[name]["Value"] = Path(arg("--secret-string").removeprefix("file://")).read_text()
+        secrets[name]["Version"] = secrets[name].get("Version", 0) + 1
         save()
         return 0
     return 2

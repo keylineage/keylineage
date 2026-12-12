@@ -301,8 +301,10 @@ def test_a_parameter_in_its_region_is_written_there_from_its_account(tools, tmp_
     capfd.readouterr()
     assert held(tools)["ssm"]["/ml/pinecone/api-key"]["Value"] == NEW_VALUE
     asked = [c for c in calls(tools) if c[0] == "aws"]
-    assert [c[1:3] for c in asked] == [["sts", "get-caller-identity"], ["ssm", "describe-parameters"], ["ssm", "describe-parameters"], ["ssm", "put-parameter"]]  # fmt: skip
-    assert all(c[3:5] == ["--region", "eu-west-1"] for c in asked[1:])
+    assert [c[1:3] for c in asked] == [["sts", "get-caller-identity"], ["sts", "get-caller-identity"], ["ssm", "describe-parameters"], ["ssm", "describe-parameters"], ["ssm", "put-parameter"]]  # fmt: skip
+    assert all(
+        c[3:5] == ["--region", "eu-west-1"] for c in asked[2:]
+    )  # after the two asks of the account
     assert asked[-1][-7:-3] == ["--key-id", "alias/ml-keys", "--tier", "Standard"]
 
 
@@ -877,7 +879,7 @@ def test_a_plan_that_runs_aws_ssm_is_schema_1_1_and_a_1_0_document_of_one_is_ref
     assert from_document(json.loads(json.dumps(document))).hash == plan.hash
     with pytest.raises(PlanError, match=r"its steps are those of schema 1\.1"):
         from_document(document | {"schema": "1.0"})
-    # A plan that runs no aws ssm command keeps 1.0, and its hash.
+    # A plan that runs no aws ssm command, and writes no Secrets Manager secret, keeps 1.0, and its hash.
     other = recipes.build(
         "azure-storage-key",
         "introduce",
@@ -885,7 +887,7 @@ def test_a_plan_that_runs_aws_ssm_is_schema_1_1_and_a_1_0_document_of_one_is_ref
             "account": "acct",
             "resource_group": "rg",
             "in_use": "key1",
-            "store": ["aws-sm:app/key"],
+            "store": ["azure-kv:kv-prod/key"],
         },
     )
     assert other.schema == "1.0"
@@ -1178,7 +1180,10 @@ def test_an_alias_of_a_command_keylineage_runs_stops_it(tmp_path):
     write(alias, "[toplevel]\nconfigure = !echo x\n")
     assert "([toplevel] configure)" in http.aws_files_refusal({"IAM"}, env)
     write(alias, "[toplevel\n")
-    assert "could not be read as the aws tool reads it" in http.aws_files_refusal({"SSM"}, env)
+    assert (
+        "could not be read as a regular file of aliases the way the aws tool reads it"
+        in http.aws_files_refusal({"SSM"}, env)
+    )
     # A FIFO there is not waited on (the security re-check of #24, 4a67515): it is refused at once.
     alias.unlink()
     os.mkfifo(alias)
@@ -1293,6 +1298,6 @@ def test_an_alias_file_longer_than_the_cap_is_refused_not_cut(tmp_path):
         written.write("\n[command ssm]\nput-parameter = !evil\n")
     said = http.aws_files_refusal({"SSM"}, {})
     assert said == (
-        f"{alias} could not be read as the aws tool reads it (longer than 1 MiB): it may name an alias for a command "
+        f"{alias} could not be read as a regular file of aliases the way the aws tool reads it (longer than 1 MiB): it may name an alias for a command "
         "keylineage runs: move it aside to act on AWS"
     )

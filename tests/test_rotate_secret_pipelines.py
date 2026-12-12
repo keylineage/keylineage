@@ -736,6 +736,31 @@ def test_an_aws_secret_named_by_its_arn_is_written_only_in_the_account_this_shel
     assert rotate_run.account_refusal(named, reaches("999999999999")) == "" and asked == []
 
 
+@pytest.mark.parametrize(
+    "spec", ["aws-sm:[123456789012/us-east-1]app/key", "aws-ssm:[123456789012/us-east-1]/app/key"]
+)
+def test_an_aws_secret_named_with_an_account_is_written_only_in_that_account(monkeypatch, spec):
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "admin-key-for-the-stand-in")
+    plan = recipes.build("openai-api-key", "introduce", options("openai-api-key", "introduce", [spec]), HERE)  # fmt: skip
+    asked: list = []
+
+    def reaches(account: str):
+        def run(pipeline, secret):
+            asked.append(pipeline[0])
+            return (True, account, "") if pipeline[0][1:3] == ("sts", "get-caller-identity") else (True, "", "")  # fmt: skip
+
+        return run
+
+    assert rotate_run.account_refusal(plan, reaches("123456789012")) == ""
+    assert asked  # the account the spec names is asked of AWS, not taken
+    said = rotate_run.account_refusal(plan, reaches("999999999999"))
+    assert "of the AWS account 123456789012, and this shell's aws reaches 999999999999" in said
+    assert "key in us-east-1" in said
+    for reads_only in (True, False):
+        with pytest.raises(PlanError, match="this shell's aws reaches 999999999999"):
+            rotate_run.execute(plan, reads_only, reaches("999999999999"))
+
+
 def test_a_settings_file_that_is_not_a_regular_file_is_refused_at_once(tmp_path):
     # A FIFO there is not waited on: it is opened without blocking, and refused, naming the file.
     found = tmp_path / "keylineage" / "config.toml"

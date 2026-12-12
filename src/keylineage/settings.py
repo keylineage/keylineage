@@ -15,7 +15,7 @@ the public key it seals a secret with. So which hosts a `gh` command may name is
 person running keylineage, and nowhere a plan can reach: github.com, and each host listed. `gh`'s
 own `hosts.yml` is not read, since it holds the tokens.
 
-As ssh treats its own files, the file is read only when it is a regular file owned by the user
+Much as ssh treats its own files (but the folders above it are not checked, which its StrictModes does), the file is read only when it is a regular file owned by the user
 running keylineage and written by no one else (no group or other write), and at most `MAX_BYTES`
 long: a file another could change would let them list a host. It may be a link to such a file, or
 to one of root's (home-manager's, in `/nix/store`): a link into a repository the user cloned leads to

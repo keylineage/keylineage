@@ -107,6 +107,7 @@ def test_introduce_proves_the_old_key_then_makes_one_named_by_the_policy_serving
     plan = plan_for(VAULT, "aws-sm:app/datadog")
     assert [step.id for step in plan.steps] == [
         "vault-secret-there-1",
+        "aws-secret-version-before-1",
         "keys-on-one-page",
         "no-second-page",
         "old-key-is-in-the-organization",
@@ -116,6 +117,7 @@ def test_introduce_proves_the_old_key_then_makes_one_named_by_the_policy_serving
         "create-and-store",
         "new-key-id",
         "copy-to-store-2",
+        "aws-secret-version-after-1",
     ]
     steps = {step.id: step for step in plan.steps}
     create = steps["create-and-store"]

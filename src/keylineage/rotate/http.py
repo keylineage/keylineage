@@ -717,7 +717,7 @@ def aws_files_refusal(services: Collection[str] | None, environ: Mapping[str, st
         try:
             parsed.read_string(_regular_text(alias))
         except (OSError, UnicodeDecodeError, configparser.Error) as err:
-            return f"{alias} could not be read as the aws tool reads it ({bounded(str(err).splitlines()[0])}): it may name an alias for a command keylineage runs: move it aside to act on AWS"
+            return f"{alias} could not be read as a regular file of aliases the way the aws tool reads it ({bounded(str(err).splitlines()[0])}): it may name an alias for a command keylineage runs: move it aside to act on AWS"
         named = [
             f"[toplevel] {word}"
             for word in (parsed.options("toplevel") if parsed.has_section("toplevel") else [])

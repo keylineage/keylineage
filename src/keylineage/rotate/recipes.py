@@ -294,6 +294,45 @@ def _github_checks(held: list[store_module.Store], steps: tuple[Step, ...]) -> t
     return (*before, *placed)
 
 
+def _secret_checks(held: list[store_module.Store], steps: tuple[Step, ...]) -> tuple[Step, ...]:
+    """The plan's steps with the current version of each Secrets Manager secret read before anything is made, and again after its write.
+
+    A write that timed out, or failed after it reached the store, may have landed: then `AWSCURRENT` is the new
+    version, and deleting the key just made would leave readers a key that no longer works. The id the second read
+    prints differs from the first's only where the write landed (`run._after_written`). Neither read gives the value.
+    """
+    before: list[Step] = []
+    after: dict[tuple[str, ...], Step] = {}
+    for number, store in enumerate(held, 1):
+        _, name = store.aws_name
+        where = bounded(store_module.shown(name, store.spec))
+        before.append(
+            Step(
+                id=f"aws-secret-version-before-{number}",
+                says=bounded(f"Keep which version of the secret {where} is current"),
+                effect="read",
+                pipeline=(store.versions(),),
+                matches=store_module.SM_VERSION,
+                capture=f"sm_version_{number}",
+            )
+        )
+        after[store.put()] = Step(
+            id=f"aws-secret-version-after-{number}",
+            says=bounded(
+                f"Check that a version of the secret {where} was made since the plan read it"
+            ),
+            effect="read",
+            pipeline=(store.versions(),),
+            matches=store_module.SM_VERSION,
+            differs=f"sm_version_{number}",
+        )
+    placed: list[Step] = []
+    for step in steps:
+        placed.append(step)
+        placed += [after.pop(put) for put in list(after) if put in step.pipeline]
+    return (*before, *placed)
+
+
 def build(
     recipe: str,
     phase: str,
@@ -373,6 +412,19 @@ def build(
     ]
     if secrets_held:
         made = Plan(made.recipe, made.phase, made.inputs, _github_checks(secrets_held, made.steps))
+    # Of the stores the plan names (a bare name is the recipe's own kind), its Secrets Manager secrets it writes (`put-secret-value`): each one's
+    # current version, read before the write and after it.
+    written = [
+        store
+        for store in (
+            store_module.parse(spec)
+            for spec in dict(made.inputs).get("stores", "").split(", ")
+            if spec and phase not in ("remove", "retire")
+        )
+        if store.kind == "aws-sm" and any(store.put() in step.pipeline for step in made.steps)
+    ]
+    if written:
+        made = Plan(made.recipe, made.phase, made.inputs, _secret_checks(written, made.steps))
     # Of the stores the recipe took, its parameters, each read for the KMS key and tier its write keeps.
     parameters = [
         store_module.parse(spec)

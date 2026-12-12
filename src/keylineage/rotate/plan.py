@@ -94,6 +94,7 @@ QUIET: dict[str, tuple[tuple[str, ...], ...]] = {
         ("iam", "delete-access-key"),
         ("secretsmanager", "describe-secret"),
         ("secretsmanager", "list-secrets"),
+        ("secretsmanager", "list-secret-version-ids"),
         ("secretsmanager", "delete-secret"),
         ("ssm", "describe-parameters"),
     ),
@@ -1013,6 +1014,33 @@ def places(plan: Plan) -> Places:
         if store.kind == "gh-secret":
             described.update(store.described(field) for field in store_module.GITHUB_FIELDS)
     return Places(writers, frozenset(reads), frozenset(described), untaken, hosted)
+
+
+def scoped_aws(plan: Plan) -> list[tuple[str, str, str]]:
+    """The AWS secrets and parameters a plan names with an account and region, as (account, region, name).
+
+    `aws-sm:[ACCOUNT/REGION]NAME` is written wherever this shell's aws reaches, and the plan's commands carry only the
+    region and the name: the account is a claim of the spec, shown to a person approving the plan (`_destination`).
+
+    Args:
+        plan: A plan read back.
+
+    Returns:
+        One entry for each such store the plan names, its twins too.
+    """
+    specs = [spec for spec in dict(plan.inputs).get("stores", "").split(", ") if spec]
+    found: list[tuple[str, str, str]] = []
+    twins = [twin for link in _links(plan) if (twin := _twin_of(link)[0]) is not None]
+    parsed: list[store_module.Store] = []
+    for spec in specs:
+        with contextlib.suppress(PlanError):
+            parsed.append(store_module.parse(spec))
+    for store in (*parsed, *twins):
+        account, region = store.scope
+        if account:
+            name = store.aws_name[1] if store.kind == "aws-sm" else store.parameter[1]
+            found.append((account, region, name))
+    return found
 
 
 def _destination(store: store_module.Store, inputs: dict[str, str]) -> str:
