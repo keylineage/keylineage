@@ -678,6 +678,34 @@ def test_names_with_control_characters_are_noted_and_not_read(tmp_path):
     ]
 
 
+def test_names_that_are_not_utf8_are_noted_and_the_rest_is_scanned(tmp_path, monkeypatch):
+    write_tree(tmp_path, {"ok.yaml": "a: '{{secrets/s/k}}'\n"})
+    (tmp_path / "bad.yaml").write_text("a: '{{secrets/bad/k}}'\n", encoding="utf-8")
+    real_scandir = os.scandir
+
+    class Entry:
+        """A directory entry whose name is what Python gives a Latin-1 file name on Linux."""
+
+        def __init__(self, entry):
+            self._entry = entry
+            self.name = "caf\udce9.yaml" if entry.name == "bad.yaml" else entry.name
+
+        def __getattr__(self, attribute):
+            return getattr(self._entry, attribute)
+
+    def scandir(path):
+        return [Entry(e) for e in real_scandir(path)]
+
+    monkeypatch.setattr(walk_module.os, "scandir", scandir)
+    document = scan(str(tmp_path))
+
+    assert node_ids(document, "databricks") == ["databricks:s/k"]
+    assert [(n["file"], n["kind"]) for n in document["notes"]] == [
+        ("caf\ufffd.yaml", "name-not-utf-8")
+    ]
+    to_json(document).encode("utf-8")
+
+
 def test_a_tree_deeper_than_the_bound_is_noted_where_it_stops(tmp_path, monkeypatch):
     monkeypatch.setattr(walk_module, "MAX_DIR_DEPTH", 3)
     write_tree(tmp_path, {"a/b/ok.yaml": "", "a/b/c/d/too-deep.yaml": ""})
