@@ -114,6 +114,7 @@ only-include = [
     "ci",
     "examples",
     "pyproject.toml",
+    "scripts/build_showcase.sh",
     "scripts/gen_cli_docs.py",
     "scripts/homebrew_formula.py",
     "scripts/mutation_check.py",

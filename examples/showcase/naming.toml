@@ -1,0 +1,31 @@
+# acme's naming policy for secrets: PROVIDER__INSTANCE__ROLE. Given to `keylineage ui --policy`,
+# it adds the naming filters to the page. Most names in the showcase do not follow it yet.
+[naming]
+separator = "__"
+segments = ["provider", "instance", "role"]
+
+[naming.providers]
+stripe = "STRIPE"
+postmark = "POSTMARK"
+algolia = "ALGOLIA"
+vercel = "VERCEL"
+
+[naming.keys.STRIPE_SECRET_KEY]
+provider = "stripe"
+instance = "prod"
+role = "secret"
+
+[naming.keys.POSTMARK_SERVER_TOKEN]
+provider = "postmark"
+instance = "receipts"
+role = "server"
+
+[naming.keys.ALGOLIA_ADMIN_KEY]
+provider = "algolia"
+instance = "products"
+role = "admin"
+
+[naming.keys.VERCEL_TOKEN]
+provider = "vercel"
+instance = "storefront"
+role = "deploy"
