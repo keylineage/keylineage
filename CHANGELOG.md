@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **A key read under a name that is computed is no longer sent from no node** (`crossfile.py`, issue #54): a key followed across a module's variables to `os.getenv("{{X")` or another name no variable can have made a `sent-to` edge whose source was empty, and an endpoint and host for it. It is now only the gap listed where it is read, and the call's key is listed as unresolved. Found by the damaged-sample property test.
 - **A Secrets Manager write that timed out but landed no longer has its new key deleted** (`rotate/recipes.py`, `rotate/run.py`, issue #42): a plan that writes an `aws-sm` secret reads the id of its `AWSCURRENT` version before anything is made (`list-secret-version-ids`, which gives no value), and again after the write. If the write timed out, or failed after it reached the store, and the id changed, the secret holds the new key: it is kept, the run goes on, and the step says so. Where the id is unchanged and aws answered with an error (exit code 254), the key is deleted as before; after no answer, or an error that could be a lost answer, nothing is deleted and the key is named.
 - **An account in an `aws-sm:[ACCOUNT/REGION]NAME` or `aws-ssm:[ACCOUNT/REGION]NAME` store is checked against the account this shell's aws reaches** (`rotate/run.py`, issue #43), as an ARN's already was, before any step runs, in a check too. Before, the approval line said "in the AWS account X" for a secret that was written in whatever account aws reached.
 
@@ -14,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Re-make plans that write an `aws-sm` secret (including the bare names of `aws-iam-key`): each now has two more read steps for every such store, is schema 1.1 and has a new hash. The old ones still load and run, and undo a failed write as they did.
 
 ### Changed
+- **An endpoint a shell script or C/C++ code sends a key to is on its host** (`readers/shell.py`, `readers/cpp.py`, issue #54): `curl`, `wget`, HTTPie and libcurl endpoints now have the `on` edge to `host:NAME` that Python and JavaScript endpoints already had, so they are listed under their host in the summary and on the page. The sample's graph, summary, diagram and page are regenerated.
 - Wording (issue #45): the `settings` module no longer says its file is read "as ssh treats its own files" without saying the folders above it are not checked, and the refusal of an unreadable `~/.aws/cli/alias` says it could not be read as a regular file of aliases.
 
 ## [0.2.2] - 2026-12-11

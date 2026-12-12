@@ -48,7 +48,7 @@ def test_a_url_is_its_text_with_each_computed_part_marked_and_its_query_keys_lis
     ) == ("{}/v1?api_key={}&page={}", [("query[api_key]", [("read", "API_KEY")])], "BASE")
     # A parameter not named as a key's is no key; one before any `?` is no query.
     assert url_of([("text", "https://h.example.com/x?page="), ("read", "P")])[1] == []
-    assert url_of([("text", "https://h.example.com/token="), ("read", "P")])[1] == []
+    assert url_of([("text", "https://h.example.com/a&token="), ("read", "P")])[1] == []
     # Nothing written: no text.
     assert url_of([("read", "URL")]) == (None, [], "URL")
 
