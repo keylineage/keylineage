@@ -98,6 +98,12 @@ def test_a_long_title_with_control_characters_is_cut_and_cleaned():
 
 
 def test_the_page_loads_nothing_from_anywhere():
+    # A browser-enforced Content Security Policy forbids all network loads, images, and form actions.
+    assert (
+        '<meta http-equiv="Content-Security-Policy" content="'
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "connect-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none'\">" in _TEMPLATE
+    )
     # The only address in the page is the name of the SVG vocabulary, which is never fetched.
     assert re.findall(r"https?://[^\s\"']+", _TEMPLATE) == ["http://www.w3.org/2000/svg"]
     for loader in (

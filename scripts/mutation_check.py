@@ -4811,6 +4811,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('go-http: a go-resty setter written after the send counts', GO, '                if not sure or call.start_byte < before:\n', '                if True:\n'),
     ('go-http: the calls of a chain are taken in the order they are found', GO, '                self.on_variable.get(self.variable(node) or ("", -1), []), key=_written_at\n', '                self.on_variable.get(self.variable(node) or ("", -1), []),\n                key=lambda call: call.start_byte,\n'),
     ('go-http: no setting is in the block of the call it is on: none surely runs', GO, '        while outer is not None and outer.type != "block":\n', '        while False:\n'),
+    ('ui: the page has no Content Security Policy', UI, '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; connect-src \'none\'; img-src \'none\'; base-uri \'none\'; form-action \'none\'">\n', ''),
 ]
 
 

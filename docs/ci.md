@@ -104,7 +104,8 @@ jobs:
           sarif_file: ${{ steps.keylineage.outputs.sarif-file }}
 ```
 
-The action installs keylineage from its own checkout, so it needs nothing published. It keeps one
+The action installs keylineage from its own checkout using `uv.lock`, so dependencies are pinned and
+hash-verified and nothing needs to be published. It keeps one
 comment per pull request, updated on each push, and posts none when there is nothing to say. Only a
 comment by `comment-author` is updated: anyone may write the first line of the comment, so no one
 else's is overwritten. A pull request from a fork has a token that cannot write, and then the job

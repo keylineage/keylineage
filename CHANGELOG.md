@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- **Browser-enforced Content Security Policy on generated UI pages** (`ui.py`): added `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none'">` to every self-contained HTML page so browsers enforce the zero-network guarantee even on graphs generated from untrusted repositories.
+- **GitHub Actions supply-chain hardening** (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `ci/github/action.yml`): pinned every third-party GitHub Action to its full 40-character commit SHA; switched `ci/github/action.yml` to install `keylineage` via `uv sync --frozen --no-dev` against `uv.lock` (pinning and hash-verifying all transitive dependencies); and passed `$AUTHOR` via `jq --arg author` rather than interpolating it into the jq filter string.
+- **Updated `SECURITY.md`**: updated Supported Versions to `0.2.x / main` and documented `classify --read-values` alongside `copies verify` and `copies find` under the value-reading boundary.
+
+### Changed
+- **Refreshed `README.md` and UI screenshot** (`README.md`, `docs/images/ui-sample.jpg`): replaced the `v0.2.1` screenshot with the `v0.2.4` showcase graph, added a "not a secret scanner / not a secret manager" positioning note and a sample `keylineage audit` output excerpt, and listed LangSmith and Datadog alongside OpenAI for `curl`-based rotation recipes.
+
 ## [0.2.4] - 2026-12-12
 
 ### Added
