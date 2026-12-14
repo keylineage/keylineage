@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import subprocess
 from pathlib import Path
 
@@ -320,10 +321,29 @@ def test_the_github_action_is_a_composite_action_and_each_script_is_valid_shell(
         # What the event says is handed in through the environment, never written into the script.
         assert "${{" not in script
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+    assert "uv sync --frozen --no-dev" in scripts[0]
     assert "--format sarif" in scripts[2]
     assert diff.MARKER in scripts[3]
-    # Only the check's own comment is updated: by its author as well as its first line.
-    assert 'select(.user.login == \\"$AUTHOR\\"' in scripts[3]
+    # Only the check's own comment is updated: by its author (passed via jq --arg) as well as its first line.
+    assert 'jq -r --arg author "$AUTHOR"' in scripts[3]
+    assert "select(.user.login == $author" in scripts[3]
+    # Every action referenced by ci/github/action.yml and our own workflows is pinned to a 40-char commit SHA.
+    sha_ref = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+    for rel in (
+        "ci/github/action.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+    ):
+        doc = yaml.safe_load((REPO / rel).read_text())
+        steps = (
+            doc["runs"]["steps"]
+            if "runs" in doc
+            else [step for job in doc["jobs"].values() for step in job.get("steps", [])]
+        )
+        uses = [step["uses"] for step in steps if "uses" in step]
+        assert uses, rel
+        for ref in uses:
+            assert sha_ref.fullmatch(ref), f"{rel}: {ref} is not pinned to a full commit SHA"
 
 
 def test_the_gitlab_template_runs_on_merge_requests_and_each_script_is_valid():
