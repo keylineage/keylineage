@@ -1,0 +1,19 @@
+{
+  "family": "billing-worker",
+  "containerDefinitions": [
+    {
+      "name": "worker",
+      "image": "111122223333.dkr.ecr.us-east-1.amazonaws.com/billing-worker:2.4.1",
+      "secrets": [
+        {
+          "name": "STRIPE_SECRET_KEY",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:111122223333:secret:prod/billing/stripe-FAKE01"
+        },
+        {
+          "name": "DATABASE_URL",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:111122223333:secret:prod/billing/db-FAKE02"
+        }
+      ]
+    }
+  ]
+}

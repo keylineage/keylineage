@@ -18,6 +18,21 @@
     },
     {
       "attrs": {},
+      "dst": "host:api.resend.com",
+      "evidence": [
+        {
+          "file": "ci/smoke.sh",
+          "line": 5,
+          "reader": "shell.key-sent",
+          "text": "GET api.resend.com/domains"
+        }
+      ],
+      "kind": "on",
+      "name": "",
+      "src": "endpoint:GET:api.resend.com/domains"
+    },
+    {
+      "attrs": {},
       "dst": "host:api.smith.langchain.com",
       "evidence": [
         {
@@ -2314,6 +2329,13 @@
     },
     {
       "attrs": {
+        "name": "api.resend.com"
+      },
+      "id": "host:api.resend.com",
+      "kind": "host"
+    },
+    {
+      "attrs": {
         "name": "api.smith.langchain.com"
       },
       "id": "host:api.smith.langchain.com",
@@ -2592,7 +2614,7 @@
   "notes": [],
   "probes": [],
   "repositories": [],
-  "schema": "1.9",
+  "schema": "1.10",
   "stated": {
     "avp_backend": "",
     "deploys": []

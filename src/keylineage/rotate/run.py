@@ -20,11 +20,12 @@ import sys
 import tempfile
 import termios
 import time
+import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import IO
 
-from .. import settings, workdir
+from .. import entra, settings, workdir
 from ..model import _NOT_SHOWN, bounded, open_regular, scrubbed
 from ..progress import QUIET, Progress
 from ..vault_probe import asked as vault_asked
@@ -57,8 +58,19 @@ from .plan import (
     named,
     placeholders,
     prints_no_value,
+    scoped_aws,
 )
-from .stores import SM_KEY_QUERY, SM_NAME_FILTER, SSM_FILTER, SSM_KEY, sm_query, ssm_query
+from .stores import (
+    SM_KEY_QUERY,
+    SM_NAME_FILTER,
+    SM_PUT,
+    SM_VERSION_QUERY,
+    SSM_FILTER,
+    SSM_KEY,
+    sm_query,
+    sm_versions,
+    ssm_query,
+)
 
 STEP_TIMEOUT_SECONDS = 120
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -110,6 +122,14 @@ CURL_UNSET = ("CURL_HOME", "SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "
 # A proxy named in HTTPS_PROXY is still used (docs/configuration.md). Nor a host or repository of the shell's, which
 # gh takes where a command names none (the logic re-check of #20): every gh command a plan runs names both.
 GH_UNSET = ("SSL_CERT_FILE", "SSL_CERT_DIR", "GH_HOST", "GH_REPO")
+AZ_UNSET = (
+    "AZURE_CLI_DISABLE_CONNECTION_VERIFICATION",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "AZURE_HTTP_LOGGING_ENABLE",
+)
 # The GitHub hosts this run's settings list, read once, before any step, by `github_refusal`: `_environment` gives gh
 # the enterprise tokens only for one of them, and reads the settings no more.
 LISTED: set[str] = set()
@@ -135,10 +155,14 @@ READS: dict[str, set[tuple[str, ...]]] = {
         ("iam", "get-access-key-last-used"),
         ("secretsmanager", "describe-secret"),
         ("secretsmanager", "list-secrets"),
+        ("secretsmanager", "list-secret-version-ids"),
         ("ssm", "describe-parameters"),
     },
     "az": {
         ("account", "show"),
+        ("cloud", "show"),
+        ("ad", "app", "show"),
+        ("ad", "sp", "show"),
         ("ad", "app", "credential", "list"),
         ("keyvault", "secret", "list"),
         ("storage", "account", "keys", "list"),
@@ -186,7 +210,7 @@ _ID = r"'[A-Za-z0-9-]{1,128}'"
 # Every query a recipe or a cleanup gives a read, as a shape (the audit of 2026-11-29, S7): a query that would print
 # a description, a tag or a policy is none of these.
 QUERIES = re.compile(
-    r"Account|Arn|Name|AccessKeyLastUsed\.LastUsedDate"
+    r"Account|Arn|Name|tenantId|name|appId|AccessKeyLastUsed\.LastUsedDate"
     rf"|AccessKeyMetadata\[\?AccessKeyId(?:!=|==){_ID}\]\.(?:AccessKeyId|Status) \| \[0\]"
     r"|join\(',', (?:sort\()?AccessKeyMetadata\[\]\.AccessKeyId\)?\)"
     rf"|\[\?displayName=={_ID}(?: \|\| displayName=={_ID})?\]\.keyId \| \[0\]"
@@ -196,6 +220,7 @@ QUERIES = re.compile(
     r"|join\(' in ', \[user\.name, name\]\)|join\(',', sort\(\[\]\.keyName\)\)|length\(@\)"
     rf"|\[\?name=={_ID}\]\.name \| \[0\]"
     rf"|{re.escape(SM_KEY_QUERY)}"
+    rf"|{re.escape(SM_VERSION_QUERY)}"
 )
 # Any other value a read is given: a name, an id, an ARN, a region. Never a URL or a file, which the aws tool would follow
 # and send (the audit of 2026-11-29, S1): `file://`, `fileb://`, `http://`, `https://`.
@@ -234,7 +259,10 @@ NOT_SHOWN = "(output not shown)"
 # What a step's detail says when the write to a store that keeps no old value (`stores.NO_HISTORY`) gave no answer in
 # time: the write may have landed, so the store may hold the new value and nothing else. The value is then not undone,
 # since deleting it could leave the store holding a key that no longer works (the logic review of PR #16).
-MAYBE_STORED = "the store may now hold the new value, and keeps no history of it"
+MAYBE_WRITTEN = "the store may now hold the new value"
+MAYBE_STORED = f"{MAYBE_WRITTEN}, and keeps no history of it"
+# aws's exit code for a request the service answered with an error: the write was answered, which no timeout is.
+AWS_SERVICE_ERROR = 254
 NO_ANSWER = {"curl": (16, 18, 28, 52, 55, 56, 92)}
 NOT_OF_FORM = "the output is not of the expected form"
 # What a find by name says when, after a step not known to have made its value, it answered and listed no value of that
@@ -516,10 +544,12 @@ def vault_refusal(plan: Plan, here: tuple[str, str | None]) -> str:
 
 
 def account_refusal(plan: Plan, run: Runner) -> str:
-    """Why a plan is not run: an AWS secret it names by ARN is in an account this shell's aws does not reach.
+    """Why a plan is not run: an AWS secret it names is in an account this shell's aws does not reach.
 
     A plan is a file anyone may hand over: a secret named by its ARN may be another account's, which the profile could
-    write to, if that account allows it. So the account of each is the one this shell's aws reaches, asked of AWS
+    write to, if that account allows it. A secret or parameter named `[ACCOUNT/REGION]NAME` is shown to the person
+    approving the plan as in that account, but its commands carry only the region and the name, and aws writes them in
+    the account it reaches. So the account of each is the one this shell's aws reaches, asked of AWS
     (`verify.account_command`) under the profile the command names, before any step runs, in a check too.
 
     Args:
@@ -530,21 +560,32 @@ def account_refusal(plan: Plan, run: Runner) -> str:
         Why the plan is not run, or an empty string.
     """
     reached: dict[str, str] = {}
+    scoped = scoped_aws(plan)
     for step_id, command in _commands(plan):
         if command[0] != "aws":
             continue
-        for word in command:
-            named = _ARN.fullmatch(word)
-            if named is None:
-                continue
+        claims = [
+            (word, found["account"])
+            for word in command
+            if (found := _ARN.fullmatch(word)) is not None
+        ]
+        for account, region, name in scoped:
+            at = [
+                i
+                for i, word in enumerate(command[:-1])
+                if word == "--region" and command[i + 1] == region
+            ]
+            if at and any(word == name or word.endswith(f"Values={name}") for word in command):
+                claims.append((f"{name} in {region}", account))
+        for word, account in claims:
             profile = command[2] if command[1:2] == ("--profile",) and len(command) > 2 else ""
             if profile not in reached:
                 asked = account_command(Options(aws_profile=profile))
                 ok, said, _ = run((asked,), False)
                 reached[profile] = said.strip() if ok and ACCOUNT.fullmatch(said.strip()) else ""
-            if reached[profile] != named["account"]:
+            if reached[profile] != account:
                 return (
-                    f"step {step_id}: it names the secret {bounded(word)}, of the AWS account {named['account']}, and "
+                    f"step {step_id}: it names the secret {bounded(word)}, of the AWS account {account}, and "
                     + (
                         f"this shell's aws reaches {reached[profile]}"
                         if reached[profile]
@@ -607,6 +648,38 @@ def github_refusal(plan: Plan) -> str:
     return ""
 
 
+def azure_refusal(plan: Plan, environ: Mapping[str, str] | None = None) -> str:
+    """Refuse to run `az` commands when `AZURE_AUTHORITY_HOST` points outside Microsoft Entra authority hosts.
+
+    Args:
+        plan: Rotation plan to inspect for `az` commands.
+        environ: Optional environment mapping; defaults to `os.environ`.
+
+    Returns:
+        Refusal message if an ambient authority host variable is unsafe, else empty string.
+    """
+    has_az = any(
+        command[0] == "az"
+        for step in plan.steps
+        for command in (c for inner in (step, *step.undo) for c in inner.pipeline)
+    )
+    if not has_az:
+        return ""
+    env = os.environ if environ is None else environ
+    for var in ("AZURE_AUTHORITY_HOST", "AZURE_IDENTITY_AUTHORITY_HOST"):
+        raw = env.get(var, "").strip()
+        if not raw:
+            continue
+        parsed = urllib.parse.urlparse(raw if "://" in raw else f"https://{raw}")
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() != "https" or host not in entra.AUTHORITY_HOSTS:
+            return (
+                f"{var} names {bounded(raw)}: keylineage runs az only against Microsoft Entra "
+                "authority endpoints; unset it or point it at a Microsoft Entra cloud host"
+            )
+    return ""
+
+
 def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     """Build the subprocess environment for a rotation step command.
 
@@ -618,9 +691,15 @@ def _environment(command: tuple[str, ...] = ()) -> dict[str, str]:
     environment would log the key.
     """
     curl = command[:1] == (http.PROGRAM,)
+    az = command[:1] == ("az",)
     given = {name for name in http.ADMIN_KEYS if curl and f"%{name}" in command}
     # No program a run starts writes TLS session keys (`http.KEY_LOG`).
-    unset = (http.ADMIN_KEYS - given) | {http.KEY_LOG} | (set(CURL_UNSET) if curl else set())
+    unset = (
+        (http.ADMIN_KEYS - given)
+        | {http.KEY_LOG}
+        | (set(CURL_UNSET) if curl else set())
+        | (set(AZ_UNSET) if az else set())
+    )
     unset |= _github_unset(command)
     # No trace of a tool's HTTP traffic, which would hold the value it carries, as `copies verify` runs its tools.
     # Nor what makes a program run other code, or read a Databricks bundle, first (`workdir.unsteered`).
@@ -740,7 +819,7 @@ def _curl_said(command: tuple[str, ...], said: bytes) -> str:
             return words
     # Never a line that reads as what decides the undo (`execute`): curl's own words, which these are not.
     if _CURL_PLAIN.fullmatch(lines[0]) and not any(
-        said in lines[0] for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN, MAYBE_STORED)
+        said in lines[0] for said in (NOTHING_MADE, MAYBE_MADE, NOTHING_RUN, MAYBE_WRITTEN)
     ):
         return lines[0]
     return ""
@@ -829,6 +908,8 @@ def _joined(
                     return False, "", f"{stopped}: {MAYBE_MADE}"
                 if last and command[:3] in store_module.NO_HISTORY.values():
                     return False, "", f"{stopped}: {MAYBE_STORED}"
+                if last and position and command[:3] == SM_PUT:
+                    return False, "", f"{stopped}: {MAYBE_WRITTEN}"
                 return False, "", stopped
             if code is None:
                 process.kill()
@@ -857,6 +938,11 @@ def _joined(
                                 ),
                             )
                     return False, "", f"{failed}: {MAYBE_STORED}"
+                # Secrets Manager keeps the old version, but a write that failed may have landed, and the read of its
+                # current version says (`_proof`). A request it answered with an error (254) did not.
+                if last and position and command[:3] == SM_PUT:
+                    maybe = f"{failed}: {MAYBE_WRITTEN}"
+                    return False, "", Answered(maybe) if code == AWS_SERVICE_ERROR else maybe
                 if position:
                     return False, "", failed
                 if errors is not None:
@@ -1214,20 +1300,24 @@ def _undone(
 
 
 def _proof(plan: Plan, step: Step) -> Step | None:
-    """The read after a step that says whether the GitHub secret its last program writes was written.
+    """The read after a step that says whether the secret its last program writes was written.
 
-    That is its `updated_at`, against the one kept before anything was made (`recipes._github_checks`): found by the
-    write, for a first store and a later one alike.
+    For a GitHub secret that is its `updated_at`, against the one kept before anything was made
+    (`recipes._github_checks`); for a Secrets Manager secret, its current version's id (`recipes._secret_checks`).
+    Found by the write, for a first store and a later one alike.
     """
-    if step.pipeline[-1][:3] != store_module.NO_HISTORY["gh-secret"]:
+    last = step.pipeline[-1]
+    if last[:3] == SM_PUT:
+        read = sm_versions(last)
+    elif last[:3] == store_module.NO_HISTORY["gh-secret"] and (
+        store := store_module.github_store(last)
+    ):
+        read = store.described(".updated_at")
+    else:
         return None
-    store = store_module.github_store(step.pipeline[-1])
-    if store is None:
-        return None
-    read = (store.described(".updated_at"),)
     at = next((at for at, s in enumerate(plan.steps) if s == step), len(plan.steps))
     later = plan.steps[at + 1 :]
-    return next((s for s in later if s.pipeline == read and s.differs), None)
+    return next((s for s in later if s.pipeline == (read,) and s.differs), None)
 
 
 def _asked_again(
@@ -1352,7 +1442,7 @@ def _after_written(
     takers: dict[str, str],
     started: float,
 ) -> tuple[bool, list[StepResult]]:
-    """After a GitHub write that failed or said it was done, and whose secret GitHub did not say was written.
+    """After a write to a GitHub or Secrets Manager secret that failed or said it was done, and which did not say it was written.
 
     The read that says so is asked again. Written: the step is done, and the run goes on. Otherwise, a later store is
     copied again by hand from the first, which holds the key. A first store's new key is deleted only where GitHub
@@ -1360,23 +1450,24 @@ def _after_written(
     a write `gh` said was done, or a read that failed, nothing is deleted and the key is named: an unchanged read is
     weaker evidence than either (the logic re-check of #25, A).
     """
+    who = "AWS" if writer.pipeline[-1][:3] == SM_PUT else "GitHub"
     said = _asked_again(writer, proof, captured, run, takers)
     if said.status == "ok":
         if failed.id == writer.id:
-            kept = f"{failed.detail}; GitHub says the secret was written since the plan read it: it holds the new key, which is kept"
+            kept = f"{failed.detail}; {who} says the secret was written since the plan read it: it holds the new key, which is kept"
             return True, [replace(failed, status="ok", detail=kept), said]
         return True, [replace(said, id=proof.id, detail="written, at a later asking")]
     unchanged = said.unchanged
     if not writer.undo:
         why = (
-            "GitHub says the secret was not written"
+            f"{who} says the secret was not written"
             if unchanged
-            else "whether GitHub holds it could not be read"
+            else f"whether {who} holds it could not be read"
         )
         again = f"{why}; the first store holds the new key: copy it again from there with {_copied_again(writer, captured)}"
         return False, [replace(failed, detail=f"{failed.detail}; {again}"), said]
     if unchanged and answered:
-        deleted = f"{failed.detail}; GitHub answered with an error and says the secret was not written: it keeps the old key, and the new one is deleted"
+        deleted = f"{failed.detail}; {who} answered with an error and says the secret was not written: it keeps the old key, and the new one is deleted"
         undone = _undone(writer, dict(captured), run, takers)
         results = [replace(failed, detail=deleted), said, *undone]
         if undone and all(r.status == "ok" for r in undone):
@@ -1419,6 +1510,12 @@ def _after_failure(
     # tool's own words, which must not send it down the path of a store's write (the security re-check of #25, d).
     # `unsure` only ever holds back an undo, and only a step with one has it read.
     stored = step.carries_secret and MAYBE_STORED in result.detail
+    # A Secrets Manager write keeps its old version, and says it may have landed only where a read of its current
+    # version can tell (a plan made before that read has none, and undoes a failed write as it did).
+    if step.carries_secret and step.pipeline[-1][:3] == SM_PUT and MAYBE_WRITTEN in result.detail:
+        stored = _proof(plan, step) is not None
+        if not stored:
+            result = replace(result, detail=result.detail.removesuffix(f": {MAYBE_WRITTEN}"))
     find = next((inner for inner in step.undo if inner.effect == "read"), None)
     writer = next(
         (earlier for earlier in reversed(plan.steps) if _proof(plan, earlier) == step), None
@@ -1457,7 +1554,11 @@ def _unset_keys(plan: Plan) -> list[str]:
 
 
 def execute(
-    plan: Plan, reads_only: bool, run: Runner = run_pipeline, progress: Progress = QUIET
+    plan: Plan,
+    reads_only: bool,
+    run: Runner = run_pipeline,
+    progress: Progress = QUIET,
+    results: list[StepResult] | None = None,
 ) -> list[StepResult]:
     """Run the plan's steps in order. A check (`reads_only`) runs the read steps and changes nothing.
 
@@ -1470,12 +1571,17 @@ def execute(
         reads_only: Whether this is a check: only the read steps run, and nothing changes.
         run: Runs one step's pipeline and returns whether it succeeded, its output, and the detail of any failure.
         progress: Reports progress as the work runs.
+        results: A list the results are added to as each step ends, so that a caller whose run is cut short
+            (an interrupt, an uncaught error) still holds what the finished steps did; a new list when None.
 
     Returns:
         The result of each step that ran, or was skipped.
     """
     # Before anything else, a check's read too: a host the person running this has not listed is never asked.
     elsewhere = github_refusal(plan)
+    if elsewhere:
+        raise PlanError(elsewhere)
+    elsewhere = azure_refusal(plan)
     if elsewhere:
         raise PlanError(elsewhere)
     elsewhere = vault_refusal(plan, vault_asked(None))
@@ -1498,7 +1604,7 @@ def execute(
     # may be filled in as hangs on it (`_shape`), and a later read of the same name takes it with its own.
     takers: dict[str, str] = {}
     captured: dict[str, str] = {}
-    results: list[StepResult] = []
+    results = [] if results is None else results
     past_a_change = False
     for step in progress.track("running steps", plan.steps, lambda step: step.id):
         if reads_only and step.effect != "read":

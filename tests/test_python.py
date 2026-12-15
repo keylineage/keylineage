@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import itertools
 import time
 import warnings
 from pathlib import Path
 
 import pytest
 from conftest import edges, node_ids, write_tree
+from test_invariants import check
 
+from keylineage import crossfile
 from keylineage.lines import LineIndex
+from keylineage.model import Facts, GenericSdkCall
 from keylineage.readers import python as python_reader
 from keylineage.readers.python import CLIENTS, HTTP_CALLS, KEY_ATTRIBUTES
 from keylineage.readers.written import bound_name
@@ -80,6 +84,9 @@ def test_every_way_of_reading_the_environment_is_one_read_of_that_name(tmp_path,
         "import os\nx = os.environ.items()",
         'from mylib import os\nx = os.getenv("API_KEY")',
         'x = {"API_KEY": 1}["API_KEY"]',
+        'def f(os):\n    return os.getenv("API_KEY")',
+        'def f(os):\n    return os.environ["API_KEY"]',
+        'import os\ndef f(os):\n    return os.environ.get("API_KEY")',
     ],
 )
 def test_what_only_looks_like_a_read_is_not_one(tmp_path, code):
@@ -280,6 +287,116 @@ def test_the_key_is_followed_through_one_variable_and_the_usual_wrappers(tmp_pat
     assert document["unresolved"] == []
 
 
+def test_every_branch_of_an_or_is_sent_since_the_environment_picks_one(tmp_path):
+    # Which name of `os.getenv("A") or os.getenv("B")` is sent depends on the environment:
+    # both are recorded as reaching the sink, through a known client, an HTTP header, a
+    # variable, a session, a route and a cataloged sink alike. Nothing is picked.
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        import psycopg2
+        import requests
+        from fastapi import FastAPI
+        from openai import OpenAI
+
+        app = FastAPI()
+        ROUTE_KEY = os.getenv("ROUTE_A") or os.getenv("ROUTE_B")
+        session = requests.Session()
+        session.headers["Authorization"] = os.getenv("SESSION_A") or os.getenv("SESSION_B")
+
+        a = OpenAI(api_key=os.getenv("PRIMARY_KEY") or os.getenv("LEGACY_KEY"))
+        b = OpenAI(api_key=os.environ.get("ENVIRON_A") or os.environ["ENVIRON_B"])
+        c = OpenAI(api_key=os.getenv("CHAIN_A") or os.getenv("CHAIN_B") or os.getenv("CHAIN_C"))
+        requests.get("https://api.example.com/h", headers={"X-Api-Key": os.getenv("HDR_A") or os.getenv("HDR_B")})
+        token = os.getenv("VAR_A") or os.getenv("VAR_B")
+        requests.get("https://api.example.com/v", headers={"Authorization": f"Bearer {token}"})
+        psycopg2.connect(host="db.example.com", password=os.getenv("PG_A") or os.getenv("PG_B"))
+
+
+        @app.get("/r")
+        def route():
+            return requests.get("https://api.example.com/r", headers={"Authorization": ROUTE_KEY})
+
+
+        def through_session():
+            return session.get("https://api.example.com/s")
+        """,
+    )
+
+    assert sent(document) == [
+        ("env:.:CHAIN_A", "provider:openai"),
+        ("env:.:CHAIN_B", "provider:openai"),
+        ("env:.:CHAIN_C", "provider:openai"),
+        ("env:.:ENVIRON_A", "provider:openai"),
+        ("env:.:ENVIRON_B", "provider:openai"),
+        ("env:.:HDR_A", "endpoint:GET:api.example.com/h"),
+        ("env:.:HDR_B", "endpoint:GET:api.example.com/h"),
+        ("env:.:LEGACY_KEY", "provider:openai"),
+        ("env:.:PG_A", "provider:postgres"),
+        ("env:.:PG_B", "provider:postgres"),
+        ("env:.:PRIMARY_KEY", "provider:openai"),
+        ("env:.:ROUTE_A", "endpoint:GET:api.example.com/r"),
+        ("env:.:ROUTE_B", "endpoint:GET:api.example.com/r"),
+        ("env:.:SESSION_A", "endpoint:GET:api.example.com/s"),
+        ("env:.:SESSION_B", "endpoint:GET:api.example.com/s"),
+        ("env:.:VAR_A", "endpoint:GET:api.example.com/v"),
+        ("env:.:VAR_B", "endpoint:GET:api.example.com/v"),
+    ]
+    route_reads = sorted(e["dst"] for e in edges(document, "reads") if e["src"] == "route:.:GET:/r")
+    assert route_reads == ["env:.:ROUTE_A", "env:.:ROUTE_B"]
+    assert document["unresolved"] == []
+
+
+def test_an_or_from_names_of_other_files_sends_each_of_them(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import psycopg2
+        from config import PG_FIRST, PG_SECOND
+
+        psycopg2.connect(host="db.example.com", password=PG_FIRST or PG_SECOND)
+        """,
+        **{
+            "config.py": 'import os\nPG_FIRST = os.getenv("PG_FIRST")\nPG_SECOND = os.getenv("PG_SECOND")\n'
+        },
+    )
+
+    assert sent(document) == [
+        ("env:.:PG_FIRST", "provider:postgres"),
+        ("env:.:PG_SECOND", "provider:postgres"),
+    ]
+
+
+def test_a_literal_in_an_or_is_a_value_in_the_code_only_when_it_is_the_one_sent(tmp_path):
+    # A literal after a read is a fallback, like the default of `os.getenv("A", "...")`: not a
+    # value in the code. A written non-empty literal first is always the value: what follows
+    # it is never reached. No text of either literal is ever written out.
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        import psycopg2
+        from openai import OpenAI
+
+        a = OpenAI(api_key=os.getenv("FALLBACK_A") or "PLANTED-FALLBACK-ONE")
+        b = OpenAI(api_key="PLANTED-FIRST-ONE" or os.getenv("NEVER_SENT_A"))
+        psycopg2.connect(host="db.example.com", password=os.getenv("FALLBACK_B") or "PLANTED-FALLBACK-TWO")
+        psycopg2.connect(host="db.example.com", password="PLANTED-FIRST-TWO" or os.getenv("NEVER_SENT_B"))
+        """,
+    )
+
+    assert sent(document) == [
+        ("env:.:FALLBACK_A", "provider:openai"),
+        ("env:.:FALLBACK_B", "provider:postgres"),
+    ]
+    assert sorted(
+        (e["dst"], ev["line"]) for e in edges(document, "value-in-code") for ev in e["evidence"]
+    ) == [("provider:openai", 6), ("provider:postgres", 8)]
+    assert document["unresolved"] == []
+    assert "PLANTED" not in to_json(document)
+
+
 def test_a_name_is_looked_for_in_its_own_function_and_then_in_the_module_only(tmp_path):
     document = scanned(
         tmp_path,
@@ -315,6 +432,41 @@ def test_a_name_is_looked_for_in_its_own_function_and_then_in_the_module_only(tm
     # class body is not followed: that is further than this reader goes, and it says so.
     assert sent(document) == [("env:.:MODULE_KEY", "provider:openai")]
     assert [u["line"] for u in document["unresolved"]] == [21, 22]
+
+
+def test_a_name_bound_in_an_enclosing_function_is_not_taken_for_the_module_constant(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        from openai import OpenAI
+
+        KEY = os.environ["MODULE_KEY"]
+
+
+        def outer(KEY):
+            def inner():
+                return OpenAI(api_key=KEY)
+
+
+        def outer2():
+            KEY = os.environ["LOCAL_KEY"]
+
+            def inner():
+                return OpenAI(api_key=KEY)
+
+            return lambda: OpenAI(api_key=KEY)
+
+
+        def outer3(KEY):
+            class Holder:
+                def method(self):
+                    return OpenAI(api_key=KEY)
+        """,
+    )
+
+    assert sent(document) == []
+    assert [u["line"] for u in document["unresolved"]] == [9, 16, 18, 24]
 
 
 def test_a_key_that_cannot_be_followed_to_one_read_is_unresolved_never_guessed(tmp_path):
@@ -931,13 +1083,15 @@ def test_flask_routes_and_blueprints_are_read_the_same_way(tmp_path):
     )
 
     assert route_reads(document) == [
-        ("route:.:GET:/odd", "env:.:FLASK_KEY", "handler"),
         ("route:.:POST:/v1/orders", "env:.:FLASK_KEY", "depends on require_key"),
         ("route:.:POST:/v1/orders", "env:.:ORDERS_DB", "handler"),
         ("route:.:PUT:/v1/orders", "env:.:FLASK_KEY", "depends on require_key"),
         ("route:.:PUT:/v1/orders", "env:.:ORDERS_DB", "handler"),
     ]
-    assert [(u["line"], u["text"]) for u in document["unresolved"]] == [(32, "@route(...)")]
+    assert [(u["line"], u["text"]) for u in document["unresolved"]] == [
+        (27, "@route(...)"),
+        (32, "@route(...)"),
+    ]
 
 
 def test_dependencies_are_followed_a_few_levels_and_no_further(tmp_path):
@@ -1300,7 +1454,7 @@ def test_the_table_of_clients_names_an_import_path_a_provider_and_its_key_parame
             and parameters
             and all(p.isidentifier() for p in parameters)
         )
-        assert position is None or position in (0, 1)
+        assert position is None or position in (0, 1, 2)
     assert python_reader.provider("pinecone").id == "provider:pinecone"
     assert python_reader.host("API.Example.COM").id == "host:api.example.com"
 
@@ -1481,3 +1635,591 @@ def test_mock_patch_in_a_test_is_no_patch_route_and_a_router_patch_still_is(tmp_
     assert [n["id"] for n in document["nodes"] if n["kind"] == "route"] == [
         "route:.:PATCH:/items/{id}"
     ]
+
+
+def test_pygithub_clients_auth_wrappers_and_base_url_hosts(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        from github import Auth, Github, GithubIntegration
+        from github.MainClass import Github as MainGithub
+
+        CORP_URL = "https://corp.example.com/api/v3"
+
+        plain = Github(os.environ["PLAIN_GH_TOKEN"])
+        kw = Github(login_or_token=os.environ["KW_GH_TOKEN"])
+        token_auth = Auth.Token(os.environ["CORP_GH_TOKEN"])
+        corp = Github(auth=token_auth, base_url=CORP_URL)
+        corp.get_repo("org/internal")
+
+        public = MainGithub(
+            auth=Auth.Token(os.environ["PUBLIC_GH_TOKEN"]),
+            base_url="https://github.com/api/v3",
+        )
+        public.get_user()
+
+        login_client = Github(
+            auth=Auth.Login("bot", os.environ["LOGIN_GH_PASSWORD"]),
+            base_url="https://api.github.com",
+        )
+        app_auth = Auth.AppAuth(12345, os.environ["APP_PRIVATE_KEY"])
+        inst_client = Github(auth=app_auth.get_installation_auth(99))
+        wrapped_inst = Github(auth=Auth.AppInstallationAuth(app_auth, 100))
+        integ = GithubIntegration(12345, os.environ["INTEG_KEY"], base_url=CORP_URL)
+        dyn = Github(os.environ["DYN_GH_TOKEN"], base_url=os.environ["GH_BASE_URL"])
+        """,
+    )
+
+    assert sent(document) == [
+        ("env:.:APP_PRIVATE_KEY", "provider:github"),
+        ("env:.:CORP_GH_TOKEN", "operation:corp.example.com:get_repo"),
+        ("env:.:DYN_GH_TOKEN", "provider:github"),
+        ("env:.:INTEG_KEY", "host:corp.example.com"),
+        ("env:.:KW_GH_TOKEN", "provider:github"),
+        ("env:.:LOGIN_GH_PASSWORD", "host:api.github.com"),
+        ("env:.:PLAIN_GH_TOKEN", "provider:github"),
+        ("env:.:PUBLIC_GH_TOKEN", "operation:github.com:get_user"),
+    ]
+    assert sorted((e["src"], e["dst"]) for e in edges(document, "on")) == [
+        ("operation:corp.example.com:get_repo", "host:corp.example.com"),
+        ("operation:github.com:get_user", "host:github.com"),
+    ]
+    assert document["unresolved"] == []
+
+
+def test_pygithub_literal_inside_auth_wrapper_is_recorded_without_leaking_value(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        from github import Auth, Github
+
+        client = Github(
+            auth=Auth.Token("PLANTED-GH-TOKEN"),
+            base_url="https://corp.example.com/api/v3",
+        )
+        """,
+    )
+
+    assert [
+        (e["src"], e["dst"], e["evidence"][0]["text"]) for e in edges(document, "value-in-code")
+    ] == [("file:app.py", "host:corp.example.com", "Github(auth=<a literal>)")]
+    assert "PLANTED-GH-TOKEN" not in to_json(document)
+
+
+def test_pygithub_crossfile_client_and_config_with_base_url_hosts(tmp_path):
+    root = write_tree(
+        tmp_path,
+        {
+            "config.py": (
+                "import os\n"
+                "from github import Auth\n"
+                'GH_CORP_TOKEN = os.environ["GH_CORP_TOKEN"]\n'
+                'PUB_AUTH = Auth.Token(os.environ["GH_PUB_TOKEN"])\n'
+            ),
+            "clients.py": (
+                "import os\n"
+                "from github import Auth, Github\n"
+                'CORP_GH = Github(auth=Auth.Token(os.environ["EXPORTED_CORP_TOKEN"]), base_url="https://corp.example.com/api/v3")\n'
+            ),
+            "service.py": (
+                "from github import Auth, Github\n"
+                "from clients import CORP_GH\n"
+                "from config import GH_CORP_TOKEN, PUB_AUTH\n"
+                'CORP_GH.get_repo("org/app")\n'
+                'g1 = Github(auth=Auth.Token(GH_CORP_TOKEN), base_url="https://corp.example.com/api/v3")\n'
+                'g1.get_organization("org")\n'
+                'g2 = Github(auth=PUB_AUTH, base_url="https://github.com/api/v3")\n'
+                "g2.get_user()\n"
+            ),
+        },
+    )
+    document = scan(root)
+    check(document, str(root))
+
+    assert sent(document) == [
+        ("env:.:EXPORTED_CORP_TOKEN", "host:corp.example.com"),
+        ("env:.:EXPORTED_CORP_TOKEN", "operation:corp.example.com:get_repo"),
+        ("env:.:GH_CORP_TOKEN", "operation:corp.example.com:get_organization"),
+        ("env:.:GH_PUB_TOKEN", "operation:github.com:get_user"),
+    ]
+    assert sorted((e["src"], e["dst"]) for e in edges(document, "on")) == [
+        ("operation:corp.example.com:get_organization", "host:corp.example.com"),
+        ("operation:corp.example.com:get_repo", "host:corp.example.com"),
+        ("operation:github.com:get_user", "host:github.com"),
+    ]
+    assert document["unresolved"] == []
+
+
+def test_requests_resolves_safe_domain_ip_and_env_default_urls_without_leaking_secrets(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        import requests
+
+        HOST = "abc.com"
+        IP_HOST = "10.0.1.5:8080"
+        ENV_URL = os.getenv("ABC_URL", "https://abc.com/v1")
+        OR_URL = os.environ.get("FALLBACK_URL") or "https://fallback.abc.com"
+        ENV_HOST = os.environ.get("ABC_HOST", "api.abc.com")
+        BAD_USERINFO = os.getenv("LEAK_URL", "https://user:PLANTED-PASS@secret.example.com")
+        BAD_SECRET = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.PLANTEDSIGNATURE"
+
+        requests.get(f"https://{HOST}/items", headers={"Authorization": f"Bearer {os.environ['K1']}"})
+        requests.post(f"http://{IP_HOST}/ingest", headers={"X-API-Key": os.environ["K2"]})
+        requests.get(f"{ENV_URL}/records", headers={"Authorization": os.environ["K3"]})
+        requests.get(f"{OR_URL}/health", headers={"Authorization": os.environ["K4"]})
+        requests.get(f"https://{ENV_HOST}/v2", headers={"Authorization": os.environ["K5"]})
+        requests.get(BAD_USERINFO, headers={"Authorization": os.environ["K6"]})
+        requests.get(f"https://{BAD_SECRET}/v1", headers={"Authorization": os.environ["K7"]})
+        """,
+    )
+    check(document, str(tmp_path))
+
+    assert sent(document) == [
+        ("env:.:K1", "endpoint:GET:abc.com/items"),
+        ("env:.:K2", "endpoint:POST:10.0.1.5/ingest"),
+        ("env:.:K3", "endpoint:GET:abc.com/v1/records"),
+        ("env:.:K4", "endpoint:GET:fallback.abc.com/health"),
+        ("env:.:K5", "endpoint:GET:api.abc.com/v2"),
+        ("env:.:K6", "operation:http:GET($LEAK_URL)"),
+        ("env:.:K7", "operation:http:GET"),
+    ]
+    assert sorted((e["src"], e["dst"]) for e in edges(document, "on")) == [
+        ("endpoint:GET:abc.com/items", "host:abc.com"),
+        ("endpoint:GET:abc.com/v1/records", "host:abc.com"),
+        ("endpoint:GET:api.abc.com/v2", "host:api.abc.com"),
+        ("endpoint:GET:fallback.abc.com/health", "host:fallback.abc.com"),
+        ("endpoint:POST:10.0.1.5/ingest", "host:10.0.1.5"),
+        ("operation:http:GET", "provider:http"),
+        ("operation:http:GET($LEAK_URL)", "provider:http"),
+    ]
+    assert "PLANTED-PASS" not in to_json(document)
+    assert "PLANTEDSIGNATURE" not in to_json(document)
+
+
+def test_audit_edge_cases_for_pygithub_username_and_url_fallbacks(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        import requests
+        from github import Github
+
+        # Username with password= must not be flagged as a hardcoded credential literal.
+        g = Github("bot-username", password=os.environ["GH_PASS"])
+
+        # BinOp(+) URL concatenation must inline safe host and reject secret-named vars.
+        SAFE_HOST = "concat.abc.com"
+        API_KEY = "planted.secret.com"
+        requests.get("https://" + SAFE_HOST + "/v1", headers={"Authorization": os.environ["K0"]})
+        requests.get("https://" + API_KEY + "/v1", headers={"Authorization": os.environ["K_BAD"]})
+
+        # Secret-named env var or credential-shaped path segments must not be inlined as URL fallbacks.
+        SECRET_NAMED = os.getenv("API_SECRET_URL", "https://secret-named.example.com/v1")
+        CRED_PATH = os.getenv("API_URL", "https://cred-path.example.com/sk-live-1234567890abcdef123456")
+        EQ_PATH = os.getenv("EQ_URL", "https://eq-path.example.com/token=PLANTEDVAL")
+
+        requests.get(SECRET_NAMED, headers={"Authorization": os.environ["K1"]})
+        requests.get(CRED_PATH, headers={"Authorization": os.environ["K2"]})
+        requests.get(EQ_PATH, headers={"Authorization": os.environ["K3"]})
+        """,
+    )
+    check(document, str(tmp_path))
+
+    assert edges(document, "value-in-code") == []
+    assert sent(document) == [
+        ("env:.:GH_PASS", "provider:github"),
+        ("env:.:K0", "endpoint:GET:concat.abc.com/v1"),
+        ("env:.:K1", "operation:http:GET($API_SECRET_URL)"),
+        ("env:.:K2", "operation:http:GET($API_URL)"),
+        ("env:.:K3", "operation:http:GET($EQ_URL)"),
+        ("env:.:K_BAD", "operation:http:GET"),
+    ]
+    raw = to_json(document)
+    assert "sk-live-1234567890abcdef123456" not in raw
+    assert "PLANTEDVAL" not in raw
+    assert "secret-named.example.com" not in raw
+    assert "planted.secret.com" not in raw
+
+
+def test_generic_third_party_sdk_fallback_and_local_module_exclusion(tmp_path):
+    root = write_tree(
+        tmp_path,
+        {
+            "helpers.py": "def make_client(api_key):\n    return api_key\n",
+            "app.py": (
+                "import os\n"
+                "from mistralai import Mistral\n"
+                "from gitlab import Gitlab\n"
+                "from jira import JIRA\n"
+                "from notion_client import Client as NotionClient\n"
+                "from helpers import make_client\n"
+                "\n"
+                'Mistral(api_key=os.environ["MISTRAL_API_KEY"])\n'
+                'Gitlab(private_token=os.environ["GITLAB_TOKEN"])\n'
+                'Gitlab(url="https://gitlab.corp.example.com", private_token=os.environ["CORP_GITLAB_TOKEN"])\n'
+                'Gitlab("https://pos.gitlab.example.com", private_token=os.environ["POS_GITLAB_TOKEN"])\n'
+                'JIRA(server="https://jira.corp.example.com", token_auth=os.environ["JIRA_TOKEN"])\n'
+                'NotionClient(auth=os.environ["NOTION_TOKEN"])\n'
+                'NotionClient(auth="literal-not-flagged")\n'
+                'make_client(api_key=os.environ["LOCAL_HELPER_KEY"])\n'
+            ),
+        },
+    )
+    document = scan(root)
+    check(document, str(root))
+
+    assert sent(document) == [
+        ("env:.:CORP_GITLAB_TOKEN", "host:gitlab.corp.example.com"),
+        ("env:.:GITLAB_TOKEN", "provider:gitlab"),
+        ("env:.:JIRA_TOKEN", "host:jira.corp.example.com"),
+        ("env:.:MISTRAL_API_KEY", "provider:mistral"),
+        ("env:.:NOTION_TOKEN", "provider:notion-client"),
+        ("env:.:POS_GITLAB_TOKEN", "host:pos.gitlab.example.com"),
+    ]
+    assert edges(document, "value-in-code") == []
+    assert document["unresolved"] == []
+
+
+def test_safe_host_and_url_helpers_and_edge_branches(tmp_path):
+    assert not python_reader._is_safe_host("")
+    assert not python_reader._is_safe_host("bad_host.com")
+    assert not python_reader._is_safe_host("abc.com:0")
+    assert not python_reader._is_safe_host("abc.com:99999")
+    assert not python_reader._is_safe_host("abc.com:notaport")
+    assert not python_reader._is_safe_host("localhost")
+    assert not python_reader._is_safe_host(
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklm"
+    )
+    assert python_reader._is_safe_host("10.0.1.5:8080")
+    assert not python_reader._is_safe_host_or_url("https://localhost/v1")
+
+    root = write_tree(
+        tmp_path,
+        {
+            "pkg/__init__.py": "",
+            "app.py": (
+                "import os\n"
+                "import requests\n"
+                "from fastapi import FastAPI\n"
+                "from github import Auth, Github\n"
+                "from gitlab import Gitlab\n"
+                "from pkg.missing_sub import local_fn\n"
+                "\n"
+                "app = FastAPI()\n"
+                "\n"
+                "# Direct os.getenv fallback, non-env Or fallback, secret-named Or fallback, deep chain, BinOp(+) calls\n"
+                'u1 = os.getenv("DEEP_URL", "https://deep.abc.com")\n'
+                "u2 = u1\nu3 = u2\nu4 = u3\nu5 = u4\n"
+                'requests.get(f"{u5}/x", headers={"Authorization": os.environ["K_DEEP"]})\n'
+                'requests.get(os.getenv("DIRECT_URL", "https://direct.abc.com/v1"), headers={"Authorization": os.environ["K_DIR"]})\n'
+                'requests.get(other_url() or "https://or-other.abc.com/v1", headers={"Authorization": os.environ["K_OR1"]})\n'
+                'requests.get(os.environ.get("API_SECRET_URL") or "https://or-secret.abc.com/v1", headers={"Authorization": os.environ["K_OR2"]})\n'
+                'requests.get(get_base() + "/v1", headers={"Authorization": os.environ["K_LEFT"]})\n'
+                'requests.get("https://right.abc.com/" + get_path(), headers={"Authorization": os.environ["K_RIGHT"]})\n'
+                "\n"
+                "# Empty Auth.Token() and overly deep auth chain\n"
+                "Github(auth=Auth.Token())\n"
+                'a0 = Auth.Token(os.environ["K_AUTH_DEEP"])\n'
+                "a1 = a0\na2 = a1\na3 = a2\na4 = a3\na5 = a4\na6 = a5\na7 = a6\na8 = a7\n"
+                "Github(auth=a8)\n"
+                "\n"
+                "# Generic SDK: bare host, invalid bare host, **kwargs, local parent package, and route handler\n"
+                'Gitlab(host="bare.gitlab.example.com", private_token=os.environ["K_BARE"], **extra)\n'
+                'Gitlab(host="not-a-host", private_token=os.environ["K_BADHOST"])\n'
+                'local_fn(api_key=os.environ["K_LOCAL_PKG"])\n'
+                "\n"
+                '@app.get("/sync")\n'
+                "def sync():\n"
+                '    return Gitlab(private_token=os.environ["K_ROUTE"])\n'
+            ),
+        },
+    )
+    document = scan(root)
+    check(document, str(root))
+
+    assert ("env:.:K_DIR", "endpoint:GET:direct.abc.com/v1") in sent(document)
+    assert ("env:.:K_OR1", "endpoint:GET:or-other.abc.com/v1") in sent(document)
+    assert ("env:.:K_OR2", "operation:http:GET($API_SECRET_URL)") in sent(document)
+    assert ("env:.:K_RIGHT", "endpoint:GET:right.abc.com/{}") in sent(document)
+    assert ("env:.:K_BARE", "host:bare.gitlab.example.com") in sent(document)
+    assert ("env:.:K_BADHOST", "provider:gitlab") in sent(document)
+    assert ("env:.:K_ROUTE", "provider:gitlab") in sent(document)
+    assert not any(src == "env:.:K_LOCAL_PKG" for src, _ in sent(document))
+    assert ("route:.:GET:/sync", "provider:gitlab") in [
+        (e["src"], e["dst"]) for e in edges(document, "calls")
+    ]
+    assert "or-secret.abc.com" not in to_json(document)
+
+
+def test_resolve_generic_sdk_skips_empty_slug():
+    facts = Facts()
+    facts.generic_sdk_calls.append(
+        GenericSdkCall(
+            "r", "a.py", 1, "python", "___", "___", "f(token", "env:r:K", "os.environ[K]"
+        )
+    )
+    crossfile.resolve(facts)
+    assert facts.edges == {}
+
+
+def test_azure_entra_client_secret_scopes_authority_and_downstream_client(tmp_path):
+    code = (
+        "import os\n"
+        "from azure.identity import ClientSecretCredential\n"
+        "from azure.keyvault.secrets import SecretClient\n"
+        "cred = ClientSecretCredential(\n"
+        "    tenant_id='11111111-1111-1111-1111-111111111111',\n"
+        "    client_id='22222222-2222-2222-2222-222222222222',\n"
+        "    client_secret=os.environ['AZURE_CLIENT_SECRET'],\n"
+        "    authority='https://login.microsoftonline.us',\n"
+        ")\n"
+        "cred.get_token('https://graph.microsoft.com/.default')\n"
+        "client = SecretClient(vault_url='https://prod-kv.vault.azure.net', credential=cred)\n"
+    )
+    document = scanned(tmp_path, code)
+    sent_pairs = set(sent(document))
+    assert ("env:.:AZURE_CLIENT_SECRET", "host:login.microsoftonline.us") in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "entra-app:22222222-2222-2222-2222-222222222222",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://graph.microsoft.com/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://prod-kv.vault.azure.net/.default",
+    ) in sent_pairs
+    edges = {(e["src"], e["kind"], e["dst"]) for e in document["edges"]}
+    assert (
+        "azure-scope:https://graph.microsoft.com/.default",
+        "allows",
+        "host:graph.microsoft.com",
+    ) in edges
+    assert (
+        "azure-scope:https://prod-kv.vault.azure.net/.default",
+        "allows",
+        "host:prod-kv.vault.azure.net",
+    ) in edges
+
+
+def test_malformed_url_literals_do_not_abort_the_scan(tmp_path):
+    code = (
+        "import os\n"
+        "import urllib.parse\n"
+        "import requests\n"
+        "from azure.identity import ClientSecretCredential\n"
+        "from azure.keyvault.secrets import SecretClient\n"
+        "cred = ClientSecretCredential('t', 'c', os.environ['AZ_SECRET'], authority='https://[bad')\n"
+        "SecretClient('https://[bad', credential=cred)\n"
+        "requests.get(urllib.parse.urljoin('https://[bad', 'v1/x'),\n"
+        "             headers={'Authorization': os.environ['API_KEY']})\n"
+    )
+    document = scanned(tmp_path, code)
+    assert any(n["id"] == "env:.:AZ_SECRET" for n in document["nodes"])
+
+
+def test_azure_entra_computed_scope_is_unresolved_and_msal_scopes_are_extracted(tmp_path):
+    code = (
+        "import os\n"
+        "import msal\n"
+        "from azure.identity import ClientSecretCredential\n"
+        "def run(dynamic_scope):\n"
+        "    cred = ClientSecretCredential('t', 'c', os.environ['ENTRA_SECRET'])\n"
+        "    cred.get_token(dynamic_scope)\n"
+        "    app = msal.ConfidentialClientApplication(\n"
+        "        '33333333-3333-3333-3333-333333333333',\n"
+        "        client_credential=os.environ['MSAL_SECRET'],\n"
+        "    )\n"
+        "    app.acquire_token_for_client(scopes=['https://management.azure.com/.default'])\n"
+    )
+    document = scanned(tmp_path, code)
+    sent_pairs = set(sent(document))
+    assert (
+        "env:.:MSAL_SECRET",
+        "azure-scope:https://management.azure.com/.default",
+    ) in sent_pairs
+    assert any(
+        u["reader"] == "python.key-sent" and "get_token" in u["text"]
+        for u in document["unresolved"]
+    )
+
+
+def test_azure_entra_token_provider_default_cred_and_edge_cases(tmp_path):
+    code = (
+        "import os\n"
+        "from azure.identity import ClientSecretCredential, EnvironmentCredential, get_bearer_token_provider\n"
+        "from azure.keyvault.secrets import SecretClient\n"
+        "from openai import AzureOpenAI\n"
+        "AUTH = 'https://login.microsoftonline.us'\n"
+        "CID = '22222222-2222-2222-2222-222222222222'\n"
+        "SCOPE = 'https://graph.microsoft.com/.default'\n"
+        "VAULT = 'https://var-kv.vault.azure.net'\n"
+        "cred = ClientSecretCredential('t', CID, os.environ['AZURE_CLIENT_SECRET'], authority=AUTH)\n"
+        "cred.get_token(SCOPE)\n"
+        "cred.get_token('api://44444444-4444-4444-4444-444444444444/.default')\n"
+        "cred.get_token('not a valid scope')\n"
+        "cred.get_token(123)\n"
+        "cred.get_token()\n"
+        "provider_fn = get_bearer_token_provider(cred, 'https://cognitiveservices.azure.com/.default', 'bad scope')\n"
+        "oa = AzureOpenAI(azure_endpoint='https://my-aoai.openai.azure.com', azure_ad_token_provider=provider_fn)\n"
+        "kv = SecretClient(vault_url=VAULT, credential=cred)\n"
+        "kv_bad = SecretClient(vault_url='not_a_valid_host!', credential=cred)\n"
+        "kv_none = SecretClient(credential=cred)\n"
+        "env_cred = EnvironmentCredential(authority='not-a-url')\n"
+        "env_cred.get_token('https://management.azure.com/.default')\n"
+        "get_bearer_token_provider(not_a_cred, 'https://graph.microsoft.com/.default')\n"
+    )
+    document = scanned(tmp_path, code)
+    sent_pairs = set(sent(document))
+    assert ("env:.:AZURE_CLIENT_SECRET", "host:login.microsoftonline.us") in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://cognitiveservices.azure.com/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://my-aoai.openai.azure.com/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://var-kv.vault.azure.net/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:api://44444444-4444-4444-4444-444444444444/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://management.azure.com/.default",
+    ) in sent_pairs
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'import socket\nsocket.create_connection(("db.example.com", 5432))\n',
+        'from confluent_kafka import Producer\nProducer({"bootstrap.servers": "k.example.com:9092"})\n',
+    ],
+)
+def test_a_plain_connection_with_no_key_in_it_is_not_listed_as_unresolved(tmp_path, code):
+    document = scanned(tmp_path, code)
+
+    assert unresolved(document) == []
+
+
+def test_every_server_of_a_list_is_looked_at_for_a_key(tmp_path):
+    # A list of servers is no `(user, password)` pair: the first URL carries the key as much as
+    # the second, and a list of three is no more unresolved than one of two.
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        import nats
+        from pymongo import MongoClient
+
+        PLAIN = "nats://plain.example.com:4222"
+
+
+        async def connect():
+            first = f"nats://app:{os.environ['NATS_FIRST']}@a.example.com:4222"
+            await nats.connect(servers=[first, PLAIN])
+            await nats.connect(servers=(PLAIN, f"nats://app:{os.environ['NATS_SECOND']}@b.example.com"))
+            await nats.connect(servers=[PLAIN, f"nats://app:{os.environ['NATS_MIDDLE']}@c.example.com", PLAIN])
+            await nats.connect(servers=["nats://one.example.com", "nats://two.example.com"])
+
+
+        MongoClient([f"mongodb://app:{os.environ['MONGO_FIRST']}@m.example.com", "mongodb://n.example.com"])
+        """,
+    )
+
+    assert sent(document) == [
+        ("env:.:MONGO_FIRST", "provider:mongodb"),
+        ("env:.:NATS_FIRST", "provider:nats"),
+        ("env:.:NATS_MIDDLE", "provider:nats"),
+        ("env:.:NATS_SECOND", "provider:nats"),
+    ]
+    assert unresolved(document) == []
+
+
+def test_the_host_of_an_address_pair_is_not_a_key_sent(tmp_path):
+    # `address` takes one `(host, port)` pair, not a list of servers: its host is never a key.
+    document = scanned(
+        tmp_path,
+        """
+        import os
+        import socket
+
+
+        def go(port):
+            socket.create_connection((os.environ["DB_HOST"], port))
+        """,
+    )
+
+    assert sent(document) == []
+
+
+# --- Expressions that nest or refer to themselves without end -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import os\nX = 'a' + " + " + ".join(["y"] * 1000) + "\nk = os.environ['KEY']\n",
+        "import os\nX = 'a' + f" + "()" * 1000 + "\nk = os.environ['KEY']\n",
+        "import os\nX = 'a' + (" + "f()" + " + y" * 400 + ")\nk = os.environ['KEY']\n",
+        "import os\nfrom azure.identity import ClientSecretCredential\n"
+        "cred = ClientSecretCredential(tenant_id='11111111-1111-1111-1111-111111111111',"
+        " client_id='22222222-2222-2222-2222-222222222222', client_secret=os.environ['S'])\n"
+        "scopes = [scopes]\ncred.get_token(scopes)\n",
+        "import os\nfrom azure.identity import ClientSecretCredential\n"
+        "cred = ClientSecretCredential(tenant_id='11111111-1111-1111-1111-111111111111',"
+        " client_id='22222222-2222-2222-2222-222222222222', client_secret=os.environ['S'])\n"
+        "x = [y]\ny = [x]\ncred.get_token(x)\n",
+    ],
+)
+def test_expressions_without_a_bottom_do_not_stop_the_scan(tmp_path, code):
+    (tmp_path / "app.py").write_text(code, encoding="utf-8")
+    document = scan(str(tmp_path))
+
+    assert document["nodes"] is not None
+
+
+def test_a_long_concatenation_is_still_flattened_below_the_limit():
+    tree = python_reader.ast.parse("'a' + b + c + d", mode="eval").body
+    pieces = python_reader._flatten_string_expr(tree)
+    assert pieces is not None and pieces[0] == "a" and len(pieces) == 4
+
+
+def test_the_name_of_an_expression_is_found_through_calls():
+    def name(code: str) -> str:
+        return python_reader._expr_name(python_reader.ast.parse(code, mode="eval").body)
+
+    assert [name("a"), name("a.b()()"), name("a['k']()"), name("1")] == ["a", "b", "k", ""]
+
+
+def test_a_chain_of_names_bound_many_times_is_traced_in_linear_work(tmp_path, monkeypatch):
+    names = "abcdefg"
+    lines = ["import os", "from openai import OpenAI", 'a = os.environ["KEY"]']
+    for previous, name in itertools.pairwise(names):
+        lines += [f"{name} = {previous}"] * 10
+    lines.append(f"client = OpenAI(api_key={names[-1]})")
+    (tmp_path / "app.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    calls = 0
+    original = python_reader._follow_all
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(python_reader, "_follow_all", counting)
+    document = scan(str(tmp_path))
+
+    assert node_ids(document, "env") == ["env:.:KEY"]
+    assert calls < 1000, f"{calls} traces"

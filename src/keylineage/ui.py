@@ -12,9 +12,16 @@ What the page adds to the graph is worked out here, in Python, and put beside it
 - **What repositories share** (`overlap.shared`), for the page to keep to the ones a person ticks:
   the same store entry, the same credential under different entries, the same name bound
   differently, and calls between them.
-- **Rotation commands.** For each store entry a recipe can write to, the `keylineage rotate plan`
-  command for it, with what the graph cannot know left as `<PLACEHOLDERS>`. The page shows them to
-  copy. It runs nothing: a plan is made, read and approved in the terminal.
+- **Rotation & cleanup commands.** For each writable store entry, the `keylineage rotate plan`
+  command; for each dead candidate or unused binding, the `keylineage clean plan` or
+  `keylineage clean bindings` command; and for every node, one-click copyable `keylineage explain`
+  and (for store entries) `keylineage who-uses` commands, with what the graph cannot know left as
+  `<PLACEHOLDERS>`. The page shows them to copy. It runs nothing: a plan is made, read and
+  approved in the terminal.
+- **Investigation overlays.** Path-pickView subgraph search (`From` -> `To` with glob wildcards),
+  per-node delete/rotate blast-radius simulation, and optional diff overlays
+  (`keylineage ui --diff base.json head.json`) highlighting added/removed nodes, edges, and
+  opened/closed findings.
 """
 
 from __future__ import annotations
@@ -25,8 +32,11 @@ import re
 import shlex
 from collections.abc import Iterable
 
-from .audit import findings
+from . import aws_probe, azure_probe, vault_probe
+from . import clean as clean_module
+from .audit import _Index, findings
 from .copies import Sent
+from .diff import overlay as diff_overlay
 from .model import bounded, ends_as_key, may_embed_key, says_key
 from .naming.check import evaluate as naming_evaluate
 from .naming.check import secret_proof
@@ -131,6 +141,7 @@ _TEMPLATE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="generator" content="keylineage">
 <title>__TITLE__</title>
 <style>
@@ -152,13 +163,34 @@ body { background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -app
 header { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; padding: 12px 20px 10px; border-bottom: 1px solid var(--line); }
 h1 { font-size: 17px; margin: 0; font-weight: 650; }
 #counts { color: var(--muted); }
-.controls { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+.controls { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: var(--muted); cursor: pointer; }
 .toggle[hidden] { display: none; }
 .toggle:has(input:disabled) { opacity: .65; cursor: default; }
 select { max-width: 260px; }
 select, input[type=search] { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit; }
 input[type=search] { min-width: 220px; }
+.action-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 4px; }
+button.action-btn { font: 12px system-ui, sans-serif; padding: 4px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); cursor: pointer; }
+button.action-btn:hover, button.action-btn:focus-visible { border-color: var(--accent); color: var(--accent); }
+button.action-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+button.action-btn.danger.active { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); font-weight: 600; }
+button.action-btn.warn.active { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); font-weight: 600; }
+button.action-btn.primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+button.action-btn.primary:hover { opacity: .92; color: #ffffff; }
+.path-fields { display: flex; flex-direction: column; gap: 6px; min-width: 300px; }
+.path-fields label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); white-space: normal; }
+.path-fields input[type=search] { min-width: 0; width: 100%; }
+.path-active > summary { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.cmd-box { margin: 8px 0; }
+.cmd-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 2px; }
+.cmd-label { font-size: 12px; font-weight: 600; color: var(--muted); }
+.blast-card { border-radius: 8px; padding: 10px 12px; margin: 10px 0; border: 1px solid var(--bad); background: var(--bad-soft); }
+.blast-card.rotate, .blast-card.caution { border-color: var(--warn); background: var(--warn-soft); }
+.blast-card.safe { border-color: var(--ok); background: var(--ok-soft); }
+.blast-stats { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.stat-pill { font-size: 11.5px; padding: 2px 7px; border-radius: 9px; background: var(--panel); border: 1px solid var(--line); color: var(--ink); font-weight: 600; }
+.diff-banner { border-radius: 8px; padding: 8px 10px; margin: 0 0 12px; border: 1px solid var(--accent); background: var(--accent-soft); }
 main { flex: 1; display: flex; min-height: 0; }
 #canvas { flex: 1; overflow: auto; padding: 8px 12px 24px; }
 aside { width: 440px; max-width: 48vw; border-left: 1px solid var(--line); background: var(--panel); overflow: auto; padding: 16px 18px 28px; }
@@ -207,6 +239,16 @@ svg { display: block; }
 .node.gap rect { stroke: var(--warn); fill: var(--warn-soft); }
 .node.on rect { stroke: var(--accent); stroke-width: 2; fill: var(--accent-soft); }
 .node.shared rect { stroke: var(--accent); stroke-width: 2.5; stroke-dasharray: 5 2; }
+.node.path-from rect { stroke: var(--accent); stroke-width: 2.2; fill: var(--accent-soft); }
+.node.path-to rect { stroke: var(--ok); stroke-width: 2.2; fill: var(--ok-soft); }
+.node.diff-added rect { stroke: var(--ok); stroke-width: 2; fill: var(--ok-soft); }
+.node.diff-removed rect { stroke: var(--bad); stroke-width: 1.8; stroke-dasharray: 4 3; fill: var(--bad-soft); }
+.node.diff-removed { opacity: .82; }
+.node.diff-changed rect { stroke: var(--accent); stroke-width: 1.8; }
+.node.blast-target rect { stroke: var(--bad); stroke-width: 2.8; fill: var(--bad-soft); }
+.node.blast-hit rect { stroke: var(--bad); stroke-width: 2; fill: var(--bad-soft); }
+.node.blast-copy rect { stroke: var(--warn); stroke-width: 2; fill: var(--warn-soft); }
+.node.blast-maybe rect { stroke: var(--warn); stroke-width: 1.6; stroke-dasharray: 4 2; fill: var(--warn-soft); }
 details.picker { position: relative; }
 details.picker > summary { list-style: none; cursor: pointer; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 details.picker .choices { position: absolute; right: 0; z-index: 5; margin-top: 4px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); min-width: 260px; max-height: 60vh; overflow: auto; }
@@ -216,7 +258,12 @@ details.picker label { display: block; padding: 2px 0; white-space: nowrap; }
 .edge { fill: none; stroke: var(--edge); stroke-width: 1.2; }
 .edge.derived { stroke: var(--derived); stroke-dasharray: 3 3; }
 .edge.on { stroke: var(--accent); stroke-width: 2; }
+.edge.diff-added { stroke: var(--ok); stroke-width: 2; }
+.edge.diff-removed { stroke: var(--bad); stroke-width: 1.8; stroke-dasharray: 5 3; }
+.edge.blast-edge { stroke: var(--bad); stroke-width: 2.2; }
+.edge.blast-copy-edge { stroke: var(--warn); stroke-width: 2; stroke-dasharray: 5 2; }
 svg.picking .node:not(.on), svg.picking .edge:not(.on) { opacity: .22; }
+svg.blasting .node:not(.blast-target):not(.blast-hit):not(.blast-copy):not(.blast-maybe), svg.blasting .edge:not(.blast-edge):not(.blast-copy-edge) { opacity: .16; }
 svg.searching .node:not(.hit) { opacity: .22; }
 </style>
 </head>
@@ -227,9 +274,13 @@ svg.searching .node:not(.hit) { opacity: .22; }
   <div class="controls">
     <label class="toggle" id="config-in-secrets-wrap" hidden><input id="show-config-in-secrets" type="checkbox"><span id="config-in-secrets-label"></span></label>
     <label class="toggle" id="non-secret-wrap" hidden><input id="show-non-secrets" type="checkbox"><span id="non-secret-label"></span></label>
+    <label class="toggle" id="unlinked-wrap" hidden><input id="show-unlinked" type="checkbox"><span id="unlinked-label"></span></label>
+    <label class="toggle" title="A pick lays out only what it leads to and what leads to it"><input id="focus-pick" type="checkbox" checked><span>Focus the pick</span></label>
+    <select id="diff-mode" aria-label="Diff overlay" hidden></select>
     <details id="repositories" class="picker" hidden><summary id="chosen"></summary><div class="choices"><button id="compare-all" class="link" type="button">Compare all</button> &middot; <button id="clear-repos" class="link" type="button">Clear</button><fieldset id="repository-list"><legend>Tick one to see it alone, or more to see what they share</legend></fieldset></div></details>
     <select id="naming" aria-label="Key naming" hidden></select>
-    <input id="search" type="search" placeholder="Find a name" aria-label="Find a name">
+    <details id="path-filter" class="picker"><summary id="path-summary">Path filter</summary><div class="choices path-fields"><label>From<input id="path-from" type="search" placeholder="e.g. service-a or file:*"></label><label>To<input id="path-to" type="search" placeholder="e.g. aws-sm:prod/*"></label><span class="caveat">Isolates the subgraph between From and To (supports * and ? globs, repo names, labels, or node ids).</span><div class="action-row"><button id="path-apply" class="action-btn primary" type="button">Show subgraph</button><button id="path-clear" class="action-btn" type="button">Clear</button></div></div></details>
+    <input id="search" type="search" placeholder="Find a name or A -> B" aria-label="Find a name or A -> B">
   </div>
 </header>
 <main>
@@ -240,11 +291,20 @@ svg.searching .node:not(.hit) { opacity: .22; }
 <script>
 "use strict";
 const DATA = JSON.parse(document.getElementById("graph").textContent);
-const graph = DATA.graph || {}, audits = DATA.audits || {}, rotations = DATA.rotations || {}, notOffered = DATA.not_offered || {}, naming = DATA.naming || null, who = DATA.who || {};
-const SHARED = DATA.shared || null;
-const allNodes = graph.nodes || [], allEdges = graph.edges || [], gaps = graph.gaps || [];
+const graph = DATA.graph || {}, audits = DATA.audits || {}, rotations = DATA.rotations || {}, notOffered = DATA.not_offered || {}, cleanPlans = DATA.clean || {}, naming = DATA.naming || null, who = DATA.who || {};
+const SHARED = DATA.shared || null, DIFF = DATA.diff || null;
+const graphNodes = graph.nodes || [], graphEdges = graph.edges || [];
+const allNodes = DIFF ? [...graphNodes, ...(DIFF.removed_nodes || [])] : graphNodes;
+const allEdges = DIFF ? [...graphEdges, ...(DIFF.removed_edges || [])] : graphEdges;
+const gaps = graph.gaps || [];
 const unresolved = graph.unresolved || [], notes = graph.notes || [];
-const repositories = (graph.repositories || []).slice().sort((a, b) => b.length - a.length);
+const diffAddedNodes = new Set(DIFF ? DIFF.added_nodes || [] : []);
+const diffRemovedNodes = new Set(DIFF ? (DIFF.removed_nodes || []).map((n) => n.id) : []);
+const diffChangedNodes = new Set(DIFF ? DIFF.changed_nodes || [] : []);
+const edgeKey = (edge) => edge.kind + "\\u0000" + edge.src + "\\u0000" + edge.dst;
+const diffAddedEdgeKeys = new Set(DIFF ? (DIFF.added_edges || []).map((e) => e[0] + "\\u0000" + e[1] + "\\u0000" + e[2]) : []);
+const diffRemovedEdgeKeys = new Set(DIFF ? (DIFF.removed_edges || []).map((e) => edgeKey(e)) : []);
+const repositories = [...new Set([...(graph.repositories || []), ...((DIFF && DIFF.base_repositories) || [])])].sort((a, b) => b.length - a.length);
 const TEMPLATE_EXT = /\\.(?:template|tmpl|tpl|ctmpl|gotmpl|gtpl|j2|jinja|jinja2|hbs|erb)$/i;
 function isTemplatedConfig(node) {
   return node.kind === "file" && TEMPLATE_EXT.test((node.attrs || {}).path || node.id || "");
@@ -258,8 +318,8 @@ const COLUMNS = [
   ["Read at runtime", ["runtime-reader"]],
   ["The developer's shell", ["shell-env"]],
   ["Credentials", ["credential"]],
-  ["Sent to", ["provider", "host", "action", "mcp-server"]],
-  ["Endpoints", ["endpoint", "operation", "pinecone-index"]],
+  ["Sent to", ["provider", "host", "action", "mcp-server", "entra-app", "azure-permission"]],
+  ["Endpoints", ["endpoint", "operation", "pinecone-index", "azure-scope"]],
 ];
 // Files a name is set in that read, name and call nothing: they stand among the readers, and are not one.
 const doers = new Set(allEdges.filter((edge) => edge.kind !== "set-in").map((edge) => edge.src));
@@ -267,6 +327,7 @@ const setters = new Set(allEdges.filter((edge) => edge.kind === "set-in" && !doe
 // What reads or sets a name: with the non-secrets hidden, one left with no link to anything shown is hidden with them.
 const readers = new Set(allNodes.filter((node) => ["workload", "nomad-task", "file", "route"].includes(node.kind)).map((node) => node.id));
 const DERIVED = new Set(["part-of", "in-scope", "in-mount", "in-secret", "in-store"]);
+const HELD = new Set(COLUMNS.filter(([title]) => title === "Stores" || title === "Kubernetes Secrets").flatMap(([, kinds]) => kinds));
 const GAP = 48, ROW = 30, TOP = 44, BOX = 22, LEFT = 12;
 const SVG = "http://www.w3.org/2000/svg";
 
@@ -316,6 +377,9 @@ function label(node) {
     return prov && call ? prov + ": " + call : prov || call || node.id;
   }
   if (node.kind === "pinecone-index") return "pinecone index " + (a.host || a.name || "");
+  if (node.kind === "entra-app") return a.display_name || a.app_id || node.id;
+  if (node.kind === "azure-scope") return a.scope || node.id;
+  if (node.kind === "azure-permission") return (a.auth_kind ? a.auth_kind + ": " : "") + (a.permission || "") + (a.resource ? " on " + a.resource : "");
   if (node.kind === "k8s-secret") return (a.name || "") + (a.key ? " \\u00b7 " + a.key : "") + unit(a.unit);
   if (node.kind === "databricks-scope") return (a.workspace ? a.workspace + " \\u00b7 " : "") + (a.scope || "") + (a.outcome === "readable" ? "" : " (" + (a.outcome || "not asked") + ")");
   if (node.kind === "credential") return a.label || node.id;
@@ -327,6 +391,119 @@ function label(node) {
 
 function short(text, limit) {
   return text.length > limit ? text.slice(0, limit - 1) + "\\u2026" : text;
+}
+
+// A box's label cut to fit. A unit in brackets at its end goes first: the box's tooltip and the panel still give it.
+// Then its end is kept, where a path's file or a Secret's key tells one box from the next, as far back as a `/` or a
+// ` \\u00b7 ` leaves six letters of its start; failing that, the cut is made in the middle.
+function fit(text, limit) {
+  if (text.length <= limit) return text;
+  const bare = text.replace(/ \\([^()]*\\)$/, "");
+  if (bare.length <= limit) return bare;
+  let tail = "";
+  for (const match of bare.matchAll(/\\/| \\u00b7 /g)) {
+    if (match.index > 0 && match.index < bare.length - 1 && bare.length - match.index <= limit - 7) { tail = bare.slice(match.index); break; }
+  }
+  if (tail) return bare.slice(0, limit - 1 - tail.length) + "\\u2026" + tail;
+  const head = Math.ceil((limit - 1) * 0.4);
+  return bare.slice(0, head) + "\\u2026" + bare.slice(bare.length - (limit - 1 - head));
+}
+
+// What links to anything by more than its container: a part linked keeps the scope, mount or Secret it is in.
+function linkedIds(edges) {
+  const linked = new Set(), up = [];
+  for (const edge of edges) {
+    if (edge.src === edge.dst) continue;
+    if (DERIVED.has(edge.kind)) up.push(edge);
+    else { linked.add(edge.src); linked.add(edge.dst); }
+  }
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const edge of up) if (linked.has(edge.src) && !linked.has(edge.dst)) { linked.add(edge.dst); grew = true; }
+  }
+  return linked;
+}
+
+function diffShows(id) {
+  return Boolean(DIFF) && diffMode !== "off" && (diffAddedNodes.has(id) || diffRemovedNodes.has(id) || diffChangedNodes.has(id));
+}
+
+// A link that passes a column passes it in a row of its own, kept free of boxes: one row a column for all the links
+// that leave one node, so they run as one line until they part.
+const viaId = (left, at) => "\\u0000via\\u0000" + left + "\\u0000" + at;
+
+// The row each node stands at, from the top of its column. Columns start in name order; then, sweeping left to right
+// and back, each node is moved toward the mean row of what it links to in other columns, so a link runs as level as
+// it can and links cross less. A column keeps a row between boxes, and what links nowhere is packed below the rest.
+// With several repositories shown each keeps together under its heading, in the order they had, and is packed.
+// Each column of `used` is left in its new order.
+function arrange(used, edges, headed) {
+  const row = new Map(), column = new Map(), near = new Map(), columns = used.map(([, members]) => [...members]);
+  columns.forEach((members, at) => members.forEach((node) => column.set(node.id, at)));
+  const link = (one, other) => {
+    for (const [a, b] of [[one, other], [other, one]]) {
+      if (!near.has(a)) near.set(a, new Set());
+      near.get(a).add(b);
+    }
+  };
+  for (const edge of edges) {
+    if (!column.has(edge.src) || !column.has(edge.dst) || column.get(edge.src) === column.get(edge.dst)) continue;
+    const [left, right] = column.get(edge.src) < column.get(edge.dst) ? [edge.src, edge.dst] : [edge.dst, edge.src];
+    let previous = left;
+    for (let at = column.get(left) + 1; at < column.get(right); at += 1) {
+      const id = viaId(left, at);
+      if (!column.has(id)) { column.set(id, at); columns[at].push({ id, via: left }); }
+      link(previous, id);
+      previous = id;
+    }
+    link(previous, right);
+  }
+  columns.forEach((members) => members.forEach((node, index) => row.set(node.id, index)));
+  const group = (node) => headed ? repositoryOf(node.via ? byId.get(node.via) : node) || "\\uffff" : "";
+  const place = (members, want) => {
+    if (headed) {
+      let at = 0, previous = null;
+      for (const node of members) {
+        if (group(node) !== previous) { at += 0.8; previous = group(node); }
+        row.set(node.id, at);
+        at += 1;
+      }
+      return;
+    }
+    // Least squares under the rule of one row apart, by pooling neighbours that would stand too close (isotonic regression).
+    const linkedOnes = members.filter((node) => near.has(node.id)), pools = [];
+    linkedOnes.forEach((node, index) => {
+      pools.push({ sum: want.get(node.id) - index, count: 1 });
+      while (pools.length > 1 && pools[pools.length - 2].sum / pools[pools.length - 2].count >= pools[pools.length - 1].sum / pools[pools.length - 1].count) {
+        const top = pools.pop();
+        pools[pools.length - 1].sum += top.sum;
+        pools[pools.length - 1].count += top.count;
+      }
+    });
+    let index = 0;
+    for (const pool of pools) {
+      const at = Math.max(0, pool.sum / pool.count);
+      for (let one = 0; one < pool.count; one += 1, index += 1) row.set(linkedOnes[index].id, at + index);
+    }
+    let at = linkedOnes.length ? row.get(linkedOnes[linkedOnes.length - 1].id) + 1 : 0;
+    for (const node of members) if (!near.has(node.id)) row.set(node.id, at++);
+  };
+  for (let pass = 0; pass < 8; pass += 1) {
+    const order = used.map((_, at) => at);
+    if (pass % 2) order.reverse();
+    for (const at of order) {
+      const members = columns[at], want = new Map(), was = new Map(members.map((node, index) => [node.id, index]));
+      for (const node of members) {
+        const others = [...(near.get(node.id) || [])];
+        want.set(node.id, others.length ? others.reduce((sum, other) => sum + row.get(other), 0) / others.length : row.get(node.id));
+      }
+      members.sort((a, b) => group(a).localeCompare(group(b)) || (near.has(a.id) ? 0 : 1) - (near.has(b.id) ? 0 : 1)
+        || (near.has(a.id) ? want.get(a.id) - want.get(b.id) : 0) || was.get(a.id) - was.get(b.id));
+      place(members, want);
+    }
+  }
+  used.forEach((entry, at) => { entry[1] = columns[at].filter((node) => !node.via); });
+  return row;
 }
 
 const byId = new Map(allNodes.map((node) => [node.id, node]));
@@ -384,13 +561,82 @@ function shown(chosen) {
 
 const canvas = document.getElementById("canvas"), side = document.getElementById("side");
 const picker = document.getElementById("repositories"), chosenSummary = document.getElementById("chosen"), repositoryList = document.getElementById("repository-list"), namingFilter = document.getElementById("naming");
+const diffSelect = document.getElementById("diff-mode");
+const pathFilterEl = document.getElementById("path-filter"), pathSummaryEl = document.getElementById("path-summary"), pathFromEl = document.getElementById("path-from"), pathToEl = document.getElementById("path-to");
+const pathApplyEl = document.getElementById("path-apply"), pathClearEl = document.getElementById("path-clear");
 const nonSecretWrap = document.getElementById("non-secret-wrap"), showNonSecretsBox = document.getElementById("show-non-secrets"), nonSecretLabel = document.getElementById("non-secret-label");
+const unlinkedWrap = document.getElementById("unlinked-wrap"), showUnlinkedBox = document.getElementById("show-unlinked"), unlinkedLabel = document.getElementById("unlinked-label");
+const focusPickBox = document.getElementById("focus-pick");
+let showUnlinked = false, focusPick = true, pickView = null, viewIds = new Set();
 const configInSecretsWrap = document.getElementById("config-in-secrets-wrap"), showConfigInSecretsBox = document.getElementById("show-config-in-secrets"), configInSecretsLabel = document.getElementById("config-in-secrets-label");
 let svg, nodeShapes = new Map(), edgeShapes = [], outOf = new Map(), into = new Map(), carrying = new Map(), current = "", namingMode = "", showNonSecrets = false, showConfigInSecrets = false, goneWithNonSecrets = new Set();
+let diffMode = DIFF ? "all" : "off";
+let pathFrom = "", pathTo = "", searchPathFrom = "", searchPathTo = "", lastPathResult = null;
+let selectedId = "", blastState = null;
 // The repositories ticked: none is all of them, one is that one alone (`current`), more is a comparison.
 let chosen = [], onlyShared = false;
 const comparing = () => chosen.length >= 2;
 const ownName = (repository) => repository === "." ? "the tree's top (.)" : last(repository);
+
+function populateDiffFilter() {
+  if (!DIFF || !diffSelect) return;
+  const s = DIFF.summary || {};
+  diffSelect.replaceChildren(
+    make("option", { value: "all" }, "Diff overlay: all (+" + (s.nodes_added || 0) + "/-" + (s.nodes_removed || 0) + ")"),
+    make("option", { value: "changes" }, "Only changes (" + diffChangedNodes.size + ")"),
+    make("option", { value: "added" }, "Added only (+" + (s.nodes_added || 0) + ")"),
+    make("option", { value: "removed" }, "Removed only (-" + (s.nodes_removed || 0) + ")"),
+    make("option", { value: "off" }, "Hide diff overlay")
+  );
+  diffSelect.value = diffMode;
+  diffSelect.hidden = false;
+}
+if (DIFF && diffSelect) {
+  populateDiffFilter();
+  diffSelect.addEventListener("change", () => { diffMode = diffSelect.value; draw(); if (selectedId) pick(selectedId, Boolean(blastState)); else overview(); });
+}
+
+function updatePathSummary() {
+  if (!pathFilterEl || !pathSummaryEl) return;
+  const from = pathFrom || searchPathFrom, to = pathTo || searchPathTo;
+  const active = Boolean(from || to);
+  pathFilterEl.classList.toggle("path-active", active);
+  if (from && to) pathSummaryEl.textContent = "Path: " + short(from, 16) + " -> " + short(to, 16);
+  else if (from) pathSummaryEl.textContent = "Subgraph: " + short(from, 22);
+  else if (to) pathSummaryEl.textContent = "Subgraph: " + short(to, 22);
+  else pathSummaryEl.textContent = "Path filter";
+}
+function setPathFilter(from, to, closePicker) {
+  pathFrom = (from || "").trim();
+  pathTo = (to || "").trim();
+  if (pathFromEl) pathFromEl.value = pathFrom;
+  if (pathToEl) pathToEl.value = pathTo;
+  if (closePicker && pathFilterEl) pathFilterEl.open = false;
+  updatePathSummary();
+  draw();
+}
+function clearPathFilter(redraw) {
+  searchPathFrom = ""; searchPathTo = "";
+  const sEl = document.getElementById("search");
+  if (sEl && /->/.test(sEl.value)) sEl.value = "";
+  pathFrom = ""; pathTo = "";
+  if (pathFromEl) pathFromEl.value = "";
+  if (pathToEl) pathToEl.value = "";
+  if (pathFilterEl) pathFilterEl.open = false;
+  updatePathSummary();
+  if (redraw !== false) draw();
+}
+if (pathApplyEl) {
+  pathApplyEl.addEventListener("click", () => setPathFilter(pathFromEl ? pathFromEl.value : "", pathToEl ? pathToEl.value : "", true));
+}
+if (pathClearEl) {
+  pathClearEl.addEventListener("click", () => clearPathFilter(true));
+}
+for (const input of [pathFromEl, pathToEl]) {
+  if (input) input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); setPathFilter(pathFromEl ? pathFromEl.value : "", pathToEl ? pathToEl.value : "", true); }
+  });
+}
 
 const STORE_NON_SECRET_KINDS = new Set([
   "vault", "aws-secretsmanager", "aws-ssm", "azure-keyvault", "databricks",
@@ -439,6 +685,8 @@ function updateNonSecretControls(baseKeep) {
 }
 showNonSecretsBox.addEventListener("change", () => { showNonSecrets = showNonSecretsBox.checked; draw(); overview(); });
 showConfigInSecretsBox.addEventListener("change", () => { showConfigInSecrets = showConfigInSecretsBox.checked; draw(); overview(); });
+if (showUnlinkedBox) showUnlinkedBox.addEventListener("change", () => { showUnlinked = showUnlinkedBox.checked; draw(); if (selectedId) pick(selectedId, Boolean(blastState)); });
+if (focusPickBox) focusPickBox.addEventListener("change", () => { focusPick = focusPickBox.checked; draw(); if (selectedId) pick(selectedId, Boolean(blastState)); });
 
 const NAMING_LABELS = {
   rename: "Ready to rename",
@@ -573,10 +821,357 @@ function onlyWhatTheyShare(baseKeep, found) {
   return new Set([...keep].filter((id) => baseKeep.has(id)));
 }
 
+function shellQuote(text) {
+  const s = String(text || "");
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s)) return s;
+  return "'" + s.replace(/'/g, "'\\\\''") + "'";
+}
+
+function matchesPattern(node, rawPattern) {
+  const p = (rawPattern || "").trim().toLowerCase();
+  if (!p || !node) return false;
+  const own = repositoryOf(node);
+  const candidates = [node.id, label(node), own, own ? last(own) : ""].filter(Boolean).map((s) => String(s).toLowerCase());
+  if (p.includes("*") || p.includes("?")) {
+    const escaped = p.replace(/[.^$+()[\\]{}|\\\\]/g, "\\\\$&").replace(/\\*/g, ".*").replace(/\\?/g, ".");
+    const re = new RegExp("^" + escaped + "$");
+    return candidates.some((c) => re.test(c));
+  }
+  return candidates.some((c) => c.includes(p));
+}
+
+function edgeHiddenByDiff(edge) {
+  if (!DIFF) return false;
+  const k = edgeKey(edge);
+  if (diffMode === "off" || diffMode === "added") return diffRemovedEdgeKeys.has(k);
+  if (diffMode === "removed") return diffAddedEdgeKeys.has(k);
+  return false;
+}
+
+function pathSubgraph(baseKeep, fromPattern, toPattern) {
+  const fromHits = new Set(), toHits = new Set();
+  for (const id of baseKeep) {
+    const node = byId.get(id);
+    if (!node) continue;
+    if (fromPattern && matchesPattern(node, fromPattern)) fromHits.add(id);
+    if (toPattern && matchesPattern(node, toPattern)) toHits.add(id);
+  }
+  const activeEdges = allEdges.filter((edge) => baseKeep.has(edge.src) && baseKeep.has(edge.dst) && !edgeHiddenByDiff(edge));
+  // Single-sided pattern: isolate everything connected to matching seeds via reach semantics.
+  if (!fromPattern || !toPattern) {
+    const seeds = fromPattern ? fromHits : toHits;
+    const kept = new Set(seeds);
+    if (!seeds.size) return { keep: kept, fromHits, toHits, mode: "around" };
+    const outTmp = new Map(), inTmp = new Map(), carryTmp = new Map();
+    for (const edge of activeEdges) {
+      if (!outTmp.has(edge.src)) outTmp.set(edge.src, []);
+      if (!inTmp.has(edge.dst)) inTmp.set(edge.dst, []);
+      outTmp.get(edge.src).push(edge);
+      inTmp.get(edge.dst).push(edge);
+      const key = edge.kind === "calls" && (edge.attrs || {}).key;
+      if (key && baseKeep.has(key)) {
+        if (!carryTmp.has(key)) carryTmp.set(key, []);
+        carryTmp.get(key).push(edge);
+      }
+    }
+    const prevOut = outOf, prevIn = into, prevCarry = carrying;
+    outOf = outTmp; into = inTmp; carrying = carryTmp;
+    for (const seed of seeds) {
+      const [a] = reach(seed, outOf, "dst"), [b] = reach(seed, into, "src");
+      for (const n of a) kept.add(n);
+      for (const n of b) kept.add(n);
+    }
+    outOf = prevOut; into = prevIn; carrying = prevCarry;
+    return { keep: kept, fromHits, toHits, mode: "around" };
+  }
+  // Two-sided pattern: exact union of all simple paths between fromHits and toHits using
+  // Tarjan's biconnected components with leaf and sink boundary splitting (no fan-out through
+  // shared files/routes/workloads or shared providers/operations).
+  const kept = new Set();
+  for (const id of fromHits) if (toHits.has(id)) kept.add(id);
+  if (!fromHits.size || !toHits.size) return { keep: kept, fromHits, toHits, mode: "between" };
+  const SUPER_S = "\\u0000S", SUPER_T = "\\u0000T";
+  const adj = new Map([[SUPER_S, []], [SUPER_T, []]]);
+  const realOf = new Map();
+  const seenEdge = new Set();
+  const addAdj = (a, b) => {
+    if (a === b) return;
+    const k = a < b ? a + "\\u0001" + b : b + "\\u0001" + a;
+    if (seenEdge.has(k)) return;
+    seenEdge.add(k);
+    if (!adj.has(a)) adj.set(a, []);
+    if (!adj.has(b)) adj.set(b, []);
+    adj.get(a).push(b);
+    adj.get(b).push(a);
+  };
+  // Put SUPER_T first in SUPER_S's neighbors so (SUPER_S, SUPER_T) is always the first tree edge.
+  addAdj(SUPER_S, SUPER_T);
+  const isEndpoint = (id) => fromHits.has(id) || toHits.has(id);
+  const servedEndpoints = new Set(activeEdges.filter((e) => e.kind === "served-by").map((e) => e.src));
+  const onTargetsOf = new Map();
+  for (const edge of activeEdges) {
+    if (edge.kind === "on") {
+      if (!onTargetsOf.has(edge.src)) onTargetsOf.set(edge.src, []);
+      onTargetsOf.get(edge.src).push(edge.dst);
+    }
+  }
+  const isBoundary = (id) => {
+    const k = (byId.get(id) || {}).kind;
+    return LEAF_KINDS.has(k) || (SINK_KINDS.has(k) && !servedEndpoints.has(id));
+  };
+  const links = [];
+  for (const edge of activeEdges) {
+    if (CONTAINER_EDGES.has(edge.kind) && !isEndpoint(edge.src) && !isEndpoint(edge.dst)) continue;
+    links.push([edge.src, edge.dst, edge.kind]);
+    const key = edge.kind === "calls" && (edge.attrs || {}).key;
+    if (key && baseKeep.has(key)) links.push([edge.src, key, "call-key"]);
+  }
+  for (const id of baseKeep) {
+    if (isBoundary(id)) continue;
+    realOf.set(id, id);
+    if (fromHits.has(id)) addAdj(SUPER_S, id);
+    if (toHits.has(id)) addAdj(SUPER_T, id);
+  }
+  for (const [u, v, kind] of links) {
+    // Intermediate operation/endpoint -> `on` -> provider/host when the provider/host itself is an endpoint:
+    // split per caller so callers reach the endpoint provider without bouncing into each other.
+    if ((kind === "sent-to" || kind === "calls") && isBoundary(v) && !isEndpoint(v)) {
+      const targets = (onTargetsOf.get(v) || []).filter((t) => isEndpoint(t));
+      if (targets.length && (!isBoundary(u) || isEndpoint(u))) {
+        const vu = isBoundary(u) ? "\\u0002" + u + "\\u0003" + v : u;
+        if (isBoundary(u)) {
+          realOf.set(vu, u);
+          if (fromHits.has(u)) addAdj(SUPER_S, vu);
+          if (toHits.has(u)) addAdj(SUPER_T, vu);
+        }
+        for (const t of targets) {
+          const vOp = "\\u0004" + v + "\\u0003" + u + "\\u0003" + t;
+          const vProv = "\\u0002" + t + "\\u0003" + v + "\\u0003" + u;
+          realOf.set(vOp, v);
+          realOf.set(vProv, t);
+          if (fromHits.has(t)) addAdj(SUPER_S, vProv);
+          if (toHits.has(t)) addAdj(SUPER_T, vProv);
+          addAdj(vu, vOp);
+          addAdj(vOp, vProv);
+        }
+      }
+      continue;
+    }
+    const uBound = isBoundary(u), vBound = isBoundary(v);
+    if ((uBound && !isEndpoint(u)) || (vBound && !isEndpoint(v))) continue;
+    const vu = uBound ? "\\u0002" + u + "\\u0003" + v : u;
+    const vv = vBound ? "\\u0002" + v + "\\u0003" + u : v;
+    if (uBound) {
+      realOf.set(vu, u);
+      if (fromHits.has(u)) addAdj(SUPER_S, vu);
+      if (toHits.has(u)) addAdj(SUPER_T, vu);
+    }
+    if (vBound) {
+      realOf.set(vv, v);
+      if (fromHits.has(v)) addAdj(SUPER_S, vv);
+      if (toHits.has(v)) addAdj(SUPER_T, vv);
+    }
+    addAdj(vu, vv);
+  }
+  // Iterative Tarjan's biconnected components from SUPER_S.
+  const disc = new Map(), low = new Map();
+  let timer = 0;
+  const edgeStack = [];
+  const callStack = [{ u: SUPER_S, parent: null, idx: 0 }];
+  disc.set(SUPER_S, 0); low.set(SUPER_S, 0); timer = 1;
+  while (callStack.length) {
+    const frame = callStack[callStack.length - 1];
+    const neighbors = adj.get(frame.u) || [];
+    if (frame.idx < neighbors.length) {
+      const v = neighbors[frame.idx++];
+      if (v === frame.parent) continue;
+      if (!disc.has(v)) {
+        disc.set(v, timer); low.set(v, timer); timer += 1;
+        edgeStack.push([frame.u, v]);
+        callStack.push({ u: v, parent: frame.u, idx: 0 });
+      } else if (disc.get(v) < disc.get(frame.u)) {
+        edgeStack.push([frame.u, v]);
+        if (disc.get(v) < low.get(frame.u)) low.set(frame.u, disc.get(v));
+      }
+    } else {
+      callStack.pop();
+      if (frame.parent !== null) {
+        const p = frame.parent, u = frame.u;
+        if (low.get(u) < low.get(p)) low.set(p, low.get(u));
+        if (low.get(u) >= disc.get(p)) {
+          const comp = [];
+          let hasClosing = false;
+          while (edgeStack.length) {
+            const pair = edgeStack.pop();
+            comp.push(pair);
+            if ((pair[0] === SUPER_S && pair[1] === SUPER_T) || (pair[0] === SUPER_T && pair[1] === SUPER_S)) hasClosing = true;
+            if (pair[0] === p && pair[1] === u) break;
+          }
+          if (hasClosing && comp.length > 1) {
+            for (const [a, b] of comp) {
+              if (realOf.has(a)) kept.add(realOf.get(a));
+              if (realOf.has(b)) kept.add(realOf.get(b));
+            }
+          }
+        }
+      }
+    }
+  }
+  // Keep endpoints of `calls` edges when a route and its carried key are both kept via the virtual call link.
+  for (const edge of activeEdges) {
+    const key = edge.kind === "calls" && (edge.attrs || {}).key;
+    if (key && kept.has(edge.src) && kept.has(key)) kept.add(edge.dst);
+  }
+  return { keep: kept, fromHits, toHits, mode: "between" };
+}
+
+function narrowKeep(keep) {
+  if (DIFF) {
+    if (diffMode === "off") {
+      for (const id of diffRemovedNodes) keep.delete(id);
+    } else if (diffMode === "changes") {
+      for (const id of [...keep]) if (!diffChangedNodes.has(id)) keep.delete(id);
+    } else if (diffMode === "added") {
+      const addedScope = new Set(diffAddedNodes);
+      for (const e of DIFF.added_edges || []) { addedScope.add(e[1]); addedScope.add(e[2]); }
+      for (const id of [...keep]) if (!addedScope.has(id) || diffRemovedNodes.has(id)) keep.delete(id);
+    } else if (diffMode === "removed") {
+      const remScope = new Set(diffRemovedNodes);
+      for (const e of DIFF.removed_edges || []) { remScope.add(e.src); remScope.add(e.dst); }
+      for (const id of [...keep]) if (!remScope.has(id)) keep.delete(id);
+    }
+  }
+  const effFrom = pathFrom || searchPathFrom, effTo = pathTo || searchPathTo;
+  if (effFrom || effTo) {
+    lastPathResult = pathSubgraph(keep, effFrom, effTo);
+    for (const id of [...keep]) if (!lastPathResult.keep.has(id)) keep.delete(id);
+  } else {
+    lastPathResult = null;
+  }
+}
+
+function ownProp(obj, key) {
+  return obj && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+}
+
+function edgeInSet(edge, set) {
+  return edge.raw ? edge.raw.some((raw) => set.has(raw)) : set.has(edge);
+}
+
+// Route `sent-to` links visually through the code (`route` via `calls`, or `file` via evidence)
+// that actually sends the key, so keys flow Key -> Code -> Endpoint instead of jumping across the code column.
+function routeDisplayEdges(shownEdges, shownIds) {
+  const isCodeNode = (id) => {
+    const node = byId.get(id);
+    return Boolean(node && readers.has(id) && !isTemplatedConfig(node));
+  };
+  const fileByPath = new Map();
+  for (const id of shownIds) {
+    const node = byId.get(id);
+    if (!node || node.kind !== "file" || isTemplatedConfig(node)) continue;
+    const p = typeof (node.attrs || {}).path === "string" && node.attrs.path
+      ? node.attrs.path : (id.startsWith("file:") ? id.slice(5) : "");
+    if (p) fileByPath.set(p, id);
+  }
+  const codeKeyPairs = new Map(); // codeId -> Set(keyId)
+  const addPair = (codeId, keyId) => {
+    let set = codeKeyPairs.get(codeId);
+    if (!set) { set = new Set(); codeKeyPairs.set(codeId, set); }
+    set.add(keyId);
+  };
+  const hasPair = (codeId, keyId) => Boolean(codeKeyPairs.has(codeId) && codeKeyPairs.get(codeId).has(keyId));
+  for (const edge of shownEdges) {
+    if ((edge.kind === "reads" || edge.kind === "sets" || edge.kind === "mentions") && isCodeNode(edge.src)) {
+      addPair(edge.src, edge.dst);
+    } else if (edge.kind === "set-in" && isCodeNode(edge.dst)) {
+      addPair(edge.dst, edge.src);
+    }
+  }
+  // Map key -> (dst -> { all: bool, files: Set(file), sites: Map(file, Set(line)) }) for connected `calls` edges.
+  const callsByKeyDst = new Map();
+  for (const edge of shownEdges) {
+    if (edge.kind !== "calls") continue;
+    const key = typeof (edge.attrs || {}).key === "string" ? edge.attrs.key : "";
+    if (!key || !hasPair(edge.src, key)) continue;
+    let byDst = callsByKeyDst.get(key);
+    if (!byDst) { byDst = new Map(); callsByKeyDst.set(key, byDst); }
+    let cov = byDst.get(edge.dst);
+    if (!cov) { cov = { all: false, files: new Set(), sites: new Map() }; byDst.set(edge.dst, cov); }
+    const evs = Array.isArray(edge.evidence) ? edge.evidence : [];
+    if (!evs.length) { cov.all = true; continue; }
+    for (const ev of evs) {
+      if (!ev || typeof ev.file !== "string" || !ev.file) continue;
+      if (typeof ev.line === "number" && ev.line > 0) {
+        let lines = cov.sites.get(ev.file);
+        if (!lines) { lines = new Set(); cov.sites.set(ev.file, lines); }
+        lines.add(ev.line);
+      } else {
+        cov.files.add(ev.file);
+      }
+    }
+  }
+  const isCoveredByCall = (cov, file, line) => {
+    if (!cov) return false;
+    if (cov.all) return true;
+    if (!file) return false;
+    if (cov.files.has(file)) return true;
+    const lines = cov.sites.get(file);
+    if (!lines) return false;
+    return typeof line === "number" && line > 0 ? lines.has(line) : lines.size > 0;
+  };
+  const out = [];
+  const routedMap = new Map(); // codeId -> Map(dst -> routed edge)
+  const addRouted = (codeId, edge) => {
+    let byDst = routedMap.get(codeId);
+    if (!byDst) { byDst = new Map(); routedMap.set(codeId, byDst); }
+    let entry = byDst.get(edge.dst);
+    if (!entry) {
+      entry = { src: codeId, dst: edge.dst, kind: "sent-to", name: edge.name || "", routed: true, raw: [] };
+      byDst.set(edge.dst, entry);
+      out.push(entry);
+    }
+    if (!entry.raw.includes(edge)) entry.raw.push(edge);
+  };
+  for (const edge of shownEdges) {
+    if (edge.kind !== "sent-to" || isCodeNode(edge.src)) {
+      out.push(edge);
+      continue;
+    }
+    const evs = Array.isArray(edge.evidence) ? edge.evidence : [];
+    const madeFile = typeof (edge.attrs || {}).made_in === "string" ? edge.attrs.made_in : "";
+    const madeId = madeFile ? (fileByPath.get(madeFile) || "") : "";
+    const madeOk = Boolean(madeId && hasPair(madeId, edge.src));
+    const cov = callsByKeyDst.has(edge.src) ? callsByKeyDst.get(edge.src).get(edge.dst) : null;
+    if (!evs.length) {
+      if (cov && cov.all) continue;
+      if (madeOk) { addRouted(madeId, edge); continue; }
+      out.push(edge);
+      continue;
+    }
+    let uncovered = false;
+    for (const ev of evs) {
+      const f = ev && typeof ev.file === "string" ? ev.file : "";
+      const line = ev && typeof ev.line === "number" ? ev.line : 0;
+      if (isCoveredByCall(cov, f, line)) continue;
+      const fid = f ? (fileByPath.get(f) || "") : "";
+      if (fid && hasPair(fid, edge.src)) {
+        addRouted(fid, edge);
+      } else if (madeOk) {
+        addRouted(madeId, edge);
+      } else {
+        uncovered = true;
+      }
+    }
+    if (uncovered) out.push(edge);
+  }
+  return out;
+}
+
 function draw() {
   const found = sharedNow(), marked = sharedIds(found);
   let baseKeep = shown(chosen);
   if (onlyShared) baseKeep = onlyWhatTheyShare(baseKeep, found);
+  if (DIFF && diffMode === "off") for (const id of diffRemovedNodes) baseKeep.delete(id);
   const scopedConfig = updateNonSecretControls(baseKeep);
   goneWithNonSecrets = new Set();
   if (!showNonSecrets && nonSecretIds.size) {
@@ -594,8 +1189,9 @@ function draw() {
     for (const id of goneWithNonSecrets) baseKeep.delete(id);
   }
   const keep = filteredByNaming(baseKeep);
-  const nodes = allNodes.filter((node) => keep.has(node.id));
-  const edges = allEdges.filter((edge) => keep.has(edge.src) && keep.has(edge.dst));
+  narrowKeep(keep);
+  const inView = allNodes.filter((node) => keep.has(node.id));
+  const edges = allEdges.filter((edge) => keep.has(edge.src) && keep.has(edge.dst) && !edgeHiddenByDiff(edge));
   outOf = new Map(); into = new Map(); carrying = new Map();
   for (const edge of edges) {
     const key = edge.kind === "calls" && (edge.attrs || {}).key;
@@ -609,8 +1205,38 @@ function draw() {
     into.get(edge.dst).push(edge);
   }
   document.getElementById("counts").textContent =
-    ((graph.files || {}).read || 0) + " files read \\u00b7 " + nodes.length + " nodes \\u00b7 " + edges.length + " links \\u00b7 " +
-    gaps.length + " gaps \\u00b7 " + unresolved.length + " unresolved";
+    ((graph.files || {}).read || 0) + " files read \\u00b7 " + inView.length + " nodes \\u00b7 " + edges.length + " links \\u00b7 " +
+    gaps.length + " gaps \\u00b7 " + unresolved.length + " unresolved" +
+    (lastPathResult ? " \\u00b7 path filter active" : "") +
+    (DIFF && diffMode !== "off" ? " \\u00b7 diff +" + ((DIFF.summary || {}).nodes_added || 0) + "/-" + ((DIFF.summary || {}).nodes_removed || 0) : "");
+  viewIds = keep;
+  // A store entry or Kubernetes Secret that stands alone is left out unless asked for: one no name is bound to and
+  // nothing reads, and a scope, mount or Secret none of whose parts is. The picked node, a gap, a change the diff shows
+  // and what a path filter asked for stay.
+  const linked = linkedIds(edges);
+  const alone = new Set(lastPathResult ? [] : inView.filter((node) => HELD.has(node.kind) && !linked.has(node.id) && node.id !== selectedId
+    && !gapsOf.has(node.id) && !diffShows(node.id)).map((node) => node.id));
+  if (unlinkedWrap) {
+    unlinkedWrap.hidden = alone.size === 0;
+    unlinkedLabel.textContent = "Show unlinked (" + alone.size + ")";
+    showUnlinkedBox.checked = showUnlinked;
+  }
+  // With focus on, a pick lays out only what it leads to and what leads to it; the rest of the graph waits for the pick to end.
+  pickView = null;
+  if (focusPick && selectedId && keep.has(selectedId)) {
+    const [after, afterEdges] = reach(selectedId, outOf, "dst"), [before, beforeEdges] = reach(selectedId, into, "src");
+    pickView = { nodes: new Set([selectedId, ...after, ...before]), edges: new Set([...afterEdges, ...beforeEdges]) };
+    if (blastState && blastState.id === selectedId) {
+      const blast = blastRadius(selectedId, blastState.mode);
+      for (const id of [...blast.direct, ...blast.copyImpact, ...blast.maybeImpact]) if (keep.has(id)) pickView.nodes.add(id);
+      for (const edge of [...blast.directEdges, ...blast.copyEdges]) pickView.edges.add(edge);
+    }
+  }
+  const nodes = pickView ? inView.filter((node) => pickView.nodes.has(node.id))
+    : showUnlinked ? inView : inView.filter((node) => !alone.has(node.id));
+  const shownIds = new Set(nodes.map((node) => node.id));
+  const shownEdges = edges.filter((edge) => shownIds.has(edge.src) && shownIds.has(edge.dst) && (!pickView || pickView.edges.has(edge)));
+  const displayEdges = routeDisplayEdges(shownEdges, shownIds);
   // One column per group that has nodes; within a column, a repository's nodes stay together.
   const order = (a, b) => ((repositoryOf(a) || "\\uffff") + "\\u0000" + label(a)).localeCompare((repositoryOf(b) || "\\uffff") + "\\u0000" + label(b));
   const inColumn = (node, title, kinds) => {
@@ -629,22 +1255,20 @@ function draw() {
   const LETTERS = Math.max(12, Math.floor((WIDTH - 16) / 7.3));
   // With every repository shown, each column names the repository above its own boxes, and shared things come last.
   const headed = !current && repositories.length > 1;  // all, or several: each headed by its repository
-  const position = new Map(), headings = [];
+  const rows = arrange(used, displayEdges, headed), position = new Map(), headings = [];
   let tallest = 0;
   used.forEach(([, members], column) => {
-    let row = 0, previous = null;
+    let previous = null;
     for (const node of members) {
-      const own = repositoryOf(node);
+      const row = rows.get(node.id), own = repositoryOf(node);
       if (headed && own !== previous) {
-        headings.push([column, row, own ? last(own) : "shared"]);
-        row += 0.8;
+        headings.push([column, row - 0.8, own ? last(own) : "shared"]);
         previous = own;
       }
       position.set(node.id, { x: LEFT + column * (WIDTH + GAP), y: TOP + row * ROW, column });
-      row += 1;
     }
-    tallest = Math.max(tallest, row);
   });
+  for (const row of rows.values()) tallest = Math.max(tallest, row + 1);
   svg = make("svg", {
     width: LEFT * 2 + Math.max(1, used.length) * (WIDTH + GAP) - GAP, height: TOP + Math.max(1, tallest) * ROW + 10, role: "img",
     "aria-label": "Graph of what reads which secret and where it is stored",
@@ -654,7 +1278,7 @@ function draw() {
   used.forEach(([title], column) => svg.append(make("text", { class: "column-title", x: LEFT + column * (WIDTH + GAP), y: 20 }, title)));
   for (const [column, row, name] of headings) svg.append(make("text", { class: "repository-title", x: LEFT + column * (WIDTH + GAP) + 2, y: TOP + row * ROW + 14 }, short(name, LETTERS)));
   edgeShapes = [];
-  for (const edge of edges) {
+  for (const edge of displayEdges) {
     const from = position.get(edge.src), to = position.get(edge.dst);
     const y1 = from.y + BOX / 2, y2 = to.y + BOX / 2;
     let d;
@@ -662,12 +1286,29 @@ function draw() {
       const x = from.x + WIDTH, bulge = 26 + Math.min(40, Math.abs(y2 - y1) / 6);
       d = "M" + x + " " + y1 + " C" + (x + bulge) + " " + y1 + "," + (x + bulge) + " " + y2 + "," + x + " " + y2;
     } else {
-      const forward = from.column < to.column;
-      const x1 = forward ? from.x + WIDTH : from.x, x2 = forward ? to.x : to.x + WIDTH, middle = (x1 + x2) / 2;
-      d = "M" + x1 + " " + y1 + " C" + middle + " " + y1 + "," + middle + " " + y2 + "," + x2 + " " + y2;
+      // From the left end to the right, through the free row of each column between: curves across the gaps, straight through a column.
+      const forward = from.column < to.column, left = forward ? from : to, right = forward ? to : from;
+      const points = [[left.x + WIDTH, forward ? y1 : y2]];
+      for (let at = left.column + 1; at < right.column; at += 1) {
+        const x = LEFT + at * (WIDTH + GAP), y = TOP + rows.get(viaId(forward ? edge.src : edge.dst, at)) * ROW + BOX / 2;
+        points.push([x, y], [x + WIDTH, y]);
+      }
+      points.push([right.x, forward ? y2 : y1]);
+      d = "M" + points[0][0] + " " + points[0][1];
+      for (let at = 1; at < points.length; at += 1) {
+        const [px, py] = points[at - 1], [x, y] = points[at], middle = (px + x) / 2;
+        d += at % 2 ? " C" + middle + " " + py + "," + middle + " " + y + "," + x + " " + y : " L" + x + " " + y;
+      }
     }
-    const shape = make("path", { class: "edge" + (DERIVED.has(edge.kind) ? " derived" : ""), d });
-    shape.append(make("title", {}, edge.kind + (edge.name ? " " + edge.name : "")));
+    const rawEdges = edge.raw || [edge];
+    const diffEdgeClass = DIFF && diffMode !== "off"
+      ? (rawEdges.every((raw) => diffAddedEdgeKeys.has(edgeKey(raw))) ? " diff-added"
+        : rawEdges.every((raw) => diffRemovedEdgeKeys.has(edgeKey(raw))) ? " diff-removed" : "") : "";
+    const shape = make("path", { class: "edge" + (DERIVED.has(edge.kind) ? " derived" : "") + diffEdgeClass, d });
+    const tipBase = edge.raw
+      ? "sent-to (" + [...new Set(edge.raw.map((raw) => byId.has(raw.src) ? label(byId.get(raw.src)) : raw.src))].join(", ") + ")"
+      : edge.kind + (edge.name ? " " + edge.name : "");
+    shape.append(make("title", {}, tipBase + (diffEdgeClass === " diff-added" ? " [added]" : diffEdgeClass === " diff-removed" ? " [removed]" : "")));
     edgeLayer.append(shape);
     edgeShapes.push([edge, shape]);
   }
@@ -678,15 +1319,38 @@ function draw() {
     const nInfo = namingNodes[node.id];
     const namingClass = nInfo ? (nInfo.compliant ? " naming-ok" : " naming-bad") : "";
     const nonSecretClass = configInSecretStoreIds.has(node.id) ? " config-in-secret" : nonSecretIds.has(node.id) ? " non-secret" : "";
-    const group = make("g", { class: "node" + nonSecretClass + namingClass + (gapsOf.has(node.id) ? " gap" : "") + (marked.has(node.id) ? " shared" : ""), tabindex: 0, role: "button", transform: "translate(" + at.x + "," + at.y + ")" });
-    group.append(make("rect", { width: WIDTH, height: BOX, rx: 6 }), make("text", { x: 8, y: 15 }, short(label(node), LETTERS)), make("title", {}, node.id));
+    const diffNodeClass = DIFF && diffMode !== "off"
+      ? (diffAddedNodes.has(node.id) ? " diff-added" : diffRemovedNodes.has(node.id) ? " diff-removed" : diffChangedNodes.has(node.id) ? " diff-changed" : "") : "";
+    const pathClass = lastPathResult
+      ? ((lastPathResult.fromHits.has(node.id) ? " path-from" : "") + (lastPathResult.toHits.has(node.id) ? " path-to" : "")) : "";
+    const prefix = DIFF && diffMode !== "off" ? (diffAddedNodes.has(node.id) ? "+ " : diffRemovedNodes.has(node.id) ? "- " : "") : "";
+    const group = make("g", { class: "node" + nonSecretClass + namingClass + (gapsOf.has(node.id) ? " gap" : "") + (marked.has(node.id) ? " shared" : "") + diffNodeClass + pathClass, tabindex: 0, role: "button", transform: "translate(" + at.x + "," + at.y + ")" });
+    group.append(make("rect", { width: WIDTH, height: BOX, rx: 6 }), make("text", { x: 8, y: 15 }, fit(prefix + label(node), LETTERS)), make("title", {}, node.id));
     group.addEventListener("click", () => pick(node.id));
     group.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(node.id); } });
     nodeLayer.append(group);
     nodeShapes.set(node.id, group);
   }
   canvas.replaceChildren(svg);
-  if (onlyShared && !nodes.length) canvas.replaceChildren(make("p", { class: "empty" }, "The repositories chosen share nothing the files show."));
+  if (!inView.length) {
+    if (lastPathResult) {
+      const box = make("div", { class: "empty" });
+      const effFrom = pathFrom || searchPathFrom, effTo = pathTo || searchPathTo;
+      const msg = lastPathResult.mode === "between"
+        ? "No path found between \\"" + effFrom + "\\" (" + lastPathResult.fromHits.size + " matches) and \\"" + effTo + "\\" (" + lastPathResult.toHits.size + " matches)."
+        : "No nodes matched \\"" + (effFrom || effTo) + "\\".";
+      const resetBtn = make("button", { class: "action-btn", type: "button" }, "Clear path filter");
+      resetBtn.addEventListener("click", () => clearPathFilter(true));
+      box.append(make("p", {}, msg), resetBtn);
+      canvas.replaceChildren(box);
+    } else if (onlyShared) {
+      canvas.replaceChildren(make("p", { class: "empty" }, "The repositories chosen share nothing the files show."));
+    } else if (DIFF && diffMode !== "all" && diffMode !== "off") {
+      canvas.replaceChildren(make("p", { class: "empty" }, "No nodes match the active diff filter."));
+    }
+  }
+  else if (!nodes.length) canvas.replaceChildren(make("p", { class: "empty" }, "Nothing shown links to anything: tick \\u201cShow unlinked\\u201d to see it."));
+  if (blastState && nodeShapes.has(blastState.id)) applyBlastHighlights(blastState.id, blastState.mode);
   search();
 }
 
@@ -700,13 +1364,29 @@ function draw() {
 const LEAF_KINDS = new Set(["file", "route", "workload"]);
 const CONTAINER_EDGES = new Set(["in-scope", "in-mount", "in-store"]);
 const PARENT_EDGES = new Set(["part-of", "in-secret"]);
-const SINK_KINDS = new Set(["endpoint", "operation", "pinecone-index", "provider", "host", "action", "mcp-server"]);
+const SINK_KINDS = new Set(["endpoint", "operation", "pinecone-index", "provider", "host", "action", "mcp-server", "entra-app", "azure-scope", "azure-permission"]);
 function reach(start, table, end) {
   const seen = new Set([start]), found = new Set(), queue = [start];
   const forward = end === "dst";
   const startKind = (byId.get(start) || {}).kind;
   const fromRoute = forward && startKind === "route";
+  const fromFile = forward && startKind === "file";
+  const filePathOf = (id) => {
+    const node = byId.get(id);
+    if (!node || node.kind !== "file") return "";
+    return typeof (node.attrs || {}).path === "string" && node.attrs.path
+      ? node.attrs.path : (id.startsWith("file:") ? id.slice(5) : "");
+  };
+  const startFilePath = fromFile ? filePathOf(start) : "";
   const fromSink = !forward && SINK_KINDS.has(startKind);
+  const edgeFiles = (edge) => {
+    const files = new Set();
+    for (const ev of Array.isArray(edge.evidence) ? edge.evidence : []) {
+      if (ev && typeof ev.file === "string" && ev.file) files.add(ev.file);
+    }
+    if (typeof (edge.attrs || {}).made_in === "string" && edge.attrs.made_in) files.add(edge.attrs.made_in);
+    return files;
+  };
   const visit = (id) => {
     if (seen.has(id)) return;
     seen.add(id);
@@ -739,10 +1419,48 @@ function reach(start, table, end) {
     }
   };
   const hasRealOut = (id) => (outOf.get(id) || []).some((edge) => !CONTAINER_EDGES.has(edge.kind) && !PARENT_EDGES.has(edge.kind));
+  // When walking backward from a sink, gather all sending files per key across the sink closure first
+  // so clicking one operation does not drag in unrelated files that only read the same env name for other calls.
+  const sentFilesByKey = new Map();
+  if (fromSink) {
+    const sinkSeen = new Set([start]), sinkQ = [start];
+    while (sinkQ.length) {
+      for (const edge of table.get(sinkQ.pop()) || []) {
+        if ((edge.kind === "on" || edge.kind === "allows") && !sinkSeen.has(edge.src)) {
+          sinkSeen.add(edge.src);
+          sinkQ.push(edge.src);
+        } else if (edge.kind === "sent-to") {
+          const files = edgeFiles(edge);
+          if (!files.size) sentFilesByKey.set(edge.src, null);
+          else if (sentFilesByKey.get(edge.src) !== null) {
+            if (!sentFilesByKey.has(edge.src)) sentFilesByKey.set(edge.src, new Set());
+            const kept = sentFilesByKey.get(edge.src);
+            for (const f of files) kept.add(f);
+          }
+        }
+      }
+    }
+  }
+  const keyFileFilter = (key) => {
+    if (!fromSink || !sentFilesByKey.has(key)) return null;
+    const allowed = sentFilesByKey.get(key);
+    if (!allowed) return null;
+    const matched = (table.get(key) || []).some((e) => (e.kind === "reads" || e.kind === "sets" || e.kind === "mentions") && allowed.has(filePathOf(e.src)));
+    return matched ? allowed : null;
+  };
   if (!forward && !fromSink) callers(start);
   while (queue.length) {
-    for (const edge of table.get(queue.pop()) || []) {
+    const cur = queue.pop();
+    const allowedFiles = keyFileFilter(cur);
+    for (const edge of table.get(cur) || []) {
       if (fromRoute && edge.kind === "sent-to") continue;
+      if (fromFile && edge.kind === "sent-to") {
+        const files = edgeFiles(edge);
+        if (files.size && !files.has(startFilePath)) continue;
+      }
+      if (allowedFiles && (edge.kind === "reads" || edge.kind === "sets" || edge.kind === "mentions") && (byId.get(edge.src) || {}).kind === "file") {
+        if (!allowedFiles.has(filePathOf(edge.src))) continue;
+      }
       if (forward && CONTAINER_EDGES.has(edge.kind)) continue;
       if (forward && PARENT_EDGES.has(edge.kind) && !hasRealOut(edge.dst)) continue;
       found.add(edge);
@@ -892,9 +1610,96 @@ function compare() {
   }
 }
 
+function renderDiffOverview() {
+  if (!DIFF) return;
+  const s = DIFF.summary || {};
+  const banner = make("div", { class: "diff-banner" });
+  banner.append(make("h2", {}, "Diff overlay"));
+  banner.append(make("p", { class: "summary" },
+    "+" + (s.facts_added || 0) + " facts, -" + (s.facts_removed || 0) + " facts \\u00b7 " +
+    "+" + (s.findings_opened || 0) + " new findings, -" + (s.findings_closed || 0) + " resolved"));
+  banner.append(make("p", { class: "rests" },
+    "Nodes: +" + (s.nodes_added || 0) + " added, -" + (s.nodes_removed || 0) + " removed \\u00b7 Files read: " + (s.files_old || 0) + " -> " + (s.files_new || 0)));
+  if (s.schema_mismatch) banner.append(make("p", { class: "caveat" }, s.schema_mismatch));
+  if (!(s.facts_added || s.facts_removed || s.nodes_added || s.nodes_removed || s.findings_opened || s.findings_closed)) {
+    banner.append(make("p", { class: "caveat" }, "Nothing changed between base and head."));
+  }
+  const row = make("div", { class: "action-row" });
+  for (const [val, text] of [["all", "All"], ["changes", "Only changes"], ["added", "Added"], ["removed", "Removed"]]) {
+    const btn = make("button", { class: "action-btn" + (diffMode === val ? " active" : ""), type: "button" }, text);
+    btn.addEventListener("click", () => {
+      diffMode = val;
+      if (diffSelect) diffSelect.value = val;
+      draw();
+      overview();
+    });
+    row.append(btn);
+  }
+  banner.append(row);
+  side.append(banner);
+  const diffFindingRow = (item) => {
+    const li = make("li");
+    li.append(make("span", { class: "tag " + (item.group === "broken" ? "bad" : item.group === "dead" ? "" : "muted") }, item.kind), linkTo(item.node, byId.has(item.node) ? label(byId.get(item.node)) : item.node));
+    if (item.detail) li.append(make("div", { class: "where" }, item.detail));
+    return li;
+  };
+  if ((DIFF.opened_findings || []).length) {
+    const box = make("details", { class: "group broken" });
+    box.open = DIFF.opened_findings.length <= 30;
+    box.append(make("summary", {}, "New findings (" + DIFF.opened_findings.length + ")"));
+    const list = make("ul");
+    for (const item of DIFF.opened_findings) list.append(diffFindingRow(item));
+    box.append(list);
+    side.append(box);
+  }
+  if ((DIFF.closed_findings || []).length) {
+    const box = make("details", { class: "group use" });
+    box.open = DIFF.closed_findings.length <= 30;
+    box.append(make("summary", {}, "Resolved findings (" + DIFF.closed_findings.length + ")"));
+    const list = make("ul");
+    for (const item of DIFF.closed_findings) list.append(diffFindingRow(item));
+    box.append(list);
+    side.append(box);
+  }
+  if ((DIFF.added_nodes || []).length) {
+    const box = make("details", { class: "group use" });
+    box.open = DIFF.added_nodes.length <= 20;
+    box.append(make("summary", {}, "Added nodes (" + DIFF.added_nodes.length + ")"));
+    const list = make("ul");
+    for (const id of DIFF.added_nodes) {
+      const li = make("li");
+      li.append(make("span", { class: "tag ok" }, "+"), linkTo(id, byId.has(id) ? label(byId.get(id)) : id));
+      list.append(li);
+    }
+    box.append(list);
+    side.append(box);
+  }
+  if ((DIFF.removed_nodes || []).length) {
+    const box = make("details", { class: "group broken" });
+    box.open = DIFF.removed_nodes.length <= 20;
+    box.append(make("summary", {}, "Removed nodes (" + DIFF.removed_nodes.length + ")"));
+    const list = make("ul");
+    for (const node of DIFF.removed_nodes) {
+      const li = make("li");
+      li.append(make("span", { class: "tag bad" }, "-"), linkTo(node.id, label(node)));
+      list.append(li);
+    }
+    box.append(list);
+    side.append(box);
+  }
+}
+
 function overview() {
+  selectedId = "";
+  blastState = null;
+  if (pickView) draw();
+  clearBlastClasses();
+  for (const shape of nodeShapes.values()) shape.classList.remove("on");
+  for (const [, shape] of edgeShapes) shape.classList.remove("on");
+  if (svg) svg.classList.remove("picking");
   if (comparing()) return compare();
   side.replaceChildren();
+  renderDiffOverview();
   const found = audits[current] || audits[""] || { summary: "", rests_on: [], groups: [], in_use: [] };
   heading(current ? "Audit of " + last(current) : "Audit");
   side.append(make("p", { class: "summary" }, (found.summary || "").replace(/^keylineage audit: /, "")));
@@ -985,20 +1790,638 @@ function overview() {
   side.append(more);
 }
 
-function copyable(text) {
-  const box = make("div");
+function copyable(text, title) {
+  const box = make("div", { class: "cmd-box" });
+  const head = make("div", { class: "cmd-head" });
   const button = make("button", { class: "copy", type: "button" }, "Copy");
   button.addEventListener("click", () => {
     const done = () => { button.textContent = "Copied"; setTimeout(() => { button.textContent = "Copy"; }, 1500); };
     if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, () => { button.textContent = "Select it and copy"; });
     else button.textContent = "Select it and copy";
   });
-  box.append(make("pre", { class: "command" }, text), button);
+  head.append(make("span", { class: "cmd-label" }, title || "Command"), button);
+  box.append(head, make("pre", { class: "command" }, text));
   return box;
 }
 
+const QUERYABLE_STORE_KINDS = new Set([
+  "vault", "aws-secretsmanager", "aws-ssm", "azure-keyvault", "databricks",
+  "gcp-secretmanager", "github-actions-secret", "avp", "external", "sops", "kms-key",
+]);
+
+function commandsSection(id) {
+  const node = byId.get(id);
+  if (!node) return;
+  heading("CLI commands");
+  if (diffRemovedNodes.has(id)) {
+    side.append(make("p", { class: "caveat" }, "Removed in head: run these commands against the base graph."));
+  }
+  const quoted = shellQuote(id);
+  side.append(copyable("keylineage explain <SOURCE> " + quoted, "Explain"));
+  if (Object.prototype.hasOwnProperty.call(who, id) || (QUERYABLE_STORE_KINDS.has(node.kind) && (node.attrs || {}).automatic !== "yes")) {
+    side.append(copyable("keylineage who-uses <SOURCE> " + quoted, "Who uses"));
+  }
+  const cleanInfo = ownProp(cleanPlans, id);
+  if (cleanInfo) {
+    if (cleanInfo.status === "ready" && cleanInfo.command) {
+      side.append(copyable(cleanInfo.command, "Clean plan (recoverable delete)"));
+      if (cleanInfo.note) side.append(make("p", { class: "caveat" }, "Note: " + cleanInfo.note + "."));
+    } else if (cleanInfo.reason) {
+      side.append(make("p", { class: "where" }, "Clean plan unavailable: " + cleanInfo.reason));
+    }
+    for (const b of cleanInfo.bindings || []) {
+      side.append(copyable(b.command, "Clean unused binding (" + b.name + ")"));
+    }
+  }
+}
+
+let _fullGraphCache = null;
+function fullGraphIndex() {
+  if (_fullGraphCache) return _fullGraphCache;
+  const out = new Map(), inc = new Map(), carry = new Map(), credCopies = new Map(), nodeCreds = new Map();
+  const fieldsByBase = new Map(), runtimeKinds = new Set();
+  for (const n of graphNodes) {
+    const hash = typeof n.id === "string" ? n.id.indexOf("#") : -1;
+    if (hash > 0) {
+      const base = n.id.slice(0, hash);
+      const baseNode = byId.get(base);
+      if (!baseNode || baseNode.kind === n.kind) {
+        if (!fieldsByBase.has(base)) fieldsByBase.set(base, []);
+        fieldsByBase.get(base).push(n.id);
+      }
+    }
+  }
+  for (const edge of graphEdges) {
+    if (!out.has(edge.src)) out.set(edge.src, []);
+    if (!inc.has(edge.dst)) inc.set(edge.dst, []);
+    out.get(edge.src).push(edge);
+    inc.get(edge.dst).push(edge);
+    if ((byId.get(edge.src) || {}).kind === "runtime-reader") {
+      const dstKind = (byId.get(edge.dst) || {}).kind;
+      if (dstKind) runtimeKinds.add(dstKind);
+    }
+    const key = edge.kind === "calls" && (edge.attrs || {}).key;
+    if (key) {
+      if (!carry.has(key)) carry.set(key, []);
+      carry.get(key).push(edge);
+    }
+    if (edge.kind === "copy-of") {
+      if (!credCopies.has(edge.dst)) credCopies.set(edge.dst, new Set());
+      if (!nodeCreds.has(edge.src)) nodeCreds.set(edge.src, new Set());
+      credCopies.get(edge.dst).add(edge.src);
+      nodeCreds.get(edge.src).add(edge.dst);
+    }
+  }
+  _fullGraphCache = { out, inc, carry, credCopies, nodeCreds, fieldsByBase, runtimeKinds };
+  return _fullGraphCache;
+}
+
+const BLAST_SKIP_IN = new Set(["sent-to", "on", "calls", "in-scope", "in-mount", "in-store", "copy-of"]);
+const CONTAINER_KINDS = new Set(["aws-store", "azure-vault", "vault-mount", "databricks-scope", "gcp-store", "github-store"]);
+const NON_UNREAD_NOTES = new Set(["keylineage-output", "bindings-not-compared", "probe-not-joined"]);
+const DEAD_GAP_KINDS = new Set(["no-reference-read", "no-consumer-read"]);
+const BLOCKER_GAP_KINDS = new Set([
+  "file-not-read", "organisation-not-named", "mount-not-written", "vault-not-written",
+  "name-not-written", "version-not-known", "backend-not-stated", "workspace-not-stated",
+  "account-not-stated", "server-not-stated", "not-probed", "not-visible",
+  "kustomization-not-applied", "read-not-used", "workflow-env-unused",
+  "multiple-bindings", "copies-disagree",
+]);
+const ROTATABLE_KINDS = new Set([
+  "vault", "aws-secretsmanager", "aws-ssm", "azure-keyvault", "databricks", "databricks-scope",
+  "vault-mount", "avp", "external", "github-actions-secret", "github-store", "aws-store",
+  "azure-vault", "gcp-secretmanager", "gcp-store", "sops", "kms-key", "k8s-secret", "env",
+  "shell-env", "credential", "provider", "host", "endpoint", "operation", "pinecone-index",
+  "action", "mcp-server", "entra-app", "azure-scope", "azure-permission",
+]);
+
+function blastRadius(id, mode) {
+  const idx = fullGraphIndex();
+  const startNode = byId.get(id) || {};
+  const startKind = startNode.kind || "";
+  const direct = new Set([id]), directEdges = new Set();
+  const copyImpact = new Set(), copyEdges = new Set();
+  const maybeImpact = new Set(), fallbackNotes = new Map();
+  const baseId = id.split("#")[0];
+  // A field named `ENTRY#key` is a field of the entry even where no probe joined them.
+  const fieldsOf = (entry) => idx.fieldsByBase.get(entry) || [];
+  const ownAndChildren = new Set([id, baseId]);
+  for (const edge of idx.inc.get(id) || []) {
+    if (edge.kind === "in-secret" || (CONTAINER_KINDS.has(startKind) && CONTAINER_EDGES.has(edge.kind))) {
+      ownAndChildren.add(edge.src);
+      for (const field of fieldsOf(edge.src)) ownAndChildren.add(field);
+    }
+  }
+  for (const field of fieldsOf(id)) ownAndChildren.add(field);
+  const creds = new Set();
+  for (const candidate of ownAndChildren) {
+    for (const c of idx.nodeCreds.get(candidate) || []) creds.add(c);
+  }
+  const siblingCopies = new Set();
+  for (const cred of creds) {
+    for (const copyId of idx.credCopies.get(cred) || []) {
+      if (!ownAndChildren.has(copyId)) siblingCopies.add(copyId);
+    }
+  }
+  const filePathOf = (nid) => {
+    const n = byId.get(nid);
+    if (!n || n.kind !== "file") return "";
+    return typeof (n.attrs || {}).path === "string" && n.attrs.path
+      ? n.attrs.path : (nid.startsWith("file:") ? nid.slice(5) : "");
+  };
+  const edgeFiles = (edge) => {
+    const files = new Set();
+    for (const ev of Array.isArray(edge.evidence) ? edge.evidence : []) {
+      if (ev && typeof ev.file === "string" && ev.file) files.add(ev.file);
+    }
+    if (typeof (edge.attrs || {}).made_in === "string" && edge.attrs.made_in) files.add(edge.attrs.made_in);
+    return files;
+  };
+  const mergeWho = (targetId, hitNodes) => {
+    const w = ownProp(who, targetId);
+    if (!w) return;
+    for (const group of w.uses || []) {
+      for (const row of group.rows || []) if (byId.has(row.node)) hitNodes.add(row.node);
+    }
+    for (const item of w.stated || []) {
+      if (item.same) {
+        if (byId.has(item.node)) hitNodes.add(item.node);
+        for (const row of item.rows || []) if (byId.has(row.node)) hitNodes.add(row.node);
+      }
+    }
+    for (const item of w.possibly || []) {
+      if (byId.has(item.node)) maybeImpact.add(item.node);
+    }
+  };
+  const propagateFrom = (seeds, hitNodes, hitEdges, keyFileAllow) => {
+    const queue = [];
+    const enqueue = (nid) => {
+      if (hitNodes.has(nid)) return;
+      hitNodes.add(nid);
+      if (!LEAF_KINDS.has((byId.get(nid) || {}).kind)) queue.push(nid);
+    };
+    for (const s of seeds) { hitNodes.add(s); queue.push(s); }
+    // Credential node: rotating/deleting breaks every store holding a copy.
+    for (const s of seeds) {
+      if ((byId.get(s) || {}).kind === "credential") {
+        for (const edge of idx.inc.get(s) || []) {
+          if (edge.kind === "copy-of") {
+            hitEdges.add(edge);
+            if (!hitNodes.has(edge.src)) { hitNodes.add(edge.src); queue.push(edge.src); }
+          }
+        }
+      }
+    }
+    const wholeParentsSeen = new Set(), expandedFields = new Set(), whoCandidates = new Set(seeds);
+    while (queue.length) {
+      const cur = queue.pop();
+      const curKind = (byId.get(cur) || {}).kind;
+      whoCandidates.add(cur);
+      if (!expandedFields.has(cur)) {
+        expandedFields.add(cur);
+        for (const field of fieldsOf(cur)) enqueue(field);
+      }
+      const allowContainerIn = CONTAINER_KINDS.has(curKind);
+      let allowedFiles = null;
+      if (keyFileAllow && keyFileAllow.has(cur)) {
+        const cand = keyFileAllow.get(cur);
+        if (cand && (idx.inc.get(cur) || []).some((e) => (e.kind === "reads" || e.kind === "sets" || e.kind === "mentions") && cand.has(filePathOf(e.src)))) {
+          allowedFiles = cand;
+        }
+      }
+      for (const edge of idx.inc.get(cur) || []) {
+        if (BLAST_SKIP_IN.has(edge.kind) && !(allowContainerIn && CONTAINER_EDGES.has(edge.kind))) continue;
+        if (allowedFiles && (edge.kind === "reads" || edge.kind === "sets" || edge.kind === "mentions") && (byId.get(edge.src) || {}).kind === "file") {
+          if (!allowedFiles.has(filePathOf(edge.src))) continue;
+        }
+        hitEdges.add(edge);
+        const src = edge.src;
+        if ((edge.attrs || {}).binding === "one-of-several") {
+          fallbackNotes.set(src, (edge.attrs || {}).where || "one of several bindings");
+        }
+        enqueue(src);
+      }
+      // A field/key (`part-of`, `in-secret`) is also consumed by anything that reads or mounts its whole parent secret.
+      for (const edge of idx.out.get(cur) || []) {
+        if (!PARENT_EDGES.has(edge.kind)) continue;
+        const parent = edge.dst;
+        if (wholeParentsSeen.has(parent)) continue;
+        wholeParentsSeen.add(parent);
+        let parentUsed = false;
+        for (const pEdge of idx.inc.get(parent) || []) {
+          if (BLAST_SKIP_IN.has(pEdge.kind) || PARENT_EDGES.has(pEdge.kind)) continue;
+          parentUsed = true;
+          hitEdges.add(edge);
+          hitNodes.add(parent);
+          hitEdges.add(pEdge);
+          if ((pEdge.attrs || {}).binding === "one-of-several") {
+            fallbackNotes.set(pEdge.src, (pEdge.attrs || {}).where || "one of several bindings");
+          }
+          enqueue(pEdge.src);
+        }
+        if (parentUsed) whoCandidates.add(parent);
+      }
+      // If deleting a file/workload/route/nomad-task itself, also inspect direct outgoing sets/serves/calls/manages.
+      if (cur === id && (LEAF_KINDS.has(curKind) || curKind === "nomad-task")) {
+        for (const edge of idx.out.get(cur) || []) {
+          if (edge.kind === "sets" || edge.kind === "calls" || edge.kind === "served-by" || edge.kind === "manages") {
+            hitEdges.add(edge);
+            if (!hitNodes.has(edge.dst)) {
+              hitNodes.add(edge.dst);
+              if (edge.kind === "sets" || edge.kind === "manages") queue.push(edge.dst);
+            }
+          }
+        }
+      }
+    }
+    // Add external destinations (`sent-to` -> `on`) and routes carrying any impacted key (`calls`).
+    if (!SINK_KINDS.has(startKind)) {
+      for (const nodeId of [...hitNodes]) {
+        if (nodeId !== id && LEAF_KINDS.has((byId.get(nodeId) || {}).kind)) continue;
+        for (const edge of idx.out.get(nodeId) || []) {
+          if (edge.kind !== "sent-to") continue;
+          hitEdges.add(edge);
+          hitNodes.add(edge.dst);
+          for (const on of idx.out.get(edge.dst) || []) {
+            if (on.kind === "on") { hitEdges.add(on); hitNodes.add(on.dst); }
+          }
+        }
+        for (const call of idx.carry.get(nodeId) || []) {
+          hitEdges.add(call);
+          hitNodes.add(call.src);
+          hitNodes.add(call.dst);
+          for (const on of idx.out.get(call.dst) || []) {
+            if (on.kind === "on") { hitEdges.add(on); hitNodes.add(on.dst); }
+          }
+        }
+      }
+    }
+    // Merge `who-uses` data after edge traversal so fallbackNotes and edge highlights are never skipped.
+    for (const candidate of whoCandidates) mergeWho(candidate, hitNodes);
+  };
+  if (SINK_KINDS.has(startKind)) {
+    // Sink node (provider/host/operation/endpoint/...): walk backward through `on`/`allows`, then `calls`/`sent-to`, then consumers.
+    const sinkSeen = new Set([id]), sinkQ = [id];
+    while (sinkQ.length) {
+      const cur = sinkQ.pop();
+      for (const edge of idx.inc.get(cur) || []) {
+        if ((edge.kind === "on" || edge.kind === "allows") && !sinkSeen.has(edge.src)) {
+          sinkSeen.add(edge.src);
+          direct.add(edge.src);
+          directEdges.add(edge);
+          sinkQ.push(edge.src);
+        }
+      }
+    }
+    const callerSeeds = new Set(), keyFileAllow = new Map();
+    for (const sinkId of sinkSeen) {
+      for (const edge of idx.inc.get(sinkId) || []) {
+        if (edge.kind === "calls") {
+          directEdges.add(edge);
+          direct.add(edge.src);
+          callerSeeds.add(edge.src);
+          const key = (edge.attrs || {}).key;
+          if (key && byId.has(key)) { direct.add(key); callerSeeds.add(key); }
+        } else if (edge.kind === "sent-to") {
+          directEdges.add(edge);
+          direct.add(edge.src);
+          callerSeeds.add(edge.src);
+          const files = edgeFiles(edge);
+          if (!files.size) keyFileAllow.set(edge.src, null);
+          else if (keyFileAllow.get(edge.src) !== null) {
+            if (!keyFileAllow.has(edge.src)) keyFileAllow.set(edge.src, new Set());
+            const kept = keyFileAllow.get(edge.src);
+            for (const f of files) kept.add(f);
+          }
+        }
+      }
+    }
+    if (callerSeeds.size) propagateFrom([...callerSeeds], direct, directEdges, keyFileAllow);
+  } else {
+    const initialSeeds = [id];
+    // Rotating a `#field` of a non-Vault, non-K8s secret writes the whole entry, so its parent and sibling fields rotate too.
+    if (mode === "rotate" && baseId !== id && byId.has(baseId) && startKind !== "vault" && startKind !== "k8s-secret") {
+      initialSeeds.push(baseId);
+    }
+    propagateFrom(initialSeeds, direct, directEdges, null);
+  }
+  if (mode === "rotate" && siblingCopies.size) {
+    propagateFrom([...siblingCopies], copyImpact, copyEdges, null);
+    for (const n of direct) copyImpact.delete(n);
+    for (const e of directEdges) copyEdges.delete(e);
+  }
+  for (const n of direct) maybeImpact.delete(n);
+  for (const n of copyImpact) maybeImpact.delete(n);
+
+  const affected = new Set([...direct, ...copyImpact]);
+  affected.delete(id);
+  const repos = new Set(), workloads = [], routes = [], files = [], bindings = [], sinks = [], runtime = [];
+  for (const nid of [...affected].sort()) {
+    const n = byId.get(nid);
+    if (!n) continue;
+    const own = repositoryOf(n);
+    if (own) repos.add(own);
+    if (n.kind === "workload" || n.kind === "nomad-task") workloads.push(nid);
+    else if (n.kind === "route") routes.push(nid);
+    else if (n.kind === "file") files.push(nid);
+    else if (n.kind === "runtime-reader") runtime.push(nid);
+    else if (SINK_KINDS.has(n.kind)) sinks.push(nid);
+    else bindings.push(nid);
+  }
+
+  // Collect conservative blockers & blind-spot cautions so simulations never falsely mark an unverified change safe.
+  const blockers = [], cautions = [];
+  const addUnique = (arr, text) => { if (text && !arr.includes(text)) arr.push(text); };
+  const checkedIds = [...ownAndChildren].filter((nid) => byId.has(nid));
+  const unusedRefIds = new Set();
+  for (const cid of checkedIds) {
+    const w = ownProp(who, cid);
+    for (const row of (w && w.unused) || []) unusedRefIds.add(row.node);
+  }
+  const unusedRefs = [...unusedRefIds].sort();
+  let accessedAt = "";
+  let hasProbeStore = false;
+  for (const cid of checkedIds) {
+    for (const edge of idx.out.get(cid) || []) {
+      if (CONTAINER_EDGES.has(edge.kind)) {
+        hasProbeStore = true;
+        const when = typeof (edge.attrs || {}).accessed_at === "string" ? edge.attrs.accessed_at : "";
+        if (when && when > accessedAt) accessedAt = when;
+      }
+    }
+  }
+  const pinnedVersions = [];
+  for (const cid of checkedIds) {
+    for (const edge of idx.inc.get(cid) || []) {
+      const ver = typeof (edge.attrs || {}).version === "string" ? edge.attrs.version : "";
+      if (!ver || (cid.startsWith("gcp-sm:") && ver === "latest")) continue;
+      pinnedVersions.push(edge.src + " (version " + ver + ")");
+    }
+  }
+  let hasDeadGap = false;
+  for (const cid of checkedIds) {
+    for (const gap of gapsOf.get(cid) || []) {
+      if (DEAD_GAP_KINDS.has(gap.kind)) { hasDeadGap = true; continue; }
+      const msg = gap.kind + (gap.detail ? ": " + String(gap.detail) : "");
+      if (BLOCKER_GAP_KINDS.has(gap.kind)) addUnique(blockers, msg);
+      else addUnique(cautions, msg);
+    }
+  }
+  if (maybeImpact.size) {
+    addUnique(blockers, maybeImpact.size + " unverified possible consumer" + (maybeImpact.size === 1 ? "" : "s") + " may hold the same key.");
+  }
+  if (unusedRefs.length) {
+    addUnique(blockers, unusedRefs.length + " unused reference" + (unusedRefs.length === 1 ? " still points" : "s still point") + " here — remove " + (unusedRefs.length === 1 ? "it" : "them") + " and re-scan before " + (mode === "rotate" ? "rotating." : "deleting."));
+  }
+  if (accessedAt) {
+    addUnique(blockers, "Store recorded runtime retrieval on " + accessedAt + " — something outside the scanned repositories may still read it.");
+  }
+  const cleanInfo = ownProp(cleanPlans, id);
+  const rotateRefusals = ownProp(notOffered, id);
+  const rotInfo = ownProp(rotations, id);
+  if (mode === "delete") {
+    if (siblingCopies.size) {
+      addUnique(blockers, "Another copy of this credential exists (may be kept as a fallback or in another region). Verify before deleting.");
+    }
+    if (cleanInfo && cleanInfo.status === "blocked" && cleanInfo.reason) addUnique(blockers, cleanInfo.reason);
+    else if (cleanInfo && cleanInfo.status === "no-undo" && cleanInfo.reason) addUnique(cautions, cleanInfo.reason);
+    if (HELD.has(startKind) && !hasDeadGap && !hasProbeStore) {
+      addUnique(cautions, "This entry was not confirmed by a store probe; unscanned repositories or services may still read it.");
+    }
+    if (!HELD.has(startKind) && startKind !== "credential") {
+      addUnique(cautions, "Deleting a " + (startKind || "graph") + " node is not verified by a store probe; external callers, scripts, or dynamic code may still depend on it.");
+    }
+  } else {
+    for (const why of Array.isArray(rotateRefusals) ? rotateRefusals : []) addUnique(blockers, why);
+    if (rotInfo) {
+      for (const [copy, reasons] of Object.entries(rotInfo.refused || {})) {
+        addUnique(blockers, "Rotation leaves out " + copy + ": " + reasons.join(". ") + ".");
+      }
+      if ((rotInfo.by_hand || []).length) {
+        addUnique(cautions, "Copies not written by an automated plan must be replaced by hand: " + rotInfo.by_hand.join(", ") + ".");
+      }
+    } else if (!(Array.isArray(rotateRefusals) && rotateRefusals.length)) {
+      addUnique(cautions, "No automated rotation recipe covers this node; coordinate rotation at the credential source and verify every consumer.");
+    }
+    if (pinnedVersions.length) {
+      addUnique(blockers, pinnedVersions.length + " reference" + (pinnedVersions.length === 1 ? " pins" : "s pin") + " a specific version and will keep reading the old value after rotation until updated by hand.");
+    }
+    if (siblingCopies.size) {
+      addUnique(cautions, "Rotating invalidates the credential across " + siblingCopies.size + " sibling " + (siblingCopies.size === 1 ? "copy" : "copies") + " — every copy must be updated together.");
+    }
+  }
+  const unreadNotes = notes.filter((n) => n && !NON_UNREAD_NOTES.has(n.kind));
+  if (unreadNotes.length) {
+    addUnique(cautions, unreadNotes.length + " file" + (unreadNotes.length === 1 ? "" : "s") + " in this scan could not be read in full and may still reference this.");
+  }
+  if (unresolved.length) {
+    addUnique(cautions, unresolved.length + " unresolved dynamic reference" + (unresolved.length === 1 ? " exists" : "s exist") + " in the scanned repositories and could point here.");
+  }
+  const hasRuntimeSignal = idx.runtimeKinds.has(startKind)
+    || (startKind === "aws-secretsmanager" && hasProbeStore && !accessedAt);
+  if (!hasRuntimeSignal) {
+    addUnique(cautions, "No runtime audit logs or CloudTrail reads for this store are in this graph — unscanned repositories, external services, or manual jobs may still use this.");
+  }
+  const isCleanSafe = mode === "delete"
+    && affected.size === 0
+    && blockers.length === 0
+    && cautions.length === 0
+    && maybeImpact.size === 0
+    && siblingCopies.size === 0
+    && unusedRefs.length === 0
+    && Boolean(cleanInfo && cleanInfo.status === "ready");
+
+  return {
+    id, mode, direct, directEdges, copyImpact, copyEdges, siblingCopies, maybeImpact, fallbackNotes,
+    affected, repos: [...repos].sort(), workloads, routes, files, bindings, sinks, runtime,
+    unusedRefs, blockers, cautions, isCleanSafe,
+  };
+}
+
+function clearBlastClasses() {
+  if (svg) svg.classList.remove("blasting");
+  for (const shape of nodeShapes.values()) shape.classList.remove("blast-target", "blast-hit", "blast-copy", "blast-maybe");
+  for (const [, shape] of edgeShapes) shape.classList.remove("blast-edge", "blast-copy-edge");
+}
+
+function applyBlastHighlights(id, mode) {
+  const result = blastRadius(id, mode);
+  clearBlastClasses();
+  if (svg) {
+    svg.classList.remove("picking");
+    svg.classList.add("blasting");
+  }
+  for (const [nid, shape] of nodeShapes) {
+    shape.classList.toggle("blast-target", nid === id);
+    shape.classList.toggle("blast-hit", nid !== id && result.direct.has(nid));
+    shape.classList.toggle("blast-copy", result.copyImpact.has(nid));
+    shape.classList.toggle("blast-maybe", result.maybeImpact.has(nid));
+  }
+  for (const [edge, shape] of edgeShapes) {
+    const directHit = edgeInSet(edge, result.directEdges)
+      && (!edge.raw || (result.direct.has(edge.src) && result.direct.has(edge.dst)));
+    const copyHit = !directHit && edgeInSet(edge, result.copyEdges)
+      && (!edge.raw || ((result.copyImpact.has(edge.src) || result.direct.has(edge.src)) && (result.copyImpact.has(edge.dst) || result.direct.has(edge.dst))));
+    shape.classList.toggle("blast-edge", directHit);
+    shape.classList.toggle("blast-copy-edge", copyHit);
+  }
+  return result;
+}
+
+function renderBlastPanel(id, mode, result) {
+  const totalImpact = result.affected.size;
+  const cardState = totalImpact === 0 ? (result.isCleanSafe ? " safe" : " caution") : (mode === "rotate" ? " rotate" : "");
+  const card = make("div", { class: "blast-card" + cardState });
+  const verb = mode === "rotate" ? "Rotating" : "Deleting";
+  card.append(make("h3", {}, "Blast radius: " + verb + " this node"));
+  if (totalImpact === 0) {
+    const suffix = result.isCleanSafe ? "."
+      : mode === "rotate" ? " — rotating may still affect unscanned consumers." : " — verify before deleting.";
+    card.append(make("p", { class: "summary" }, "No active consumers found in the scanned graph" + suffix));
+    if (result.isCleanSafe) {
+      card.append(make("p", { class: "caveat" }, "Only the scanned repositories were checked; confirm runtime activity before deleting."));
+    }
+  } else {
+    card.append(make("p", { class: "summary" }, totalImpact + " impacted node" + (totalImpact === 1 ? "" : "s") +
+      (result.repos.length ? " across " + result.repos.length + " repositor" + (result.repos.length === 1 ? "y" : "ies") : "") + "."));
+  }
+  const stats = make("div", { class: "blast-stats" });
+  const addPill = (count, labelText) => { if (count) stats.append(make("span", { class: "stat-pill" }, count + " " + labelText)); };
+  addPill(result.repos.length, result.repos.length === 1 ? "repo" : "repos");
+  addPill(result.workloads.length, result.workloads.length === 1 ? "workload" : "workloads");
+  addPill(result.routes.length, result.routes.length === 1 ? "route" : "routes");
+  addPill(result.files.length, result.files.length === 1 ? "file" : "files");
+  addPill(result.sinks.length, result.sinks.length === 1 ? "destination" : "destinations");
+  addPill(result.runtime.length, "runtime");
+  if (mode === "rotate" && result.copyImpact.size) addPill(result.copyImpact.size, "via sibling copies");
+  if (result.blockers.length) addPill(result.blockers.length, result.blockers.length === 1 ? "blocker" : "blockers");
+  if (result.cautions.length) addPill(result.cautions.length, result.cautions.length === 1 ? "caution" : "cautions");
+  if (stats.children.length) card.append(stats);
+
+  if (result.blockers.length || result.cautions.length) {
+    const warnBox = make("details", { class: "rest" });
+    warnBox.open = result.blockers.length > 0 || totalImpact === 0;
+    warnBox.append(make("summary", {}, "Warnings & blind spots (" + (result.blockers.length + result.cautions.length) + ")"));
+    const list = make("ul");
+    for (const msg of result.blockers) {
+      const li = make("li");
+      li.append(make("span", { class: "tag bad" }, "blocker"), document.createTextNode(msg));
+      list.append(li);
+    }
+    for (const msg of result.cautions) {
+      const li = make("li");
+      li.append(make("span", { class: "tag" }, "caution"), document.createTextNode(msg));
+      list.append(li);
+    }
+    warnBox.append(list);
+    card.append(warnBox);
+  }
+
+  let hiddenImpact = 0;
+  for (const nid of result.affected) if (!nodeShapes.has(nid)) hiddenImpact += 1;
+  if (hiddenImpact > 0) {
+    const note = make("p", { class: "caveat" }, hiddenImpact + " impacted node" + (hiddenImpact === 1 ? " is" : "s are") + " outside the current canvas filter. ");
+    const reveal = make("button", { class: "link", type: "button" }, "Show full graph");
+    reveal.addEventListener("click", () => {
+      const keepId = id, keepMode = mode;
+      onlyShared = false;
+      clearPathFilter(false);
+      namingMode = "";
+      populateNamingFilter();
+      showNonSecrets = true;
+      if (showNonSecretsBox) showNonSecretsBox.checked = true;
+      choose([]);
+      blastState = { id: keepId, mode: keepMode };
+      pick(keepId, true);
+    });
+    note.append(reveal);
+    card.append(note);
+  }
+
+  const addSection = (title, ids, badge) => {
+    if (!ids.length) return;
+    const box = make("details", { class: "rest" });
+    box.open = ids.length <= 12;
+    box.append(make("summary", {}, title + " (" + ids.length + ")"));
+    const list = make("ul");
+    for (const nid of ids) {
+      const li = make("li");
+      if (badge) li.append(make("span", { class: "tag " + badge[0] }, badge[1]));
+      else if (result.copyImpact.has(nid)) li.append(make("span", { class: "tag" }, "sibling copy"));
+      li.append(linkTo(nid, byId.has(nid) ? label(byId.get(nid)) : nid));
+      if (result.fallbackNotes.has(nid)) li.append(make("div", { class: "where" }, "has fallback binding: " + result.fallbackNotes.get(nid)));
+      list.append(li);
+    }
+    box.append(list);
+    card.append(box);
+  };
+
+  if (result.repos.length) {
+    card.append(make("p", { class: "where" }, "Repositories: " + result.repos.map(ownName).join(", ")));
+  }
+  addSection("Workloads & tasks", result.workloads);
+  addSection("Routes", result.routes);
+  addSection("Files", result.files);
+  addSection("External destinations", result.sinks);
+  addSection("Runtime readers", result.runtime);
+  addSection("Bindings & secrets", result.bindings);
+  if (result.unusedRefs.length) {
+    addSection("Unused references still pointing here", result.unusedRefs, ["", "remove first"]);
+  }
+  if (result.siblingCopies.size) {
+    if (mode === "rotate") {
+      addSection("Sibling copies also invalidated on rotate", [...result.siblingCopies].sort(), ["", "must rotate together"]);
+    } else {
+      addSection("Other copies of this credential (unaffected by deleting this entry)", [...result.siblingCopies].sort(), ["ok", "kept"]);
+    }
+  }
+  if (result.maybeImpact.size) {
+    addSection("May also be affected (unverified)", [...result.maybeImpact].sort(), ["muted", "possible"]);
+  }
+  const exitBtn = make("button", { class: "action-btn", type: "button" }, "Exit simulation");
+  exitBtn.addEventListener("click", () => { blastState = null; pick(id); });
+  const exitRow = make("div", { class: "action-row" });
+  exitRow.append(exitBtn);
+  card.append(exitRow);
+  side.append(card);
+}
+
+function renderNodeDiff(id) {
+  if (!DIFF) return;
+  if (diffAddedNodes.has(id)) {
+    const p = make("p");
+    p.append(make("span", { class: "tag ok" }, "added in head"), document.createTextNode("Not present in the base graph."));
+    side.append(p);
+  } else if (diffRemovedNodes.has(id)) {
+    const p = make("p");
+    p.append(make("span", { class: "tag bad" }, "removed from base"), document.createTextNode("Present in base, absent in head."));
+    side.append(p);
+  } else if (diffChangedNodes.has(id)) {
+    const p = make("p");
+    p.append(make("span", { class: "tag" }, "changed in diff"), document.createTextNode("Links or findings on this node changed between base and head."));
+    side.append(p);
+  }
+  const opened = (DIFF.opened_findings || []).filter((f) => f.node === id);
+  const closed = (DIFF.closed_findings || []).filter((f) => f.node === id);
+  if (opened.length || closed.length) {
+    heading("Diff findings");
+    const list = make("ul");
+    for (const f of opened) {
+      const li = make("li");
+      li.append(make("span", { class: "tag bad" }, "+ " + f.kind), document.createTextNode(f.detail || ""));
+      list.append(li);
+    }
+    for (const f of closed) {
+      const li = make("li");
+      li.append(make("span", { class: "tag ok" }, "- " + f.kind), document.createTextNode(f.detail || ""));
+      list.append(li);
+    }
+    side.append(list);
+  }
+}
+
 function rotation(id) {
-  const found = rotations[id], against = notOffered[id];
+  const found = ownProp(rotations, id), against = ownProp(notOffered, id);
   if (!found && !against) return;
   heading("Rotate");
   if (!found) {
@@ -1033,7 +2456,7 @@ function rotation(id) {
   if (recipes.length) {
     for (const recipe of recipes) {
       side.append(make("h3", {}, recipe));
-      side.append(copyable(commands[recipe]));
+      side.append(copyable(commands[recipe], "Rotate plan (" + recipe + ")"));
     }
     return;
   }
@@ -1045,7 +2468,7 @@ function rotation(id) {
   picker.addEventListener("change", () => {
     slot.replaceChildren();
     if (picker.value && Object.prototype.hasOwnProperty.call(commands, picker.value)) {
-      slot.append(copyable(commands[picker.value]));
+      slot.append(copyable(commands[picker.value], "Rotate plan (" + picker.value + ")"));
     }
   });
   side.append(picker, slot);
@@ -1070,7 +2493,7 @@ function whoGroups(groups) {
   }
 }
 function whoUses(id) {
-  const found = who[id];
+  const found = ownProp(who, id);
   if (!found) return;
   heading("Who uses it");
   if (!(found.uses || []).length) side.append(make("p", { class: "empty" }, "Nothing that was read."));
@@ -1116,7 +2539,7 @@ function whoUses(id) {
 
 function namingDetail(id) {
   if (!naming) return;
-  const item = (naming.by_node || {})[id];
+  const item = ownProp(naming.by_node, id);
   if (!item) return;
   heading("Key naming");
   const statusLine = make("p");
@@ -1133,13 +2556,20 @@ function namingDetail(id) {
   }
   if (item.command) {
     side.append(make("p", { class: "where" }, "Run this in a terminal, review the diff and hash, then approve with `keylineage naming apply`. This page runs nothing."));
-    side.append(copyable(item.command));
+    side.append(copyable(item.command, "Naming plan"));
   }
 }
 
-function pick(id) {
+function pick(id, keepBlast) {
   const node = byId.get(id);
   if (!node) return;
+  selectedId = id;
+  if (!keepBlast) blastState = null;
+  if (focusPick || !nodeShapes.has(id)) {
+    draw();
+    canvas.scrollTop = 0;
+    canvas.scrollLeft = 0;
+  }
   if (!nodeShapes.has(id)) {
     if (!showNonSecrets) {
       if (configInSecretVisibleIds.has(id)) {
@@ -1148,18 +2578,69 @@ function pick(id) {
         showNonSecrets = true; showNonSecretsBox.checked = true; draw();
       }
     }
+    if (!nodeShapes.has(id) && (pathFrom || pathTo || searchPathFrom || searchPathTo)) {
+      clearPathFilter(true);
+    }
+    if (!nodeShapes.has(id) && DIFF && diffMode !== "all") {
+      diffMode = "all";
+      if (diffSelect) diffSelect.value = "all";
+      draw();
+    }
     if (!nodeShapes.has(id) && naming && namingMode) { namingMode = ""; populateNamingFilter(); draw(); }
     if (!nodeShapes.has(id) && (chosen.length || onlyShared)) { onlyShared = false; choose([]); }
     if (!nodeShapes.has(id) && (nonSecretIds.has(id) || goneWithNonSecrets.has(id)) && !showNonSecrets) { showNonSecrets = true; showNonSecretsBox.checked = true; draw(); }
   }
-  const [after, afterEdges] = reach(id, outOf, "dst"), [before, beforeEdges] = reach(id, into, "src");
-  for (const [nodeId, shape] of nodeShapes) shape.classList.toggle("on", after.has(nodeId) || before.has(nodeId));
-  for (const [edge, shape] of edgeShapes) shape.classList.toggle("on", afterEdges.has(edge) || beforeEdges.has(edge));
-  svg.classList.add("picking");
+  let blastResult = null;
+  if (blastState && blastState.id === id) {
+    blastResult = applyBlastHighlights(id, blastState.mode);
+  } else {
+    clearBlastClasses();
+    const [after, afterEdges] = reach(id, outOf, "dst"), [before, beforeEdges] = reach(id, into, "src");
+    for (const [nodeId, shape] of nodeShapes) shape.classList.toggle("on", after.has(nodeId) || before.has(nodeId));
+    for (const [edge, shape] of edgeShapes) {
+      const lit = (edgeInSet(edge, afterEdges) || edgeInSet(edge, beforeEdges))
+        && (!edge.raw || ((after.has(edge.src) || before.has(edge.src)) && (after.has(edge.dst) || before.has(edge.dst))));
+      shape.classList.toggle("on", lit);
+    }
+    if (svg) svg.classList.add("picking");
+  }
   side.replaceChildren();
   const back = make("button", { class: "link", type: "button" }, "\\u2190 the audit");
   back.addEventListener("click", clear);
   side.append(back, make("h2", {}, "Selected"), make("div", { id: "picked" }, id), make("p", { class: "kind" }, node.kind + (repositoryOf(node) ? " \\u00b7 " + repositoryOf(node) : "")));
+
+  const actions = make("div", { class: "action-row" });
+  if (!diffRemovedNodes.has(id)) {
+    const delBtn = make("button", { class: "action-btn danger" + (blastState && blastState.mode === "delete" ? " active" : ""), type: "button" }, "Simulate delete");
+    delBtn.addEventListener("click", () => {
+      blastState = blastState && blastState.id === id && blastState.mode === "delete" ? null : { id, mode: "delete" };
+      pick(id, Boolean(blastState));
+    });
+    actions.append(delBtn);
+    if (ROTATABLE_KINDS.has(node.kind)) {
+      const rotBtn = make("button", { class: "action-btn warn" + (blastState && blastState.mode === "rotate" ? " active" : ""), type: "button" }, "Simulate rotate");
+      rotBtn.addEventListener("click", () => {
+        blastState = blastState && blastState.id === id && blastState.mode === "rotate" ? null : { id, mode: "rotate" };
+        pick(id, Boolean(blastState));
+      });
+      actions.append(rotBtn);
+    }
+  }
+  const fromBtn = make("button", { class: "action-btn", type: "button" }, "Path from here");
+  fromBtn.addEventListener("click", () => {
+    setPathFilter(id, pathTo, false);
+    if (pathFilterEl) pathFilterEl.open = true;
+  });
+  const toBtn = make("button", { class: "action-btn", type: "button" }, "Path to here");
+  toBtn.addEventListener("click", () => {
+    setPathFilter(pathFrom, id, false);
+    if (pathFilterEl) pathFilterEl.open = true;
+  });
+  actions.append(fromBtn, toBtn);
+  side.append(actions);
+
+  if (blastResult) renderBlastPanel(id, blastState.mode, blastResult);
+  renderNodeDiff(id);
   if (configInSecretStoreIds.has(id)) {
     const line = make("p");
     line.append(make("span", { class: "tag" }, "config in secrets"), document.createTextNode("Stored in a secret store, looks like non-secret configuration."));
@@ -1181,6 +2662,7 @@ function pick(id) {
       side.append(make("div", { class: "where" }, "Likely local: " + gap.local_signals.join(", ")));
     }
   }
+  commandsSection(id);
   namingDetail(id);
   whoUses(id);
   rotation(id);
@@ -1198,21 +2680,55 @@ function pick(id) {
 }
 
 function clear() {
+  selectedId = "";
+  blastState = null;
+  clearBlastClasses();
   for (const shape of nodeShapes.values()) shape.classList.remove("on");
   for (const [, shape] of edgeShapes) shape.classList.remove("on");
-  svg.classList.remove("picking");
+  if (svg) svg.classList.remove("picking");
   overview();
 }
 
 function search() {
-  const wanted = document.getElementById("search").value.trim().toLowerCase();
-  svg.classList.toggle("searching", wanted !== "");
-  for (const [id, shape] of nodeShapes) shape.classList.toggle("hit", wanted !== "" && id.toLowerCase().includes(wanted));
+  const raw = document.getElementById("search").value.trim();
+  const arrow = raw.split(/<->|->/);
+  if (arrow.length === 2 && arrow[0].trim() && arrow[1].trim()) {
+    const nextFrom = arrow[0].trim(), nextTo = arrow[1].trim();
+    if (nextFrom !== searchPathFrom || nextTo !== searchPathTo) {
+      searchPathFrom = nextFrom;
+      searchPathTo = nextTo;
+      updatePathSummary();
+      draw();
+      return;
+    }
+    if (svg) svg.classList.remove("searching");
+    for (const shape of nodeShapes.values()) shape.classList.remove("hit");
+    return;
+  }
+  if (searchPathFrom || searchPathTo) {
+    searchPathFrom = "";
+    searchPathTo = "";
+    updatePathSummary();
+    draw();
+    return;
+  }
+  const wanted = raw.toLowerCase();
+  if (svg) svg.classList.toggle("searching", wanted !== "");
+  for (const [id, shape] of nodeShapes) shape.classList.toggle("hit", wanted !== "" && matchesPattern(byId.get(id), wanted));
 }
 document.getElementById("search").addEventListener("input", search);
-document.addEventListener("keydown", (event) => { if (event.key === "Escape") { picker.open = false; clear(); } });
-// The list of repositories closes when anything else is clicked.
-document.addEventListener("click", (event) => { if (picker.open && !picker.contains(event.target)) picker.open = false; });
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    picker.open = false;
+    if (pathFilterEl) pathFilterEl.open = false;
+    clear();
+  }
+});
+// Popovers close when anything else is clicked.
+document.addEventListener("click", (event) => {
+  if (picker.open && !picker.contains(event.target)) picker.open = false;
+  if (pathFilterEl && pathFilterEl.open && !pathFilterEl.contains(event.target)) pathFilterEl.open = false;
+});
 draw();
 overview();
 </script>
@@ -1494,19 +3010,190 @@ def _non_secrets(document: dict, policy: Policy | None = None) -> list[str]:
     return sorted(hidden)
 
 
-def data(document: dict, policy: Policy | None = None, policy_path: str = "naming.toml") -> dict:
-    """What the page holds: the graph, the audit of all of it and of each repository, the rotation commands, and optional naming compliance.
+def _clean_supported(index: _Index, node: dict) -> bool:
+    """Whether `clean.plan` can build a recoverable delete for `node` from the graph's probe metadata."""
+    kind, attrs = node.get("kind", ""), node.get("attrs") or {}
+
+    def held_in(edge_kind: str) -> list[dict]:
+        targets = sorted(
+            {
+                str(e.get("dst", ""))
+                for e in index.out.get(node["id"], [])
+                if e.get("kind") == edge_kind
+            }
+        )
+        return [index.nodes.get(target, {}).get("attrs") or {} for target in targets]
+
+    def plain(value: str, pattern: re.Pattern[str]) -> bool:
+        return bool(value and pattern.fullmatch(value) and not value.startswith("-"))
+
+    if kind == "aws-secretsmanager":
+        name = str(attrs.get("secret_id", ""))
+        if not plain(name, aws_probe.SECRET_NAME):
+            return False
+        stores = held_in("in-store")
+        if len(stores) != 1:
+            return False
+        profile = str(stores[0].get("profile", ""))
+        region = str(stores[0].get("region", ""))
+        account = str(stores[0].get("account", ""))
+        return (
+            plain(profile, aws_probe.PROFILE)
+            and plain(region, aws_probe.REGION)
+            and plain(account, clean_module.ACCOUNT)
+        )
+    if kind == "azure-keyvault" and attrs.get("object_type", "secret") == "secret":
+        vault_name, secret_name = str(attrs.get("vault", "")), str(attrs.get("name", ""))
+        if not plain(vault_name, azure_probe.VAULT) or not plain(secret_name, azure_probe.SECRET):
+            return False
+        stores = held_in("in-store")
+        if len(stores) != 1:
+            return False
+        sub = str(stores[0].get("subscription", ""))
+        return plain(sub, azure_probe.SUBSCRIPTION)
+    if kind == "vault" and attrs.get("form") == "mount-key":
+        mounts = held_in("in-mount")
+        if [str(m.get("kv_version", "")) for m in mounts] != ["2"]:
+            return False
+        mount = str(attrs.get("mount", ""))
+        key = str(attrs.get("key", ""))
+        address = str(mounts[0].get("address", ""))
+        namespace = str(mounts[0].get("namespace", "")).removesuffix("/")
+        return (
+            plain(mount, vault_probe.MOUNT)
+            and plain(key, vault_probe.SECRET_PATH)
+            and plain(address, vault_probe.ADDRESS)
+            and (not namespace or plain(namespace, vault_probe.NAMESPACE))
+        )
+    return False
+
+
+def clean_plans(document: dict, audit_report: dict | None = None) -> dict[str, dict]:
+    """Compute copyable `clean plan` and `clean bindings` commands per node.
+
+    Args:
+        document: A graph document.
+        audit_report: Optional precomputed `findings(document)` result.
+
+    Returns:
+        Mapping from node id to cleanup status, copyable command(s), and rationale.
+    """
+    if document.get("projected"):
+        return {}
+    index = _Index(document)
+    report = audit_report if audit_report is not None else findings(document)
+    dead: set[str] = set()
+    unread_blocked: set[str] = set()
+    dead_code_refs: set[str] = set()
+    unused_bindings: dict[str, set[str]] = {}
+    for gap in document.get("gaps", []):
+        gkind = gap.get("kind")
+        gnode = str(gap.get("node", ""))
+        if gkind == "no-reference-read":
+            dead.add(gnode)
+        elif gkind == "file-not-read" and gap.get("was") == "no-reference-read":
+            unread_blocked.add(gnode)
+        elif gkind in ("read-not-used", "workflow-env-unused"):
+            dead_code_refs.add(gnode)
+            for edge in index.out.get(gnode, []):
+                if edge.get("kind") == "bound-to":
+                    dead_code_refs.add(str(edge.get("dst", "")))
+        elif gkind == "bound-not-named":
+            bname = str(gap.get("name", ""))
+            if gnode and bname:
+                unused_bindings.setdefault(gnode, set()).add(bname)
+
+    def _has_copy_in_use(entry: str) -> bool:
+        def _mine(item_node: str) -> bool:
+            return item_node == entry or item_node.startswith(entry + "#")
+
+        for credential in report.get("copies", []):
+            items = credential.get("items", [])
+            if any(_mine(str(item["node"])) for item in items) and any(
+                item.get("state") == "in use" and not _mine(str(item["node"])) for item in items
+            ):
+                return True
+        return False
+
+    found: dict[str, dict] = {}
+    for entry in sorted(dead | unread_blocked):
+        node = index.nodes.get(entry)
+        if node is None:
+            continue
+        if entry in dead_code_refs:
+            found[entry] = {
+                "status": "blocked",
+                "reason": "Still referenced by dead code or an unused workflow binding; remove that code or binding first and re-scan.",
+            }
+            continue
+        kind = str(node.get("kind", ""))
+        if kind in clean_module.NO_UNDO:
+            found[entry] = {
+                "status": "no-undo",
+                "reason": f"{clean_module.NO_UNDO[kind]}; remove it by hand if it is to go.",
+            }
+            continue
+        if _clean_supported(index, node):
+            parts = ["keylineage clean plan", "<SOURCE>", "--entry", shlex.quote(entry)]
+            notes_list: list[str] = []
+            if entry in unread_blocked:
+                parts.extend(["--accept-unread", shlex.quote(entry)])
+                notes_list.append(
+                    "includes --accept-unread because some files could not be read in full"
+                )
+            if _has_copy_in_use(entry):
+                parts.extend(["--remove-copy", shlex.quote(entry)])
+                notes_list.append(
+                    "includes --remove-copy because another copy of this credential is in use"
+                )
+            if kind == "vault":
+                notes_list.append(
+                    "point VAULT_ADDR and VAULT_NAMESPACE at the probed Vault server first"
+                )
+            parts.append("--out clean-plan.json")
+            found[entry] = {
+                "status": "ready",
+                "command": " ".join(parts),
+                "note": "; ".join(notes_list),
+            }
+        else:
+            found[entry] = {
+                "status": "no-undo",
+                "reason": "No recoverable delete plan is available from this graph; probe its store or remove it by hand.",
+            }
+
+    for node_id, names in sorted(unused_bindings.items()):
+        entry_info = found.setdefault(node_id, {})
+        entry_info["bindings"] = [
+            {
+                "name": name,
+                "command": f"keylineage clean bindings <DIR> --name {shlex.quote(name)} --out clean-bindings.patch",
+            }
+            for name in sorted(names)
+        ]
+    return found
+
+
+def data(
+    document: dict,
+    policy: Policy | None = None,
+    policy_path: str = "naming.toml",
+    base: dict | None = None,
+) -> dict:
+    """What the page holds: the graph, the audit of all of it and of each repository, the rotation and clean commands, optional naming compliance, and optional diff overlay.
 
     Args:
         document: A graph document.
         policy: The parsed naming policy, or None to leave naming compliance out.
         policy_path: The policy's file name, shown in the commands.
+        base: Optional earlier (base) graph document for diff overlay mode.
 
     Returns:
-        The page's data: the graph, the audit, the rotation commands, and naming compliance when a policy is given.
+        The page's data: the graph, the audit, rotation and clean commands, naming compliance when a policy is given, and diff overlay when a base graph is given.
     """
     repositories = sorted(str(name) for name in document.get("repositories", []))
-    audits = {"": findings(document)}
+    root_audit = findings(document)
+    audits = {"": root_audit}
     if len(repositories) > 1:
         audits |= {name: findings(document, name) for name in repositories}
     who = who_uses_every(document)
@@ -1515,6 +3202,7 @@ def data(document: dict, policy: Policy | None = None, policy_path: str = "namin
         "audits": audits,
         "rotations": rotations(document),
         "not_offered": not_offered(document),
+        "clean": clean_plans(document, root_audit),
         "who": who,
         "non_secrets": _non_secrets(document, policy),
     }
@@ -1522,6 +3210,8 @@ def data(document: dict, policy: Policy | None = None, policy_path: str = "namin
         payload["shared"] = overlap_shared(document, who)
     if policy is not None:
         payload["naming"] = naming_view(document, policy, policy_path)
+    if base is not None:
+        payload["diff"] = diff_overlay(base, document)
     return payload
 
 
@@ -1543,6 +3233,7 @@ def page(
     title: str = "Where secrets are referenced and stored",
     policy: Policy | None = None,
     policy_path: str = "naming.toml",
+    base: dict | None = None,
 ) -> str:
     """Render a standalone interactive HTML report embedding the graph document.
 
@@ -1551,12 +3242,13 @@ def page(
         title: HTML page title (escaped and bounded).
         policy: Optional parsed naming policy for the naming-compliance tab.
         policy_path: Display path shown for the naming policy file.
+        base: Optional earlier (base) graph document for diff overlay mode.
 
     Returns:
         Self-contained HTML string with safely escaped embedded JSON data.
     """
     values = {
         "__TITLE__": html.escape(bounded(title)),
-        "__DATA__": embedded(data(document, policy, policy_path)),
+        "__DATA__": embedded(data(document, policy, policy_path, base=base)),
     }
     return _PLACEHOLDERS.sub(lambda match: values[match[0]], _TEMPLATE)

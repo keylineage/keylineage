@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 SECRET = "PLANTED-SECRET-ACCESS-KEY-VALUE"
@@ -84,7 +85,17 @@ def main(argv: list[str]) -> int:
             sys.stderr.write("Invalid length for parameter SecretString\n")
             return 252
         store(option("--secret-id")).write_text(value)
+        counter = store(option("--secret-id")).with_suffix(".version")
+        counter.write_text(str(int(counter.read_text() if counter.exists() else 0) + 1))
+        if (state / "land-then-fail").exists():
+            if (state / "land-then-fail").read_text() == "hang":
+                time.sleep(30)  # the write reached Secrets Manager, and no answer came back in time
+            return 255  # the write reached Secrets Manager, and the answer did not come back
         print(json.dumps({"ARN": "arn:...", "note": f"echoing {value}"}))
+    elif command == "secretsmanager list-secret-version-ids":
+        # The id of the current version: one more each write (`secretsmanager put-secret-value`).
+        counter = store(option("--secret-id")).with_suffix(".version")
+        print(f"{int(counter.read_text() if counter.exists() else 0):032d}")
     elif command == "secretsmanager get-secret-value":
         print(store(option("--secret-id")).read_text())
     elif command == "iam update-access-key":

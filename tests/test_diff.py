@@ -116,7 +116,7 @@ def test_graphs_of_two_schemas_are_said_to_be_so_since_one_thing_may_be_named_tw
         ],
     }
     assert (
-        "\n  the graphs are of schema 1.1 and 1.9 (this build writes 1.9): some changes may be one thing named two ways."
+        "\n  the graphs are of schema 1.1 and 1.9 (this build writes 1.10): some changes may be one thing named two ways."
         in diff(old, new)
     )
     assert "schema" not in diff(new, new) and diff(new, new).endswith("  nothing changed\n")
@@ -141,3 +141,15 @@ def test_a_workflow_that_starts_to_set_a_name_and_a_file_that_starts_to_set_one_
     added = diff(old, new).split("Added")[1]
     assert "  file:.github/workflows/ci.yml  sets  gh-secret:.:TOKEN\n" in added
     assert "  env:.:MODE  set-in  file:compose.yaml\n" in added
+
+
+def test_a_second_edge_of_one_kind_between_the_same_ends_under_another_name_is_a_fact():
+    def graph(*names: str) -> dict:
+        edges = [{"kind": "env", "src": "k8s:db", "dst": "app:api", "name": n} for n in names]
+        return {"edges": edges, "gaps": []}
+
+    text = diff(graph("DB_PASSWORD"), graph("DB_PASSWORD", "LEGACY_ADMIN_PASSWORD"))
+    assert "1 facts added, 0 removed" in text
+    assert "  k8s:db  env  app:api as LEGACY_ADMIN_PASSWORD\n" in text
+    text = diff(graph("DB_PASSWORD", "LEGACY_ADMIN_PASSWORD"), graph("DB_PASSWORD"))
+    assert "0 facts added, 1 removed" in text

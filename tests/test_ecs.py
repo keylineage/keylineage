@@ -143,3 +143,19 @@ def test_a_file_that_names_no_container_definitions_is_not_read(tree):
     )
 
     assert bound(document) == []
+
+
+def test_a_lone_surrogate_in_a_name_does_not_abort_the_scan(tree):
+    # `\ud83d` alone is no character a file can hold as UTF-8; the scan must still write its graph.
+    root = tree(
+        {
+            "taskdef.json": '{"family": "a", "containerDefinitions": [{"name": "web", "secrets":'
+            ' [{"name": "DB \\ud83d", "valueFrom": "/prod/db"}]}]}',
+            "task.yaml": "family: a\ncontainerDefinitions:\n  - name: web\n    secrets:\n"
+            '      - name: "DB \\ud83d"\n        valueFrom: /prod/db\n',
+        }
+    )
+    document = scan(root)
+    text = json.dumps(document, ensure_ascii=False)
+    text.encode("utf-8")
+    assert text.count("DB \ufffd") >= 2

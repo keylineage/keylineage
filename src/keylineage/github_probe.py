@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 
 from .model import MARKER_KEY, bounded, read_json
-from .probe import MAX_OUTPUT_BYTES, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
+from .probe import MAX_OUTPUT_BYTES, NO_ANSWER, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
 from .readers.actions import AUTOMATIC, SECRET_NAME
 
 KIND = "github-actions-secrets"
@@ -37,7 +37,9 @@ DEFAULT_MAX_REQUESTS = 1000
 OUTCOMES = ("listed", "not-listed", "not-asked")
 
 HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
-OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
+OWNER = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,38})"
+)  # `_` is in an Enterprise Managed User login
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 ENVIRONMENT = re.compile(
     r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}"
@@ -184,6 +186,10 @@ def probe_github(
         if code == 0:
             return output
         record["said"] = _said(error, code)
+        if code in NO_ANSWER:
+            if (problem := not_run("gh", code, error)) not in document["problems"]:
+                document["problems"].append(problem)
+            return None
         if any(word.lower() in error.lower() for word in _SLOW_DOWN):
             stopped = "not asked: the host said to slow down"
             document["problems"].append(
@@ -205,7 +211,9 @@ def probe_github(
         found = _secrets(answer) if answer is not None else None
         if answer is None:
             # Asked and refused, or asked and told to slow down, is not listed; never asked is not asked.
-            record["outcome"] = "not-listed" if record["exit_code"] is not None else "not-asked"
+            record["outcome"] = (
+                "not-listed" if record["exit_code"] not in (None, *NO_ANSWER) else "not-asked"
+            )
             return record
         if found is None:
             record["outcome"], record["said"] = "not-listed", "the tool's reply is not a list"
@@ -276,7 +284,7 @@ def probe_github(
             ]
             environments["names"] = sorted(name for name in names if ENVIRONMENT.fullmatch(name))
             environments["names_not_plain"] = len(names) - len(environments["names"])
-        elif environments["exit_code"] is not None:
+        elif environments["exit_code"] not in (None, *NO_ANSWER):
             environments["outcome"] = "not-listed"
         entry["environments"] = environments
         entry["environment_secrets"] = [

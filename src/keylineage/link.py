@@ -9,16 +9,18 @@ from __future__ import annotations
 import json
 import posixpath
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
 
-from . import crossfile, deadcode, serving
+from . import crossfile, deadcode, entra, serving
 from .copies import READER as COPIES_READER
 from .copies import TAG, kind_of, label
 from .model import (
+    AWS_SECRET_NAME,
+    AZURE_SECRET_NAME,
     CONFIG_SHAPES,
     MARKER_KEY,
     PROBE_NAME,
@@ -38,12 +40,14 @@ from .model import (
     attrs,
     aws_parameter,
     aws_secret,
+    azure_permission,
     azure_secret,
     bounded,
     credential,
     databricks_scope,
     databricks_stored,
     ends_as_key,
+    entra_app,
     external,
     file_node,
     gcp_secret,
@@ -61,6 +65,8 @@ from .readers.actions import organisation_secret
 from .readers.actions import secret as github_secret
 from .readers.python import _ENV_NAME, KEY_HEADERS
 from .readers.python import env as env_node
+from .readers.python import host as host_node
+from .readers.python import provider as provider_node
 from .readers.written import (
     GCP_LOCATION,
     GCP_PROJECT,
@@ -121,6 +127,7 @@ RETIRED = (
 )
 AWS_READER = "probe.aws-secrets"
 AZURE_READER = "probe.azure-keyvault"
+AZURE_ENTRA_READER = "probe.azure-entra"
 GCP_READER = "probe.gcp-secrets"
 VAULT_AUDIT_READER = "audit.vault"
 # On a KV version 2 mount, the paths that read no value: a first part of these, or `config` alone.
@@ -169,9 +176,20 @@ _CODE_NOTES = frozenset(
         "cpp-not-parsed",
     }
 )
-# C and C++ read the AWS and Azure SDKs' stores too; a partly parsed C or C++ file is noted only for a lost environment read
+# The notes of a code reader that reads store entries from the syntax tree, so what it did not parse may hold a store
+# read. C and C++ read the AWS and Azure SDKs' stores too; a partly parsed C or C++ file is noted only for a lost
+# environment read. The shell reader reads every cloud store's command line (`aws secretsmanager get-secret-value`,
+# `vault kv get`, ...), so the read lost to a syntax error is a store's. The Go, Rust and Java readers read no store
+# from the tree: what they did not parse still went through `written.read`, which reads the whole text.
 _CODE_STORE_NOTES = frozenset(
-    {"python-not-parsed", "javascript-partly-parsed", "javascript-not-parsed", "cpp-not-parsed"}
+    {
+        "python-not-parsed",
+        "javascript-partly-parsed",
+        "javascript-not-parsed",
+        "cpp-not-parsed",
+        "shell-partly-parsed",
+        "shell-not-parsed",
+    }
 )
 _CONFIG_NOTES = frozenset(
     {
@@ -262,7 +280,14 @@ def _resolve_remote_refs(facts: Facts) -> None:
     cluster: dict[tuple[str, str], list[StoreDef]] = defaultdict(list)
     for store in facts.stores:
         if store.kind == "ClusterSecretStore":
-            cluster[(store.repository, store.name)].append(store)
+            # A cluster store is one object in the cluster, whatever number of units read its file: a
+            # Kustomize base that staging and prod both take in is read once for each, and the two reads
+            # (the same file, line and content, only the unit differs) are one definition, not two stores
+            # with one name. Two files, or one file that differs, stay candidates. A namespaced store needs
+            # no such care: it is looked up in its own unit, and a unit reads each file once.
+            same = cluster[(store.repository, store.name)]
+            if replace(store, unit="") not in [replace(s, unit="") for s in same]:
+                same.append(store)
         else:
             local[(store.unit, store.namespace, store.name)].append(store)
 
@@ -358,14 +383,17 @@ def _part_of(facts: Facts) -> None:
             facts.edge(Edge(node.id, facts.node(parent), "part-of"))
 
 
-def _gaps(facts: Facts) -> list[dict[str, str]]:
+def _gaps(facts: Facts) -> list[dict]:
     consumed: dict[str, set[str]] = defaultdict(set)
     filled: dict[str, set[str]] = defaultdict(set)
+    scope: dict[str, tuple[str, str, str]] = {}
 
     def parts(secret_id: str) -> tuple[str, str]:
         # From the node's own fields: a unit is a directory path and may hold any character.
         found = dict(facts.nodes[secret_id].attrs)
-        return k8s_secret(found["unit"], found["namespace"], found["name"]).id, found.get("key", "")
+        whole = k8s_secret(found["unit"], found["namespace"], found["name"]).id
+        scope[whole] = (found["unit"], found["namespace"], found["name"])
+        return whole, found.get("key", "")
 
     for edge in facts.edges:
         if edge.kind in CONSUMES:
@@ -378,7 +406,12 @@ def _gaps(facts: Facts) -> list[dict[str, str]]:
     def node_id(whole: str, key: str) -> str:
         return f"{whole}#{key}" if key else whole
 
-    gaps: list[dict[str, str]] = []
+    # A templated or missing Secret name or key may be this Secret's key: not known.
+    uncertain: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+    for unit, namespace, name, file in facts.k8s_secret_uncertain:
+        uncertain[(unit, namespace, name)].add(file)
+
+    gaps: list[dict] = []
     for whole in sorted(set(consumed) | set(filled)):
         reads, fills = consumed.get(whole, set()), filled.get(whole, set())
         for key in sorted(reads):
@@ -392,12 +425,25 @@ def _gaps(facts: Facts) -> list[dict[str, str]]:
                 )
         for key in sorted(fills):
             if not (key in reads or "" in reads or (key == "" and reads)):
+                detail = "filled here; no workload read in this unit reads it"
+                unit, namespace, name = scope[whole]
+                maybe = sorted(
+                    uncertain.get((unit, namespace, name), set())
+                    | uncertain.get((unit, namespace, ""), set())
+                )
+                if maybe:
+                    gaps.append(
+                        {
+                            "kind": "file-not-read",
+                            "was": "no-consumer-read",
+                            "node": node_id(whole, key),
+                            "files": maybe[:10],
+                            "detail": f"{detail}; not called dead because a Secret name or key in {', '.join(maybe[:3])} is templated",
+                        }
+                    )
+                    continue
                 gaps.append(
-                    {
-                        "kind": "no-consumer-read",
-                        "node": node_id(whole, key),
-                        "detail": "filled here; no workload read in this unit reads it",
-                    }
+                    {"kind": "no-consumer-read", "node": node_id(whole, key), "detail": detail}
                 )
     return gaps
 
@@ -975,20 +1021,25 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
 
     A scope and a key belong to a workspace, named by its host: the same names in two workspaces
     are two secrets. Every scope a probe recorded becomes a node, readable or not, and every key
-    it listed a store entry in it. A reference names a scope and a key and no workspace, so it is
-    joined to the entry of that name in each workspace that holds one. What does not meet is a gap:
+    it listed a store entry in it, each named as the probe listed it. A reference names a scope and
+    a key and no workspace, so it is joined to the entry of that name in each workspace that holds
+    one. Databricks does not tell scope names or key names apart by case, so neither does the join:
+    a reference written in another case than the workspace keeps meets the listed scope and the
+    listed key (`in-secret` to the entry as the probe named it). What does not meet is a gap:
     referenced and not visible, referenced and absent, stored and unreferenced. When some
     workspaces hold it and others do not, which one the code runs in is not stated, and that is
     not known rather than broken.
     """
     referenced = sorted(n for n in facts.nodes.values() if n.kind == "databricks")
     workspaces: list[
-        tuple[str, dict, dict[str, dict], dict[str, str]]
-    ] = []  # host, probe, scopes by name, scope node ids
+        tuple[str, dict, dict[str, dict], dict[str, str], dict[str, str]]
+    ] = []  # host, probe, scopes by name, scope node ids, each scope's name by its name in lower case
     gaps: list[dict[str, str]] = []
     for probe in probes:
         host = _told(probe.get("host") or probe.get("workspace"))
         scopes = {entry["scope"]: entry for entry in probe["scopes"]}
+        # Databricks keeps one scope of a name whatever its case, so the name in lower case finds it.
+        listed = {name.lower(): name for name in scopes}
         scope_ids = {
             name: facts.node(databricks_scope(
                 host, name,
@@ -1001,7 +1052,7 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
             ))
             for name, entry in scopes.items()
         }  # fmt: skip
-        workspaces.append((host, probe, scopes, scope_ids))
+        workspaces.append((host, probe, scopes, scope_ids, listed))
 
     joined: set[str] = set()
     several = len(workspaces) > 1
@@ -1011,9 +1062,9 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
         missing: list[
             tuple[str, str, str]
         ] = []  # the gap each workspace gives: kind, workspace, what it said
-        for host, probe, scopes, scope_ids in workspaces:
-            entry = scopes.get(scope)
-            if entry is None:
+        for host, probe, scopes, scope_ids, listed in workspaces:
+            name = listed.get(scope.lower())
+            if name is None:
                 if probe.get("complete") is True:
                     missing.append(
                         ("scope-not-listed", host, "the workspace's scope list has no such scope")
@@ -1021,19 +1072,32 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
                 else:
                     missing.append(("", host, "the probe did not finish"))
                 continue
-            stored = databricks_stored(host, scope, key)
-            if entry["outcome"] == "readable" and any(item["key"] == key for item in entry["keys"]):
-                facts.edge(Edge(node.id, facts.node(stored), "in-secret"))
-                joined.add(stored.id)
+            entry = scopes[name]
+            # Each listed key of the name in any case: a record that lists two is not taken to hold one dead.
+            keys = [item["key"] for item in entry["keys"] if item["key"].lower() == key.lower()]
+            if entry["outcome"] == "readable" and keys:
+                for found in keys:
+                    stored = databricks_stored(host, name, found)
+                    facts.edge(Edge(node.id, facts.node(stored), "in-secret"))
+                    joined.add(stored.id)
                 held.append(host)
                 continue
-            facts.edge(Edge(node.id, scope_ids[scope], "in-scope"))
+            facts.edge(Edge(node.id, scope_ids[name], "in-scope"))
             if entry["outcome"] == "not-readable":
                 missing.append(
                     ("not-visible", host, "the scope exists and this login could not read it")
                 )
             elif entry["outcome"] == "not-asked":
                 missing.append(("not-probed", host, "the scope was listed and not asked"))
+            elif entry.get("keys_not_plain") and not PROBE_NAME.fullmatch(key):
+                # The probe sets aside a listed key that is not plain, so it cannot say this one is absent.
+                missing.append(
+                    (
+                        "not-probed",
+                        host,
+                        "its key is one the probe does not record, so it was not looked for",
+                    )
+                )
             else:
                 missing.append(("not-in-store", host, "the scope was read and has no such key"))
         if held and missing:
@@ -1068,7 +1132,7 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
                 )
 
     dead: list[dict[str, str]] = []
-    for host, probe, scopes, scope_ids in workspaces:
+    for host, probe, scopes, scope_ids, _ in workspaces:
         for name, entry in scopes.items():
             for item in entry["keys"]:
                 stored = databricks_stored(host, name, item["key"])
@@ -1450,6 +1514,19 @@ def _apply_several(
             }
             if found:  # an account no probe is of places it nowhere: every probe says what it has
                 by_account[edge.dst] |= found
+    placed: set[str] = set()  # references whose own text names the account
+    if kind == "aws-secrets":
+        # A reference written as the secret's full ARN names its account, as a read CloudTrail saw does.
+        for node in references:
+            arn = _SECRET_ARN.fullmatch(str(dict(node.attrs).get("secret_id", "")))
+            found = {
+                at
+                for at, probe in enumerate(probes)
+                if arn is not None and str(probe.get("account", "")) == arn[2]
+            }
+            if found:
+                by_account[node.id] |= found
+                placed.add(node.id)
     for node in references:
         means: dict[int, bool] = dict.fromkeys(by_account.get(node.id, set()), True)
         # A reference placed by nothing at all (no file, no account) means every probe of its kind.
@@ -1464,7 +1541,8 @@ def _apply_several(
                 None,
             )
             if which is None:
-                means |= {at: means.get(at, False) for at in range(len(probes))}
+                if node.id not in placed:
+                    means |= {at: means.get(at, False) for at in range(len(probes))}
             else:
                 means[which] = True
         meant[node.id] = means
@@ -1583,8 +1661,13 @@ def _apply_aws(
     )  # by every name a secret answers to: (region, entry)
     parameters: dict[str, list[tuple[str, dict]]] = defaultdict(list)
     listed_regions: dict[str, set[str]] = {"secrets": set(), "parameters": set()}
+    set_aside: set[str] = (
+        set()
+    )  # the regions whose listing of secrets set a name aside as not plain
     for region in probe["regions"]:
         name = region["region"]
+        if region["secrets"].get("names_not_plain"):
+            set_aside.add(name)
         store = facts.node(
             Node(
                 f"aws-store:{account}/{name}",
@@ -1699,7 +1782,22 @@ def _apply_aws(
             continue
         arn = _SECRET_ARN.fullmatch(written) if is_secret else None
         asked = sorted(listed_regions["secrets" if is_secret else "parameters"])
-        if arn is not None and arn[2] == account and arn[1] in asked:
+        if (
+            arn is not None
+            and arn[2] == account
+            and arn[1] in asked
+            and arn[1] in set_aside
+            and not AWS_SECRET_NAME.fullmatch(written.partition(":secret:")[2])
+        ):
+            # The probe sets aside a listed name that is not plain, so it cannot say this one is absent.
+            gaps.append(
+                {
+                    "kind": "not-probed",
+                    "node": node.id,
+                    "detail": f"referenced by its ARN; {arn[1]} was listed, and its name is one the probe does not record, so it was not looked for",
+                }
+            )
+        elif arn is not None and arn[2] == account and arn[1] in asked:
             gaps.append(
                 {
                     "kind": "not-in-store",
@@ -1870,6 +1968,19 @@ def _apply_azure(facts: Facts, probe: dict) -> list[dict[str, str]]:
                     + (f", to be purged {purge}" if purge else ""),
                 }
             )
+        elif (
+            vault["secrets"]["outcome"] == "listed"
+            and vault["secrets"].get("names_not_plain")
+            and not AZURE_SECRET_NAME.fullmatch(found["name"])
+        ):
+            # The probe sets aside a listed name that is not plain, so it cannot say this one is absent.
+            gaps.append(
+                {
+                    "kind": "not-probed",
+                    "node": node.id,
+                    "detail": "referenced; its name is one the probe does not record, so it was not looked for",
+                }
+            )
         elif vault["secrets"]["outcome"] == "listed":
             gaps.append(
                 {
@@ -1925,6 +2036,110 @@ def _apply_azure(facts: Facts, probe: dict) -> list[dict[str, str]]:
             "detail": "stored; nothing read references it (Key Vault keeps no date a secret was last read)",
         }
         gaps.append(gap | {"written": entry["updated"]} if entry["updated"] else gap)
+    return gaps
+
+
+def _apply_azure_entra(facts: Facts, probe: dict) -> list[dict[str, str]]:
+    """Join an `azure-entra` probe's Graph/API permissions, RBAC assignments, and credential expiry."""
+    file = _told(probe.get("file"))
+    finished = _told(probe.get("finished_at"))
+    known_by_id: dict[str, Node] = {}
+    known_by_name: dict[str, list[Node]] = defaultdict(list)
+    for node in facts.nodes.values():
+        if node.kind != "entra-app":
+            continue
+        found = dict(node.attrs)
+        app_id = str(found.get("app_id", "")).lower()
+        if app_id:
+            known_by_id[app_id] = node
+        if disp := str(found.get("display_name", "")).strip().lower():
+            known_by_name[disp].append(node)
+
+    gaps: list[dict[str, str]] = []
+    prov_id = facts.node(provider_node("azure-entra"))
+
+    def attach_perm(
+        target_app_id: str,
+        auth_kind: str,
+        resource: str,
+        perm: str,
+        scope_str: str,
+        ep_host: str,
+        broad_seen: list[str],
+    ) -> None:
+        perm_node = azure_permission(auth_kind, resource, perm, scope=scope_str, host=ep_host)
+        perm_id = facts.node(perm_node)
+        shown = bounded(f"{auth_kind}: {perm}")
+        facts.edge(
+            Edge(target_app_id, perm_id, "allows"),
+            Evidence(file, 1, AZURE_ENTRA_READER, shown),
+        )
+        facts.edge(
+            Edge(perm_id, prov_id, "on"),
+            Evidence(file, 1, AZURE_ENTRA_READER, shown),
+        )
+        if ep_host:
+            facts.edge(
+                Edge(perm_id, facts.node(host_node(ep_host)), "allows", "", attrs(permission=perm)),
+                Evidence(file, 1, AZURE_ENTRA_READER, bounded(ep_host)),
+            )
+        if entra.is_broad_permission(auth_kind, perm, scope_str):
+            broad_seen.append(f"{perm} on {resource}")
+
+    for app in probe.get("apps", []):
+        app_id = str(app.get("app_id", "")).lower()
+        disp = str(app.get("display_name", "")).strip().lower()
+        matched = known_by_id.get(app_id)
+        if matched is None and disp and len(known_by_name.get(disp, ())) == 1:
+            matched = known_by_name[disp][0]
+        if matched is None:
+            continue
+        node_id = matched.id
+        facts.node(entra_app(app_id, str(app.get("display_name", "")), str(app.get("sp_id", ""))))
+        broad: list[str] = []
+        for req in app.get("required_resource_access", []):
+            res_name, res_host = entra.resolve_resource_app(str(req.get("resource_app_id", "")))
+            perm_name, _ = entra.resolve_graph_role(str(req.get("id", "")))
+            attach_perm(
+                node_id,
+                "api-access",
+                res_host or res_name or "entra-resource",
+                perm_name,
+                "",
+                res_host,
+                broad,
+            )
+        for role in (app.get("app_roles") or {}).get("entries", []):
+            perm_name, _ = entra.resolve_graph_role(str(role.get("app_role_id", "")))
+            res_disp = str(role.get("resource_display_name") or role.get("resource_id") or "entra")
+            res_host = "graph.microsoft.com" if perm_name != role.get("app_role_id") else ""
+            attach_perm(node_id, "app-role", res_disp, perm_name, "", res_host, broad)
+        for assign in (app.get("rbac") or {}).get("entries", []):
+            role_name = entra.resolve_rbac_role(str(assign.get("role", "")))
+            scope_str = str(assign.get("scope", ""))
+            ep_host = entra.host_for_arm_scope(scope_str)
+            attach_perm(node_id, "rbac", scope_str, role_name, scope_str, ep_host, broad)
+
+        if broad:
+            shown = ", ".join(sorted(set(broad))[:3])
+            gaps.append(
+                {
+                    "kind": "entra-broad-permission",
+                    "node": node_id,
+                    "detail": f"Entra app holds privileged or broad permissions: {bounded(shown)}",
+                }
+            )
+        creds = app.get("credentials") or []
+        if creds and finished:
+            expiries = [str(c.get("expires", "")) for c in creds]
+            if all(exp and exp < finished for exp in expiries):
+                gaps.append(
+                    {
+                        "kind": "not-usable",
+                        "node": node_id,
+                        "detail": "all client secrets on this Entra ID application are past their expiry date",
+                    }
+                )
     return gaps
 
 
@@ -2328,6 +2543,20 @@ def _organisation_secrets(
         ]
 
 
+def _unnamed_reads(facts: Facts, repository: str) -> list[tuple[str, str, int]]:
+    """Each workflow read of a repository that may be of any of its secrets: (the environment, `*` for any; its file and line).
+
+    A reusable workflow's read is of its caller's secrets: it is this repository's only where a
+    workflow of the same repository calls it with `secrets: inherit`, as `_resolve_received` keeps
+    a named one.
+    """
+    return [
+        (environment, file, line)
+        for own, environment, file, line, received in facts.unnamed_secret_reads
+        if own == repository and (not received or (repository, file) in facts.inherits)
+    ]
+
+
 def _apply_github(
     facts: Facts,
     probe: dict,
@@ -2340,7 +2569,10 @@ def _apply_github(
     organisation lists it. When none does, it is absent only if all three were listed; a
     listing this login was refused (an organisation's, without `admin:org`) leaves it "not
     visible". A secret the repository or one of its environments stores and no workflow read
-    names is a dead candidate.
+    names is a dead candidate, unless a workflow read that names no one secret may read it
+    (`toJSON(secrets)`, `secrets[matrix.key]`, `secrets: inherit` to another repository's
+    workflow): then it is `name-not-written`, not known. Such a read is given the repository's
+    secrets, and those of the environment its job names (any, where that is not known).
 
     An organisation's secret is an entry of its own, one for the organisation, with the store
     its listing is (`_organisation_secrets` has pointed at it each reference it could). It is
@@ -2468,6 +2700,7 @@ def _apply_github(
                         "detail": "referenced; a place it may be stored was not asked",
                     }
                 )
+        unnamed = _unnamed_reads(facts, repository)
         for name, levels in sorted(where.items()):
             stored_id = github_secret(repository, name).id
             held = [
@@ -2477,11 +2710,37 @@ def _apply_github(
             ]
             if stored_id in referenced or not held:
                 continue
-            gap = {
-                "kind": "no-reference-read",
-                "node": stored_id,
-                "detail": f"stored at {', '.join(level for level, _ in held)}; no workflow read names it",
-            }
+            stored_at = ", ".join(level for level, _ in held)
+            # A job is given the repository's secrets, and those of the environment it names.
+            may = sorted(
+                {
+                    (file, line)
+                    for environment, file, line in unnamed
+                    if any(
+                        level == "repository"
+                        or environment == "*"
+                        or level.casefold() == f"environment {environment}".casefold()
+                        for level, _ in held
+                    )
+                }
+            )
+            if may:
+                shown = f"{may[0][0]}:{may[0][1]}" + (
+                    f" (+{len(may) - 1} more)" if len(may) > 1 else ""
+                )
+                gap = {
+                    "kind": "name-not-written",
+                    "node": stored_id,
+                    "detail": bounded(
+                        f"stored at {stored_at}; a workflow read that does not write the secret's name may read it: {shown}"
+                    ),
+                }
+            else:
+                gap = {
+                    "kind": "no-reference-read",
+                    "node": stored_id,
+                    "detail": f"stored at {stored_at}; no workflow read names it",
+                }
             written = max(when for _, when in held)
             gaps.append(gap | {"written": written} if written else gap)
     for owner in sorted(owners):
@@ -2598,12 +2857,23 @@ def _resolve_rust_calls(facts: Facts) -> None:
         )
 
 
-def _tagged(probe: dict) -> tuple[str, list[tuple[str, object]]]:
-    """The reader of a probe, and each entry it listed with the credential its tag names: an entry as its own join names it."""
+def _tagged(probe: dict, scoped: bool = False) -> tuple[str, list[tuple[str, object]]]:
+    """The reader of a probe, and each entry it listed with the credential its tag names: an entry as its own join names it.
+
+    `scoped`, when this is one of several probes of its kind, names each entry by its scope, as `_apply_aws` and `_apply_vault` do.
+    """
     kind = probe.get("kind")
     if kind == "aws-secrets":
+        account = str(probe.get("account", ""))
         return AWS_READER, [
-            (aws_secret(e["name"]).id, e.get("credential"))
+            (
+                (
+                    in_scope(aws_secret(e["name"]), f"{account}/{r['region']}")
+                    if scoped
+                    else aws_secret(e["name"])
+                ).id,
+                e.get("credential"),
+            )
             for r in probe["regions"]
             for e in r["secrets"]["entries"]
         ]
@@ -2615,7 +2885,14 @@ def _tagged(probe: dict) -> tuple[str, list[tuple[str, object]]]:
         ]
     if kind == "vault-kv":
         return VAULT_READER, [
-            (vault_mount(m["mount"], s["path"]).id, s.get("credential"))
+            (
+                (
+                    in_scope(vault_mount(m["mount"], s["path"]), vault_scope(probe))
+                    if scoped
+                    else vault_mount(m["mount"], s["path"])
+                ).id,
+                s.get("credential"),
+            )
             for m in probe["mounts"]
             if _VAULT_MOUNT.fullmatch(m["mount"])
             for s in m["secrets"]
@@ -2632,8 +2909,9 @@ def _copies(facts: Facts, probes: Sequence[dict], stated: dict | None) -> list[d
     said: dict[str, dict[str, list[str]]] = defaultdict(
         dict
     )  # by entry, by credential: how each was said
+    several = Counter(str(probe.get("kind")) for probe in probes)
     for probe in probes:
-        reader, entries = _tagged(probe)
+        reader, entries = _tagged(probe, several[str(probe.get("kind"))] > 1)
         for node_id, tag in entries:
             found = label(tag)
             if found:
@@ -2828,7 +3106,13 @@ def credential_sinks(document: Mapping[str, object]) -> set[str]:
             if (
                 (through.startswith("with ") and says_key(through[5:]))
                 or dst_kind in ("provider", "endpoint", "operation", "pinecone-index")
-                or (dst_kind == "host" and any(h in through.lower() for h in KEY_HEADERS))
+                or (
+                    dst_kind == "host"
+                    and (
+                        any(h in through.lower() for h in KEY_HEADERS)
+                        or (not through.lower().startswith("headers[") and "(" in through)
+                    )
+                )
             ):
                 sinks.add(src)
         elif kind in ("bound-to", "synced-from", "in-secret"):
@@ -3055,7 +3339,13 @@ def _mark_non_secrets(facts: Facts, non_secrets: Sequence[str] = ()) -> None:
             if (
                 (through.startswith("with ") and says_key(through[5:]))
                 or dst_kind in ("provider", "endpoint", "operation", "pinecone-index")
-                or (dst_kind == "host" and any(h in through.lower() for h in KEY_HEADERS))
+                or (
+                    dst_kind == "host"
+                    and (
+                        any(h in through.lower() for h in KEY_HEADERS)
+                        or (not through.lower().startswith("headers[") and "(" in through)
+                    )
+                )
             ):
                 credential_sinks.add(edge.src)
         elif edge.kind in ("bound-to", "synced-from", "in-secret"):
@@ -3210,12 +3500,20 @@ def _unread_scopes(
             code_repo_files[repo].add(rel)
             for k in _CLOUD_STORES:
                 store_files[k].add(rel)
-        elif is_python(rel) or is_javascript(rel) or is_c_family(rel):
+        elif (
+            is_python(rel)
+            or is_javascript(rel)
+            or is_c_family(rel)
+            or is_rust(rel)
+            or is_go(rel)
+            or is_java(rel)
+            or is_shell(rel)
+        ):
+            # A code file not read at all (too large, not UTF-8, a link, unreadable): its reader never saw it, and
+            # neither did `written.read`, which finds an ARN, a vault path or a Key Vault URI in any file.
             code_repo_files[repo].add(rel)
             for k in _CLOUD_STORES:
                 store_files[k].add(rel)
-        elif is_rust(rel) or is_go(rel) or is_java(rel) or is_shell(rel):
-            code_repo_files[repo].add(rel)
         elif terraform.is_terraform(rel) or terraform.is_tfvars(rel):
             for k in _ALL_STORES:
                 store_files[k].add(rel)
@@ -3479,6 +3777,8 @@ def link(
             gaps += _apply_aws(facts, probe)
         elif probe.get("kind") == "azure-keyvault":
             gaps += _apply_azure(facts, probe)
+        elif probe.get("kind") == "azure-entra":
+            gaps += _apply_azure_entra(facts, probe)
         elif probe.get("kind") == "gcp-secrets":
             gaps += _apply_gcp(facts, probe)
     gaps += _apply_databricks(

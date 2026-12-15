@@ -10,6 +10,7 @@ from conftest import write_tree
 
 import keylineage.naming.plan as plan_mod
 import keylineage.naming.spans as spans_mod
+from keylineage.naming.entries import _Text
 from keylineage.naming.plan import (
     NamingPlanError,
     build_plan,
@@ -19,7 +20,7 @@ from keylineage.naming.plan import (
     render_diff,
     render_plan,
 )
-from keylineage.naming.policy import load_policy_bytes
+from keylineage.naming.policy import DEFAULT_POLICY_TOML, default_policy, load_policy_bytes
 from keylineage.naming.spans import (
     EditSpan,
     apply_spans,
@@ -836,3 +837,149 @@ def test_spans_edge_cases_yaml_json_ast_and_plan_branches(tmp_path, monkeypatch)
     p_code = build_plan(root, pol, PINECONE_POLICY, names=["a:VECTOR_STORE_PC"], mode="atomic")
     monkeypatch.setattr(plan_mod, "scrubbed", lambda _line: "SAME")
     assert f"\n-SAME\n+SAME{plan_mod.CHANGED_UNSHOWN}\n" in render_diff(root, p_code)
+
+
+def test_only_a_key_of_an_env_map_is_renamed_as_a_variable():
+    # A Secret's data key, a step's `with:` input and a called workflow's `secrets:` share the name but
+    # are not the variable: renaming them breaks what refers to them by that key (keylineage#86, item 1).
+    secret = (
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: api-secrets\n"
+        "stringData:\n  OPENAI_API_KEY: <path:kv/data/api#openai>\n"
+    )
+    for mode in ("atomic", "introduce", "retire"):
+        assert collect_file_spans("k8s.yaml", secret, ".", "OPENAI_API_KEY", "NEW", mode) == (
+            [],
+            [],
+        )
+    workflow = (
+        "on: push\njobs:\n  call:\n    uses: ./.github/workflows/reuse.yml\n    secrets:\n"
+        "      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n  b:\n    runs-on: x\n    steps:\n"
+        "      - uses: some/action@v1\n        with:\n          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n"
+        "      - run: python app.py\n        env:\n          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n"
+        "    environment: {OPENAI_API_KEY: x}\n"
+    )
+    rel = ".github/workflows/ci.yml"
+    spans, blockers = collect_file_spans(rel, workflow, ".", "OPENAI_API_KEY", "NEW", "atomic")
+    assert blockers == [] and [s.line for s in spans] == [15]
+    spans, _ = collect_file_spans(rel, workflow, ".", "OPENAI_API_KEY", "NEW", "retire")
+    assert [s.line for s in spans] == [15]
+    # Compose keeps its `environment:` map.
+    compose = "services:\n  api:\n    environment:\n      OPENAI_API_KEY: ${OPENAI_API_KEY}\n"
+    spans, _ = collect_file_spans("compose.yaml", compose, ".", "OPENAI_API_KEY", "NEW", "atomic")
+    assert [s.line for s in spans] == [4]
+
+
+def test_a_key_of_a_flow_mapping_is_not_a_block_to_copy_or_remove():
+    # `env: {A: x, B: y}` is one line: copying it gave the job two `env:` keys (keylineage#86, item 4).
+    text = 'env: {OPENAI_API_KEY: "${{ secrets.OPENAI_API_KEY }}", NODE_ENV: test}\n'
+    rel = ".github/workflows/ci.yml"
+    for mode in ("introduce", "retire"):
+        spans, blockers = collect_file_spans(rel, text, ".", "OPENAI_API_KEY", "NEW", mode)
+        assert spans == [] and blockers == [
+            f"{rel}:1: YAML item is not a standalone block for {mode}"
+        ]
+    spans, blockers = collect_file_spans(rel, text, ".", "OPENAI_API_KEY", "NEW", "atomic")
+    assert blockers == [] and _apply_str(text, spans).startswith("env: {NEW: ")
+
+
+OPENAI_APP = 'import os\nfrom openai import OpenAI\n\nclient = OpenAI(api_key=os.environ["OPENAI_API_KEY"])\n'
+OPENAI_K8S = (
+    "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\nspec:\n  template:\n    spec:\n"
+    "      containers:\n      - name: api\n        env:\n        - name: OPENAI_API_KEY\n"
+    "          valueFrom:\n            secretKeyRef:\n              name: api-secrets\n              key: openai\n"
+)
+
+
+def _derived_plan(root: str, **kwargs):
+    return build_plan(root, default_policy(), DEFAULT_POLICY_TOML, derive_default=True, **kwargs)
+
+
+def test_a_file_not_read_in_full_that_may_name_the_key_blocks_it(tmp_path):
+    # A latin-1 worker.py that reads the old name was left reading it (keylineage#86, item 2).
+    root = write_tree(tmp_path / "t", {"app.py": OPENAI_APP, "k8s.yaml": OPENAI_K8S})
+    (tmp_path / "t" / "worker.py").write_bytes(
+        b'import os\n# caf\xe9\nk = os.environ["OPENAI_API_KEY"]\n'
+    )
+    (tmp_path / "t" / "notes.py").write_bytes(b"# caf\xe9, nothing named\n")
+    (tmp_path / "t" / ".github" / "workflows").mkdir(parents=True)
+    broken = tmp_path / "t" / ".github" / "workflows" / "ci.yml"
+    broken.write_text("on: push\nenv: [\n  OPENAI_API_KEY\n")
+    for mode in ("atomic", "introduce"):
+        plan = _derived_plan(root, mode=mode)
+        assert plan.files == () and [s["detail"] for s in plan.skipped] == [
+            ".github/workflows/ci.yml: not read in full (yaml-error) and may name OPENAI_API_KEY; "
+            "worker.py: not read in full (not-utf8) and may name OPENAI_API_KEY"
+        ]
+    # One that cannot name it does not block; one that cannot be read to tell does.
+    (tmp_path / "t" / "worker.py").write_bytes("OPENAI_API_KEY".encode("utf-16-le"))
+    assert spans_mod._may_name(root, "worker.py", "OPENAI_API_KEY")
+    assert spans_mod._may_name(root, "gone.py", "OPENAI_API_KEY")
+    (tmp_path / "t" / "worker.py").unlink()
+    broken.unlink()
+    # One in another repository is that repository's: it does not block this one's key.
+    (tmp_path / "t" / "other" / ".git").mkdir(parents=True)
+    (tmp_path / "t" / "other" / "legacy.py").write_bytes(
+        b'# caf\xe9\nos.environ["OPENAI_API_KEY"]\n'
+    )
+    assert len(_derived_plan(root, mode="atomic").files) == 2
+
+
+def test_a_shell_variable_of_a_function_that_shadows_the_name_blocks_it():
+    # `local OPENAI_API_KEY="$1"` stayed while its uses moved to the exported key (keylineage#86, item 3).
+    script = (
+        "#!/bin/bash\n"
+        'export OPENAI_API_KEY="$(vault kv get -field=key secret/openai)"\n'
+        "helper() {\n"
+        '  local OPENAI_API_KEY="$1"\n'
+        '  curl -H "Authorization: Bearer $OPENAI_API_KEY" https://api.openai.com/v1/models\n'
+        "}\n"
+    )
+    spans, blockers = collect_file_spans("run.sh", script, ".", "OPENAI_API_KEY", "NEW", "atomic")
+    assert blockers == ["run.sh:4: shell `local` declares its own OPENAI_API_KEY; update manually"]
+    for line in (
+        "declare OPENAI_API_KEY",
+        "typeset -r OPENAI_API_KEY=x",
+        "readonly OPENAI_API_KEY",
+    ):
+        _, blockers = collect_file_spans(
+            "run.sh", f'{line}\necho "$OPENAI_API_KEY"\n', ".", "OPENAI_API_KEY", "NEW", "atomic"
+        )
+        assert len(blockers) == 1 and blockers[0].startswith("run.sh:1: shell `")
+    # Another name declared, and an export, are no shadow.
+    text = 'f() { local OTHER C=1; }\nexport OPENAI_API_KEY=x\necho "$OPENAI_API_KEY"\n'
+    spans, blockers = collect_file_spans("run.sh", text, ".", "OPENAI_API_KEY", "NEW", "atomic")
+    assert blockers == [] and len(spans) == 2
+    workflow = (
+        "on: push\njobs:\n  b:\n    runs-on: x\n    steps:\n      - run: |\n"
+        '          local OPENAI_API_KEY=x\n          echo "$OPENAI_API_KEY"\n'
+    )
+    rel = ".github/workflows/ci.yml"
+    _, blockers = collect_file_spans(rel, workflow, ".", "OPENAI_API_KEY", "NEW", "atomic")
+    assert blockers == [f"{rel}:7: shell `local` declares its own OPENAI_API_KEY; update manually"]
+
+
+def test_lines_are_counted_by_line_feed_alone_as_the_offsets_are():
+    # str.splitlines also breaks on a form feed, U+2028 and U+0085 (keylineage#86, item 13).
+    assert spans_mod.text_lines("a\fb\u2028c\x85d\r\ne\n") == ["a\fb\u2028c\x85d\r\n", "e\n"]
+    assert spans_mod.text_lines("a\nb") == ["a\n", "b"] and spans_mod.text_lines("") == []
+    k8s = OPENAI_K8S.replace(
+        "  name: api\n", '  name: api\n  annotations:\n    note: "a\u2028b"\n', 1
+    )
+    spans, blockers = collect_file_spans("k8s.yaml", k8s, ".", "OPENAI_API_KEY", "NEW", "introduce")
+    assert blockers == [] and _apply_str(k8s, spans) == k8s.replace(
+        "              key: openai\n",
+        "              key: openai\n        - name: NEW\n          valueFrom:\n            secretKeyRef:\n"
+        "              name: api-secrets\n              key: openai\n",
+    )
+    spans, _ = collect_file_spans("k8s.yaml", k8s, ".", "OPENAI_API_KEY", "NEW", "retire")
+    assert "OPENAI_API_KEY" not in _apply_str(k8s, spans) and "a\u2028b" in _apply_str(k8s, spans)
+
+
+def test_a_form_feed_line_does_not_throw_the_review_or_the_entries_off(tmp_path):
+    root = write_tree(tmp_path / "t", {"doc.py": 'import os\n\f\nprint("uses OPENAI_API_KEY")\n'})
+    hits = spans_mod.find_manual_review_hits(
+        root, ["doc.py"], frozenset({"."}), frozenset({"."}), "OPENAI_API_KEY", []
+    )
+    assert [(h.file, h.line) for h in hits] == [("doc.py", 3)]
+    text = _Text(b'\f\nk = dbutils.secrets.get(scope="s", key="old")\n')
+    assert text.line(2).startswith("k = ") and text.offset(2, 4) == 6

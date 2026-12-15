@@ -186,6 +186,22 @@ def test_two_removals_that_overlap_make_one_and_a_file_too_large_is_left(tmp_pat
     ]
 
 
+def test_removals_that_together_empty_a_key_are_refused(tmp_path):
+    deploy = (
+        "kind: Deployment\nspec:\n  containers:\n    - name: app\n      env:\n"
+        "        - name: A_DEAD\n          value: a\n        - name: B_DEAD\n          value: b\n"
+        "      image: x\n"
+    )
+    root = write_tree(tmp_path / "t", {"d.yaml": deploy})
+    text, refused = unbind.patch(
+        root, document(("d.yaml", "A_DEAD", 6, "env"), ("d.yaml", "B_DEAD", 8, "env"))
+    )
+    assert text == "" and refused == [
+        "d.yaml:6 A_DEAD (n:A_DEAD): not patched: together the removals in the file leave a key empty",
+        "d.yaml:8 B_DEAD (n:B_DEAD): not patched: together the removals in the file leave a key empty",
+    ]
+
+
 def test_the_command_writes_the_patch_and_says_what_it_left(tmp_path, capsys):
     root = write_tree(
         tmp_path / "t",
@@ -219,6 +235,12 @@ def test_the_command_writes_the_patch_and_says_what_it_left(tmp_path, capsys):
         ),
         # A comment after the item, about the next one, stays with the next one.
         ("env:\n  - name: K\n    # about L\n  - name: L\n", 2, "-  - name: K\n     # about L\n"),
+        # An indentless list (`- name:` at the column of `env:`), the first item dead and another after it: only the item goes.
+        (
+            "c:\n  env:\n  - name: K\n    value: x\n  - name: L\n    value: y\n",
+            3,
+            "-  - name: K\n-    value: x\n",
+        ),
         # Blank lines after the only item, then the next key: the item and its `env:` go, the key stays.
         ("c:\n  env:\n    - name: K\n\n  image: x\n", 3, "-  env:\n-    - name: K\n"),
     ],
@@ -227,6 +249,12 @@ def test_an_item_is_found_past_comments_and_blank_lines(tmp_path, text, line, re
     root = write_tree(tmp_path / "t", {"a.yaml": text})
     patch, refused = unbind.patch(root, document(("a.yaml", "K", line, "env")))
     assert refused == [] and removed in patch
+
+
+def test_the_only_item_of_an_indentless_list_goes_with_its_key(tmp_path):
+    root = write_tree(tmp_path / "t", {"a.yaml": "c:\n  env:\n  - name: K\n  image: x\n"})
+    patch, refused = unbind.patch(root, document(("a.yaml", "K", 3, "env")))
+    assert refused == [] and "-  env:\n-  - name: K\n" in patch
 
 
 @pytest.mark.parametrize(
@@ -256,3 +284,25 @@ def test_a_name_the_code_holds_in_another_form_is_not_known_and_never_removed(tm
     assert ("bound-not-read", "UNUSED") in [(g["kind"], g.get("name")) for g in document["gaps"]]
     text, _ = unbind.patch(root, document)
     assert "UNUSED" not in text and "FLOW" in text
+
+
+def test_a_file_with_no_final_newline_gives_a_patch_git_apply_accepts(tmp_path):
+    tree = {
+        "app.py": "import os\nos.environ['KEPT']\n",
+        "cfg/a.yaml": 'OTHER: 1\nDB_ALPHA: "{{resolve:secretsmanager:prod/a}}"',
+        "cfg/b.yaml": 'DB_BETA: "{{resolve:secretsmanager:prod/b}}"\nKEPT: 1',
+        "cfg/c.yaml": 'DB_GAMMA: "{{resolve:secretsmanager:prod/c}}"',
+    }
+    root = write_tree(tmp_path / "t", tree)
+    text, refused = unbind.patch(root, scan(root))
+    assert refused == []
+    assert text.count("\\ No newline at end of file\n") == 3
+    subprocess.run(["git", "init", "-q", root], check=True)
+    (Path(root) / "change.patch").write_text(text)
+    subprocess.run(
+        ["git", "-C", root, "apply", "--check", "change.patch"], check=True, capture_output=True
+    )
+    subprocess.run(["git", "-C", root, "apply", "change.patch"], check=True, capture_output=True)
+    assert (Path(root) / "cfg/a.yaml").read_text() == "OTHER: 1\n"
+    assert (Path(root) / "cfg/b.yaml").read_text() == "KEPT: 1"
+    assert (Path(root) / "cfg/c.yaml").read_text() == ""

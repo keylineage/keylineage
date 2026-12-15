@@ -39,6 +39,7 @@ NEEDS = {
     "probe aws-secrets": ("aws",),
     "probe aws-secret-reads": ("aws",),
     "probe azure-keyvault": ("az",),
+    "probe azure-entra": ("az",),
     "probe gcp-secrets": ("gcloud",),
     "rotate aws-iam-key": ("aws",),
     "rotate azure-storage-key": ("az",),
@@ -164,9 +165,8 @@ BY_NAME = {tool.name: tool for tool in TOOLS}
 
 
 def _first_line(output: bytes) -> str:
-    return (
-        bounded(output.decode("utf-8", "replace").strip().splitlines()[0]) if output.strip() else ""
-    )
+    lines = output.decode("utf-8", "replace").strip().splitlines()
+    return bounded(lines[0]) if lines else ""
 
 
 def check(tool: Tool, run: Runner) -> dict:

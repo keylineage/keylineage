@@ -107,6 +107,15 @@ class _Walk:
         self.repositories = frozenset(str(name) for name in document.get("repositories", []))
         self.uses = _Uses(document, self.index, self.repositories)
         self.calls: dict[str, list[dict]] = defaultdict(list)  # by the key a call carries
+        self.fields: dict[str, set[str]] = defaultdict(
+            set
+        )  # by entry: a node of its kind named `ENTRY#key`
+        for node_id, found in self.index.nodes.items():
+            whole = str(node_id).split("#", 1)[0]
+            if whole != node_id and self.index.nodes.get(whole, {}).get("kind") == found.get(
+                "kind"
+            ):
+                self.fields[whole].add(str(node_id))
         for edge in document.get("edges", []):
             key = (edge.get("attrs") or {}).get("key")
             if edge.get("kind") == "calls" and key:
@@ -126,7 +135,8 @@ class _Walk:
             for edge in self.index.into.get(entry, [])
             if edge.get("kind") == "in-secret"
         }
-        return [entry, *sorted(fields)]
+        # A reference to one field of the entry (`#key`) is joined to it by a probe alone; without one it is still a field.
+        return [entry, *sorted(fields | self.fields.get(entry, set()))]
 
     def repository(self, node_id: str, edges: tuple[dict, ...] = ()) -> str:
         """The repository a consumer is of: the one it says (a name is its code's), or that of the file its link was read in."""
@@ -156,11 +166,23 @@ class _Walk:
 
     def sent(self, depth: int, node_id: str) -> list[dict]:
         """What a name or an entry is sent to, and each route of ours that makes such a call with it."""
-        rows = [
-            _row(depth, "sent to", str(edge.get("dst", "")), "", (edge,))
-            for edge in self.index.out.get(node_id, [])
-            if edge.get("kind") == "sent-to"
-        ]
+        rows: list[dict] = []
+        for edge in self.index.out.get(node_id, []):
+            if edge.get("kind") != "sent-to":
+                continue
+            dst = str(edge.get("dst", ""))
+            rows.append(_row(depth, "sent to", dst, "", (edge,)))
+            if self.kind(dst) == "entra-app":
+                for allow in self.index.out.get(dst, []):
+                    if allow.get("kind") != "allows":
+                        continue
+                    perm = str(allow.get("dst", ""))
+                    rows.append(_row(depth + 1, "allows", perm, "", (allow,)))
+                    for ep in self.index.out.get(perm, []):
+                        if ep.get("kind") == "allows":
+                            rows.append(
+                                _row(depth + 2, "allows", str(ep.get("dst", "")), "", (ep,))
+                            )
         rows += [
             _row(
                 depth,
@@ -240,11 +262,12 @@ class _Walk:
                     by_repository[self.repository(src, (edge,))].append(
                         _row(0, label, src, "", (edge,))
                     )
+            last_repo = ""
             for row in self.sent(0, related_id):
                 # Code that reads the entry itself and sends it on: said where the code is.
-                by_repository[
-                    repository_of(row["places"].split(":", 1)[0], self.repositories)
-                ].append(row)
+                if row["depth"] == 0:
+                    last_repo = repository_of(row["places"].split(":", 1)[0], self.repositories)
+                by_repository[last_repo].append(row)
         for env_id, bindings in sorted(names.items()):
             by_repository[self.repository(env_id)] += self.name(env_id, bindings)
         return by_repository, unused, {env_id: self.repository(env_id) for env_id in names}

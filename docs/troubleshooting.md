@@ -11,8 +11,8 @@ Each command states its own result in its exit code. The codes below are the one
 |---|---|---|
 | `0` | Done, and nothing to report beyond the output. | all |
 | `1` | An error (a path that is not a directory, a missing file, an ambiguous name), **or** a finding. | errors: most commands. Findings: `pr-check` (a change adds one). Differences: `copies verify` (one copy holds another value). Not ready: `tools --for` |
-| `2` | A usage error (an unknown flag), or the check could not be made. | argument errors: all. `pr-check` and `copies verify` when the check cannot run |
-| `3` | Incomplete: a probe or a fetch was stopped before it finished, so part of the answer is missing. | `probe`, `repos`, `copies verify` (one copy could not be compared) |
+| `2` | A usage error (an unknown flag), or the check could not be made. | argument errors: all. `pr-check`, `copies verify`, `copies find` and `classify` when the check cannot run (for these, an error is `2`, never `1`) |
+| `3` | Incomplete: a probe or a fetch was stopped before it finished, so part of the answer is missing. | `probe`, `repos`, `copies verify` and `copies find` (one copy could not be compared), `classify` (one entry could not be classified) |
 
 Two things to remember:
 
@@ -85,12 +85,14 @@ the entry.
 | `multiple-bindings` | Read by code, and bound in more than one place. | Each binding is listed. Nothing to fix where each is one environment's; the audit does not pick one. |
 | `bound-not-read` | Bound to a name that code holds, in no form read as a read. | Check the code by hand: a helper of its own may read the environment. |
 | `set-in-file` | Read by code, and set in a file that names no store. | Look at the file: where its value comes from is not written. |
+| `entra-broad-permission` | Entra ID identity holds broad or privileged permissions (RBAC or Graph). | Scope down the Entra app's Microsoft Graph app roles or Azure RBAC role assignments before relying on or rotating the credential. |
 | `file-not-read` | Stored or bound, and a file that may reference it was not read. | Fix or render the file and scan again. `clean plan` refuses such an entry until then, or until `--accept-unread` names it. |
 | `not-probed` | Referenced, and not asked by the probe. | Run the probe for that store, region or scope, or again with more room if it stopped (exit 3). |
 | `not-visible` | Referenced, and not visible to this login. | Give the probe's login the right to list it, or accept that it is unseen. |
 | `backend-not-stated` | Named by an argocd-vault-plugin placeholder whose backend was not stated. | Pass `--avp-backend vault`. |
 | `mount-not-written` | Stored, and possibly meant by a reference that does not write its mount. | Check which mount the reference reads. The entry is not called dead while it may be meant. |
 | `vault-not-written` | Stored, and possibly meant by a reference that does not write its Key Vault. | Check which vault the deployment gives the reference. |
+| `name-not-written` | Stored, and possibly read by a workflow read that does not write the secret's name. | A workflow reads `toJSON(secrets)`, `secrets[...]` with a computed name, or passes `secrets: inherit` to another repository's workflow. Check what it reads; the entry is not called dead while it may be read. |
 | `version-not-known` | Stored, and possibly meant by a path under a mount whose KV version is not known. | Probe again with a login that can read the mount's version. |
 | `account-not-stated` | Held in some of the AWS accounts probed and not in others, and nothing says which it reads. | State which probe the directory reads: `--probe-for DIR=FILE`. |
 | `server-not-stated` | Held in some of the Vault servers probed and not in others, and nothing says which it reads. | State which probe the directory reads: `--probe-for DIR=FILE`. |
@@ -168,7 +170,8 @@ A probe stops at a limit or a failure, and records what it did not ask. Each pro
 - **Vault**: raise `--max-requests`, or name the mounts with `--mount`.
 - **GitHub**: raise `--max-requests`, or give the repositories with `--repository` instead of the
   whole inventory.
-- **AWS CloudTrail**: narrow `--days`, or raise `--max-events` for a busy region.
+- **AWS CloudTrail**: narrow `--days`, or lower `--max-events` for a busy region: one `aws` call reads a region's events and
+  has 60 seconds, and the events of a region that was not read in time are all lost, not only the excess.
 - **Databricks**: raise `--max-scopes`, or lengthen `--pause` if the workspace is rate limiting you.
 - **Google**: the probe stops on a quota message. Wait, then rerun.
 

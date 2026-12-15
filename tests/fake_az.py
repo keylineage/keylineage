@@ -50,7 +50,22 @@ def main(argv: list[str]) -> int:
         return 1
     command = " ".join(argv[:4])
     if argv[:2] == ["account", "show"]:
-        print("operator@example.com in Test Subscription")
+        if query == "tenantId":
+            tenant = (
+                (state / "tenant").read_text().strip()
+                if (state / "tenant").exists()
+                else "22222222-2222-2222-2222-222222222222"
+            )
+            print(tenant)
+        else:
+            print("operator@example.com in Test Subscription")
+    elif argv[:2] == ["cloud", "show"]:
+        cloud = (
+            (state / "cloud").read_text().strip() if (state / "cloud").exists() else "AzureCloud"
+        )
+        print(cloud)
+    elif argv[:3] == ["ad", "app", "show"] or argv[:3] == ["ad", "sp", "show"]:
+        print(option("--id"))
     elif command in ("storage account keys list", "cognitiveservices account keys list"):
         print("key1,key2" if argv[0] == "storage" else "2")
     elif command in ("storage account keys renew", "cognitiveservices account keys regenerate"):

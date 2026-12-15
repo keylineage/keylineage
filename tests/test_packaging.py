@@ -37,6 +37,14 @@ def test_pyproject_has_complete_pypi_metadata_and_single_source_version():
     only = set(sdist["only-include"])
     assert {"src/keylineage", "README.md", "LICENSE", "CHANGELOG.md", "pyproject.toml"} <= only
     assert not any(bad in only for bad in (".worktrees", ".coverage", "keylineage-work"))
+    # The tests in the sdist read these files, so the sdist must carry them.
+    assert {
+        ".github/workflows",
+        ".pre-commit-config.yaml",
+        "ci",
+        "scripts/gen_cli_docs.py",
+        "uv.lock",
+    } <= only
 
 
 def test_required_package_and_repository_files_exist_and_readme_is_pypi_friendly():

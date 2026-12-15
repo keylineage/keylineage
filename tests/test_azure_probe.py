@@ -345,3 +345,15 @@ def test_a_subscription_id_that_is_not_a_guid_is_not_taken(az):
         document["problems"][0].startswith("could not tell which subscription is set")
         and document["subscription"] == ""
     )
+
+
+def test_a_reference_is_not_called_absent_from_a_listing_that_set_a_name_aside(az, tmp_path):
+    path = tmp_path / "az.json"
+    record = json.loads(to_json(probe_azure(run_tool, Clock().now, Clock().sleep, 0)))
+    record["vaults"][0]["secrets"]["names_not_plain"] = 1
+    path.write_text(json.dumps(record))
+    bicep = "param a string = '@Microsoft.KeyVault(VaultName=prod-kv;SecretName=-legacy-key)'\n"
+    document = scan(write_tree(tmp_path / "tree", {"main.bicep": bicep}), probes=[load(str(path))])
+    assert {g["node"]: g["kind"] for g in document["gaps"]}["azure-kv:prod-kv/-legacy-key"] == (
+        "not-probed"
+    )

@@ -24,13 +24,16 @@ import os
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 
-from .aws_probe import ACCOUNT, ARN, PROFILE, REGION, SECRET_NAME, when
+from .aws_probe import ACCOUNT, ARN, PROFILE, REGION, SECRET_NAME, profile_words, when
 from .model import MARKER_KEY, bounded, read_json
-from .probe import MAX_OUTPUT_BYTES, PROBE_SCHEMA, Runner, _stamp
+from .probe import MAX_OUTPUT_BYTES, NO_ANSWER, PROBE_SCHEMA, TOOL_TIMEOUT_SECONDS, Runner, _stamp
 
 KIND = "aws-secret-reads"
 DEFAULT_DAYS = 90
-DEFAULT_MAX_EVENTS = 10_000
+# One `aws` process reads every page before it prints, and `run_tool` stops it after 60 seconds, losing the
+# events of the region. CloudTrail gives at most 50 events a page, at about two requests a second: 2,500 events
+# are 50 pages, about 25 seconds.
+DEFAULT_MAX_EVENTS = 2_500
 MAX_READERS = 20
 DEFAULT_PAUSE_SECONDS = 1.0
 _SLOW_DOWN = ("ThrottlingException", "Rate exceeded")
@@ -77,11 +80,13 @@ def probe_reads(
         The record of which secrets were read, how often, when, and by whom.
     """
     if (
-        not PROFILE.fullmatch(profile)
+        (profile and not PROFILE.fullmatch(profile))
         or not all(REGION.fullmatch(region) for region in regions)
         or not regions
     ):
-        raise ValueError("give a profile's plain name and one or more regions (us-east-1)")
+        raise ValueError(
+            "give a profile's plain name (or none) and one or more regions (us-east-1)"
+        )
     if not 1 <= days <= 90 or not 1 <= max_events <= 1_000_000 or not 0 <= pause_seconds <= 3600:
         raise ValueError(
             "days must be between 1 and 90, max-events between 1 and 1000000, and the pause between 0 and 3600 seconds"
@@ -103,8 +108,7 @@ def probe_reads(
     code, output, _ = run(
         (
             "aws",
-            "--profile",
-            profile,
+            *profile_words(profile),
             "--output",
             "json",
             "sts",
@@ -138,7 +142,7 @@ def probe_reads(
         if count:
             sleep(pause_seconds)
         command = (
-            "aws", "cloudtrail", "lookup-events", "--profile", profile, "--region", region,
+            "aws", "cloudtrail", "lookup-events", *profile_words(profile), "--region", region,
             "--lookup-attributes", "AttributeKey=EventName,AttributeValue=GetSecretValue",
             "--start-time", _stamp(started - timedelta(days=days)), "--max-items", str(max_events), "--output", "json",
         )  # fmt: skip
@@ -146,6 +150,11 @@ def probe_reads(
         code, output, error = run(command)
         if code != 0:
             record["outcome"], record["said"] = "not-listed", _said(error, code)
+            if code == NO_ANSWER[0]:
+                record["said"] += (
+                    f"; the tool has {TOOL_TIMEOUT_SECONDS} seconds for the whole region, and no event of"
+                    " it is kept: lower --max-events or --days"
+                )
             if any(word in error for word in _SLOW_DOWN):
                 stopped = "not asked: AWS said to slow down"
                 document["problems"].append(
@@ -244,7 +253,7 @@ def summary(document: dict) -> str:
     """
     reads = sum(item["reads"] for item in document["secrets"])
     lines = [
-        f"profile {document['profile']} ({document['kind']}), the last {document['days']} days: {reads} reads of {len(document['secrets'])} secrets"
+        f"profile {document['profile'] or 'from the environment'} ({document['kind']}), the last {document['days']} days: {reads} reads of {len(document['secrets'])} secrets"
     ]
     lines += [f"  problem: {problem}" for problem in document["problems"]]
     for record in document["regions"]:

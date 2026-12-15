@@ -9,11 +9,18 @@ Three things are read, all from the syntax tree and never by running anything:
   `OpenAI(api_key=...)`, ...) or an HTTP call with a literal URL and a key in its headers. The
   key argument is followed back to a read: in the call itself, or through one variable assigned
   once in the same function or at module level. Anything further is unresolved, not guessed.
+  A key written `os.getenv("A") or os.getenv("B")` is followed down every branch: the
+  environment picks which one is sent, so each read is recorded as sent. A literal after a
+  read is a fallback, like the default of `os.getenv`, and not a value in the code. Each server
+  of a list given as one (`nats.connect(servers=[...])`) is looked at for a key.
 - **A literal passed as a key.** Recorded as a value in the code, by place only.
 - **Settings classes.** A class of the file that inherits from pydantic's `BaseSettings` reads
   each of its fields from the environment, under the name the class's own rule gives: a prefix,
   an alias, any letter case unless it says otherwise, and the fields of a model of the file
-  under a nested delimiter. `settings.field` is then followed like any other read.
+  under a nested delimiter, however its type is written (`"Db"`, `Optional[Db]`, `Db | None`).
+  A field that may hold a model the file does not write out, such as one imported from another
+  file, is unresolved: the names below its delimiter are not known here. `settings.field` is
+  then followed like any other read.
 - **A client's own default.** A known client made with no key reads one from the environment
   by a name its library fixes (`OpenAI()` reads `OPENAI_API_KEY`).
 
@@ -28,15 +35,18 @@ A file the parser refuses, or nests too deeply to parse, is noted and skipped.
 from __future__ import annotations
 
 import ast
+import builtins
+import ipaddress
 import re
 import string
 import sys
 import urllib.parse
 import warnings
 
-from .. import sinks
+from .. import entra, sinks
 from ..lines import LineIndex
 from ..model import (
+    _CREDENTIAL_SHAPES,
     PINECONE_HOST,
     PINECONE_INDEX,
     ClientMade,
@@ -44,6 +54,7 @@ from ..model import (
     Edge,
     Evidence,
     Facts,
+    GenericSdkCall,
     HeaderHelperMade,
     HeaderHelperUse,
     HttpKeyRef,
@@ -62,10 +73,12 @@ from ..model import (
     attrs,
     aws_parameter,
     aws_secret,
+    azure_scope,
     azure_secret,
     bounded,
     databricks_secret,
     ends_as_key,
+    entra_app,
     file_node,
     is_non_secret_name,
     may_embed_key,
@@ -85,6 +98,19 @@ READER_DEFAULT = "python.default-read"
 MAX_HOPS = 4
 MAX_DOTTED = 12
 MAX_NESTED = 3  # how many models deep the names under a nested delimiter are written out
+# What a `model_config` may be called as, to be read from its keywords: any other call is not written out.
+CONFIG_MAKERS = frozenset({"SettingsConfigDict", "ConfigDict", "dict"})
+# What a field's type is written inside of, and is still that type: the first argument of `Annotated`, each of
+# `Union`, and the one of `Optional` and `Final`.
+TYPE_WRAPPERS = frozenset({"Optional", "Annotated", "Union", "Final"})
+# The packages, besides the standard library, whose types a field may hold that are never a model with fields of
+# its own: pydantic's own types (`SecretStr`, `HttpUrl`, ...) and what typing is extended by.
+NO_MODELS = frozenset(
+    {"pydantic", "pydantic_settings", "pydantic_core", "typing_extensions", "annotated_types"}
+)
+_MAX_HOPS = 50  # how far a name or an expression is followed through other expressions before it is called unresolved
+# What a `model_config` may be called as, to be read from its keywords: any other call is not written out.
+CONFIG_MAKERS = frozenset({"SettingsConfigDict", "ConfigDict", "dict"})
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,255}")
 _PLAIN = re.compile(r"[A-Za-z0-9_.@-]{1,128}")
@@ -92,6 +118,8 @@ _AWS_ID = re.compile(r"[A-Za-z0-9/_+=.@:][A-Za-z0-9/_+=.@:-]{0,2047}")
 _PATH = re.compile(r"[A-Za-z0-9_./-]{1,400}")
 _LONE_CR = re.compile(r"\r(?!\n)")
 _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+_DOMAIN_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+_DOMAIN_TLD = re.compile(r"[A-Za-z]{2,24}")
 
 # import path of the callable -> (provider, the parameters that carry the key, its position if it may be positional)
 CLIENTS: dict[str, tuple[str, tuple[str, ...], int | None]] = sinks.clients_for("python")
@@ -106,14 +134,121 @@ HTTP_STDLIB_SINKS = frozenset(
 CONN_STRING_PARAMS = frozenset(
     {"host", "url", "dsn", "conninfo", "broker", "backend", "servers", "address"}
 )
+# The connection parameters a list may be given to, each element a server: all but `address`,
+# whose tuple is one `(host, port)` pair.
+_SERVER_LIST_PARAMS = CONN_STRING_PARAMS - {"address"}
 _URI_CRED_LITERAL = re.compile(
     r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}://[^/\s:@]{0,128}:[^/\s@]+@"
 )
 # a module attribute that a library reads its key from, when code assigns to it
 KEY_ATTRIBUTES = {"stripe.api_key": "stripe", "openai.api_key": "openai"}
+# PyGithub auth wrappers: symbol -> (credential param name, positional index).
+_PYGITHUB_AUTH_WRAPPERS: dict[str, tuple[str, int]] = {
+    "github.Auth.Token": ("token", 0),
+    "github.Auth.Login": ("password", 1),
+    "github.Auth.AppAuth": ("private_key", 1),
+    "github.Auth.AppInstallationAuth": ("app_auth", 0),
+    "github.Auth.AppUserAuth": ("token", 2),
+}
+# Clients whose explicit `base_url` selects a distinct `host:<hostname>` sink node: symbol -> positional index.
+_HOST_BASE_URL_CLIENTS: dict[str, int] = {
+    "github.Github": 4,
+    "github.MainClass.Github": 4,
+    "github.GithubIntegration": 2,
+}
+# Non-SDK libraries (frameworks, HTTP clients, crypto, testing, validation) skipped by the generic 3rd-party SDK fallback.
+_NON_SDK_PACKAGES = frozenset(
+    {
+        "aiohttp",
+        "attr",
+        "attrs",
+        "backoff",
+        "bcrypt",
+        "cachetools",
+        "click",
+        "cryptography",
+        "django",
+        "dotenv",
+        "factory",
+        "faker",
+        "fastapi",
+        "flask",
+        "httpx",
+        "hypothesis",
+        "itsdangerous",
+        "jinja2",
+        "jwt",
+        "logging",
+        "loguru",
+        "marshmallow",
+        "mock",
+        "numpy",
+        "pandas",
+        "passlib",
+        "pydantic",
+        "pydantic_settings",
+        "pytest",
+        "requests",
+        "scipy",
+        "starlette",
+        "structlog",
+        "tenacity",
+        "toml",
+        "tomli",
+        "torch",
+        "typer",
+        "typing_extensions",
+        "unittest",
+        "urllib3",
+        "werkzeug",
+        "yaml",
+    }
+)
+_GENERIC_KEY_PARAMS = frozenset(
+    {
+        "auth",
+        "token_auth",
+        "private_token",
+        "bearer_token",
+        "oauth_token",
+        "app_token",
+        "bot_token",
+        "webhook_secret",
+        "signing_secret",
+    }
+)
+_GENERIC_HOST_PARAMS = ("base_url", "url", "server", "endpoint", "host")
 # The calls on a Pinecone client that open an index: `Index` and `IndexAsyncio`, and `index` in newer SDKs; the
 # index's name is the first argument and its host the second, or either by keyword ("Target an index", 2026-12-01).
 PINECONE_OPENS = frozenset({"Index", "index", "IndexAsyncio"})
+_ENTRA_TOKEN_CALLS = frozenset(
+    {"get_token", "get_token_info", "acquire_token_for_client", "acquire_token_silent"}
+)
+_ENTRA_TOKEN_PROVIDERS = frozenset(
+    {"azure.identity.get_bearer_token_provider", "azure.identity.aio.get_bearer_token_provider"}
+)
+_AZURE_CREDENTIAL_ENDPOINTS: dict[str, tuple[str, int | None, str, str]] = {
+    "azure.keyvault.secrets.SecretClient": ("vault_url", 0, "credential", "Azure Key Vault"),
+    "azure.keyvault.keys.KeyClient": ("vault_url", 0, "credential", "Azure Key Vault"),
+    "azure.keyvault.certificates.CertificateClient": (
+        "vault_url",
+        0,
+        "credential",
+        "Azure Key Vault",
+    ),
+    "azure.storage.blob.BlobServiceClient": ("account_url", 0, "credential", "Azure Storage"),
+    "azure.servicebus.ServiceBusClient": (
+        "fully_qualified_namespace",
+        0,
+        "credential",
+        "Azure Service Bus",
+    ),
+    "openai.AzureOpenAI": ("azure_endpoint", None, "azure_ad_token_provider", "Azure OpenAI"),
+    "openai.AsyncAzureOpenAI": ("azure_endpoint", None, "azure_ad_token_provider", "Azure OpenAI"),
+}
+_ENTRA_GUID = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 
 # What a client reads from the environment when it is made with no key: each name, with the arguments that keep it
 # from being read. The first name is the one the library documents; the others are read as well, or instead.
@@ -247,14 +382,46 @@ _NON_KEY_PARAMS = frozenset(
 )
 _BODY_WRAPPERS = frozenset({"json.dumps", "urllib.parse.urlencode"})
 _MAX_BODY_DEPTH = 3
+_OAUTH_BODY_MARKERS = frozenset({"grant_type", "client_secret", "client_id"})
+_TOKEN_RESPONSE_KEYS = frozenset(
+    {
+        "access_token",
+        "token",
+        "id_token",
+        "jwt",
+        "bearer_token",
+        "auth_token",
+        "api_token",
+        "session_token",
+        "refresh_token",
+    }
+)
 # where a call's body is given, by keyword: a form, or JSON
 BODIES = ("data", "json")
+# where `requests` takes these arguments when they are written without their names, by the call's name
+_POSITIONS: dict[str, dict[str, int]] = {
+    "get": {"params": 1},
+    "post": {"data": 1, "json": 2},
+    "put": {"data": 1},
+    "patch": {"data": 1},
+    "request": {"params": 2, "data": 3, "headers": 4},
+    "Request": {"headers": 2, "data": 4, "params": 5},
+}
 # what makes a group of routes, and the argument that puts a path in front of each
 ROUTERS = {"APIRouter": "prefix", "Blueprint": "url_prefix"}
 DEPENDS = ("Depends", "Security")
 MAX_DEPENDS = 3
 
 _URL_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]{0,400}")
+# What in a written path is a credential rather than the name of a resource (`_masked`): a Telegram
+# bot token (`bot<digits>:<secret>`, with or without its `bot`), the secret that ends a Slack incoming
+# webhook (`/services/T…/B…/<secret>`), and a long random-looking run of letters and digits: 20 or more
+# holding a digit and both cases, or 32 or more hex digits holding a letter and a digit. A word, a
+# version, a date or a UUID written with its hyphens is none of these.
+_BOT_TOKEN = re.compile(r"[0-9]{5,16}:[A-Za-z0-9_-]{30,}")
+_SLACK_HOOK = re.compile(r"(/services/T[A-Z0-9]{6,}/B[A-Z0-9]{6,}/)[^/]+")
+_RANDOM_RUN = re.compile(r"[A-Za-z0-9]{20,}")
+_HEX_RUN = re.compile(r"[0-9A-Fa-f]{32,}")
 _METHOD = re.compile(r"[A-Z]{1,12}")
 _QUERY_KEY = re.compile(r"[?&]([A-Za-z0-9_.-]{1,64})=$")
 _PERCENT_SPEC = re.compile(r"%(?:\((?P<name>[^)]+)\))?(?P<kind>[sdifrx%])")
@@ -386,6 +553,8 @@ class _Scope:
         )
         # name -> the one expression it was assigned, or None when it is bound more than once or otherwise
         self.bound: dict[str, ast.expr | None] = {}
+        self.all_bindings: dict[str, list[ast.expr | None]] = {}
+        self.globals: set[str] = set()
         self.once: set[str] = set()  # the names bound exactly once here
         self.typed: dict[
             str, ast.expr
@@ -396,6 +565,7 @@ class _Scope:
         ] = {}  # parameter name -> Depends(fn) / Security(fn) target
 
     def bind(self, name: str, value: ast.expr | None, annotation: ast.expr | None = None) -> None:
+        self.all_bindings.setdefault(name, []).append(value)
         if name in self.bound:
             self.spoil(name)
             return
@@ -429,11 +599,23 @@ class _Scope:
             if name in scope.bound:
                 val = scope.bound[name]
                 return (val, scope) if val is not None else None
-            # Skip class bodies and enclosing functions: only the module's own names are looked at next.
+            # Skip class bodies and enclosing functions: only the module's own names are looked at next,
+            # unless an enclosing function binds the name, which hides the module's.
+            if scope.shadowed_by_enclosing_function(name):
+                return None
             while scope.parent is not None and scope.parent.parent is not None:
                 scope = scope.parent
             scope = scope.parent
         return None
+
+    def shadowed_by_enclosing_function(self, name: str) -> bool:
+        """Whether a function between here and the module binds `name`, hiding the module's own."""
+        scope = self.parent
+        while scope is not None and scope.parent is not None:
+            if scope.owner is not None and name in scope.bound:
+                return True
+            scope = scope.parent
+        return False
 
     def import_of(self, name: str) -> str | None:
         """Resolve `name` as an import in lexical scope, returning None if shadowed by a non-import binding."""
@@ -509,6 +691,12 @@ class _File:
         self.helpers: dict[
             tuple[int | None, str], tuple[ast.expr, _Scope] | None
         ] = {}  # single-return zero-arg helper functions/methods
+        self.fn_returns: dict[
+            tuple[int | None, str], list[tuple[ast.expr, _Scope]] | None
+        ] = {}  # all return expressions of top-level functions/methods (None when defined twice)
+        self.global_writes: dict[
+            str, list[tuple[ast.expr | None, _Scope]]
+        ] = {}  # module-level + `global X` assignments for global cache tracking
         self.dict_updates: dict[
             tuple[int, str], list[tuple[int, _Scope, str, ast.expr, _Scope]]
         ] = {}  # same-scope `d["k"] = v` / `d.update(...)` with line ordering
@@ -518,16 +706,30 @@ class _File:
         self.uses: dict[
             int, list[tuple[str, ast.Call, _Scope]]
         ] = {}  # calls made on a known client, by the call that made it
+        self.entra_scopes: dict[
+            int, list[tuple[str, str, ast.Call, _Scope]]
+        ] = {}  # synthetic Entra scope targets `(scope, resource, call, scope)` for a credential call
+        self.token_providers: dict[
+            int, ast.Call
+        ] = {}  # get_bearer_token_provider call id -> underlying Entra credential ast.Call
         self.routes: dict[
             int, list[tuple[Node, str]]
         ] = {}  # by function: the routes it serves, and how
         self.models: dict[
             str, _Model
         ] = {}  # the pydantic models written at the top of the file, by name
+        self.classes: dict[
+            str, ast.ClassDef
+        ] = {}  # every class written once at the top of the file, a model or not, by name
         self.returns: dict[
             str, ast.expr
         ] = {}  # by function at the top of the file: what it says it returns
         self.module = _Scope(None)  # the scope of the top of the file
+        # traced candidate sets already agreed on, by candidates, depth and path: names bound many times
+        self.agreed: dict[
+            tuple[tuple[tuple[int, int], ...], int, frozenset[tuple[int, str]]],
+            list[tuple[str, Node | None, str]],
+        ] = {}
         # by the call a name at the top of the file is given, once: that name, which another file may import
         self.made: dict[int, str] = {}
         # each name the top of the file imports, once: the module as written (its dots kept), and the name there
@@ -617,16 +819,18 @@ def _source(f: _File, node: ast.expr, scope: _Scope) -> tuple[str, Node | None, 
 
     None when the expression is not a read this reader knows.
     """
-    if isinstance(node, ast.Subscript) and f.dotted(node.value) == "os.environ":
+    if isinstance(node, ast.Subscript) and f.dotted(node.value, scope) == "os.environ":
         name = _text(node.slice)
         if name is None or not _ENV_NAME.fullmatch(name):
             return "computed", None, "os.environ[...]"
         return "read", env(f.repository, name), f"os.environ[{name}]"
     if not isinstance(node, ast.Call):
         return None
+    # Resolved by its imports alone: a client held in a name (`client.secrets.kv...`) is still the client's call.
     called = f.dotted(node.func)
     method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
-    if called in ("os.getenv", "os.environ.get"):
+    # Only the environment must not be taken from a name that shadows `os` (a parameter named `os`).
+    if called in ("os.getenv", "os.environ.get") and f.dotted(node.func, scope) == called:
         name = _text(_argument(node, "key", 0))
         if name is None or not _ENV_NAME.fullmatch(name):
             return "computed", None, f"{called}(...)"
@@ -697,75 +901,321 @@ def _source(f: _File, node: ast.expr, scope: _Scope) -> tuple[str, Node | None, 
     return None
 
 
-def _follow(f: _File, node: ast.expr, scope: _Scope) -> tuple[str, Node | None, str] | None:
-    """Trace a key expression to its env or store read within `MAX_HOPS` steps.
+def _is_class_instance(scope: _Scope, name: str) -> bool:
+    """Return whether `name` is `self` or a local bound to `cls(...)` / `ClassName(...)` inside `scope.cls`."""
+    if name == "self":
+        return True
+    if scope.cls is None:
+        return False
+    val = scope.find(name)
+    return (
+        isinstance(val, ast.Call)
+        and isinstance(val.func, ast.Name)
+        and val.func.id in ("cls", scope.cls.name)
+    )
 
-    Unwraps `or`, `.strip()`, `.get_secret_value()`, `str()`, single-assignment locals,
-    `self.<attr>` fields, and pydantic settings fields.
-    """
-    for _ in range(MAX_HOPS):
-        found = _source(f, node, scope)
-        if found is not None:
-            return found
-        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
-            node = node.values[0]
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in UNWRAPPED
-            and not node.args
-        ):
-            node = node.func.value
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "str"
-            and len(node.args) == 1
-        ):
-            node = node.args[0]
-        elif isinstance(node, ast.Name):
-            assigned = scope.find(node.id)
-            if assigned is None:
-                return None
-            node = assigned
-        elif isinstance(node, ast.Attribute):
-            if isinstance(node.value, ast.Name) and node.value.id == "self":
-                member = f.member(scope, node.attr)
-                if member is not None:
-                    node, scope = member
-                    continue
-            # `settings.field`: the one name that field of a settings class of this file is read from.
-            model = _instance(f, node.value, scope)
-            reads = model.reads.get(node.attr, []) if model is not None else []
-            return (
-                ("read", reads[0], f"{model.name}.{node.attr}")
-                if model is not None and len(reads) == 1
-                else None
-            )
-        else:
+
+def _http_call_keys(
+    f: _File, call: ast.Call, scope: _Scope
+) -> list[tuple[ast.expr, _Scope]] | None:
+    """If `call` is an HTTP request call, return the `(expr, scope)` pairs of credentials it carries."""
+    called = f.dotted(call.func, scope)
+    if called in HTTP_CALLS:
+        url_pos = 1 if called.endswith(".request") else 0
+        _, in_query = _url(f, _argument(call, "url", url_pos), scope)
+        return [(val, val_scope) for _, val, val_scope in (*_keys_in(f, call, scope), *in_query)]
+    if called == "urllib.request.urlopen":
+        req = _prepared_request(f, _argument(call, "url", 0), scope)
+        if req is None:
             return None
+        _, in_query = _url(f, req.url, req.scope)
+        return [(val, val_scope) for _, val, val_scope in (*req.keys, *in_query)]
+    if isinstance(call.func, ast.Attribute) and call.func.attr in (*VERBS, "request", "send"):
+        made = _made(f, call.func.value, scope)
+        if made is not None and id(made) in f.sessions:
+            session = f.sessions[id(made)]
+            sess_keys, _, _ = session.keys_at(getattr(call, "lineno", 1), scope)
+            if call.func.attr == "send":
+                req = _prepared_request(f, _argument(call, "request", 0), scope)
+                req_keys = req.keys if req is not None else []
+                return [(val, val_scope) for _, val, val_scope in (*sess_keys, *req_keys)]
+            url_pos = 1 if call.func.attr == "request" else 0
+            _, in_query = _url(f, _argument(call, "url", url_pos), scope)
+            return [
+                (val, val_scope)
+                for _, val, val_scope in (*sess_keys, *_keys_in(f, call, scope), *in_query)
+            ]
     return None
 
 
-def _in_header(
-    f: _File, value: ast.expr, scope: _Scope, depth: int = 0
-) -> tuple[str, Node | None, str] | None:
-    """The read inside a header's value: itself, an f-string, `+`, `.format()`, `%`, base64, or a bound variable."""
-    found = _follow(f, value, scope)
-    if found is not None or depth >= MAX_HOPS * 2:
+def _unwrap_token_exchange(
+    f: _File, node: ast.expr, scope: _Scope
+) -> list[tuple[ast.expr, _Scope]] | None:
+    """If `node` extracts a token field (e.g. `response["access_token"]`) from an HTTP call, return its carried keys."""
+    cur: ast.expr
+    cur_scope = scope
+    if isinstance(node, ast.Subscript):
+        key_name = _text(node.slice)
+        if key_name is None or key_name.lower() not in _TOKEN_RESPONSE_KEYS:
+            return None
+        cur = node.value
+    elif (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "get"
+        and node.args
+    ):
+        key_name = _text(node.args[0])
+        if key_name is None or key_name.lower() not in _TOKEN_RESPONSE_KEYS:
+            return None
+        cur = node.func.value
+    else:
+        return None
+    for _ in range(MAX_HOPS * 2):
+        if isinstance(cur, ast.Await):
+            cur = cur.value
+            continue
+        if isinstance(cur, ast.Name):
+            found = cur_scope.find_with_scope(cur.id)
+            if found is None:
+                return None
+            cur, cur_scope = found
+            continue
+        if isinstance(cur, ast.Attribute) and cur.attr in ("text", "content"):
+            cur = cur.value
+            continue
+        if isinstance(cur, ast.Subscript) and _text(cur.slice) is not None:
+            cur = cur.value
+            continue
+        if isinstance(cur, ast.Call):
+            http_keys = _http_call_keys(f, cur, cur_scope)
+            if http_keys is not None:
+                return http_keys
+            if (
+                isinstance(cur.func, ast.Attribute)
+                and cur.func.attr in ("json", "read")
+                and not cur.args
+            ):
+                cur = cur.func.value
+                continue
+            if (
+                isinstance(cur.func, ast.Attribute)
+                and cur.func.attr == "get"
+                and cur.args
+                and _text(cur.args[0]) is not None
+            ):
+                cur = cur.func.value
+                continue
+            if (
+                f.dotted(cur.func, cur_scope) in ("json.loads", "orjson.loads", "ujson.loads")
+                and cur.args
+            ):
+                cur = cur.args[0]
+                continue
+        return None
+    return None
+
+
+def _dedupe_reads(
+    reads: list[tuple[str, Node | None, str]],
+) -> list[tuple[str, Node | None, str]]:
+    """Preserve order while deduplicating traced read tuples by `(kind, node_id, how)`."""
+    seen: set[tuple[str, str, str]] = set()
+    out: list[tuple[str, Node | None, str]] = []
+    for item in reads:
+        key = (item[0], item[1].id if item[1] is not None else "", item[2])
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def _reached_branches(node: ast.BoolOp) -> list[ast.expr]:
+    """The branches of an `or` that may give its value: up to and with the first written non-empty constant."""
+    reached: list[ast.expr] = []
+    for branch in node.values:
+        reached.append(branch)
+        if isinstance(branch, ast.Constant) and branch.value:
+            break
+    return reached
+
+
+def _agree_all(
+    f: _File,
+    candidates: list[tuple[ast.expr, _Scope]],
+    depth: int,
+    seen: frozenset[tuple[int, str]],
+) -> list[tuple[str, Node | None, str]]:
+    """Return traced reads only when every candidate resolves to the exact same non-empty set of reads."""
+    if not candidates:
+        return []
+    key = (tuple((id(expr), id(expr_scope)) for expr, expr_scope in candidates), depth, seen)
+    if key in f.agreed:
+        return list(f.agreed[key])
+    first_results: list[tuple[str, Node | None, str]] | None = None
+    first_ids: frozenset[str] | None = None
+    for expr, expr_scope in candidates:
+        res = _follow_all(f, expr, expr_scope, depth, seen)
+        ids = frozenset(r[1].id for r in res if r[1] is not None)
+        if not ids:
+            f.agreed[key] = []
+            return []
+        if first_ids is None:
+            first_ids = ids
+            first_results = res
+        elif ids != first_ids:
+            f.agreed[key] = []
+            return []
+    f.agreed[key] = first_results or []
+    return list(f.agreed[key])
+
+
+def _follow_all(
+    f: _File,
+    node: ast.expr,
+    scope: _Scope,
+    depth: int = 0,
+    seen: frozenset[tuple[int, str]] = frozenset(),
+    var_hops: int = 0,
+) -> list[tuple[str, Node | None, str]]:
+    """Trace a key expression to all underlying env/store reads, including minted tokens, caches, and helpers."""
+    if depth >= MAX_HOPS * 2 or var_hops >= MAX_HOPS:
+        return []
+    found = _source(f, node, scope)
+    if found is not None:
+        return [found]
+    exchanged = _unwrap_token_exchange(f, node, scope)
+    if exchanged is not None:
+        minted: list[tuple[str, Node | None, str]] = []
+        for val_expr, val_scope in exchanged:
+            minted.extend(_in_header_all(f, val_expr, val_scope, depth + 1, seen))
+        return _dedupe_reads(minted)
+    if isinstance(node, ast.Await):
+        return _follow_all(f, node.value, scope, depth + 1, seen, var_hops)
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        # `os.getenv("A") or os.getenv("B")`: which name is sent depends on the environment, so
+        # every branch is followed and each read found is kept. A literal branch finds no read.
+        # A branch after a written non-empty constant is never reached and is not followed.
+        either: list[tuple[str, Node | None, str]] = []
+        for branch in _reached_branches(node):
+            either.extend(_follow_all(f, branch, scope, depth + 1, seen, var_hops + 1))
+        return _dedupe_reads(either)
+    if isinstance(node, ast.IfExp):
+        branches = [b for b in (node.body, node.orelse) if not _is_none(b)]
+        return _agree_all(f, [(b, scope) for b in branches], depth + 1, seen)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in UNWRAPPED
+        and not node.args
+    ):
+        return _follow_all(f, node.func.value, scope, depth + 1, seen, var_hops + 1)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "str"
+        and len(node.args) == 1
+    ):
+        return _follow_all(f, node.args[0], scope, depth + 1, seen, var_hops + 1)
+    if isinstance(node, ast.Call):
+        fn_key: tuple[int | None, str] | None = None
+        if isinstance(node.func, ast.Name) and scope.home(node.func.id) is f.module:
+            fn_key = (None, node.func.id)
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "self"
+            and scope.cls is not None
+        ):
+            fn_key = (id(scope.cls), node.func.attr)
+        if fn_key is not None:
+            marker = (0 if fn_key[0] is None else fn_key[0], f"fn:{fn_key[1]}")
+            if marker not in seen:
+                returns = f.fn_returns.get(fn_key)
+                if returns:
+                    non_none = [(ret, ret_scope) for ret, ret_scope in returns if not _is_none(ret)]
+                    return _agree_all(f, non_none, depth + 1, seen | {marker})
+        return []
+    if isinstance(node, ast.Name):
+        marker = (id(scope), f"var:{node.id}")
+        if marker in seen:
+            return []
+        found_var = scope.find_with_scope(node.id)
+        if found_var is not None:
+            return _follow_all(
+                f, found_var[0], found_var[1], depth + 1, seen | {marker}, var_hops + 1
+            )
+        if node.id not in scope.bound and scope.shadowed_by_enclosing_function(node.id):
+            return []
+        owner = scope if node.id in scope.bound else f.module
+        owner_marker = (id(owner), f"multi:{node.id}")
+        if owner_marker in seen:
+            return []
+        if owner is f.module and node.id in f.global_writes:
+            writes = f.global_writes[node.id]
+            if writes and all(expr is not None for expr, _ in writes):
+                non_none = [
+                    (expr, s) for expr, s in writes if expr is not None and not _is_none(expr)
+                ]
+                return _agree_all(f, non_none, depth + 1, seen | {marker, owner_marker})
+        else:
+            bindings = owner.all_bindings.get(node.id, [])
+            if bindings and all(b is not None for b in bindings):
+                non_none = [(b, owner) for b in bindings if b is not None and not _is_none(b)]
+                return _agree_all(f, non_none, depth + 1, seen | {marker, owner_marker})
+        return []
+    if isinstance(node, ast.Attribute):
+        if isinstance(node.value, ast.Name) and _is_class_instance(scope, node.value.id):
+            member = f.member(scope, node.attr)
+            if member is not None:
+                return _follow_all(f, member[0], member[1], depth + 1, seen, var_hops + 1)
+        # `settings.field`: the one name that field of a settings class of this file is read from.
+        model = _instance(f, node.value, scope, node.attr)
+        reads = model.reads.get(node.attr, []) if model is not None else []
+        return (
+            [("read", reads[0], f"{model.name}.{node.attr}")]
+            if model is not None and len(reads) == 1
+            else []
+        )
+    return []
+
+
+def _follow(f: _File, node: ast.expr, scope: _Scope) -> tuple[str, Node | None, str] | None:
+    """Trace a key expression to its first env or store read."""
+    results = _follow_all(f, node, scope)
+    return results[0] if results else None
+
+
+def _in_header_all(
+    f: _File,
+    value: ast.expr,
+    scope: _Scope,
+    depth: int = 0,
+    seen: frozenset[tuple[int, str]] = frozenset(),
+) -> list[tuple[str, Node | None, str]]:
+    """All reads inside a header's value: itself, an f-string, `+`, `.format()`, `%`, base64, or a bound variable."""
+    found = _follow_all(f, value, scope, depth, seen)
+    if found or depth >= MAX_HOPS * 2:
         return found
     if isinstance(value, ast.Name):
+        marker = (id(scope), f"hdr:{value.id}")
+        if marker in seen:
+            return []
         found_var = scope.find_with_scope(value.id)
         return (
-            _in_header(f, found_var[0], found_var[1], depth + 1) if found_var is not None else None
+            _in_header_all(f, found_var[0], found_var[1], depth + 1, seen | {marker})
+            if found_var is not None
+            else []
         )
     if (
         isinstance(value, ast.Attribute)
         and isinstance(value.value, ast.Name)
-        and value.value.id == "self"
+        and _is_class_instance(scope, value.value.id)
     ):
         member = f.member(scope, value.attr)
-        return _in_header(f, member[0], member[1], depth + 1) if member is not None else None
+        return (
+            _in_header_all(f, member[0], member[1], depth + 1, seen) if member is not None else []
+        )
     candidates: list[ast.expr] = []
     if isinstance(value, ast.JoinedStr):
         candidates = [v.value for v in value.values if isinstance(v, ast.FormattedValue)]
@@ -785,11 +1235,11 @@ def _in_header(
             candidates = [value.func.value]
         elif f.dotted(value.func) in BASE64_CALLS and value.args:
             candidates = [value.args[0]]
+    collected: list[tuple[str, Node | None, str]] = []
     for part in candidates:
-        inner = _in_header(f, part, scope, depth + 1)
-        if inner is not None:
-            return inner
-    return None
+        inner = _in_header_all(f, part, scope, depth + 1, seen)
+        collected.extend(inner)
+    return _dedupe_reads(collected)
 
 
 def _const_str(f: _File, node: ast.expr | None, scope: _Scope, depth: int = 0) -> str | None:
@@ -814,6 +1264,90 @@ def _const_str(f: _File, node: ast.expr | None, scope: _Scope, depth: int = 0) -
     return None
 
 
+def _is_safe_host(text: str) -> bool:
+    """Return whether `text` is a plain domain name or IPv4 address (with optional `:port`) and no credentials."""
+    if not text or any(ch in text for ch in "@?#/{} \t\r\n_="):
+        return False
+    host_part, sep, port_part = text.partition(":")
+    if sep and (not port_part.isdigit() or not (1 <= int(port_part) <= 65535)):
+        return False
+    if not host_part or len(host_part) > 253 or "." not in host_part:
+        return False
+    if any(pattern.fullmatch(host_part) for _, pattern in _CREDENTIAL_SHAPES):
+        return False
+    try:
+        ipaddress.IPv4Address(host_part)
+        return True
+    except ValueError:
+        pass
+    labels = host_part.split(".")
+    return all(_DOMAIN_LABEL.fullmatch(label) for label in labels) and bool(
+        _DOMAIN_TLD.fullmatch(labels[-1])
+    )
+
+
+def _is_safe_host_or_url(text: str) -> bool:
+    """Return whether `text` is a safe `http(s)://host[/path]` URL or bare `host[:port][/path]` with no credentials."""
+    if not text or any(ch in text for ch in "@?# \t\r\n"):
+        return False
+    rest = text.split("://", 1)[1] if text.startswith(("https://", "http://")) else text
+    host_part, sep, path_part = rest.partition("/")
+    if not _is_safe_host(host_part):
+        return False
+    if sep:
+        if ":" in path_part or "=" in path_part or not _URL_PATH.fullmatch("/" + path_part):
+            return False
+        if any(
+            pattern.fullmatch(segment)
+            for segment in path_part.split("/")
+            if segment
+            for _, pattern in _CREDENTIAL_SHAPES
+        ):
+            return False
+    return True
+
+
+def _safe_url_fallback(
+    f: _File, node: ast.expr | None, scope: _Scope, depth: int = 0
+) -> str | None:
+    """Extract a safe domain/IP/URL fallback from `os.getenv(k, default)`, `os.environ.get(k, default)`, or `x or default`."""
+    if node is None or depth >= MAX_HOPS:
+        return None
+    if isinstance(node, ast.Name):
+        found_var = scope.find_with_scope(node.id)
+        return (
+            _safe_url_fallback(f, found_var[0], found_var[1], depth + 1)
+            if found_var is not None
+            else None
+        )
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+    ):
+        member = f.member(scope, node.attr)
+        return (
+            _safe_url_fallback(f, member[0], member[1], depth + 1) if member is not None else None
+        )
+    default_expr: ast.expr | None = None
+    if isinstance(node, ast.Call) and f.dotted(node.func) in ("os.getenv", "os.environ.get"):
+        env_key = _text(_argument(node, "key", 0))
+        if env_key is not None and says_key(env_key):
+            return None
+        default_expr = _argument(node, "default", 1)
+    elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and len(node.values) >= 2:
+        first_src = _source(f, node.values[0], scope)
+        if first_src is not None and first_src[1] is not None:
+            env_name = str(dict(first_src[1].attrs).get("name", ""))
+            if env_name and says_key(env_name):
+                return None
+        default_expr = node.values[-1]
+    if default_expr is None:
+        return None
+    default_str = _const_str(f, default_expr, scope)
+    return default_str if default_str is not None and _is_safe_host_or_url(default_str) else None
+
+
 def _url_pieces(
     f: _File, node: ast.expr | None, scope: _Scope, depth: int = 0
 ) -> list[str | tuple[ast.expr, _Scope]] | None:
@@ -835,24 +1369,38 @@ def _url_pieces(
     ):
         member = f.member(scope, node.attr)
         return _url_pieces(f, member[0], member[1], depth + 1) if member is not None else None
+    fallback = _safe_url_fallback(f, node, scope, depth)
+    if fallback is not None:
+        return [fallback]
     pieces: list[str | tuple[ast.expr, _Scope]] = []
 
     def put_dynamic(expr: ast.expr) -> None:
-        named = _const_str(f, expr, scope)
+        named = _const_str(f, expr, scope) or _safe_url_fallback(f, expr, scope)
         in_query = any("?" in p for p in pieces if isinstance(p, str))
         expr_name = (
             expr.id
             if isinstance(expr, ast.Name)
             else (expr.attr if isinstance(expr, ast.Attribute) else "")
         )
-        # Only inline a constant where it starts the URL or is a plain path segment:
-        # never inside a query string, never a secret-named variable, and never a path carrying `:`.
+        prefix = (
+            "".join(p for p in pieces if isinstance(p, str))
+            if all(isinstance(p, str) for p in pieces)
+            else ""
+        )
+        # Only inline a constant where it starts the URL, is a safe host/IP after http(s)://,
+        # or is a plain path segment: never inside a query string, never a secret-named variable,
+        # and never a path carrying `:`.
         if (
             named is not None
             and not in_query
             and not says_key(expr_name)
             and (
                 (not pieces and named.startswith(("https://", "http://")))
+                or (
+                    prefix in ("https://", "http://")
+                    and _is_safe_host_or_url(named)
+                    and not named.startswith(("https://", "http://"))
+                )
                 or (named.startswith("/") and ":" not in named and "?" not in named)
             )
         ):
@@ -868,16 +1416,22 @@ def _url_pieces(
                 pieces.append(part_text)
         return pieces
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = _url_pieces(f, node.left, scope, depth + 1)
-        if left is not None:
-            pieces.extend(left)
-        else:
+        if isinstance(node.left, ast.Name | ast.Attribute):
             put_dynamic(node.left)
-        right = _url_pieces(f, node.right, scope, depth + 1)
-        if right is not None:
-            pieces.extend(right)
         else:
+            left = _url_pieces(f, node.left, scope, depth + 1)
+            if left is not None:
+                pieces.extend(left)
+            else:
+                put_dynamic(node.left)
+        if isinstance(node.right, ast.Name | ast.Attribute):
             put_dynamic(node.right)
+        else:
+            right = _url_pieces(f, node.right, scope, depth + 1)
+            if right is not None:
+                pieces.extend(right)
+            else:
+                put_dynamic(node.right)
         return pieces if any(isinstance(p, str) for p in pieces) else None
     if (
         isinstance(node, ast.Call)
@@ -952,10 +1506,21 @@ def _url_pieces(
         rel_pieces = _url_pieces(f, _argument(node, "url", 1), scope, depth + 1)
         if base_str is not None and rel_pieces is not None:
             head_str = rel_pieces[0] if isinstance(rel_pieces[0], str) else ""
-            joined = urllib.parse.urljoin(base_str, head_str)
+            try:
+                joined = urllib.parse.urljoin(base_str, head_str)
+            except ValueError:
+                return None
             rest = rel_pieces[1:] if isinstance(rel_pieces[0], str) else rel_pieces
             return [joined, *rest]
     return None
+
+
+def _hostname(text: str) -> str:
+    """The host of a URL literal, or "" when the literal is not a parseable URL."""
+    try:
+        return urllib.parse.urlparse(text).hostname or ""
+    except ValueError:
+        return ""
 
 
 def _url(
@@ -996,11 +1561,51 @@ def _url_env_name(f: _File, node: ast.expr | None, scope: _Scope) -> str:
     return ""
 
 
+def _credential_segment(segment: str) -> bool:
+    """Return whether one segment of a written path holds a credential, by its shape alone.
+
+    The segment is read percent-decoded, and each piece of it between computed parts (`{}`) on its
+    own. A piece holds a credential where a known vendor shape (`model._CREDENTIAL_SHAPES`) or a
+    Telegram bot token is found anywhere in it, or where it has a long random-looking run (`_RANDOM_RUN`,
+    `_HEX_RUN`).
+    """
+    for piece in urllib.parse.unquote(segment).split("{}"):
+        if any(pattern.search(piece) for _, pattern in _CREDENTIAL_SHAPES) or _BOT_TOKEN.search(
+            piece
+        ):
+            return True
+        if any(
+            any(ch.isdigit() for ch in run) and run != run.lower() and run != run.upper()
+            for run in _RANDOM_RUN.findall(piece)
+        ) or any(
+            any(ch.isdigit() for ch in run) and any(ch.isalpha() for ch in run)
+            for run in _HEX_RUN.findall(piece)
+        ):
+            return True
+    return False
+
+
+def _masked(path: str) -> str:
+    """A written path with each segment that holds a credential put as `{}`, as a computed part is.
+
+    A URL in code may carry its key in the path itself: a Telegram bot token, a Slack webhook's
+    secret, a token as a resource name. The endpoint is still the same endpoint; only what would
+    give the key away is left out, the same way on every run.
+    """
+    path = _SLACK_HOOK.sub(r"\1{}", path)
+    return "/".join(
+        "{}" if _credential_segment(segment) else segment for segment in path.split("/")
+    )
+
+
 def _place(text: str | None, base: str | None) -> tuple[str, str] | None:
     """The host and path a written URL names, or a written path under a session's written base.
 
     The host must be written out in full: a host with a computed part is no host. The query
-    string is left out, so nothing passed in it is ever recorded.
+    string is left out, so nothing passed in it is ever recorded, and so is any `user:password@`.
+    A path segment that holds a credential is put as `{}` (`_masked`), so no key written into a
+    URL reaches an endpoint's id or its evidence. Every reader that names an endpoint (Python,
+    JavaScript, Go, Rust, Java, the shell, C and C++, and the files they share) places it here.
     """
     if text is None:
         return None
@@ -1020,7 +1625,7 @@ def _place(text: str | None, base: str | None) -> tuple[str, str] | None:
         or not _URL_PATH.fullmatch(path)
     ):
         return None
-    return name, path
+    return name, _masked(path)
 
 
 def _chain(node: ast.AST) -> tuple[ast.AST | None, list[str]]:
@@ -1044,7 +1649,7 @@ def _made(f: _File, root: ast.AST | None, scope: _Scope) -> ast.Call | None:
     if (
         isinstance(root, ast.Attribute)
         and isinstance(root.value, ast.Name)
-        and root.value.id == "self"
+        and _is_class_instance(scope, root.value.id)
     ):
         member = f.member(scope, root.attr)
         return member[0] if member is not None and isinstance(member[0], ast.Call) else None
@@ -1066,25 +1671,84 @@ def _const_key(f: _File, node: ast.expr, scope: _Scope) -> bool:
         left = _const_str(f, node.left, scope, 1)
         right = _const_str(f, node.right, scope, 1)
         return left is not None and right is not None and bool(left + right)
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        # `"..." or os.getenv("B")`: a written non-empty first branch is always the value.
+        return _const_key(f, node.values[0], scope)
     return False
 
 
-def _trace(
+def _unwrap_auth(f: _File, node: ast.expr, scope: _Scope) -> tuple[ast.expr, _Scope] | None:
+    """Unwrap a PyGithub `github.Auth.*` wrapper (or `.get_installation_auth(...)`) to its credential expr."""
+    cur: ast.expr = node
+    cur_scope = scope
+    for _ in range(MAX_HOPS * 2):
+        if isinstance(cur, ast.Name):
+            found = cur_scope.find_with_scope(cur.id)
+            if found is None:
+                return None
+            cur, cur_scope = found
+            continue
+        if (
+            isinstance(cur, ast.Attribute)
+            and isinstance(cur.value, ast.Name)
+            and cur.value.id == "self"
+        ):
+            member = f.member(cur_scope, cur.attr)
+            if member is None:
+                return None
+            cur, cur_scope = member
+            continue
+        if isinstance(cur, ast.Call):
+            called = f.dotted(cur.func, cur_scope)
+            if called in _PYGITHUB_AUTH_WRAPPERS:
+                param, pos = _PYGITHUB_AUTH_WRAPPERS[called]
+                inner = _argument(cur, param, pos)
+                if inner is None:
+                    return None
+                if called == "github.Auth.AppInstallationAuth":
+                    cur = inner
+                    continue
+                return inner, cur_scope
+            if isinstance(cur.func, ast.Attribute) and cur.func.attr == "get_installation_auth":
+                cur = cur.func.value
+                continue
+        return None
+    return None
+
+
+def _client_host(f: _File, node: ast.Call, scope: _Scope, called: str) -> str:
+    """Return the static `base_url` hostname for a host-scoped client (e.g. PyGithub), else ''."""
+    pos = _HOST_BASE_URL_CLIENTS.get(called)
+    if pos is None:
+        return ""
+    base_url_expr = _argument(node, "base_url", pos)
+    if base_url_expr is None:
+        return ""
+    url_text, _ = _url(f, base_url_expr, scope)
+    place = _place(url_text, None)
+    return place[0] if place is not None else ""
+
+
+def _trace_all(
     f: _File, key: ast.expr, scope: _Scope, in_header: bool = False
-) -> tuple[Node, str] | str | None:
-    """A key argument as "literal", "empty", the read it leads to with how that is written, or None."""
+) -> list[tuple[Node, str]] | str | None:
+    """A key argument as "literal", "empty", all reads it leads to with how each is written, or None."""
+    unwrapped = _unwrap_auth(f, key, scope)
+    if unwrapped is not None:
+        key, scope = unwrapped
     literal = _text(key)
     if literal is not None:
         return "literal" if literal else "empty"
-    found = _in_header(f, key, scope) if in_header else _follow(f, key, scope)
-    if found is not None:
-        return None if found[1] is None else (found[1], found[2])
+    found = _in_header_all(f, key, scope) if in_header else _follow_all(f, key, scope)
+    if found:
+        resolved = [(item[1], item[2]) for item in found if item[1] is not None]
+        return resolved if resolved else None
     if _const_key(f, key, scope):
         return "literal"
     return None
 
 
-def _sent(
+def _sent_all(
     f: _File,
     at: ast.AST,
     target: Node,
@@ -1092,15 +1756,14 @@ def _sent(
     key: ast.expr,
     scope: _Scope,
     in_header: bool = False,
-) -> str | None:
-    """Record where one key argument goes: from the read it traces to, or as a literal, or as unresolved.
+) -> list[str]:
+    """Record where one key argument goes for every read it traces to, or as a literal, or as unresolved.
 
-    The id of the key that reaches the target, "" when what reaches it is a literal in the code,
-    and None when nothing was recorded as reaching it.
+    Returns the list of key ids that reach the target (`[""]` for a literal in code, `[]` when nothing recorded).
     """
-    traced = _trace(f, key, scope, in_header)
+    traced = _trace_all(f, key, scope, in_header)
     if traced == "empty":
-        return None
+        return []
     if traced == "literal":
         # The value is in the code. Its place is recorded, and nothing of it.
         f.facts.node(f.source)
@@ -1108,7 +1771,7 @@ def _sent(
             Edge(f.source.id, f.facts.node(target), "value-in-code"),
             f.evidence(at, READER_KEY, f"{how}=<a literal>)"),
         )
-        return ""
+        return [""]
     if traced is None or isinstance(traced, str):
         f.unresolved(
             at,
@@ -1116,18 +1779,21 @@ def _sent(
             "the key passed here is computed or comes from further away",
             f"{how}=...)",
         )
-        return None
-    f.facts.edge(
-        Edge(
-            f.facts.node(traced[0]),
-            f.facts.node(target),
-            "sent-to",
-            "",
-            attrs(through=bounded(how)),
-        ),
-        f.evidence(at, READER_KEY, f"{how}=<{traced[1]}>)"),
-    )
-    return traced[0].id
+        return []
+    sent_ids: list[str] = []
+    for node_read, written in traced:
+        f.facts.edge(
+            Edge(
+                f.facts.node(node_read),
+                f.facts.node(target),
+                "sent-to",
+                "",
+                attrs(through=bounded(how)),
+            ),
+            f.evidence(at, READER_KEY, f"{how}=<{written}>)"),
+        )
+        sent_ids.append(node_read.id)
+    return sent_ids
 
 
 def _routes_at(f: _File, scope: _Scope | None) -> list[tuple[Node, str]]:
@@ -1330,26 +1996,38 @@ def _body_keys(
     if isinstance(node, ast.Call) and f.dotted(node.func, scope) in _BODY_WRAPPERS and node.args:
         node = node.args[0]
     found: list[tuple[str, ast.expr, _Scope]] = []
-    for name, value, value_scope in _dict_items(f, node, scope, at_line=at_line):
+    items = _dict_items(f, node, scope, at_line=at_line)
+    is_oauth_body = any(name.lower() in _OAUTH_BODY_MARKERS for name, _, _ in items)
+    for name, value, value_scope in items:
         key_path = f"{prefix}.{name}" if prefix else name
         if isinstance(value, ast.Dict):
             found.extend(_body_keys(f, argument, value, value_scope, at_line, key_path, depth + 1))
-        elif is_key_param(name):
+        elif is_key_param(name) or (is_oauth_body and name.lower() == "code"):
             found.append((f"{argument}[{key_path}]", value, value_scope))
     return found
+
+
+def _positions(call: ast.Call) -> dict[str, int]:
+    func = call.func
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+    return _POSITIONS.get(name, {})
+
+
+def _header_argument(call: ast.Call) -> ast.expr | None:
+    return _argument(call, "headers", _positions(call).get("headers"))
 
 
 def _keys_in(f: _File, call: ast.Call, scope: _Scope) -> list[tuple[str, ast.expr, _Scope]]:
     """The keys one call carries itself: in `headers`, `params`, body (`data=`, `json=`), and `auth=`."""
     at_line = getattr(call, "lineno", None)
     found: list[tuple[str, ast.expr, _Scope]] = []
-    for name, value, value_scope in _dict_items(
-        f, _argument(call, "headers"), scope, at_line=at_line
-    ):
+    positions = _positions(call)
+    for name, value, value_scope in _dict_items(f, _header_argument(call), scope, at_line=at_line):
         if is_key_header(name):
             found.append((f"headers[{name}]", value, value_scope))
     for argument in ("params", *BODIES):
-        found.extend(_body_keys(f, argument, _argument(call, argument), scope, at_line))
+        written = _argument(call, argument, positions.get(argument))
+        found.extend(_body_keys(f, argument, written, scope, at_line))
     found.extend(_auth_keys(f, _argument(call, "auth"), scope))
     return found
 
@@ -1413,9 +2091,10 @@ def _http_emit(
             target = endpoint(method, *place)
             part_of = host(place[0])
             shown = f"{method} {place[0]}{place[1]}"
-        key = _sent(f, node, target, f"{how}({label}", value, value_scope, in_header=True)
-        if key is not None:
-            _reaches(f, node, scope, target, part_of, shown, key)
+        keys_sent = _sent_all(f, node, target, f"{how}({label}", value, value_scope, in_header=True)
+        if keys_sent:
+            for key_id in keys_sent:
+                _reaches(f, node, scope, target, part_of, shown, key_id)
         else:
             _, refs, _ = _ir_extract_expr(f, value, value_scope, in_header=True)
             if refs:
@@ -1501,13 +2180,16 @@ def _session_keys(f: _File, raw_keys: list[tuple[str, ast.expr, _Scope]]) -> tup
     """Convert raw `(label, expr, scope)` pairs into AST-free `SessionKey` records without mutating `f.facts`."""
     out: list[SessionKey] = []
     for label, value, value_scope in raw_keys:
-        traced = _trace(f, value, value_scope, in_header=True)
+        traced = _trace_all(f, value, value_scope, in_header=True)
         if traced == "empty":
             continue
         if traced == "literal":
             out.append(SessionKey(label, "literal"))
-        elif isinstance(traced, tuple):
-            out.append(SessionKey(label, "read", traced[0], traced[1]))
+        elif isinstance(traced, list):
+            # One key per read: `os.getenv("A") or os.getenv("B")` may send either.
+            out.extend(
+                SessionKey(label, "read", node_read, written) for node_read, written in traced
+            )
         else:
             out.append(SessionKey(label, "unresolved"))
     return tuple(out)
@@ -1548,7 +2230,7 @@ def _record_session_use(
             method = method_text if _METHOD.fullmatch(method_text) else "*"
         at_line = getattr(node, "lineno", 1)
         url_text, in_query = _url(f, _argument(node, "url", 1 if by_argument else 0), scope)
-        headers_expr = _argument(node, "headers")
+        headers_expr = _header_argument(node)
         opaque_headers = not _dict_resolved(f, headers_expr, scope, at_line=at_line)
         opaque_auth = _opaque_auth(f, node, scope)
         form = SessionCallForm(
@@ -1592,7 +2274,7 @@ def _http(
         session.keys_at(at_line, scope) if session else ([], False, False)
     )
     carried = [*sess_keys, *_keys_in(f, node, scope)]
-    headers_expr = _argument(node, "headers")
+    headers_expr = _header_argument(node)
     opaque_headers = sess_op_h or not _dict_resolved(f, headers_expr, scope, at_line=at_line)
     opaque_auth = sess_op_a or _opaque_auth(f, node, scope)
     _http_emit(
@@ -1611,10 +2293,223 @@ def _http(
     )
 
 
+def _scope_strings(
+    f: _File, expr: ast.expr, scope: _Scope, hops: int = 0
+) -> tuple[list[str], bool]:
+    """Resolve literal Entra OAuth scope strings from a string, sequence, or single-bound variable.
+
+    A chain of bindings or nested sequences longer than `_MAX_HOPS` (`x = [x]`, `x = [y]; y = [x]`)
+    is left unresolved instead of followed without end.
+    """
+    if hops > _MAX_HOPS:
+        return [], True
+    if isinstance(expr, ast.Name):
+        found = scope.find_with_scope(expr.id)
+        if found is None:
+            return [], True
+        expr, scope = found
+    if isinstance(expr, ast.List | ast.Tuple | ast.Set):
+        items: list[str] = []
+        opaque = False
+        for elt in expr.elts:
+            sub, sub_opaque = _scope_strings(f, elt, scope, hops + 1)
+            items.extend(sub)
+            opaque = opaque or sub_opaque
+        return items, opaque
+    text = _text(expr)
+    if text is None:
+        return [], True
+    return [text], False
+
+
+def _entra_call_scopes(
+    f: _File, call: str, use: ast.Call, use_scope: _Scope
+) -> tuple[list[tuple[str, str, str]], bool]:
+    """Extract parsed `(scope, resource, host)` tuples from an Entra token acquisition call."""
+    raw_exprs: list[ast.expr] = []
+    if (kw_scopes := _argument(use, "scopes")) is not None:
+        raw_exprs.append(kw_scopes)
+    elif use.args:
+        raw_exprs.extend(use.args if call in ("get_token", "get_token_info") else use.args[:1])
+    parsed: list[tuple[str, str, str]] = []
+    opaque = not raw_exprs
+    for expr in raw_exprs:
+        texts, had_opaque = _scope_strings(f, expr, use_scope)
+        opaque = opaque or had_opaque
+        for raw in texts:
+            item = entra.parse_scope(raw)
+            if item is not None:
+                parsed.append(item)
+            else:
+                opaque = True
+    return parsed, opaque
+
+
+def _emit_entra_scope(
+    f: _File,
+    key_id: str,
+    how: str,
+    evidence_text: str,
+    reader: str,
+    scope_str: str,
+    resource: str,
+    scope_host: str,
+    use: ast.Call,
+    use_scope: _Scope,
+) -> None:
+    """Emit an `azure-scope` target, its `on -> provider:azure-entra` link, and `allows -> host`."""
+    target = azure_scope(scope_str, resource, scope_host)
+    target_id = f.facts.node(target)
+    f.facts.edge(
+        Edge(key_id, target_id, "sent-to", "", attrs(through=how)),
+        f.evidence(use, reader, evidence_text),
+    )
+    if scope_host:
+        f.facts.edge(
+            Edge(target_id, f.facts.node(host(scope_host)), "allows", "", attrs(scope=scope_str)),
+            f.evidence(use, reader, scope_str),
+        )
+    _reaches(f, use, use_scope, target, provider("azure-entra"), f"azure-entra {scope_str}", key_id)
+
+
+def _emit_entra_context(
+    f: _File, node: ast.Call, scope: _Scope, called: str, key_id: str, how: str, reader: str
+) -> None:
+    """Attach literal `authority` host and `client_id` Entra app identity from a credential ctor."""
+    auth_expr = _argument(node, "authority") or _argument(node, "authority_host")
+    if isinstance(auth_expr, ast.Name):
+        auth_expr = scope.find(auth_expr.id)
+    if auth_text := _text(auth_expr):
+        auth_host = _hostname(auth_text).lower()
+        if auth_host and _HOST.fullmatch(auth_host):
+            auth_node = host(auth_host)
+            f.facts.edge(
+                Edge(
+                    key_id,
+                    f.facts.node(auth_node),
+                    "sent-to",
+                    "",
+                    attrs(through=f"{how}(authority)"),
+                ),
+                f.evidence(node, reader, auth_host),
+            )
+            f.facts.edge(
+                Edge(f.facts.node(auth_node), f.facts.node(provider("azure-entra")), "on"),
+                f.evidence(node, reader, auth_host),
+            )
+    client_expr = _argument(node, "client_id", 0 if "msal" in called else 1)
+    if isinstance(client_expr, ast.Name):
+        client_expr = scope.find(client_expr.id)
+    if (client_id := _text(client_expr)) and _ENTRA_GUID.fullmatch(client_id):
+        app_node = entra_app(client_id)
+        f.facts.edge(
+            Edge(key_id, f.facts.node(app_node), "sent-to", "", attrs(through=f"{how}(client_id)")),
+            f.evidence(node, reader, client_id.lower()),
+        )
+        f.facts.edge(
+            Edge(f.facts.node(app_node), f.facts.node(provider("azure-entra")), "on"),
+            f.evidence(node, reader, client_id.lower()),
+        )
+
+
+def _emit_client_uses(
+    f: _File,
+    name: str,
+    called: str,
+    key_id: str,
+    how: str,
+    evidence_prefix: str,
+    reader: str,
+    node: ast.Call,
+    scope: _Scope,
+    uses: list[tuple[str, ast.Call, _Scope]],
+    host_name: str = "",
+) -> None:
+    """Emit `sent-to`, Entra scope/endpoint links, and route reachability for all uses of one key."""
+    entra_scopes = f.entra_scopes.get(id(node), [])
+    sink_node = host(host_name) if host_name else provider(name)
+    sink_label = host_name or name
+    if name == "azure-entra":
+        _emit_entra_context(f, node, scope, called, key_id, how, reader)
+    if not uses and not entra_scopes:
+        f.facts.edge(
+            Edge(key_id, f.facts.node(sink_node), "sent-to", "", attrs(through=how)),
+            f.evidence(node, reader, evidence_prefix),
+        )
+        _reaches(f, node, scope, sink_node, None, sink_label, key_id)
+        return
+    for call, use, use_scope in uses:
+        if name == "azure-entra" and call in _ENTRA_TOKEN_CALLS:
+            scopes, opaque = _entra_call_scopes(f, call, use, use_scope)
+            if opaque:
+                f.unresolved(
+                    use,
+                    READER_KEY,
+                    "the Entra token scope requested is computed or dynamic",
+                    f"{call}(...)",
+                )
+            if scopes:
+                for scope_str, resource, scope_host in scopes:
+                    _emit_entra_scope(
+                        f,
+                        key_id,
+                        how,
+                        f"{evidence_prefix}.{call}({scope_str})",
+                        reader,
+                        scope_str,
+                        resource,
+                        scope_host,
+                        use,
+                        use_scope,
+                    )
+                continue
+        target = _opened(f, name, call, use, use_scope) or operation(sink_label, call)
+        f.facts.edge(
+            Edge(key_id, f.facts.node(target), "sent-to", "", attrs(through=how)),
+            f.evidence(use, reader, f"{evidence_prefix}.{call}"),
+        )
+        _reaches(f, use, use_scope, target, sink_node, f"{sink_label} {call}", key_id)
+    for scope_str, resource, use, use_scope in entra_scopes:
+        parsed = entra.parse_scope(scope_str)
+        assert parsed is not None
+        norm, res_name, scope_host = parsed
+        _emit_entra_scope(
+            f,
+            key_id,
+            how,
+            f"{evidence_prefix} -> {norm}",
+            reader,
+            norm,
+            resource or res_name,
+            scope_host,
+            use,
+            use_scope,
+        )
+
+
+def _tracked_client(called: str) -> tuple[str, tuple[str, ...], int | None] | None:
+    """Return `(provider, params, position)` for direct `CLIENTS` or defaults-only `azure-entra` sinks."""
+    if called in CLIENTS:
+        return CLIENTS[called]
+    sink = ALL_SINKS.get(called)
+    if sink is not None and sink.provider == "azure-entra":
+        return (
+            sink.provider,
+            sink.credential_params,
+            sink.credential_positions[0] if sink.credential_positions else None,
+        )
+    return None
+
+
 def _client(f: _File, node: ast.Call, scope: _Scope, called: str) -> None:
     """A known client being made: its key goes to each call later made on it, or to the provider if none is seen."""
-    name, parameters, position = CLIENTS[called]
+    client = _tracked_client(called)
+    assert client is not None
+    name, parameters, position = client
     short = called.rsplit(".", 1)[-1]
+    host_name = _client_host(f, node, scope, called)
+    sink_node = host(host_name) if host_name else provider(name)
+    sink_label = host_name or name
     uses = f.uses.get(id(node), [])
     keys = [
         (parameter, _argument(node, parameter, position if index == 0 else None))
@@ -1625,31 +2520,42 @@ def _client(f: _File, node: ast.Call, scope: _Scope, called: str) -> None:
     ] = []  # each key a read was traced to: what a call from another file carries
     if all(key is None for _, key in keys):
         given += _by_default(f, node, scope, called, uses)
+    has_password = called in ("github.Github", "github.MainClass.Github") and any(
+        p == "password" and k is not None and not _is_none(k) for p, k in keys
+    )
     for parameter, key in keys:
         if key is None:
             continue
         how = f"{short}({parameter}"
-        traced = _trace(f, key, scope)
-        if isinstance(traced, tuple):
-            given.append((f.facts.node(traced[0]), how, READER_KEY, traced[1]))
-        if not uses or not isinstance(traced, tuple):
-            sent = _sent(f, node, provider(name), how, key, scope)
-            if sent is not None:
-                _reaches(f, node, scope, provider(name), None, name, sent)
+        traced = _trace_all(f, key, scope)
+        if parameter == "login_or_token" and has_password and traced == "literal":
             continue
-        for call, use, use_scope in uses:
-            target = _opened(f, name, call, use, use_scope) or operation(name, call)
-            f.facts.edge(
-                Edge(
-                    f.facts.node(traced[0]), f.facts.node(target), "sent-to", "", attrs(through=how)
-                ),
-                f.evidence(use, READER_KEY, f"{how}=<{traced[1]}>).{call}"),
-            )
-            _reaches(f, use, use_scope, target, provider(name), f"{name} {call}", traced[0].id)
+        if isinstance(traced, list):
+            for node_read, written in traced:
+                key_id = f.facts.node(node_read)
+                given.append((key_id, how, READER_KEY, written))
+                _emit_client_uses(
+                    f,
+                    name,
+                    called,
+                    key_id,
+                    how,
+                    f"{how}=<{written}>)",
+                    READER_KEY,
+                    node,
+                    scope,
+                    uses,
+                    host_name=host_name,
+                )
+            continue
+        for sent_id in _sent_all(f, node, sink_node, how, key, scope):
+            _reaches(f, node, scope, sink_node, None, sink_label, sent_id)
     if id(node) in f.made:
         # Made at the top of the file under one name: a call another file makes on that name carries the same keys.
         f.facts.clients_made.append(
-            ClientMade(f.repository, f.rel, f.made[id(node)], name, tuple(given))
+            ClientMade(
+                f.repository, f.rel, f.made[id(node)], name, tuple(given), host_name=host_name
+            )
         )
 
 
@@ -1659,7 +2565,8 @@ def _opened(f: _File, provider_name: str, call: str, use: ast.Call, scope: _Scop
     A host is kept over a name: Pinecone's own advice for production. Each is a literal written in
     the call, or a name bound once in scope to one. A host in another shape than Pinecone's, a name
     Pinecone would not take, or either one computed, opens no index that can be told, and is listed
-    as unresolved; the call stays an operation on the client.
+    as unresolved; the call stays an operation on the client. The unresolved entry names the
+    parameters written as text (`Index(host)`), never what is written: a host may carry a password.
     """
     if provider_name != "pinecone" or call not in PINECONE_OPENS:
         return None
@@ -1686,7 +2593,7 @@ def _opened(f: _File, provider_name: str, call: str, use: ast.Call, scope: _Scop
             use.lineno,
             READER_KEY,
             "the Pinecone index it opens is not written as Pinecone names one",
-            bounded(f"{call}({', '.join(f'{k}={v}' for k, v in sorted(found.items())) or '...'})"),
+            bounded(f"{call}({', '.join(sorted(found)) or '...'})"),
         )
     )
     return None
@@ -1700,13 +2607,18 @@ def _by_default(
     Nothing is said when the call spreads arguments in from elsewhere: one of them may be the key.
     What comes back is each such read, as a call made on the client from another file carries it.
     """
-    name, short = CLIENTS[called][0], called.rsplit(".", 1)[-1]
+    client = _tracked_client(called)
+    assert client is not None
+    name, short = client[0], called.rsplit(".", 1)[-1]
     stated = {keyword.arg for keyword in node.keywords}
     if None in stated or any(isinstance(argument, ast.Starred) for argument in node.args):
         return []
     how = f"{short}() by its own default"
     found: list[tuple[str, str, str, str]] = []
-    for index, (variable, unless) in enumerate(DEFAULTS.get(called, ())):
+    defaults = DEFAULTS.get(called) or (
+        tuple((d.env, d.unless) for d in ALL_SINKS[called].defaults) if called in ALL_SINKS else ()
+    )
+    for index, (variable, unless) in enumerate(defaults):
         if stated & set(unless):
             f.facts.suppressed_defaults.add((f.repository, variable))
             continue
@@ -1724,19 +2636,7 @@ def _by_default(
                 Edge(f.facts.node(served), read, "reads", "", attrs(how=via, **dict(rank))),
                 f.evidence(node, READER_ROUTE, f"{short}() reads {variable}"),
             )
-        if not uses:
-            f.facts.edge(
-                Edge(read, f.facts.node(provider(name)), "sent-to", "", attrs(through=how)),
-                f.evidence(node, READER_DEFAULT, how),
-            )
-            _reaches(f, node, scope, provider(name), None, name, read)
-        for call, use, use_scope in uses:
-            target = _opened(f, name, call, use, use_scope) or operation(name, call)
-            f.facts.edge(
-                Edge(read, f.facts.node(target), "sent-to", "", attrs(through=how)),
-                f.evidence(use, READER_DEFAULT, f"{how}.{call}"),
-            )
-            _reaches(f, use, use_scope, target, provider(name), f"{name} {call}", read)
+        _emit_client_uses(f, name, called, read, how, how, READER_DEFAULT, node, scope, uses)
     return found
 
 
@@ -1754,6 +2654,80 @@ def _prepared_request(f: _File, arg: ast.expr | None, scope: _Scope) -> _Request
     return f.requests.get(id(made)) if made is not None else None
 
 
+def _generic_sdk(f: _File, node: ast.Call, scope: _Scope, called: str) -> None:
+    """Record a candidate third-party SDK call passing a traced credential read to a credential keyword arg."""
+    if (
+        not called
+        or not node.keywords
+        or called in ALL_SINKS
+        or called in SESSIONS
+        or called in AUTH_WRAPPERS
+        or called in _PYGITHUB_AUTH_WRAPPERS
+        or called in ("urllib.request.Request", "requests.Request")
+    ):
+        return
+    root: ast.AST = node.func
+    while isinstance(root, ast.Attribute):
+        root = root.value
+    assert isinstance(root, ast.Name)
+    if scope.import_of(root.id) is None:
+        return
+    imported_mod = f.imported.get(root.id, ("", ""))[0] if scope.home(root.id) is f.module else ""
+    top_pkg = called.split(".", 1)[0]
+    if (
+        not top_pkg
+        or top_pkg.startswith("_")
+        or top_pkg in sys.stdlib_module_names
+        or top_pkg in _NON_SDK_PACKAGES
+    ):
+        return
+    module_name = imported_mod or top_pkg
+    short = called.rsplit(".", 1)[-1]
+    host_name = ""
+    for host_param in _GENERIC_HOST_PARAMS:
+        host_expr = _argument(node, host_param)
+        if host_expr is None:
+            continue
+        url_text, _ = _url(f, host_expr, scope)
+        place = _place(url_text, None)
+        if place is not None:
+            host_name = place[0]
+            break
+        bare = _const_str(f, host_expr, scope) or _safe_url_fallback(f, host_expr, scope)
+        if bare is not None and _is_safe_host(bare):
+            host_name = bare.split(":", 1)[0].lower()
+            break
+    if not host_name and node.args and not any(isinstance(arg, ast.Starred) for arg in node.args):
+        url_text, _ = _url(f, node.args[0], scope)
+        place = _place(url_text, None)
+        if place is not None:
+            host_name = place[0]
+    routes = tuple(_routes_at(f, scope))
+    for kw in node.keywords:
+        if kw.arg is None:
+            continue
+        if not (is_key_param(kw.arg) or kw.arg.lower() in _GENERIC_KEY_PARAMS):
+            continue
+        for traced in _follow_all(f, kw.value, scope):
+            if traced[1] is None:
+                continue
+            f.facts.generic_sdk_calls.append(
+                GenericSdkCall(
+                    f.repository,
+                    f.rel,
+                    node.lineno,
+                    "python",
+                    module_name,
+                    top_pkg,
+                    f"{short}({kw.arg}",
+                    f.facts.node(traced[1]),
+                    traced[2],
+                    host_name=host_name,
+                    routes=routes,
+                )
+            )
+
+
 def _call(f: _File, node: ast.Call, scope: _Scope) -> None:
     found = _source(f, node, scope)
     if found is not None:
@@ -1763,7 +2737,7 @@ def _call(f: _File, node: ast.Call, scope: _Scope) -> None:
         f.facts.local_env_loaders.setdefault(f.repository, set()).add(
             f.evidence(node, READER_ENV, f"{called.rsplit('.', 1)[-1]}()")
         )
-    if called in CLIENTS:
+    if _tracked_client(called) is not None:
         _client(f, node, scope, called)
     elif called in HTTP_CALLS:
         _http(f, node, scope, called, called.rsplit(".", 1)[-1], None)
@@ -1817,6 +2791,10 @@ def _call(f: _File, node: ast.Call, scope: _Scope) -> None:
                     node.func.attr,
                     session,
                 )
+        elif found is None:
+            _generic_sdk(f, node, scope, called)
+    elif found is None:
+        _generic_sdk(f, node, scope, called)
 
 
 def _read(f: _File, at: ast.AST, scope: _Scope, found: tuple[str, Node | None, str]) -> None:
@@ -1884,7 +2862,7 @@ def _declared(
             written_methods = (
                 [(_text(e) or "").upper() for e in listed.elts]
                 if isinstance(listed, ast.List | ast.Tuple | ast.Set)
-                else ["GET"]
+                else ([] if listed is not None else ["GET"])
             )
             methods = [m for m in written_methods if _METHOD.fullmatch(m)]
         if (
@@ -1963,6 +2941,38 @@ def _single_return(node: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.expr | N
     return returns[0] if len(returns) == 1 and returns[0] is not None else None
 
 
+def _returns_of(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.expr]:
+    """All non-None `return` expressions directly belonging to `node` (skipping nested defs)."""
+    found: list[ast.expr] = []
+    stack: list[ast.AST] = list(node.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda):
+            continue
+        if isinstance(cur, ast.Return) and cur.value is not None:
+            found.append(cur.value)
+        else:
+            stack.extend(ast.iter_child_nodes(cur))
+    return found
+
+
+def _returns_or_yields(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.expr]:
+    """All non-None `return`/`yield` expressions directly belonging to `node` (skipping nested defs)."""
+    found: list[ast.expr] = []
+    stack: list[ast.AST] = list(node.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda):
+            continue
+        if (isinstance(cur, ast.Return) and cur.value is not None) or (
+            isinstance(cur, ast.Yield) and cur.value is not None
+        ):
+            found.append(cur.value)
+        else:
+            stack.extend(ast.iter_child_nodes(cur))
+    return found
+
+
 def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
     """Class members, zero-arg helpers, dict mutations, HTTP sessions/requests, and client calls."""
     # Pass 1: single-assigned `self.<attr>` fields, zero-arg single-return helpers, and local dict mutations.
@@ -1974,19 +2984,36 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
             isinstance(node, ast.Assign | ast.AnnAssign)
             and scope.cls is not None
             and node.value is not None
+            and not _is_none(node.value)
         ):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if (
                 len(targets) == 1
                 and isinstance(targets[0], ast.Attribute)
                 and isinstance(targets[0].value, ast.Name)
-                and targets[0].value.id == "self"
+                and _is_class_instance(scope, targets[0].value.id)
             ):
                 table = f.members.setdefault(id(scope.cls), {})
                 attr = targets[0].attr
                 table[attr] = None if attr in table else (node.value, scope)
+    for fn_scope in fn_scopes.values():
+        for gname in fn_scope.globals:
+            writes = f.global_writes.setdefault(gname, [])
+            if not writes and gname in f.module.all_bindings:
+                writes.extend((val, f.module) for val in f.module.all_bindings[gname])
+            writes.extend((val, fn_scope) for val in fn_scope.all_bindings.get(gname, []))
     for node, scope in visited:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            body_scope = fn_scopes[id(node)]
+            is_fn_top = scope is f.module
+            is_fn_method = scope.cls is not None and scope.owner is None
+            if is_fn_top or is_fn_method:
+                returns = _returns_of(node)
+                if returns:
+                    fn_key = (None if is_fn_top else id(scope.cls), node.name)
+                    f.fn_returns[fn_key] = (
+                        None if fn_key in f.fn_returns else [(ret, body_scope) for ret in returns]
+                    )
             args = node.args
             if args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg:
                 continue
@@ -2000,8 +3027,7 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
             if not (is_top or is_method):
                 continue
             returned = _single_return(node)
-            body_scope = fn_scopes.get(id(node))
-            if returned is not None and body_scope is not None:
+            if returned is not None:
                 key = (None if is_top else id(scope.cls), node.name)
                 f.helpers[key] = None if key in f.helpers else (returned, body_scope)
     # Local dict mutations (`d["Authorization"] = ...`, `d.update(...)`) for plain non-session dicts.
@@ -2036,37 +3062,6 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                     updates.append((node.lineno, scope, kw.arg, kw.value, scope))
                 else:
                     f.opaque_dict_updates.setdefault(key_ref, []).append((node.lineno, scope))
-    # Export top-level header helpers and header dicts for cross-file resolution (`crossfile.py`).
-    for (cls_id, helper_name), helper_val in f.helpers.items():
-        if cls_id is not None or helper_val is None:
-            continue
-        items = _dict_items(f, helper_val[0], helper_val[1])
-        resolved_keys: list[tuple[str, str, str]] = []
-        for hdr_name, hdr_val, hdr_scope in items:
-            if not is_key_header(hdr_name):
-                continue
-            traced = _trace(f, hdr_val, hdr_scope, in_header=True)
-            if isinstance(traced, tuple):
-                resolved_keys.append((f.facts.node(traced[0]), hdr_name, traced[1]))
-        if resolved_keys:
-            f.facts.header_helpers_made.append(
-                HeaderHelperMade(f.repository, f.rel, helper_name, tuple(resolved_keys))
-            )
-    for var_name, var_expr in f.module.bound.items():
-        if var_expr is None or not _dict_resolved(f, var_expr, f.module):
-            continue
-        items = _dict_items(f, var_expr, f.module)
-        resolved_keys = []
-        for hdr_name, hdr_val, hdr_scope in items:
-            if not is_key_header(hdr_name):
-                continue
-            traced = _trace(f, hdr_val, hdr_scope, in_header=True)
-            if isinstance(traced, tuple):
-                resolved_keys.append((f.facts.node(traced[0]), hdr_name, traced[1]))
-        if resolved_keys:
-            f.facts.header_helpers_made.append(
-                HeaderHelperMade(f.repository, f.rel, var_name, tuple(resolved_keys))
-            )
     # Pass 2: sessions and prepared request objects.
     for node, scope in visited:
         if not isinstance(node, ast.Call):
@@ -2074,7 +3069,8 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
         called = f.dotted(node.func, scope)
         if called in SESSIONS:
             if called in HOST_SESSIONS:
-                host_str = _const_str(f, _argument(node, "host", 0), scope)
+                host_arg = _argument(node, "host", 0)
+                host_str = _const_str(f, host_arg, scope) or _safe_url_fallback(f, host_arg, scope)
                 if host_str is None:
                     base: str | None = ""
                 elif host_str.startswith(("https://", "http://")):
@@ -2114,11 +3110,88 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                 _argument(node, "url", 1),
                 scope,
                 _keys_in(f, node, scope),
-                opaque_headers=not _dict_resolved(f, _argument(node, "headers"), scope),
+                opaque_headers=not _dict_resolved(f, _header_argument(node), scope),
                 opaque_auth=_opaque_auth(f, node, scope),
+            )
+        elif called in _ENTRA_TOKEN_PROVIDERS:
+            cred_expr = _argument(node, "credential", 0)
+            cred_call = _made(f, cred_expr, scope)
+            if (
+                cred_call is not None
+                and _tracked_client(f.dotted(cred_call.func, scope)) is not None
+            ):
+                f.token_providers[id(node)] = cred_call
+                scope_exprs: list[ast.expr] = (
+                    [kw_sc]
+                    if (kw_sc := _argument(node, "scopes")) is not None
+                    else list(node.args[1:])
+                )
+                for sexpr in scope_exprs:
+                    texts, _ = _scope_strings(f, sexpr, scope)
+                    for raw in texts:
+                        if parsed := entra.parse_scope(raw):
+                            f.entra_scopes.setdefault(id(cred_call), []).append(
+                                (parsed[0], parsed[1], node, scope)
+                            )
+    # Export top-level header helpers and header dicts for cross-file resolution (`crossfile.py`).
+    for (cls_id, helper_name), helper_val in f.helpers.items():
+        if cls_id is not None or helper_val is None:
+            continue
+        items = _dict_items(f, helper_val[0], helper_val[1])
+        resolved_keys: list[tuple[str, str, str]] = []
+        for hdr_name, hdr_val, hdr_scope in items:
+            if not is_key_header(hdr_name):
+                continue
+            traced = _trace_all(f, hdr_val, hdr_scope, in_header=True)
+            if isinstance(traced, list):
+                for node_read, hdr_written in traced:
+                    resolved_keys.append((f.facts.node(node_read), hdr_name, hdr_written))
+        if resolved_keys:
+            f.facts.header_helpers_made.append(
+                HeaderHelperMade(f.repository, f.rel, helper_name, tuple(resolved_keys))
+            )
+    for var_name, var_expr in f.module.bound.items():
+        if var_expr is None or not _dict_resolved(f, var_expr, f.module):
+            continue
+        items = _dict_items(f, var_expr, f.module)
+        resolved_keys = []
+        for hdr_name, hdr_val, hdr_scope in items:
+            if not is_key_header(hdr_name):
+                continue
+            traced = _trace_all(f, hdr_val, hdr_scope, in_header=True)
+            if isinstance(traced, list):
+                for node_read, hdr_written in traced:
+                    resolved_keys.append((f.facts.node(node_read), hdr_name, hdr_written))
+        if resolved_keys:
+            f.facts.header_helpers_made.append(
+                HeaderHelperMade(f.repository, f.rel, var_name, tuple(resolved_keys))
             )
     # Pass 3: mutations on sessions/requests, and calls on known clients.
     for node, scope in visited:
+        if isinstance(node, ast.Call):
+            called = f.dotted(node.func, scope)
+            if called in _AZURE_CREDENTIAL_ENDPOINTS:
+                ep_param, ep_pos, cred_param, resource_label = _AZURE_CREDENTIAL_ENDPOINTS[called]
+                cred_made = _made(f, _argument(node, cred_param), scope)
+                if cred_made is not None and id(cred_made) in f.token_providers:
+                    cred_made = f.token_providers[id(cred_made)]
+                if (
+                    cred_made is not None
+                    and _tracked_client(f.dotted(cred_made.func, scope)) is not None
+                ):
+                    ep_expr = _argument(node, ep_param, ep_pos)
+                    if isinstance(ep_expr, ast.Name):
+                        ep_expr = scope.find(ep_expr.id)
+                    if ep_text := _text(ep_expr):
+                        ep_host = (
+                            _hostname(ep_text) or ep_text
+                            if "://" in ep_text
+                            else ep_text.split("/", 1)[0]
+                        ).lower()
+                        if ep_host and _HOST.fullmatch(ep_host):
+                            f.entra_scopes.setdefault(id(cred_made), []).append(
+                                (f"https://{ep_host}/.default", resource_label, node, scope)
+                            )
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             root, names = _chain(node.func)
             if (
@@ -2131,6 +3204,10 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                 # client under it (`crossfile.py`). The standard library makes none.
                 module, name = f.imported[root.id]
                 routes = tuple(_routes_at(f, scope))
+                use_scopes: tuple[str, ...] = ()
+                if names and names[-1] in _ENTRA_TOKEN_CALLS:
+                    parsed_scopes, _ = _entra_call_scopes(f, names[-1], node, scope)
+                    use_scopes = tuple(s for s, _, _ in parsed_scopes)
                 f.facts.client_uses.append(
                     ClientUse(
                         f.repository,
@@ -2141,6 +3218,7 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                         name,
                         tuple(names),
                         routes,
+                        use_scopes,
                     )
                 )
                 if names[-1] in (*VERBS, "request", "send"):
@@ -2174,7 +3252,7 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
                     val = _argument(node, "val", 1)
                     if header is not None and val is not None and is_key_header(header):
                         f.requests[id(made)].keys.append((f"headers[{header}]", val, scope))
-            elif f.dotted(made.func, scope) in CLIENTS and rest:
+            elif _tracked_client(f.dotted(made.func, scope)) is not None and rest:
                 f.uses.setdefault(id(made), []).append((".".join(rest), node, scope))
         elif isinstance(node, ast.Assign) and len(node.targets) == 1:
             target = node.targets[0]
@@ -2253,8 +3331,9 @@ def _find_carriers(f: _File, visited: list[tuple[ast.AST, _Scope]]) -> None:
 # when `env_prefix_target` says so; a field without one, or any field when the class validates by name, is read under
 # the prefix and its own name. Names are compared in lower case unless `case_sensitive` is set. With a nested
 # delimiter, a field that is a model is also read one name for each field of that model (`sources/providers/env.py`,
-# `explode_env_vars`). In pydantic 1 (`env_settings.py`, `Config.prepare_field`) a field is read under what `env`
-# names, without the prefix, and otherwise under the prefix and its own name; an alias changes nothing.
+# `explode_env_vars`), and one that may be one of several, for each field of each (`next_field`). In pydantic 1
+# (`env_settings.py`, `Config.prepare_field`) a field is read under what `env` names, without the prefix, and
+# otherwise under the prefix and its own name; an alias changes nothing.
 
 
 class _Field:
@@ -2292,7 +3371,12 @@ def _is_none(node: ast.AST | None) -> bool:
 
 def _stated(value: ast.expr | None) -> dict[str, object] | None:
     """What a `model_config` states, setting by setting: `SettingsConfigDict(...)`, `dict(...)` or `{...}`. None when it is not written out in full."""
-    if isinstance(value, ast.Call) and not value.args:
+    if (
+        isinstance(value, ast.Call)
+        and not value.args
+        and (value.func.id if isinstance(value.func, ast.Name) else getattr(value.func, "attr", ""))
+        in CONFIG_MAKERS
+    ):
         pairs = [(keyword.arg, keyword.value) for keyword in value.keywords]
     elif isinstance(value, ast.Dict):
         pairs = [(_text(key), given) for key, given in zip(value.keys, value.values, strict=True)]
@@ -2429,6 +3513,7 @@ def _find_models(f: _File, visited: list[tuple[ast.AST, _Scope]], module: _Scope
         for node, scope in visited
         if isinstance(node, ast.ClassDef) and scope is module and node.name in module.once
     ]
+    f.classes = {node.name: node for node in classes}
     for node in sorted(classes, key=lambda found: found.lineno):
         version, parent = -1, None
         for base in node.bases:
@@ -2564,26 +3649,87 @@ def _settings_read(f: _File, at: ast.AST, shown: str, name: str, any_case: bool)
     return [read]
 
 
-def _model_in(f: _File, annotation: ast.expr | None) -> _Model | None:
-    """The model of this file an annotation names: itself, or inside `Optional[...]`, `Annotated[...]` or `... | None`."""
-    for _ in range(MAX_HOPS):
-        if isinstance(annotation, ast.Subscript) and f.dotted(annotation.value).rsplit(".", 1)[
-            -1
-        ] in ("Optional", "Annotated"):
-            annotation = (
-                annotation.slice.elts[0]
-                if isinstance(annotation.slice, ast.Tuple) and annotation.slice.elts
-                else annotation.slice
+def _imported_may_be_model(f: _File, name: str) -> bool | None:
+    """Whether a name the top of the file imports may be a model. None when the top of the file does not import it.
+
+    It may not when it comes from the standard library or a package of `NO_MODELS`, and otherwise it may: from
+    another file of the repository, most likely.
+    """
+    origin = f.imported[name][0] if name in f.imported else f.imports.get(name)
+    if origin is None:
+        return None
+    return origin.split(".", 1)[0] not in sys.stdlib_module_names | NO_MODELS
+
+
+def _models_in(f: _File, annotation: ast.expr | None, hops: int = 0) -> tuple[list[_Model], bool]:
+    """The models of this file a field's type names, and whether it may also hold a model that is not one of them.
+
+    The type is looked into through each of `TYPE_WRAPPERS`, through `... | ...`, through a type written as text
+    (`"Db"`, as a forward reference is) and through a name the top of the file gives a type once (`Db2 = Db`).
+    `Page[Db]` is `Page`: a generic model is the model it is written with. What else it may hold that is a model is
+    a type imported from anywhere but the standard library and `NO_MODELS`; a class of the file that is not a model
+    but has a base that may be one, or that a decorator of pydantic's makes a dataclass; any other name the file
+    does not say is a builtin; and a type written more deeply than `MAX_HOPS` is followed.
+    """
+    models: list[_Model] = []
+    maybe = False
+    work: list[tuple[ast.expr | None, int]] = [(annotation, hops)]
+    while work:
+        node, depth = work.pop()
+        if node is None or (isinstance(node, ast.Constant) and not isinstance(node.value, str)):
+            continue  # `None`, or `...` in `Annotated`'s place: no type at all
+        if depth > MAX_HOPS:
+            maybe = True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                work.append((ast.parse(node.value.strip(), mode="eval").body, depth + 1))
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                maybe = True
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            work += [(node.left, depth + 1), (node.right, depth + 1)]
+        elif isinstance(node, ast.Subscript):
+            head = f.dotted(node.value).rsplit(".", 1)[-1]
+            inner = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            work += (
+                [(one, depth + 1) for one in inner[: 1 if head == "Annotated" else None]]
+                if head in TYPE_WRAPPERS
+                else [(node.value, depth + 1)]
             )
-        elif (
-            isinstance(annotation, ast.BinOp)
-            and isinstance(annotation.op, ast.BitOr)
-            and (_is_none(annotation.left) or _is_none(annotation.right))
-        ):
-            annotation = annotation.right if _is_none(annotation.left) else annotation.left
+        elif isinstance(node, ast.Name) and node.id in f.models:
+            models += [f.models[node.id]] if f.models[node.id] not in models else []
+        elif isinstance(node, ast.Name) and node.id in f.classes:
+            made = f.classes[node.id]
+            maybe |= any(
+                f.dotted(one.func if isinstance(one, ast.Call) else one).startswith("pydantic.")
+                for one in made.decorator_list
+            )
+            for base in made.bases:
+                above, may = _models_in(f, base, depth + 1)
+                maybe |= bool(above) or may
+        elif isinstance(node, ast.Name | ast.Attribute):
+            root: ast.expr = node
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            name = root.id if isinstance(root, ast.Name) else ""
+            imported = _imported_may_be_model(f, name) if name else True
+            given = f.module.bound.get(name) if node is root else None
+            if imported is not None:
+                maybe |= imported
+            elif given is not None:
+                work.append((given, depth + 1))  # a name the top of the file gives a type once
+            else:
+                # Bound at the top of the file in a way that is not followed, or not bound there and not a builtin
+                # (a `from ... import *`, or a class written inside the settings class): it may be a model.
+                maybe |= name in f.module.bound or not hasattr(builtins, name)
         else:
-            break
-    return f.models.get(annotation.id) if isinstance(annotation, ast.Name) else None
+            maybe = True  # a call, or anything else a type is not written as
+    return models, maybe
+
+
+def _model_in(f: _File, annotation: ast.expr | None) -> _Model | None:
+    """The one model of this file an annotation names, as `_models_in` finds it, when it may hold no other model."""
+    models, maybe = _models_in(f, annotation)
+    return models[0] if len(models) == 1 and not maybe else None
 
 
 def _nested(
@@ -2596,17 +3742,31 @@ def _nested(
     any_case: bool,
     levels: int,
 ) -> None:
-    """A field that holds a model of this file: each field of that model is read under the name above it, the delimiter and its own."""
-    inner = _model_in(f, annotation) if levels else None
-    for field in inner.fields.values() if inner is not None else ():
-        path = f"{shown}.{field.name}"
-        if _aliases(f, field.maker, 2) != []:
-            f.unresolved(at, READER_SETTINGS, "the name is computed", path)
-            continue
-        names = [f"{name}{delimiter}{field.name}" for name in above]
-        for name in names:
-            _settings_read(f, at, path, name, any_case)
-        _nested(f, at, path, names, field.annotation, delimiter, any_case, levels - 1)
+    """A field that holds a model of this file: each field of that model is read under the name above it, the delimiter and its own.
+
+    A field that may hold a model this file does not write out (one imported from another file, say) is unresolved:
+    the names it is read under below the delimiter are not known here, and a binding of one is not passed over in silence.
+    """
+    if not levels:
+        return
+    models, maybe = _models_in(f, annotation)
+    if maybe:
+        f.unresolved(
+            at,
+            READER_SETTINGS,
+            "the names it is read under below the nested delimiter are not written out",
+            shown,
+        )
+    for inner in models:
+        for field in inner.fields.values():
+            path = f"{shown}.{field.name}"
+            if _aliases(f, field.maker, 2) != []:
+                f.unresolved(at, READER_SETTINGS, "the name is computed", path)
+                continue
+            names = [f"{name}{delimiter}{field.name}" for name in above]
+            for name in names:
+                _settings_read(f, at, path, name, any_case)
+            _nested(f, at, path, names, field.annotation, delimiter, any_case, levels - 1)
 
 
 def _read_settings(f: _File) -> None:
@@ -2647,14 +3807,22 @@ def _read_settings(f: _File) -> None:
                 _nested(f, at, shown, names, field.annotation, naming[5], any_case, naming[6])
 
 
-def _instance(f: _File, node: ast.expr, scope: _Scope) -> _Model | None:
+def _overrides(call: ast.Call, field: str) -> bool:
+    """Whether constructor arguments may replace the default of `field` (keyword, positional, or `**`)."""
+    return bool(call.args) or any(kw.arg in (None, field) for kw in call.keywords)
+
+
+def _instance(f: _File, node: ast.expr, scope: _Scope, field: str | None = None) -> _Model | None:
     """Resolve the pydantic `_Model` that `node` instantiates or is typed as.
 
     Follows direct constructor calls, annotated helper functions, single-assignment locals,
-    and annotated parameters within `MAX_HOPS`.
+    and annotated parameters within `MAX_HOPS`. With `field`, a constructor call that may
+    override that field resolves to nothing.
     """
     for _ in range(MAX_HOPS):
         if isinstance(node, ast.Call):
+            if field is not None and _overrides(node, field):
+                return None
             name = (
                 node.func.id
                 if isinstance(node.func, ast.Name) and scope.home(node.func.id).parent is None
@@ -2759,8 +3927,12 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
                 outside.append(outer)
                 outer = outer.parent
             for name in node.names:
+                if isinstance(node, ast.Global):
+                    scope.globals.add(name)
                 for where in outside:
                     where.spoil(name)
+                    if isinstance(node, ast.Nonlocal):
+                        where.all_bindings.setdefault(name, []).append(None)
         elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name:
             give(scope, node.name, None)
         elif isinstance(node, ast.MatchMapping) and node.rest:
@@ -2843,40 +4015,41 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
             and f.dotted(node.targets[0]) in KEY_ATTRIBUTES
         ):
             name = KEY_ATTRIBUTES[f.dotted(node.targets[0])]
-            sent = _sent(f, node, provider(name), f.dotted(node.targets[0]), node.value, scope)
-            if sent is not None:
-                _reaches(f, node, scope, provider(name), None, name, sent)
+            for sent_id in _sent_all(
+                f, node, provider(name), f.dotted(node.targets[0]), node.value, scope
+            ):
+                _reaches(f, node, scope, provider(name), None, name, sent_id)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             # A route that uses a name given a secret elsewhere (a module constant) reads that secret too.
+            # A name given `os.getenv("A") or os.getenv("B")` reads both.
             served = _routes_at(f, scope)
-            traced = _follow(f, node, scope) if served else None
-            if traced is not None and traced[1] is not None:
-                for served_route, via in served:
+            for _, read, written in _follow_all(f, node, scope) if served else ():
+                for served_route, via in served if read is not None else ():
                     f.facts.edge(
                         Edge(
                             f.facts.node(served_route),
-                            f.facts.node(traced[1]),
+                            f.facts.node(read),  # type: ignore[arg-type]
                             "reads",
                             "",
                             attrs(how=via),
                         ),
-                        f.evidence(node, READER_ROUTE, f"{node.id} = <{traced[2]}>"),
+                        f.evidence(node, READER_ROUTE, f"{node.id} = <{written}>"),
                     )
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
             # And so does a route that uses a field of a settings class.
             served = _routes_at(f, scope)
-            traced = _follow(f, node, scope) if served else None
-            for served_route, via in served if traced is not None else ():
-                f.facts.edge(
-                    Edge(
-                        f.facts.node(served_route),
-                        f.facts.node(traced[1]),  # type: ignore[index, arg-type]
-                        "reads",
-                        "",
-                        attrs(how=via),
-                    ),
-                    f.evidence(node, READER_ROUTE, f"<{traced[2]}>"),  # type: ignore[index]
-                )
+            for _, read, written in _follow_all(f, node, scope) if served else ():
+                for served_route, via in served if read is not None else ():
+                    f.facts.edge(
+                        Edge(
+                            f.facts.node(served_route),
+                            f.facts.node(read),  # type: ignore[arg-type]
+                            "reads",
+                            "",
+                            attrs(how=via),
+                        ),
+                        f.evidence(node, READER_ROUTE, f"<{written}>"),
+                    )
 
 
 # --- Uniform per-file IR emission (consumed by `crossfile.py`) ------------------------------------------------
@@ -2900,19 +4073,22 @@ def _depends_expr(f: _File, node: ast.AST | None) -> ast.expr | None:
 
 def _expr_name(expr: ast.expr) -> str:
     """Best-effort identifier name of `expr` for secret/non-secret classification in composite strings."""
+    while isinstance(expr, ast.Call):
+        expr = expr.func
     if isinstance(expr, ast.Name):
         return expr.id
     if isinstance(expr, ast.Attribute):
         return expr.attr
     if isinstance(expr, ast.Subscript):
         return _text(expr.slice) or ""
-    if isinstance(expr, ast.Call):
-        return _expr_name(expr.func)
     return ""
 
 
-def _flatten_string_expr(expr: ast.expr) -> list[str | ast.expr] | None:
-    """Flatten an f-string, `+` concat, `.format()`, or `%` expression into literal and dynamic pieces."""
+def _flatten_string_expr(expr: ast.expr, depth: int = 0) -> list[str | ast.expr] | None:
+    """Flatten an f-string, `+` concat, `.format()`, or `%` expression into literal and dynamic pieces.
+
+    A `+` chain nested deeper than `_MAX_HOPS` is not flattened.
+    """
     if isinstance(expr, ast.JoinedStr):
         pieces: list[str | ast.expr] = []
         for part in expr.values:
@@ -2922,15 +4098,19 @@ def _flatten_string_expr(expr: ast.expr) -> list[str | ast.expr] | None:
                 pieces.append(txt)
         return pieces
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        if depth > _MAX_HOPS:
+            return None
         left_lit = _text(expr.left)
         right_lit = _text(expr.right)
         left_flat = (
-            [left_lit] if left_lit is not None else (_flatten_string_expr(expr.left) or [expr.left])
+            [left_lit]
+            if left_lit is not None
+            else (_flatten_string_expr(expr.left, depth + 1) or [expr.left])
         )
         right_flat = (
             [right_lit]
             if right_lit is not None
-            else (_flatten_string_expr(expr.right) or [expr.right])
+            else (_flatten_string_expr(expr.right, depth + 1) or [expr.right])
         )
         combined = [*left_flat, *right_flat]
         return combined if any(isinstance(p, str) for p in combined) else None
@@ -3122,8 +4302,28 @@ def _ir_extract_expr(
     """Extract `(sources, symbolic_refs, dynamic)` from an expression without quoting secret values."""
     if depth >= MAX_HOPS * 2 or _is_none(expr):
         return (), (), False
+    unwrapped_auth = _unwrap_auth(f, expr, scope)
+    if unwrapped_auth is not None:
+        return _ir_extract_expr(
+            f, unwrapped_auth[0], unwrapped_auth[1], in_header, conn_string, depth + 1
+        )
     if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
-        return _ir_extract_expr(f, expr.values[0], scope, in_header, conn_string, depth + 1)
+        # Every branch may be the one sent: the sources and references of all of them are kept.
+        # A literal branch counts only where no other branch finds anything, so that the fallback
+        # of `os.getenv("A") or "..."` is no more a value in the code than `os.getenv("A", "...")`.
+        either_src: set[IrSource] = set()
+        literal_src: set[IrSource] = set()
+        either_ref: set[tuple[str, str, str]] = set()
+        for branch in _reached_branches(expr):
+            b_src, b_ref, _ = _ir_extract_expr(f, branch, scope, in_header, conn_string, depth + 1)
+            for item in b_src:
+                (literal_src if item.kind == "literal" else either_src).add(item)
+            either_ref.update(b_ref)
+        if not either_src and not either_ref:
+            either_src = literal_src
+        if not either_src and not either_ref:
+            return (), (), True
+        return tuple(sorted(either_src)), tuple(sorted(either_ref)), False
     if (
         isinstance(expr, ast.Call)
         and isinstance(expr.func, ast.Attribute)
@@ -3167,15 +4367,17 @@ def _ir_extract_expr(
             refs.update(p_ref)
             any_dyn = any_dyn or p_dyn
         return tuple(sorted(sources)), tuple(sorted(refs)), any_dyn and not sources and not refs
-    followed = _follow(f, expr, scope)
-    if followed is not None and followed[1] is not None:
-        how = followed[2]
-        reader = (
-            READER_SETTINGS
-            if "." in how and not how.startswith("os.") and not how.startswith("dbutils.")
-            else (READER_ENV if how.startswith("os.") else READER_STORE)
-        )
-        return (IrSource("read", f.facts.node(followed[1]), how, reader, f.rel),), (), False
+    followed_all = [(n, how) for _, n, how in _follow_all(f, expr, scope) if n is not None]
+    if followed_all:
+        ir_sources: list[IrSource] = []
+        for read_node, how in followed_all:
+            reader = (
+                READER_SETTINGS
+                if "." in how and not how.startswith("os.") and not how.startswith("dbutils.")
+                else (READER_ENV if how.startswith("os.") else READER_STORE)
+            )
+            ir_sources.append(IrSource("read", f.facts.node(read_node), how, reader, f.rel))
+        return tuple(sorted(set(ir_sources))), (), False
     if isinstance(expr, ast.Name):
         found_var = scope.find_with_scope(expr.id)
         if found_var is not None and found_var[1] is not f.module:
@@ -3224,6 +4426,22 @@ def _sink_arg_exprs(
             if matched:
                 extracted.append((param, matched[0]))
                 continue
+            if dict_entries:
+                # A written config with no such entry passes no key: nothing is guessed or listed.
+                continue
+        if (
+            isinstance(arg_expr, ast.Tuple | ast.List)
+            and len(arg_expr.elts) == 2
+            and isinstance(arg_expr.elts[1], ast.Constant)
+            and not isinstance(arg_expr.elts[1].value, str)
+        ):
+            # `("host", 5432)`: a port or a None is not a key.
+            continue
+        if param in _SERVER_LIST_PARAMS and isinstance(arg_expr, ast.Tuple | ast.List | ast.Set):
+            # `nats.connect(servers=[url_with_creds, other])`, `MongoClient([uri, uri])`: a list
+            # of servers, and any one of them may carry a key, so each is looked at.
+            extracted.extend((param, elt) for elt in arg_expr.elts)
+            continue
         if isinstance(arg_expr, ast.Tuple | ast.List) and len(arg_expr.elts) == 2:
             # Handle `(user, password)` auth tuples (e.g. Neo4j `auth=(u, p)`, Elasticsearch `basic_auth=(u, p)`).
             extracted.append((param, arg_expr.elts[1]))
@@ -3297,6 +4515,7 @@ def _emit_ir_sinks(
             isinstance(a, ast.Starred) for a in node.args
         )
         stated = tuple(sorted(kw.arg for kw in node.keywords if kw.arg is not None))
+        host_name = _client_host(f, node, scope, called)
         f.facts.ir_sink_calls.append(
             SinkCall(
                 f.repository,
@@ -3310,6 +4529,7 @@ def _emit_ir_sinks(
                 exported_as,
                 has_star,
                 stated,
+                host_name=host_name,
             )
         )
     return factory_sinks
@@ -3438,16 +4658,19 @@ def _emit_ir_bindings(
     for model in f.models.values():
         if not model.version:
             continue
-        owners: list[str] = [model.name]
-        for var_name, var_expr in sorted(module.bound.items()):
-            if var_expr is not None and _instance(f, var_expr, module) is model:
-                owners.append(var_name)
-        for fn_name, ret_ann in sorted(f.returns.items()):
-            if _model_in(f, ret_ann) is model:
-                owners.append(fn_name)
+        fn_owners = [fn for fn, ann in sorted(f.returns.items()) if _model_in(f, ann) is model]
         for field_name, reads in sorted(model.reads.items()):
             if len(reads) != 1:
                 continue
+            owners = [
+                model.name,
+                *(
+                    var_name
+                    for var_name, var_expr in sorted(module.bound.items())
+                    if var_expr is not None and _instance(f, var_expr, module, field_name) is model
+                ),
+                *fn_owners,
+            ]
             ir_sources = (
                 IrSource(
                     "read",
@@ -3511,6 +4734,8 @@ def _emit_ir_bindings(
             and var_expr.func.id in dataclasses_found
         ):
             for fname, fline, srcs, refs, is_comp in dataclasses_found[var_expr.func.id]:
+                if _overrides(var_expr, fname):
+                    continue
                 _append_binding(f, f"{var_name}.{fname}", fline, srcs, refs, is_comp)
     # 4. Subscript assignments: `app.config["REDIS_URL"] = ...`, `cfg["mongo"] = uri`.
     for node, scope in visited:
@@ -3540,25 +4765,46 @@ def _emit_ir_bindings(
                 sink_id=f.ir_sinks[call_id],
             )
         )
+    for gname in sorted(f.global_writes):
+        sources, _, _ = _ir_extract_expr(f, ast.Name(id=gname, ctx=ast.Load()), module)
+        if sources:
+            _append_binding(f, gname, 1, sources, ())
     for node, scope in visited:
         if not (isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and scope is module):
             continue
         if node.name in factory_sinks.values():
             continue
-        ret = _single_return_or_yield(node)
+        rets = [r for r in _returns_or_yields(node) if not _is_none(r)]
         fn_scope = f.fn_scopes.get(id(node))
-        if ret is None or fn_scope is None:
+        if not rets or fn_scope is None:
             continue
-        sources, refs, _ = _ir_extract_expr(f, ret, fn_scope)
-        if sources or refs:
-            _append_binding(
-                f,
-                node.name,
-                node.lineno,
-                sources,
-                refs,
-                is_composite=_flatten_string_expr(ret) is not None,
-            )
+        if len(rets) == 1:
+            sources, refs, _ = _ir_extract_expr(f, rets[0], fn_scope)
+            if sources or refs:
+                _append_binding(
+                    f,
+                    node.name,
+                    node.lineno,
+                    sources,
+                    refs,
+                    is_composite=_flatten_string_expr(rets[0]) is not None,
+                )
+        else:
+            agreed = [
+                (n, how)
+                for _, n, how in _agree_all(f, [(r, fn_scope) for r in rets], 0, frozenset())
+                if n is not None
+            ]
+            ir_srcs: list[IrSource] = []
+            for read_node, how in agreed:
+                reader = (
+                    READER_SETTINGS
+                    if "." in how and not how.startswith("os.") and not how.startswith("dbutils.")
+                    else (READER_ENV if how.startswith("os.") else READER_STORE)
+                )
+                ir_srcs.append(IrSource("read", f.facts.node(read_node), how, reader, f.rel))
+            if ir_srcs:
+                _append_binding(f, node.name, node.lineno, tuple(sorted(set(ir_srcs))), ())
 
 
 def _unwind_receiver_chain(

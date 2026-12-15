@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from conftest import edges, write_tree
 
+from keylineage.readers import python
 from keylineage.scan import scan
 
 
@@ -569,3 +571,157 @@ def send(opaque_param, external_auth):
     unresolved_lines = {u["line"] for u in document["unresolved"]}
     assert {26, 27, 28, 29, 39, 42}.issubset(unresolved_lines)
     assert not ({17, 18, 22, 23, 24} & unresolved_lines)
+
+
+def test_httpx_async_client_initialized_in_classmethod_or_aenter_flows_to_outbound_calls(
+    tmp_path: Path,
+):
+    root = write_tree(
+        tmp_path,
+        {
+            "gh_client.py": """\
+import os
+from typing import Optional
+import httpx
+
+
+class GitHubClient:
+    def __init__(self, token: Optional[str] = None):
+        self.token = token
+        self._http_client: Optional[httpx.AsyncClient] = None
+
+    @classmethod
+    async def initialize(cls, token: Optional[str] = None) -> "GitHubClient":
+        github_token = token or os.getenv("A_GH_TOKEN")
+        if not github_token:
+            raise ValueError("GitHub token required")
+        client = cls(github_token)
+        client._http_client = httpx.AsyncClient(
+            timeout=30.0,
+            headers={
+                "Authorization": f"token {github_token}",
+                "Accept": "application/vnd.github.v3+json",
+            },
+        )
+        await client._http_client.get("https://api.github.com/user")
+        return client
+
+    async def get_repo(self):
+        return await self._http_client.get("https://api.github.com/repos/org/repo")
+
+
+class LazyAsyncClient:
+    def __init__(self):
+        self._client: Optional[httpx.AsyncClient] = None
+
+    async def __aenter__(self):
+        self._client = httpx.AsyncClient(
+            base_url="https://api.github.com",
+            headers={"Authorization": f"Bearer {os.getenv('LAZY_GH_TOKEN')}"},
+        )
+        return self
+
+    async def fetch_user(self):
+        return await self._client.get("/user")
+""",
+        },
+    )
+    document = scan(root)
+    pairs = sent(document)
+    assert ("env:.:A_GH_TOKEN", "endpoint:GET:api.github.com/user") in pairs
+    assert ("env:.:A_GH_TOKEN", "endpoint:GET:api.github.com/repos/org/repo") in pairs
+    assert ("env:.:LAZY_GH_TOKEN", "endpoint:GET:api.github.com/user") in pairs
+    assert document["unresolved"] == []
+
+
+def test_python_header_built_from_two_reads_records_both(tmp_path: Path):
+    root = write_tree(
+        tmp_path,
+        {
+            "app.py": """\
+import base64
+import os
+import requests
+
+URL = "https://api.example.com/v1/x"
+
+def basic():
+    tok = base64.b64encode(f"{os.environ['CLIENT_ID']}:{os.environ['CLIENT_SECRET']}".encode())
+    requests.get(URL, headers={"Authorization": b"Basic " + tok})
+
+def plus():
+    tok = os.environ["TENANT"] + ":" + os.environ["TENANT_SECRET"]
+    requests.get(URL, headers={"Authorization": "Basic " + tok})
+
+def fmt():
+    tok = "{}:{}".format(os.environ["F_ID"], os.environ["F_SECRET"])
+    requests.get(URL, headers={"Authorization": "Basic " + tok})
+""",
+        },
+    )
+    pairs = sent(scan(root))
+    dst = "endpoint:GET:api.example.com/v1/x"
+    for name in ("CLIENT_ID", "CLIENT_SECRET", "TENANT", "TENANT_SECRET", "F_ID", "F_SECRET"):
+        assert (f"env:.:{name}", dst) in pairs
+
+
+def test_a_credential_written_into_a_url_path_never_reaches_an_endpoint_id(tmp_path: Path):
+    # Planted, fake values shaped as each kind of key: none of them may appear anywhere in the graph.
+    root = write_tree(
+        tmp_path,
+        {
+            "app.py": """\
+import os
+import requests
+
+HOOK = "/services/T0PLANTED0/B0PLANTED0/PLANTEDslackhooksecretxx"
+
+requests.get("https://api.example.com/v1/tokens/ghp_PLANTEDPLANTEDPLANTEDPLANTED0001", headers={"X-Api-Key": os.environ["GH_KEY"]})
+requests.post("https://api.telegram.org/bot123456789:AAPLANTEDPLANTEDPLANTEDPLANTED0000/sendMessage", headers={"X-Api-Key": os.environ["TG_KEY"]})
+requests.post("https://hooks.slack.com" + HOOK, headers={"X-Api-Key": os.environ["SLACK_KEY"]})
+requests.get("https://api.example.com/hooks/PLANTEDa1B2c3D4e5F6g7H8/run", headers={"X-Api-Key": os.environ["RAND_KEY"]})
+requests.get("https://api.example.com/keys/PLANTEDa1B2%633D4e5F6g7H8/run", headers={"X-Api-Key": os.environ["PCT_KEY"]})
+requests.get("https://api.example.com/sig/0123456789abcdef0123456789abcdef", headers={"X-Api-Key": os.environ["HEX_KEY"]})
+requests.get("https://user:PLANTEDpass0rd@api.example.com/v1/me", headers={"X-Api-Key": os.environ["USER_KEY"]})
+""",
+        },
+    )
+    document = scan(root)
+    pairs = sent(document)
+    assert ("env:.:GH_KEY", "endpoint:GET:api.example.com/v1/tokens/{}") in pairs
+    assert ("env:.:TG_KEY", "endpoint:POST:api.telegram.org/{}/sendMessage") in pairs
+    assert (
+        "env:.:SLACK_KEY",
+        "endpoint:POST:hooks.slack.com/services/T0PLANTED0/B0PLANTED0/{}",
+    ) in pairs
+    assert ("env:.:RAND_KEY", "endpoint:GET:api.example.com/hooks/{}/run") in pairs
+    assert ("env:.:PCT_KEY", "endpoint:GET:api.example.com/keys/{}/run") in pairs
+    assert ("env:.:HEX_KEY", "endpoint:GET:api.example.com/sig/{}") in pairs
+    assert ("env:.:USER_KEY", "endpoint:GET:api.example.com/v1/me") in pairs
+    for planted in (
+        "ghp_PLANTED",
+        "AAPLANTED",
+        "PLANTEDslack",
+        "PLANTEDa1B2",
+        "LANTEDa1B2",
+        "0123456789abcdef0123",
+        "PLANTEDpass",
+    ):
+        assert planted not in str(document)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/users/{id}",
+        "/v1/users/{}",
+        "/openai/deployments/gpt-4o-mini-2024-07-18/chat/completions",
+        "/v1/projects/550e8400-e29b-41d4-a716-446655440000/items",
+        "/api/listAllOrganizationMembers/page",
+        "/v2/accounts/12345678901234567890123/balance",
+        "/bot/sendMessage",
+        "/services/data/v58.0/sobjects/Account",
+    ],
+)
+def test_an_ordinary_path_is_placed_as_written(path: str):
+    assert python._place(f"https://api.example.com{path}", None) == ("api.example.com", path)

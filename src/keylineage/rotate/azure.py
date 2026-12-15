@@ -21,6 +21,7 @@ import hashlib
 import re
 from collections.abc import Sequence
 
+from .. import entra
 from . import stores as store_module
 from .aws_iam import copies
 from .plan import Plan, PlanError, Step
@@ -207,6 +208,95 @@ def ai_key(
     return _pair(AI, group, account, in_use, phase, stores)
 
 
+def _entra_preflight(
+    app_id: str, tenant: str, cloud: str, check_permissions: bool
+) -> tuple[dict[str, str], list[Step]]:
+    """Build optional Entra tenant, cloud endpoint, and Graph visibility preflight steps."""
+    extra_inputs: dict[str, str] = {}
+    steps: list[Step] = []
+    if cloud:
+        if cloud not in entra.CLOUD_ENDPOINTS:
+            raise PlanError(
+                f"azure-cloud must be one of {', '.join(sorted(entra.CLOUD_ENDPOINTS))}"
+            )
+        auth_host, graph_host, _ = entra.cloud_endpoints(cloud)
+        extra_inputs["azure_cloud"] = cloud
+        steps.append(
+            Step(
+                id="cloud-matches",
+                says=f"Check that Azure CLI targets {cloud} (authority {auth_host}, Graph {graph_host})",
+                effect="read",
+                pipeline=(("az", "cloud", "show", "--query", "name", "--output", "tsv"),),
+                expect=cloud,
+                fails=f"switch Azure CLI cloud to {cloud} (az cloud set --name {cloud}) before rotating",
+            )
+        )
+    if tenant:
+        if not _GUID.fullmatch(tenant):
+            raise PlanError("azure-tenant must be the Entra tenant id, a GUID")
+        tenant = tenant.lower()
+        extra_inputs["azure_tenant"] = tenant
+        steps.append(
+            Step(
+                id="tenant-matches",
+                says=f"Check that Azure CLI is signed into Entra tenant {tenant}",
+                effect="read",
+                pipeline=(("az", "account", "show", "--query", "tenantId", "--output", "tsv"),),
+                expect=tenant,
+                fails=f"sign in to Entra tenant {tenant} (az login --tenant {tenant}) before rotating",
+            )
+        )
+    if check_permissions:
+        extra_inputs["check_permissions"] = "true"
+        steps.extend(
+            [
+                Step(
+                    id="app-readable",
+                    says=f"Check that the signed-in login can read Entra application {app_id} in Microsoft Graph",
+                    effect="read",
+                    pipeline=(
+                        (
+                            "az",
+                            "ad",
+                            "app",
+                            "show",
+                            "--id",
+                            app_id,
+                            "--query",
+                            "appId",
+                            "--output",
+                            "tsv",
+                        ),
+                    ),
+                    expect=app_id,
+                    fails="grant Application.ReadWrite.All or Application.ReadWrite.OwnedBy (as owner), or Entra Application Administrator",
+                ),
+                Step(
+                    id="sp-readable",
+                    says=f"Check that the service principal for {app_id} is visible in Entra",
+                    effect="read",
+                    pipeline=(
+                        (
+                            "az",
+                            "ad",
+                            "sp",
+                            "show",
+                            "--id",
+                            app_id,
+                            "--query",
+                            "appId",
+                            "--output",
+                            "tsv",
+                        ),
+                    ),
+                    expect=app_id,
+                    fails="ensure a service principal exists for this app and the login can read directory applications",
+                ),
+            ]
+        )
+    return extra_inputs, steps
+
+
 def app_secret(
     app_id: str,
     old_key: str,
@@ -214,6 +304,9 @@ def app_secret(
     stores: Sequence[str] = (),
     new_key: str = "",
     years: int = 1,
+    tenant: str = "",
+    cloud: str = "",
+    check_permissions: bool = False,
 ) -> Plan:
     """Build an Entra ID application client-secret rotation plan (`introduce` or `retire`).
 
@@ -224,6 +317,9 @@ def app_secret(
         stores: Target secret stores for the new secret during `introduce`.
         new_key: Replacement credential key GUID required during `retire`.
         years: Lifetime in years for the new client secret.
+        tenant: Optional Entra tenant GUID to pin via `az account show`.
+        cloud: Optional Azure cloud name (`AzureCloud`, `AzureUSGovernment`, etc.) to pin.
+        check_permissions: Whether to add Graph visibility preflight steps for app and SP.
 
     Returns:
         Validated `Plan` ready for rendering, checking, or execution.
@@ -235,7 +331,8 @@ def app_secret(
     if not _GUID.fullmatch(old_key):
         raise PlanError("old-key must be the key id of the secret being replaced, a GUID")
     app_id, old_key = app_id.lower(), old_key.lower()
-    inputs = {"app_id": app_id, "old_key": old_key}
+    extra_inputs, preflight = _entra_preflight(app_id, tenant, cloud, check_permissions)
+    inputs = {"app_id": app_id, "old_key": old_key, **extra_inputs}
 
     def credentials(query: str) -> tuple[str, ...]:
         return (
@@ -268,6 +365,7 @@ def app_secret(
         mine = f"[?displayName=='{name}'].keyId"
         steps = [
             _WHO,
+            *preflight,
             Step(
                 id="old-secret-is-there",
                 says=f"Check that the application has the secret {old_key}",
@@ -361,6 +459,7 @@ def app_secret(
     inputs["new_key"] = new_key
     steps = [
         _WHO,
+        *preflight,
         Step(
             id="both-secrets",
             says="Check that the application has both the old secret and the new one",

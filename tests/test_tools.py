@@ -147,6 +147,11 @@ def test_the_tools_command_exits_one_only_when_a_command_it_was_asked_about_cann
     assert "is not a command that asks through a tool" in capsys.readouterr().err
 
 
+def test_a_version_line_of_control_whitespace_is_no_version_and_no_crash():
+    tool = next(t for t in TOOLS if t.name == "git")
+    assert check(tool, lambda argv: (0, b"\x1c\n", ""))["version"] == ""
+
+
 @pytest.mark.parametrize(("version", "ready"), [("curl 8.7.1 (x86_64-apple-darwin25.0)", True), ("curl 8.3.0 (x86_64-pc-linux-gnu)", True), ("curl 7.81.0 (x86_64-pc-linux-gnu)", False), ("curl 8.2 (x)", False)])  # fmt: skip
 def test_a_tool_older_than_keylineage_can_use_is_not_ready_and_says_so(version, ready):
     # curl reads a vendor's admin key from the environment only from 8.3 (`--variable`): an older one fails at its first request.

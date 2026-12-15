@@ -174,8 +174,17 @@ class _Pipeline:
             )
 
     def plugins(self, node: yaml.Node | None) -> None:
-        """The seek-oss/aws-sm plugin's `env:`: each variable given a Secrets Manager secret."""
-        items = node.value if isinstance(node, yaml.SequenceNode) else []
+        """The seek-oss/aws-sm plugin's `env:`: each variable given a Secrets Manager secret.
+
+        `plugins:` is a list of one-key mappings, or one mapping of plugin to settings.
+        """
+        items = (
+            node.value
+            if isinstance(node, yaml.SequenceNode)
+            else [node]
+            if isinstance(node, yaml.MappingNode)
+            else []
+        )
         for item in items:
             for name, _, settings in _mapping(item):
                 if not _PLUGIN.fullmatch(name):

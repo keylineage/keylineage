@@ -27,6 +27,7 @@ RECIPE_SEPARATOR = "__"
 MAX_NAME_LENGTH = 128
 VALID_SEPARATORS = ("__", "_")
 VALID_CASES = ("upper",)
+DEFAULT_POLICY_TOML = "[naming]\n"
 
 _FIELD_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _SEGMENT = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
@@ -398,6 +399,12 @@ def load_policy_bytes(raw: bytes) -> Policy:
             raise PolicyError(
                 f"[naming.keys.{key_name!r}] segment names must be lower_snake_case identifiers"
             )
+        for field, value in sorted(table.items()):
+            if field != "provider":
+                try:
+                    normalize_segment(value)
+                except PolicyError as err:
+                    raise PolicyError(f"[naming.keys.{key_name!r}] {field}: {err}") from None
         prov_override = table.get("provider", "").strip()
         vals = tuple(sorted((k, v) for k, v in table.items() if k != "provider"))
         parsed_keys.append((key_name, KeyRule(provider=prov_override, values=vals)))
@@ -415,6 +422,15 @@ def load_policy_bytes(raw: bytes) -> Policy:
         raw_toml=decoded,
         non_secrets=non_secrets,
     )
+
+
+def default_policy() -> Policy:
+    """Return the built-in default naming policy (equivalent to an empty `[naming]` table).
+
+    Returns:
+        The default policy: `__` separator, `upper` case, and `[provider, instance, role]` with optional `sub_category`.
+    """
+    return load_policy_bytes(DEFAULT_POLICY_TOML.encode("utf-8"))
 
 
 def load_policy(path: str) -> Policy:

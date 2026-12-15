@@ -1,0 +1,2 @@
+image: registry.acme.example/payments-api
+replicas: 3

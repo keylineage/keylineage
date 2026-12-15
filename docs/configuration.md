@@ -277,19 +277,29 @@ role = "admin"
   a Kubernetes Secret binds it, or a credential is sent with it. A name that only says it holds a key
   (`ADMIN_API_KEY`) is `not-proven` and is not renamed. `[naming.keys]` can state the rest.
 - **Nothing is guessed.** The provider comes from where the graph proves the name is sent, or from
-  this file. The rest comes from `[naming.keys]`. The one provider known without being declared is
-  Pinecone, which `rotate plan pinecone-api-key` names its keys after: a name it gives, and the
-  standardized twins `--link-names` writes, are compliant under any policy, the default included.
+  this file. The rest comes from `[naming.keys]`. Four providers are known without being declared:
+  Datadog, LangSmith, OpenAI and Pinecone, the ones whose rotation recipes name the keys they make
+  (`rotate plan --name`, `--link-names`). Under the `__` separator, a name such a recipe gives, and
+  the standardized twins `--link-names` writes, are compliant under any policy, the default included.
 - **Plans are exact and checked.** `naming plan` writes the edits and their hash; `naming apply`
   checks the hash and the scan of the edited tree before writing anything.
 
 ```sh
-keylineage naming check DIR --policy naming.toml
-keylineage naming plan DIR --policy naming.toml --out names.json
+keylineage naming check DIR [--policy naming.toml]
+keylineage naming plan DIR [--policy naming.toml] --out names.json
 keylineage naming apply names.json --approve HASH --root DIR
 ```
 
-`naming check` always exits 0; it reports and does not fail.
+`--policy` is optional on `naming check`, `naming plan`, and `naming purgeable`: when omitted,
+keylineage uses the default naming policy (`PROVIDER__INSTANCE__ROLE`, optional `__SUB_CATEGORY`).
+On `naming plan` (including `--end-state`), missing `instance` and `role` segments for keys with
+a proven provider are derived deterministically from the scanned repository (`instance` from the
+repository name or `DEFAULT`, `role` from the existing variable name) and embedded in the plan so
+it can be previewed and applied without writing a `naming.toml`. Each derived rule is for its own
+repository's key. `naming purgeable` without `--policy` takes the providers the scan proves the same
+way, so a twin `plan --entries` moved references to is a twin to it too.
+`naming check` always exits 0 once its policy is read; it reports and does not fail. A policy whose
+`[naming.keys]` value is not a valid segment is refused when it is read, with the key named.
 
 ### When a step that makes a key fails
 
@@ -463,15 +473,15 @@ Every `aws` command keylineage runs is also given `AWS_CLI_HISTORY_FILE=/dev/nul
 history whatever the profile says.
 
 **Nothing is run against a stand-in for AWS.** Every `aws` command keylineage runs goes to AWS's
-own endpoint: `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` and `AWS_DATA_PATH` (whose endpoint rule sets
-may name any host) are not given to the tool, and an `endpoint_url` or `services` section in the
+own endpoint: `AWS_ENDPOINT_URL*` and `AWS_DATA_PATH` (whose endpoint rule sets may name any host)
+are not given to the tool, nor `AWS_CA_BUNDLE` but to a probe (below), and an `endpoint_url` or `services` section in the
 profile is ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`). So where `AWS_ENDPOINT_URL` is set,
 or `AWS_ENDPOINT_URL_<SERVICE>` of a service the commands call (`IAM`, `SECRETS_MANAGER`, `SSM`
 and `STS`; a probe's `EC2` and `CLOUDTRAIL` too; and always `STS`, `SSO`, `SSO_OIDC` and `SIGNIN`,
 which the tool may ask for a profile's credentials; another service's, such as `_S3`, stops nothing),
 or a profile the `aws` commands run under names an `endpoint_url`, a `services` section (whatever
-services it names), a `data_path` or a `ca_bundle` (`aws configure get endpoint_url`, `services`,
-`data_path`, `ca_bundle`),
+services it names), a `data_path`, or, for a command that sends or reads a value, a `ca_bundle`
+(`aws configure get endpoint_url`, `services`, `data_path`, `ca_bundle`),
 as for LocalStack or moto, nothing is run: `rotate check` and `rotate
 apply` stop before the first step, `copies verify` and `copies find --read-values` read no AWS
 copy (each is "not compared", with the reason), and `probe aws-secrets` and `probe
@@ -487,6 +497,16 @@ may name any host. Both are under
 `$HOME`, whatever `AWS_CONFIG_FILE` says. A plugin the config's `[plugins]` section loads is not
 looked at: it runs inside the tool. A proxy in `HTTPS_PROXY` is still used; with no CA given to the
 tool, one that intercepts TLS is not trusted.
+
+**Behind a proxy that intercepts TLS** (Zscaler, Netskope), the aws tool trusts the proxy's CA only
+through `AWS_CA_BUNDLE` or the profile's `ca_bundle`: it does not read the system's store. A
+command that sends or reads a value (`rotate check` and `apply`, `copies verify`, `copies find
+--read-values`) is still refused under a profile's `ca_bundle` and given no `AWS_CA_BUNDLE`, as the
+proxy could read the value. `probe aws-secrets` and `probe aws-secret-reads` send and read none
+(names, ARNs, dates, and who read what), and the tool never sends the secret key, which only signs
+each request. They go on under either, and the summary ends with a line that says aws trusted that
+CA: whoever holds it could read what the probe lists, and change it. An endpoint, a `services`
+section, a data path, an alias or `~/.aws/models` stops a probe as before.
 
 A plan's `aws` command gives the tool none of its own options but `--profile`, `--region`,
 `--output` and `--query`, each spelled whole: one that gives `--endpoint-url`, `--ca-bundle`,
@@ -863,6 +883,47 @@ What to know before you run it:
   lower-case UUIDs (from the reference's examples; a plan given another id is refused before it is made),
   which categories Datadog uses, whether an API delete revokes or removes a key, and whether a revoked key's
   name may be used again before its 7 days.
+
+### An Azure Entra ID application secret (`rotate plan azure-app-secret`)
+
+Entra ID application secrets and Azure Storage / AI account keys are rotated through `az` using the
+signed-in Azure CLI session. For `azure-app-secret`, `introduce` appends a new client secret beside
+the old one (`az ad app credential reset --append`) and stores it; `retire` deletes the old secret
+once consumers have switched.
+
+Required permissions for the signed-in principal:
+
+| Recipe | Phase | Minimum Entra ID / Azure RBAC permissions |
+|---|---|---|
+| `azure-app-secret` | `check` (`--check-permissions`) | Microsoft Graph `Application.Read.All` (or app owner) to read the app and service principal |
+| `azure-app-secret` | `introduce` / `retire` | Microsoft Graph `Application.ReadWrite.OwnedBy` (as app owner) or `Application.ReadWrite.All`, or Entra **Application Administrator** / **Cloud Application Administrator** role |
+| `azure-storage-key` | `introduce` / `retire` | `Microsoft.Storage/storageAccounts/listKeys/action` and `Microsoft.Storage/storageAccounts/regenerateKey/action` (e.g. **Storage Account Key Operator Service Role**) |
+| `azure-ai-key` | `introduce` / `retire` | `Microsoft.CognitiveServices/accounts/listKeys/action` and `Microsoft.CognitiveServices/accounts/regenerateKey/action` (e.g. **Cognitive Services Contributor**) |
+| Any recipe writing to `azure-kv:` | `introduce` | Key Vault **Secrets Officer** (RBAC) or Key Vault access policy `Secrets: Set` (and `Get` when copying across stores) |
+
+Endpoint pinning and preflight checks (`azure-app-secret` only):
+
+- `--azure-cloud NAME` pins the Azure CLI cloud (`AzureCloud`, `AzureUSGovernment`,
+  `AzureChinaCloud`, `AzureGermanCloud`) via `az cloud show`, verifying which authority and
+  Microsoft Graph endpoints `az` targets (`graph.microsoft.com`, `graph.microsoft.us`,
+  `microsoftgraph.chinacloudapi.cn`, `graph.microsoft.de`).
+- `--azure-tenant GUID` pins the Entra tenant via `az account show --query tenantId`.
+- `--check-permissions` adds read-only `az ad app show` and `az ad sp show` preflight steps so
+  `rotate check` verifies the login can reach the application and service principal in Microsoft
+  Graph before any secret is created.
+- At `rotate check` and `rotate apply`, `AZURE_AUTHORITY_HOST` and `AZURE_IDENTITY_AUTHORITY_HOST`
+  are checked: any non-HTTPS value or host outside Microsoft Entra authority hosts is refused.
+
+```sh
+keylineage rotate plan azure-app-secret --app-id APP_GUID --old-key OLD_KEY_GUID \
+  --azure-cloud AzureCloud --azure-tenant TENANT_GUID --check-permissions \
+  --store azure-kv:kv-prod/billing-client-secret --out entra.json
+keylineage rotate check entra.json
+keylineage rotate apply entra.json --approve HASH
+```
+
+`--azure-cloud`, `--azure-tenant`, and `--check-permissions` are `azure-app-secret`'s: other recipes
+refuse them.
 
 ### Between introduce and retire: Kubernetes (`rotate plan kubernetes-sync`)
 

@@ -5,11 +5,13 @@ from __future__ import annotations
 import pytest
 
 from keylineage.naming.policy import (
+    DEFAULT_POLICY_TOML,
     MAX_POLICY_BYTES,
     KeyRule,
     PolicyError,
     Schema,
     assemble,
+    default_policy,
     load_policy,
     load_policy_bytes,
     normalize_segment,
@@ -232,3 +234,19 @@ def test_a_provider_a_recipe_names_keys_after_is_known_without_being_declared():
     assert provider_id_for_segment(single, "PINECONE") is None
     assert provider_id_for_segment(single, "LANGSMITH") is None
     assert provider_id_for_segment(single, "DATADOG") is None
+
+
+def test_default_policy_matches_empty_naming_table():
+    policy = default_policy()
+    assert policy == load_policy_bytes(DEFAULT_POLICY_TOML.encode("utf-8"))
+    assert policy.separator == "__"
+    assert policy.default_schema == Schema(("provider", "instance", "role"), ("sub_category",))
+    assert policy.raw_toml == "[naming]\n"
+
+
+def test_a_key_rule_value_that_is_no_segment_is_refused_when_the_policy_is_read():
+    # `role = "9lives"` was only refused by `naming check`, naming no key (keylineage#86, item 15).
+    with pytest.raises(PolicyError, match=r"^\[naming\.keys\.'OLD_KEY'\] role: segment '9lives'"):
+        load_policy_bytes(
+            b'[naming]\n[naming.keys."OLD_KEY"]\nprovider = "openai"\nrole = "9lives"\n'
+        )

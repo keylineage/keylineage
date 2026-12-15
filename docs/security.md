@@ -37,6 +37,15 @@ Locations are repository-relative paths and line numbers. A graph keeps no absol
 tree checked out in two places gives the same bytes. A naming plan keeps no tree path either, so a
 reviewer can make the same plan and approve the same hash.
 
+An endpoint a key is sent to is named by the host and path written in the code (`endpoint:GET:api.example.com/v1/users/{}`).
+The query string and any `user:password@` are left out, and a path segment shaped like a key (a
+vendor token, a Telegram bot token, a Slack webhook's secret, a long random-looking run) is put as
+`{}`, the same as a part the code computes.
+Text the code keeps in a constant or a variable is put into an endpoint only where it starts the
+URL (a base URL kept in a constant), or is a path that starts with `/`; anywhere else, and anywhere
+in the query string, it is `{}`. The Python, Go, Rust and Java readers also take a host a name holds
+right after `https://`, and never take the text of a name that says it holds a key (`API_TOKEN`).
+
 A rotation plan holds the commands that rotate a credential, and the store identifiers they use. It
 never holds the new value: that moves between the vendor tools through an operating-system pipe.
 The value is written only to the stores the plan names: AWS Secrets Manager, Parameter Store (a
@@ -71,11 +80,13 @@ tool's history (`cli_history`, which would keep every request and answer in
 `~/.aws/cli/history/history.db`) and stops if it does; every aws command is given
 `AWS_CLI_HISTORY_FILE=/dev/null` besides, and `copies find --read-values` asks the same question
 as `copies verify` before it reads an AWS value. The tool is sent to AWS's own endpoint, and given
-no `AWS_ENDPOINT_URL*`, `AWS_CA_BUNDLE` or `AWS_DATA_PATH`; no plan, `copies` read or aws probe
+no `AWS_ENDPOINT_URL*` or `AWS_DATA_PATH`, nor `AWS_CA_BUNDLE` but to a probe; no plan, `copies` read or aws probe
 is run at all where one of the endpoint variables is set or the profile names an `endpoint_url`, a
 `services` section or a `data_path`, so what is meant for a stand-in such as LocalStack never acts
 on, or reads, AWS. A proxy that intercepts TLS, with its CA given to the tool through the profile's
-`ca_bundle`, could read it, so a profile that names one is refused too. Nor is any run where
+`ca_bundle`, could read a value sent or read, so a plan or `copies` read under a profile that names
+one is refused too. The aws probes send and read no value, and the tool never sends the secret key,
+so they run under one (or `AWS_CA_BUNDLE`), and their summary says that aws trusted that CA. Nor is any run where
 `~/.aws/cli/alias` names an alias for a command keylineage runs, or where `~/.aws/models` is there
 at all, as a model there may name any host. A plan's `aws` command may give the tool only `--profile`, `--region`, `--output`
 and `--query` of its own options, so an edited plan cannot add `--endpoint-url`, `--ca-bundle`,

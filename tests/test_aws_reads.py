@@ -188,6 +188,19 @@ def test_a_region_refused_throttled_or_cut_short_is_recorded_and_throttling_stop
     )
 
 
+def test_the_default_max_events_can_be_read_inside_the_tool_timeout():
+    # 50 events a page, about two pages a second.
+    assert aws_reads.DEFAULT_MAX_EVENTS / 50 / 2 < aws_reads.TOOL_TIMEOUT_SECONDS / 2
+
+
+def test_a_region_whose_read_timed_out_says_why_and_the_probe_is_incomplete():
+    run, _ = runner({"us-east-1": (124, {}, "no answer in time")})
+    document = aws_reads.probe_reads("default", ["us-east-1"], run, Clock().now, Clock().sleep)
+    record = document["regions"][0]
+    assert record["outcome"] == "not-listed" and not document["complete"]
+    assert "lower --max-events" in record["said"] and "60 seconds" in record["said"]
+
+
 def test_a_reply_too_large_is_not_read(monkeypatch):
     monkeypatch.setattr(aws_reads, "MAX_OUTPUT_BYTES", 10)
     run, _ = runner({"us-east-1": (0, {"Events": [event("a")]}, "")})
@@ -369,7 +382,7 @@ def test_the_probe_commands_take_every_enabled_region(tmp_path, monkeypatch, cap
     } == {"eu-west-1", "us-east-1"}
 
 
-def test_the_aws_profile_is_the_flag_then_the_shell_s_then_default_and_the_record_says_which(
+def test_the_aws_profile_is_the_flag_then_the_shell_s_then_none_and_the_record_says_which(
     tmp_path, monkeypatch
 ):
     asked: list[tuple[str, ...]] = []
@@ -385,7 +398,7 @@ def test_the_aws_profile_is_the_flag_then_the_shell_s_then_default_and_the_recor
     monkeypatch.setattr(probe_module, "run_tool", run)
     out = tmp_path / "r.json"
     for env, argv, profile, chosen in (
-        (None, [], "default", "default"),
+        (None, [], "", "environment"),
         ("ops", [], "ops", "AWS_PROFILE"),
         ("ops", ["--profile", "prod"], "prod", "--profile"),
     ):
@@ -413,14 +426,14 @@ def test_the_aws_profile_is_the_flag_then_the_shell_s_then_default_and_the_recor
             )
             document = json.loads(out.read_text())
             assert (document["profile"], document["profile_from"]) == (profile, chosen)
-            assert (
-                all(
-                    command[command.index("--profile") + 1] == profile
-                    for command in asked
-                    if "--profile" in command
-                )
-                and asked
-            )
+            # With no profile chosen, none is passed: an explicit one makes the aws tool ignore
+            # credentials held in the environment.
+            assert asked
+            for command in asked:
+                if profile:
+                    assert command[command.index("--profile") + 1] == profile
+                else:
+                    assert "--profile" not in command
 
 
 @pytest.mark.parametrize(

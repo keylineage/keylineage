@@ -8,6 +8,7 @@ Find the page for what you are doing.
 | see it work on a sample tree, and read its output | [quickstart.md](quickstart.md) |
 | connect the secret stores I use, with the access each needs | [probes.md](probes.md) |
 | check every pull request for what it adds: names nothing binds, broken references, unused bindings | [ci.md](ci.md) |
+| export findings as SARIF, JSON, CSV or OpenTelemetry, or the evidence of rotations and cleanups | [ci.md](ci.md#compliance-and-security-exports) |
 | write a workspace file, statements, or a naming policy | [configuration.md](configuration.md) |
 | know what keylineage reads, writes and asks, and what I must trust | [security.md](security.md) |
 | understand an exit code, an audit reason (every kind, and what to do about it), or an error message | [troubleshooting.md](troubleshooting.md) |

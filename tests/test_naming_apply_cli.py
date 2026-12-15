@@ -12,9 +12,15 @@ from conftest import write_tree
 import keylineage.naming.apply as apply_mod
 from keylineage.cli import main
 from keylineage.naming.apply import apply_plan, run_pr_cli
-from keylineage.naming.check import evaluate
-from keylineage.naming.plan import NamingPlanError, build_plan, load_plan, plan_to_json
-from keylineage.naming.policy import load_policy_bytes
+from keylineage.naming.check import DERIVED_POLICY_HEADER, evaluate
+from keylineage.naming.plan import (
+    NamingPlanError,
+    build_plan,
+    load_plan,
+    plan_from_document,
+    plan_to_json,
+)
+from keylineage.naming.policy import DEFAULT_POLICY_TOML, default_policy, load_policy_bytes
 from keylineage.naming.spans import EditSpan
 from keylineage.scan import scan
 from keylineage.ui import data as ui_data
@@ -817,3 +823,255 @@ def test_apply_verification_gates_and_pr_cli_helpers(tmp_path, monkeypatch):
     monkeypatch.setattr("keylineage.naming.apply_plan", lambda *a, **kw: res_pr)
     assert main(["naming", "apply", str(plan_json), "--approve", p_pr.digest(), "--pr"]) == 0
     monkeypatch.undo()
+
+
+def test_naming_cli_defaults_to_default_policy_when_omitted(tmp_path, capsys):
+    root = write_tree(
+        tmp_path / "default_proj",
+        {
+            "k8s.yaml": K8S_MANIFEST,
+            "app.py": APP_PY + 'ok = os.environ["OPENAI__PROD__SEARCH"]\n',
+        },
+    )
+
+    # naming plan without --policy derives missing segments from the repo scan and applies end-to-end
+    plan_file = tmp_path / "default-plan.json"
+    assert main(["naming", "plan", root, "--out", str(plan_file)]) == 0
+    captured = capsys.readouterr()
+    assert (
+        "using default naming policy: PROVIDER__INSTANCE__ROLE (optional __SUB_CATEGORY)"
+        in captured.err
+    )
+    assert "plan hash:" in captured.out
+    assert "VECTOR_STORE_PC -> PINECONE__DEFAULT__VECTOR_STORE_PC" in captured.out
+    saved = load_plan(str(plan_file))
+    assert saved.policy_toml.startswith(DERIVED_POLICY_HEADER)
+    assert len(saved.renames) == 1
+    assert saved.renames[0].new_name == "PINECONE__DEFAULT__VECTOR_STORE_PC"
+
+    # naming check without --policy uses default policy (text and JSON stdout stays valid)
+    assert main(["naming", "check", root]) == 0
+    captured = capsys.readouterr()
+    assert "using default naming policy:" in captured.err
+    assert "1 compliant, 1 non-compliant" in captured.out
+
+    assert main(["naming", "check", root, "--format", "json"]) == 0
+    captured = capsys.readouterr()
+    assert "using default naming policy:" in captured.err
+    checked = json.loads(captured.out)
+    assert checked["policy_sha256"] == default_policy().policy_sha256
+    assert checked["counts"]["compliant"] == 1
+
+    # Saved graph with naming check without --policy uses default policy
+    graph_path = tmp_path / "default-graph.json"
+    assert main(["scan", root, "--json", str(graph_path)]) == 0
+    capsys.readouterr()
+    assert main(["naming", "check", str(graph_path)]) == 0
+    captured = capsys.readouterr()
+    assert "using default naming policy:" in captured.err
+    assert "1 compliant, 1 non-compliant" in captured.out
+
+    # Incompatible flags on a saved graph fail before printing the default-policy notice
+    assert main(["naming", "check", str(graph_path), "--probe", str(graph_path)]) == 1
+    bad_err = capsys.readouterr().err
+    assert "using default naming policy:" not in bad_err and bad_err
+
+    # Explicit empty or missing --policy path still fails cleanly (no silent fallback)
+    assert main(["naming", "plan", root, "--policy", ""]) == 1
+    assert "cannot read naming policy" in capsys.readouterr().err
+    assert main(["naming", "plan", root, "--policy", str(tmp_path / "missing.toml")]) == 1
+    assert "cannot read naming policy" in capsys.readouterr().err
+
+    # Apply Phase 1 (introduce) and Phase 2 (retire) without ever writing a naming.toml
+    assert (
+        main(["naming", "apply", str(plan_file), "--approve", saved.digest(), "--root", root]) == 0
+    )
+    assert "updated 2 file(s)" in capsys.readouterr().out
+    retire_file = tmp_path / "default-retire.json"
+    assert main(["naming", "plan", root, "--mode", "retire", "--out", str(retire_file)]) == 0
+    capsys.readouterr()
+    retire_plan = load_plan(str(retire_file))
+    assert len(retire_plan.renames) == 1
+    assert retire_plan.renames[0].new_name == "PINECONE__DEFAULT__VECTOR_STORE_PC"
+    assert (
+        main(
+            ["naming", "apply", str(retire_file), "--approve", retire_plan.digest(), "--root", root]
+        )
+        == 0
+    )
+    assert "updated 2 file(s)" in capsys.readouterr().out
+
+    # After both phases, `naming check` without --policy reports 100% compliance
+    assert main(["naming", "check", root]) == 0
+    assert "2 compliant, 0 non-compliant" in capsys.readouterr().out
+
+    # PR body omits --policy naming.toml for both bare default and derived default plans
+    for toml_text in (DEFAULT_POLICY_TOML, saved.policy_toml):
+        default_plan = replace(
+            saved,
+            policy_toml=toml_text,
+            policy_sha256=load_policy_bytes(toml_text.encode("utf-8")).policy_sha256,
+        )
+        body = apply_mod._pr_body(default_plan, ".", default_plan.files, [])
+        assert "keylineage naming plan <DIR> --mode retire --out retire-plan.json" in body
+        assert "--policy naming.toml" not in body
+
+
+OPENAI_APP = 'import os\nfrom openai import OpenAI\n\nclient = OpenAI(api_key=os.environ["OPENAI_API_KEY"])\n'
+
+
+def test_a_read_with_no_binding_is_the_same_finding_under_its_new_name(tmp_path):
+    # With app.py alone, every plan failed apply: the read's no-binding-read gap was compared by
+    # node id, so under the new name it was a new broken reference (keylineage#86, item 10).
+    for mode in ("atomic", "introduce"):
+        root = write_tree(tmp_path / mode, {"app.py": OPENAI_APP})
+        plan = build_plan(
+            root, default_policy(), DEFAULT_POLICY_TOML, mode=mode, derive_default=True
+        )
+        assert [r.new_name for r in plan.renames] == ["OPENAI__DEFAULT__API_KEY"]
+        result = apply_plan(plan, approve=plan.digest(), root=root)
+        assert result.verified and result.files_written == ("app.py",)
+
+
+def test_introduce_blocks_a_shell_export_it_cannot_give_a_second_name(tmp_path):
+    # Introduce replaced `export OPENAI_API_KEY=` and apply then refused, dual-bind targets not matching.
+    script = (
+        'export OPENAI_API_KEY="$(vault kv get -field=key secret/openai)"\necho "$OPENAI_API_KEY"\n'
+    )
+    root = write_tree(
+        tmp_path / "t",
+        {
+            "run.sh": script,
+            "app.py": OPENAI_APP,
+        },
+    )
+    plan = build_plan(
+        root, default_policy(), DEFAULT_POLICY_TOML, mode="introduce", derive_default=True
+    )
+    assert plan.files == () and plan.skipped[0]["detail"] == (
+        "run.sh:1: shell export of OPENAI_API_KEY cannot be given a second name by introduce; "
+        "use --mode atomic or add the export by hand"
+    )
+    plan = build_plan(
+        root, default_policy(), DEFAULT_POLICY_TOML, mode="atomic", derive_default=True
+    )
+    assert apply_plan(plan, approve=plan.digest(), root=root).verified
+    assert (tmp_path / "t" / "run.sh").read_text().startswith("export OPENAI__DEFAULT__API_KEY=")
+
+
+def test_a_write_that_fails_changes_no_file_so_the_same_plan_applies_after(tmp_path, monkeypatch):
+    # With deploy/ not writable, app.py was rewritten and the plan then refused as changed on disk (item 11).
+    root = write_tree(
+        tmp_path / "t",
+        {
+            "app.py": OPENAI_APP,
+            "deploy/k8s.yaml": K8S_MANIFEST.replace("VECTOR_STORE_PC", "OPENAI_API_KEY"),
+        },
+    )
+    plan = build_plan(
+        root, default_policy(), DEFAULT_POLICY_TOML, mode="atomic", derive_default=True
+    )
+    before = {p: (tmp_path / "t" / p).read_bytes() for p in ("app.py", "deploy/k8s.yaml")}
+    real_replace, real_chmod, real_stage = (
+        apply_mod.os.replace,
+        apply_mod.os.chmod,
+        apply_mod._stage,
+    )
+
+    def unchanged() -> bool:
+        leftovers = [p.name for p in (tmp_path / "t").rglob(".keylineage-naming-*")]
+        return not leftovers and all(
+            (tmp_path / "t" / p).read_bytes() == raw for p, raw in before.items()
+        )
+
+    def failing_chmod(path, mode):
+        if "deploy" in str(path):
+            raise PermissionError(13, "Permission denied")
+        real_chmod(path, mode)
+
+    monkeypatch.setattr(apply_mod.os, "chmod", failing_chmod)
+    with pytest.raises(
+        NamingPlanError,
+        match=r"deploy/k8s\.yaml: cannot write file: Permission denied; no file was changed",
+    ):
+        apply_plan(plan, approve=plan.digest(), root=root)
+    assert unchanged()
+    monkeypatch.setattr(apply_mod.os, "chmod", real_chmod)
+
+    def failing_replace(src, dst):
+        if str(dst).endswith("k8s.yaml"):
+            raise PermissionError(13, "Permission denied")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(apply_mod.os, "replace", failing_replace)
+    with pytest.raises(
+        NamingPlanError,
+        match=r"deploy/k8s\.yaml: cannot write file: Permission denied; no file was changed",
+    ):
+        apply_plan(plan, approve=plan.digest(), root=root)
+    assert unchanged()
+
+    # Should app.py not take its old text back either, it is named.
+    calls = []
+
+    def stage_once(full, content, mode):
+        calls.append(full)
+        if len(calls) > 2:
+            raise PermissionError(13, "Permission denied")
+        return real_stage(full, content, mode)
+
+    monkeypatch.setattr(apply_mod, "_stage", stage_once)
+    with pytest.raises(NamingPlanError, match=r"; still changed: app\.py$"):
+        apply_plan(plan, approve=plan.digest(), root=root)
+    monkeypatch.undo()
+    (tmp_path / "t" / "app.py").write_bytes(before["app.py"])
+    assert unchanged()
+    assert apply_plan(plan, approve=plan.digest(), root=root).files_written == (
+        "app.py",
+        "deploy/k8s.yaml",
+    )
+
+
+def test_edits_to_a_file_with_a_byte_order_mark_land_where_they_were_found(tmp_path):
+    # Offsets were taken on the text without the BOM and applied to the bytes with it (item 12).
+    k8s = K8S_MANIFEST.replace("VECTOR_STORE_PC", "OPENAI_API_KEY")
+    for mode in ("atomic", "introduce"):
+        root = write_tree(tmp_path / mode, {"app.py": OPENAI_APP, "k8s.yaml": k8s})
+        for rel in ("app.py", "k8s.yaml"):
+            path = tmp_path / mode / rel
+            path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+        plan = build_plan(
+            root, default_policy(), DEFAULT_POLICY_TOML, mode=mode, derive_default=True
+        )
+        assert apply_plan(plan, approve=plan.digest(), root=root).verified
+        app = (tmp_path / mode / "app.py").read_bytes()
+        assert app.startswith(b"\xef\xbb\xbfimport os\n") and b"OPENAI__DEFAULT__API_KEY" in app
+        manifest = (tmp_path / mode / "k8s.yaml").read_text(encoding="utf-8-sig")
+        assert (
+            "        - name: OPENAI__DEFAULT__API_KEY\n" in manifest and "key: pc-key\n" in manifest
+        )
+
+
+def test_a_plan_with_a_span_field_of_the_wrong_type_or_an_approval_outside_ascii_is_one_line(
+    tmp_path, capsys
+):
+    # Each gave a TypeError traceback from `naming apply` (keylineage#86, item 14).
+    root = write_tree(tmp_path / "t", {"app.py": OPENAI_APP})
+    plan = build_plan(
+        root, default_policy(), DEFAULT_POLICY_TOML, mode="atomic", derive_default=True
+    )
+    for field in ("start_byte", "end_byte", "line", "old_text", "kind"):
+        for bad in (None, [], {}, True, -1, "5"):
+            if field in ("old_text", "kind") and isinstance(bad, str):
+                continue
+            doc = json.loads(plan_to_json(plan))
+            doc["files"][0]["spans"][0][field] = bad
+            with pytest.raises(NamingPlanError, match=r"^naming plan span is malformed$"):
+                plan_from_document(doc)
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(plan_to_json(plan))
+    assert main(["naming", "apply", str(plan_file), "--approve", "é" * 64, "--root", root]) == 1
+    assert (
+        capsys.readouterr().err
+        == f"keylineage: approval hash does not match plan hash {plan.digest()}\n"
+    )

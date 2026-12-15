@@ -86,6 +86,33 @@ def _runtime_reads(document: dict, entry: Entry) -> list[str]:
     return sorted(found)
 
 
+def _not_read(document: dict, entry: Entry) -> list[dict]:
+    """What the scan could not read in full and may refer to an entry: each file, or kustomization, the graph names for it."""
+    nodes = entries_module.stored(document, entry)
+    found: list[dict] = []
+    for gap in document.get("gaps", []):
+        if str(gap.get("node", "")) not in nodes:
+            continue
+        if gap.get("kind") == "file-not-read":
+            found += [
+                {
+                    "file": bounded(str(rel)),
+                    "line": 0,
+                    "why": "not read in full: it may refer to it",
+                }
+                for rel in gap.get("files") or ()
+            ]
+        elif gap.get("kind") == "kustomization-not-applied":
+            found.append(
+                {
+                    "file": bounded(str(gap.get("kustomization", ""))),
+                    "line": 0,
+                    "why": "not applied in full: it may refer to it",
+                }
+            )
+    return found
+
+
 def purgeable(root: str, document: dict, policy: Policy, labels: Sequence[str] = ()) -> dict:
     """The log: each old entry with a standardized twin, eligible to be purged or held, and why.
 
@@ -131,6 +158,7 @@ def purgeable(root: str, document: dict, policy: Policy, labels: Sequence[str] =
             held_by = [
                 {"file": span.rel, "line": span.line, "why": "still names it"} for span in spans
             ] + [{"file": hit.file, "line": hit.line, "why": hit.excerpt} for hit in manual]
+            held_by += _not_read(document, old)
             notes = _runtime_reads(document, old) + (
                 [DATABRICKS_LOG] if old.kind == "databricks" else [VAULT_VERSIONS]
             )
@@ -173,7 +201,13 @@ def render(log: dict) -> str:
         twin = f"  (twin {entry['twin']})" if entry["twin"] else ""
         lines += ["", f"{entry['status']:<9} {entry['old']}{twin}  [{entry['credential']}]"]
         for held in entry["held_by"]:
-            where = f"{held['file']}:{held['line']}  " if held["file"] else ""
+            where = (
+                f"{held['file']}:{held['line']}  "
+                if held["file"] and held["line"]
+                else f"{held['file']}  "
+                if held["file"]
+                else ""
+            )
             lines.append(f"  {where}{held['why']}")
         lines += [f"  note: {note}" for note in entry["notes"]]
         if entry["purge"]:

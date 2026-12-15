@@ -8,15 +8,17 @@ from conftest import write_tree
 
 from keylineage.cli import main
 from keylineage.naming.check import (
+    DERIVED_POLICY_HEADER,
     _credential,
     _parse_compliant,
     check_json,
     check_text,
     collect_repo_words,
+    derive_default_policy,
     evaluate,
     secret_proof,
 )
-from keylineage.naming.policy import load_policy_bytes
+from keylineage.naming.policy import default_policy, load_policy_bytes
 from keylineage.scan import scan
 
 POLICY_TOML = """\
@@ -653,3 +655,148 @@ def test_a_provider_the_policy_does_not_know_is_taken_from_what_the_graph_proves
     assert _parse_compliant(bare, "STRIPE__PROD__WEBHOOK", "") is None
     assert _parse_compliant(bare, "STRIPE__PROD__WEBHOOK", "stripe")[0] == "stripe"
     assert _parse_compliant(bare, "STRIPE__PROD__WEBHOOK", "openai") is None
+
+
+def test_derive_default_policy_handles_proven_wrong_provider_multirepo_edge_names_and_empty():
+    # Empty / no proven providers returns bare default_policy()
+    empty_doc = {
+        "repositories": ["."],
+        "nodes": [
+            {
+                "id": "env:.:ADMIN_API_KEY",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "ADMIN_API_KEY"},
+            },
+            {"id": "aws-sm:prod/admin", "kind": "aws-secretsmanager", "attrs": {}},
+        ],
+        "edges": [
+            {"src": "env:.:ADMIN_API_KEY", "dst": "aws-sm:prod/admin", "kind": "bound-to"},
+        ],
+    }
+    assert derive_default_policy(empty_doc) == default_policy()
+
+    # Covers single-repo, multi-repo, non-alnum repo fallback, provider-only name, digit-leading role,
+    # provider token in middle of name, wrong-provider segment preservation, and already-compliant keys.
+    doc = {
+        "repositories": [".", "github.com/acme/search-api", "---"],
+        "nodes": [
+            {
+                "id": "env:.:OPENAI_API_KEY",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "OPENAI_API_KEY"},
+            },
+            {
+                "id": "env:.:OPENAI__PROD__SEARCH",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "OPENAI__PROD__SEARCH"},
+            },
+            {"id": "env:.:OPENAI", "kind": "env", "attrs": {"repository": ".", "name": "OPENAI"}},
+            {
+                "id": "env:.:OPENAI_2ND_KEY",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "OPENAI_2ND_KEY"},
+            },
+            {
+                "id": "env:.:RAG_TWILIO_TOKEN",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "RAG_TWILIO_TOKEN"},
+            },
+            {
+                "id": "env:.:OPENAI__PROD__CHAT",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "OPENAI__PROD__CHAT"},
+            },
+            {
+                "id": "env:github.com/acme/search-api:AZURE_OPENAI_KEY",
+                "kind": "env",
+                "attrs": {"repository": "github.com/acme/search-api", "name": "AZURE_OPENAI_KEY"},
+            },
+            {
+                "id": "env:---:STRIPE_SECRET",
+                "kind": "env",
+                "attrs": {"repository": "---", "name": "STRIPE_SECRET"},
+            },
+            {
+                "id": "env:.:ADMIN_API_KEY",
+                "kind": "env",
+                "attrs": {"repository": ".", "name": "ADMIN_API_KEY"},
+            },
+            {"id": "aws-sm:prod/admin", "kind": "aws-secretsmanager", "attrs": {}},
+            {"id": "provider:openai", "kind": "provider", "attrs": {}},
+            {"id": "provider:azure-openai", "kind": "provider", "attrs": {}},
+            {"id": "provider:twilio", "kind": "provider", "attrs": {}},
+            {"id": "provider:stripe", "kind": "provider", "attrs": {}},
+        ],
+        "edges": [
+            {"src": "env:.:OPENAI_API_KEY", "dst": "provider:openai", "kind": "sent-to"},
+            {"src": "env:.:OPENAI__PROD__SEARCH", "dst": "provider:openai", "kind": "sent-to"},
+            {"src": "env:.:OPENAI", "dst": "provider:openai", "kind": "sent-to"},
+            {"src": "env:.:OPENAI_2ND_KEY", "dst": "provider:openai", "kind": "sent-to"},
+            {"src": "env:.:RAG_TWILIO_TOKEN", "dst": "provider:twilio", "kind": "sent-to"},
+            {"src": "env:.:OPENAI__PROD__CHAT", "dst": "provider:azure-openai", "kind": "sent-to"},
+            {
+                "src": "env:github.com/acme/search-api:AZURE_OPENAI_KEY",
+                "dst": "provider:azure-openai",
+                "kind": "sent-to",
+            },
+            {"src": "env:---:STRIPE_SECRET", "dst": "provider:stripe", "kind": "sent-to"},
+            {"src": "env:.:ADMIN_API_KEY", "dst": "aws-sm:prod/admin", "kind": "bound-to"},
+        ],
+    }
+    derived = derive_default_policy(doc)
+    assert derived.raw_toml.startswith(DERIVED_POLICY_HEADER)
+    report = evaluate(doc, derived)
+    by_name = {(i["repository"], i["name"]): (i["status"], i["target"]) for i in report["items"]}
+    assert by_name[(".", "OPENAI_API_KEY")] == ("rename", "OPENAI__DEFAULT__API_KEY")
+    assert by_name[(".", "OPENAI__PROD__SEARCH")] == ("compliant", "OPENAI__PROD__SEARCH")
+    assert by_name[(".", "OPENAI")] == ("rename", "OPENAI__DEFAULT__KEY")
+    assert by_name[(".", "OPENAI_2ND_KEY")] == ("rename", "OPENAI__DEFAULT__KEY_2ND_KEY")
+    assert by_name[(".", "RAG_TWILIO_TOKEN")] == ("rename", "TWILIO__DEFAULT__RAG_TOKEN")
+    assert by_name[(".", "OPENAI__PROD__CHAT")] == ("rename", "AZURE_OPENAI__PROD__CHAT")
+    assert by_name[("github.com/acme/search-api", "AZURE_OPENAI_KEY")] == (
+        "rename",
+        "AZURE_OPENAI__SEARCH_API__KEY",
+    )
+    assert by_name[("---", "STRIPE_SECRET")] == ("rename", "STRIPE__DEFAULT__SECRET")
+    assert by_name[(".", "ADMIN_API_KEY")][0] == "missing-provider"
+
+
+def _env(repo: str, name: str, provider: str = "") -> tuple[list[dict], list[dict]]:
+    node = {"id": f"env:{repo}:{name}", "kind": "env", "attrs": {"repository": repo, "name": name}}
+    edges = (
+        [{"src": node["id"], "dst": f"provider:{provider}", "kind": "sent-to"}] if provider else []
+    )
+    return [node], edges
+
+
+def test_a_derived_rule_is_its_own_repositorys_and_keeps_the_sub_category():
+    # The rule for `.`'s key was keyed by the bare name, so it named a nested repository's key that
+    # nothing proves (keylineage#86, item 6); a wrong-provider name lost its sub-category (item 9).
+    nodes, edges = [], []
+    for repo, name, provider in (
+        (".", "OPENAI_API_KEY", "openai"),
+        ("tools/mock", "OPENAI_API_KEY", ""),
+        (".", "OPENAI__PROD__CHAT__V2", "anthropic"),
+    ):
+        n, e = _env(repo, name, provider)
+        nodes += n
+        edges += e
+    doc = {"repositories": [".", "tools/mock"], "nodes": nodes, "edges": edges}
+    derived = derive_default_policy(doc)
+    assert '[naming.keys.".:OPENAI_API_KEY"]' in derived.raw_toml
+    by_key = {
+        (i["repository"], i["name"]): i for i in evaluate(doc, derived, all_names=True)["items"]
+    }
+    assert by_key[(".", "OPENAI_API_KEY")]["target"] == "OPENAI__DEFAULT__API_KEY"
+    assert by_key[("tools/mock", "OPENAI_API_KEY")]["status"] == "missing-provider"
+    assert by_key[(".", "OPENAI__PROD__CHAT__V2")]["target"] == "ANTHROPIC__PROD__CHAT__V2"
+
+
+def test_a_derived_policy_writes_any_repository_path_as_toml_reads_it():
+    # json.dumps wrote `svc-🚀` as a surrogate pair, which TOML refuses (keylineage#86, item 7).
+    for repo in ("svc-🚀", 'odd "q" \\ \x7f\x01', ""):
+        nodes, edges = _env(repo, "OPENAI_API_KEY", "openai")
+        derived = derive_default_policy({"repositories": [repo], "nodes": nodes, "edges": edges})
+        assert derived.key_rule(repo, "OPENAI_API_KEY") is not None
+        if repo == "svc-🚀":
+            assert '[naming.keys."svc-🚀:OPENAI_API_KEY"]' in derived.raw_toml

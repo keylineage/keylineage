@@ -902,3 +902,8 @@ def test_a_workflow_that_writes_secrets_only_in_capitals_is_read(tmp_path):
     wf = "on: push\njobs:\n  b:\n    steps:\n      - run: echo ${{ SECRETS.DEPLOY_KEY }}\n"
     doc = scan(write_tree(tmp_path, {".github/workflows/ci.yml": wf}))
     assert [e["dst"] for e in edges(doc, "reads")] == ["gh-secret:.:DEPLOY_KEY"]
+
+
+def test_bounded_replaces_a_lone_surrogate():
+    assert bounded("a\ud83db") == "a\ufffdb"
+    bounded("a\ud83db").encode("utf-8")

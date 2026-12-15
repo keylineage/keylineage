@@ -123,6 +123,13 @@ def test_a_named_root_over_files_another_root_holds_is_refused_even_without_a_cl
         )
 
 
+def test_a_loose_file_two_unnamed_roots_both_give_is_refused(tmp_path):
+    lay(tmp_path / "r1", {"deploy/app.py": "import os\nos.environ['FROM_ROOT_ONE']\n"})
+    lay(tmp_path / "r2", {"deploy/app.py": "import os\nos.environ['FROM_ROOT_TWO']\n"})
+    with pytest.raises(ValueError, match=r"'deploy/app\.py' is given by two roots"):
+        walk_roots([Root(str(tmp_path / "r1")), Root(str(tmp_path / "r2"))])
+
+
 def test_two_unnamed_roots_with_one_repository_are_refused(tmp_path):
     lay(tmp_path / "one", API)
     lay(tmp_path / "two", API)

@@ -212,6 +212,31 @@ def test_a_github_probe_of_a_repository_the_scan_does_not_hold_says_so_and_an_ad
     assert "--address takes DIR=HOST/OWNER/NAME" in capsys.readouterr().err
 
 
+def test_an_owner_with_an_underscore_is_a_plain_owner(tmp_path):
+    """An Enterprise Managed User login is `name_shortcode`."""
+    assert github_probe.split("jdoe_acme/notes") == ("jdoe_acme", "notes")
+    for bad in ("_jdoe/notes", "-jdoe/notes", "jd oe/notes"):
+        with pytest.raises(ValueError, match="plain OWNER/NAME"):
+            github_probe.split(bad)
+    root = write_tree(tmp_path / "t", {".git/HEAD": ""})
+    assert main(["scan", root, "--address", ".=github.com/jdoe_acme/notes"]) == 0
+
+    def run(command):
+        return (0, b"jdoe_acme\n", "") if "user" in command else (1, b"", "")
+
+    document = github_probe.probe_github(
+        "github.com",
+        ["jdoe_acme/notes"],
+        run,
+        lambda: datetime(2026, 12, 1, tzinfo=UTC),
+        lambda seconds: None,
+        0,
+    )
+    assert document["as"] == "jdoe_acme" and not any(
+        "who is logged in" in problem for problem in document["problems"]
+    )
+
+
 def test_pr_check_takes_the_address_for_both_trees(tmp_path):
 
     root = tmp_path / "repo"

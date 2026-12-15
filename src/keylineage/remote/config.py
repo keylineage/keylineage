@@ -14,10 +14,11 @@ the operator's login.
 
 from __future__ import annotations
 
-import os
 import re
 import tomllib
 from dataclasses import dataclass
+
+from ..model import open_regular
 
 KINDS = ("github", "gitlab")
 TOOLS = {"github": "gh", "gitlab": "glab"}
@@ -182,9 +183,12 @@ def load(path: str) -> tuple[Source, ...]:
         The sources, validated.
     """
     try:
-        if os.path.getsize(path) > MAX_CONFIG_BYTES:
-            raise ConfigError(f"{path} is too large")
-        with open(path, encoding="utf-8") as handle:
-            return parse(handle.read())
-    except (OSError, UnicodeDecodeError) as err:
+        # A FIFO or a device would block or never end: only a regular file is read.
+        with open_regular(path) as handle:
+            data = handle.read(MAX_CONFIG_BYTES + 1)
+        text = data.decode("utf-8") if len(data) <= MAX_CONFIG_BYTES else ""
+    except (OSError, ValueError) as err:  # ValueError: not a regular file, or not UTF-8
         raise ConfigError(f"cannot read {path}: {err}") from None
+    if len(data) > MAX_CONFIG_BYTES:
+        raise ConfigError(f"{path} is too large")
+    return parse(text)

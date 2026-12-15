@@ -150,6 +150,12 @@ NO_HISTORY = {
     "databricks": ("databricks", "secrets", "put-secret"),
     "gh-secret": ("gh", "secret", "set"),
 }
+# The version of a Secrets Manager secret that `AWSCURRENT` names: read before a write and after it, so that a write
+# that gave no answer is told from one that landed (`versions`). Version ids are 32 to 64 characters; `None` is printed
+# for a secret with no current version, which no id matches.
+SM_VERSION_QUERY = "Versions[?contains(VersionStages, 'AWSCURRENT')].VersionId | [0]"
+SM_VERSION = r"[A-Za-z0-9-]{32,64}"
+SM_PUT = ("aws", "secretsmanager", "put-secret-value")
 # The KMS key a Secrets Manager secret is under: `describe-secret` leaves `KmsKeyId` out for one under Secrets Manager's
 # own key, `aws/secretsmanager` ("If the secret is encrypted with the Amazon Web Services managed key
 # aws/secretsmanager, this field is omitted", DescribeSecret), which `create-secret` then takes by its alias.
@@ -366,6 +372,17 @@ class Store:
             The spec, or its first and last `SHOWN // 2` characters about an ellipsis: the command names it in full.
         """
         return shown(self.spec)
+
+    def versions(self) -> tuple[str, ...]:
+        """The read of the id of the version of a Secrets Manager secret that `AWSCURRENT` names: never its value.
+
+        Returns:
+            The command, which prints the id.
+        """
+        where, name = self.aws_name
+        return sm_versions(
+            ("aws", "secretsmanager", "put-secret-value", *where, "--secret-id", name)
+        )
 
     def put(self) -> tuple[str, ...]:
         """The command that stores what it reads from standard input, and prints nothing of it.
@@ -832,3 +849,19 @@ def copy(source: Store, destination: Store) -> tuple[tuple[str, ...], ...]:
         The pipeline, as a tuple of commands.
     """
     return (source.get(), NOT_EMPTY, STRIP_NEWLINES, destination.put())
+
+
+def sm_versions(put: tuple[str, ...]) -> tuple[str, ...]:
+    """The read of the current version's id of the secret a `put-secret-value` command writes (`Store.versions`).
+
+    Args:
+        put: The write: `aws secretsmanager put-secret-value [--region R] --secret-id NAME ...`.
+
+    Returns:
+        The read, in the region and of the secret the write names.
+    """
+    at = put.index("--secret-id", 3)
+    return (
+        "aws", "secretsmanager", "list-secret-version-ids", *put[3:at], "--secret-id", put[at + 1],
+        "--query", SM_VERSION_QUERY, "--output", "text",
+    )  # fmt: skip

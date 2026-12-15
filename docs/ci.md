@@ -6,8 +6,10 @@ them, and writes a comment with each finding and where it is written. A GitHub A
 template run it for you.
 
 ```sh
-keylineage pr-check --base origin/main                   # from a checkout on the change's branch
-keylineage pr-check --base "$BASE_SHA" --out comment.md  # write the comment as well
+keylineage pr-check --base origin/main                                    # from a checkout on the change's branch
+keylineage pr-check --base "$BASE_SHA" --out comment.md                   # write the comment as well
+keylineage pr-check --base "$BASE_SHA" --format sarif --out results.sarif # SARIF 2.1.0 for GitHub Code Scanning
+keylineage pr-check --base "$BASE_SHA" --format json --out findings.json  # structured JSON
 ```
 
 ## What it reports
@@ -20,7 +22,7 @@ It reports three kinds of finding, and `--kind` narrows the list (it may be repe
 | `not-in-store` | A reference names a store entry that the store, as a `--probe` record shows, does not hold. Needs a probe. |
 | `bound-not-named` | A binding that nothing names: a variable a workload or workflow sets to a store entry, which no code reads. |
 
-A finding is one the change *makes*. One that the base already had is not reported. Each kind is
+A finding is one the change *makes*. One that the base already had is not reported. The base is read at the point where the change left it (the merge-base of `--base` and `HEAD`), so what the base has changed since is not counted against the change; when no common ancestor is found, as in a shallow clone, `--base` itself is read. Each kind is
 filed as the audit files it: `no-binding-read` under not known, `not-in-store` under broken
 references, `bound-not-named` under dead candidates.
 The comment also says when the change adds other broken references than these three kinds.
@@ -66,7 +68,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0          # the base commit must be present
-      - uses: keylineage/keylineage/ci/github@v0.2.1
+      - uses: keylineage/keylineage/ci/github@v0.2.4
 ```
 
 | Input | Default | Meaning |
@@ -76,8 +78,34 @@ jobs:
 | `fail` | `"true"` | Fail the job when the change makes a finding. `"false"` keeps it green. |
 | `github-token` | `github.token` | The token the comment is posted with. It needs `pull-requests: write`. |
 | `comment-author` | `github-actions[bot]` | The login whose earlier comment is updated. |
+| `sarif` | `"false"` | Also write a SARIF 2.1.0 report (`sarif-file` output) for GitHub Code Scanning. |
 
-The action installs keylineage from its own checkout, so it needs nothing published. It keeps one
+To surface findings directly inline in GitHub pull request diffs and the repository's **Security -> Code scanning** tab, enable `sarif: "true"` and upload the SARIF file with `github/codeql-action/upload-sarif`:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+jobs:
+  keylineage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: keylineage
+        uses: keylineage/keylineage/ci/github@v0.2.4
+        with:
+          sarif: "true"
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && steps.keylineage.outputs.sarif-file != ''
+        with:
+          sarif_file: ${{ steps.keylineage.outputs.sarif-file }}
+```
+
+The action installs keylineage from its own checkout using `uv.lock`, so dependencies are pinned and
+hash-verified and nothing needs to be published. It keeps one
 comment per pull request, updated on each push, and posts none when there is nothing to say. Only a
 comment by `comment-author` is updated: anyone may write the first line of the comment, so no one
 else's is overwritten. A pull request from a fork has a token that cannot write, and then the job
@@ -101,7 +129,7 @@ installs keylineage from `KEYLINEAGE_SOURCE`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `KEYLINEAGE_REF` | `0.2.1` | The release of keylineage to install, pinned. |
+| `KEYLINEAGE_REF` | `0.2.4` | The release of keylineage to install, pinned. |
 | `KEYLINEAGE_SOURCE` | `keylineage==${KEYLINEAGE_REF}` | What pip installs. |
 | `KEYLINEAGE_GITLAB_TOKEN` | unset | A project access token with the `api` scope, stored masked. It posts the note. Without it there is no note, and the comment is the job's artifact. |
 | `KEYLINEAGE_KINDS` | all three | The kinds to report. |
@@ -112,6 +140,23 @@ is updated only when its author is the token's own user, over every page of note
 
 **Status.** As for GitHub, the template is checked for syntax but has not been run on a GitLab
 runner yet.
+
+## Compliance and security exports
+
+For full-repository Code Scanning, DefectDojo, SIEM / OpenTelemetry pipelines, and SOC2 / ISO 27001 evidence packages:
+
+```sh
+# Full repository audit as SARIF 2.1.0, structured JSON, spreadsheet-safe CSV, or OTLP/JSON
+keylineage audit . --format sarif --out keylineage.sarif
+keylineage audit . --format json  --out audit-evidence.json
+keylineage audit . --format csv   --out audit-evidence.csv
+keylineage audit . --format otel  --out audit-otel.json
+
+# Rotation and dead-secret cleanup evidence from hash-verified plans and execution logs
+keylineage rotate evidence ./plans/ --since 2026-01-01 --until 2026-03-31 --format csv --out q1-rotations.csv
+keylineage clean  evidence ./plans/ --since 2026-01-01 --until 2026-03-31 --format json --out q1-cleanups.json
+keylineage rotate evidence ./plans/ --format otel --out rotations-otel.json
+```
 
 ## Security
 

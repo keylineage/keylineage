@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import contextlib
 import dataclasses
 import errno
 import hashlib
@@ -10,19 +12,22 @@ import json
 import os
 import posixpath
 import secrets
+import signal
 import stat
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 
 from . import (
     __version__,
     aws_probe,
     aws_reads,
+    azure_entra_probe,
     azure_probe,
     clean,
     copyfind,
+    evidence,
     gcp_probe,
     github_probe,
     naming,
@@ -30,6 +35,7 @@ from . import (
     probes,
     rendered,
     samekey,
+    sarif,
     settings,
     suggest,
     tools,
@@ -66,7 +72,7 @@ from .remote import fetch as remote_fetch
 from .remote import inventory
 from .remote.discover import discover
 from .report import explain, summary
-from .rotate import datadog, fanout, guard, http, kubernetes, recipes
+from .rotate import azure, datadog, fanout, guard, http, kubernetes, recipes
 from .rotate import plan as rotate_plan
 from .rotate import run as rotate_run
 from .scan import AVP_BACKENDS, scan, to_json, validate_jobs
@@ -74,8 +80,46 @@ from .ui import page as ui_page
 from .walk import Root
 
 INCOMPLETE = 3
+BROKEN_PIPE = 141
+WORKER_DIED = "a worker process ended abruptly (killed, or out of memory); run again, or with -j 1"
+AUDIT_FORMATS = ("text", "json", "sarif", "csv", "otel")
+EVIDENCE_FORMATS = ("json", "csv", "otel")
 
 MAX_GRAPH_BYTES = 256 * 1024 * 1024
+
+# The kinds of probe that take each option, by its name in the parsed arguments: any other kind is refused one.
+_ALL_ASKED = (
+    probe_module.KIND,
+    vault_probe.KIND,
+    github_probe.KIND,
+    aws_probe.KIND,
+    azure_probe.KIND,
+    azure_entra_probe.KIND,
+    gcp_probe.KIND,
+    aws_reads.KIND,
+)
+_PROBE_OPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "pause": ("--pause", _ALL_ASKED),
+    "workspace": ("--workspace", (probe_module.KIND,)),
+    "max_scopes": ("--max-scopes", (probe_module.KIND,)),
+    "server": ("--server", (vault_probe.KIND,)),
+    "mount": ("--mount", (vault_probe.KIND,)),
+    "metadata": ("--metadata", (vault_probe.KIND,)),
+    "max_requests": ("--max-requests", (vault_probe.KIND, github_probe.KIND)),
+    "host": ("--host", (github_probe.KIND,)),
+    "profile": ("--profile", (probe_module.KIND, aws_probe.KIND, aws_reads.KIND)),
+    "max_vaults": ("--max-vaults", (azure_probe.KIND,)),
+    "max_apps": ("--max-apps", (azure_entra_probe.KIND,)),
+    "region": ("--region", (aws_probe.KIND, aws_reads.KIND)),
+    "all_regions": ("--all-regions", (aws_probe.KIND, aws_reads.KIND)),
+    "days": ("--days", (aws_reads.KIND,)),
+    "max_events": ("--max-events", (aws_reads.KIND,)),
+    "log": ("--log", (vault_audit.KIND,)),
+    "project": ("--project", (gcp_probe.KIND,)),
+    "location": ("--location", (gcp_probe.KIND,)),
+    "repository": ("--repository", (github_probe.KIND,)),
+    "inventory": ("--inventory", (github_probe.KIND,)),
+}
 # Why a run's log cannot be opened, said plainly: what is at its place is not a file to append to.
 NOT_A_LOG = {
     errno.ELOOP: "it is a link, which is not followed",
@@ -161,9 +205,18 @@ def _load_graph(path: str, *, allow_projected: bool = True) -> dict:
         evidence = item.get("evidence", [])
         if not isinstance(evidence, list) or not all(isinstance(place, dict) for place in evidence):
             raise ValueError("the graph file's evidence is not as keylineage writes it")
-    records("gaps", ("kind", "node"))
+        if not all(isinstance(place.get("reader", ""), str) for place in evidence):
+            raise ValueError("the graph file's evidence is not as keylineage writes it")
+    gaps = records("gaps", ("kind", "node"))
+    if not all(
+        isinstance(gap.get("code") or [], list) and isinstance(gap.get("visibility", ""), str)
+        for gap in gaps
+    ):
+        raise ValueError("the graph file's gaps are not as keylineage writes them")
     for key in ("unresolved", "notes", "probes"):
         records(key, ())
+    if not all(isinstance(note.get("kind", ""), str) for note in document.get("notes", [])):
+        raise ValueError("the graph file's notes are not as keylineage writes them")
     if not isinstance(document.get("files", {}), dict):
         raise ValueError("the graph file's files are not as keylineage writes them")
     repositories = document.get("repositories", [])
@@ -174,6 +227,10 @@ def _load_graph(path: str, *, allow_projected: bool = True) -> dict:
     stated = document.get("stated", {})
     deploys = stated.get("deploys", []) if isinstance(stated, dict) else None
     if not isinstance(deploys, list) or not all(isinstance(pair, dict) for pair in deploys):
+        raise ValueError("the graph file's stated links are not as keylineage writes them")
+    same_key = stated.get("same_key") or {}
+    reads = same_key.get("reads") or [] if isinstance(same_key, dict) else None
+    if not isinstance(reads, list) or not all(isinstance(item, dict) for item in reads):
         raise ValueError("the graph file's stated links are not as keylineage writes them")
     return document
 
@@ -397,6 +454,7 @@ def _pr_check(args: argparse.Namespace) -> int:
                 [probes.load(path) for path in args.probe],
                 addresses=_addresses(args.address),
                 progress=progress,
+                output_format=args.format,
             )
         if args.out:
             with open_to_write(args.out) as handle:
@@ -408,12 +466,23 @@ def _pr_check(args: argparse.Namespace) -> int:
     return 1 if found else 0
 
 
+def _naming_policy(path: str | None) -> naming.Policy:
+    """Load `path`, or return the default naming policy and confirm it on stderr."""
+    if path is not None:
+        return naming.load_policy(path)
+    policy = naming.default_policy()
+    schema = policy.separator.join(s.upper() for s in policy.default_schema.segments)
+    optional = ", ".join(f"{policy.separator}{s.upper()}" for s in policy.default_schema.optional)
+    sys.stderr.write(f"keylineage: using default naming policy: {schema} (optional {optional})\n")
+    return policy
+
+
 def _naming(args: argparse.Namespace) -> int:
     """Check naming compliance, build a deterministic rename plan, or apply an approved plan."""
     if args.naming_command == "check":
-        policy = naming.load_policy(args.policy)
         with Progress(sys.stderr) as progress:
             if os.path.isdir(args.source):
+                policy = _naming_policy(args.policy)
                 loaded = [probes.load(path) for path in args.probe]
                 document = scan(
                     args.source,
@@ -432,6 +501,7 @@ def _naming(args: argparse.Namespace) -> int:
                     raise ValueError(ALREADY_MADE)
                 if args.exclude:
                     raise ValueError(NOT_LEFT_OUT)
+                policy = _naming_policy(args.policy)
                 progress.stage("reading the graph")
                 document = _load_graph(args.source)
                 words = None
@@ -446,7 +516,7 @@ def _naming(args: argparse.Namespace) -> int:
     if args.naming_command == "purgeable":
         if not os.path.isdir(args.root):
             raise ValueError(f"{args.root} is not a directory")
-        policy = naming.load_policy(args.policy)
+        policy = _naming_policy(args.policy)
         loaded = [probes.load(path) for path in args.probe]
         with Progress(sys.stderr) as progress:
             document = scan(
@@ -458,6 +528,9 @@ def _naming(args: argparse.Namespace) -> int:
                 _copies(args.copies),
                 progress=progress,
             )
+            if args.policy is None:
+                # As `plan --entries` without --policy: the providers the scan proves are declared, so a twin it moved to is one here.
+                policy = naming.derive_default_policy(document)
             progress.stage("finding what refers to each old entry")
             log = purge.purgeable(os.path.abspath(args.root), document, policy, args.credential)
         if args.out:
@@ -483,7 +556,7 @@ def _naming(args: argparse.Namespace) -> int:
                 raise ValueError(
                     "--end-state shows the projected end state and writes no plan: --entries, --credential, --mode, --scope and --out do not apply"
                 )
-            policy = naming.load_policy(args.policy)
+            policy = _naming_policy(args.policy)
             loaded = [probes.load(path) for path in args.probe]
             with Progress(sys.stderr) as progress:
                 projected = end_state.build_end_state(
@@ -500,9 +573,10 @@ def _naming(args: argparse.Namespace) -> int:
                     rewrite_default_reads=args.rewrite_default_reads,
                     rename_globals=args.rename_globals,
                     root_display=args.root,
-                    policy_display=args.policy,
+                    policy_display=args.policy or "",
                     probe_displays=args.probe,
                     copies_display=args.copies,
+                    derive_default=(args.policy is None),
                 )
             if args.graph_out:
                 with open_to_write(args.graph_out) as handle:
@@ -532,7 +606,7 @@ def _naming(args: argparse.Namespace) -> int:
             )
         mode = args.mode or "introduce"
         scope = args.scope or "all"
-        policy = naming.load_policy(args.policy)
+        policy = _naming_policy(args.policy)
         loaded = [probes.load(path) for path in args.probe]
         with Progress(sys.stderr) as progress:
             plan = (
@@ -547,6 +621,7 @@ def _naming(args: argparse.Namespace) -> int:
                     deploys=_deploys(args.deploys),
                     copies=_copies(args.copies),
                     progress=progress,
+                    derive_default=(args.policy is None),
                 )
                 if args.entries
                 else None
@@ -565,6 +640,7 @@ def _naming(args: argparse.Namespace) -> int:
                 progress=progress,
                 rewrite_default_reads=args.rewrite_default_reads,
                 rename_globals=args.rename_globals,
+                derive_default=(args.policy is None),
             )
         if args.out:
             with open_to_write(args.out) as handle:
@@ -602,18 +678,48 @@ def _load_plan(path: str) -> rotate_plan.Plan:
 def _aws_profile(args: argparse.Namespace) -> tuple[str, str]:
     """Determine the AWS profile for a probe and where it came from.
 
-    Resolves `--profile`, then `AWS_PROFILE`, then `default`, and always passes the
-    chosen profile explicitly to the `aws` CLI.
+    Resolves `--profile`, then `AWS_PROFILE`. With neither the profile is empty and the `aws` CLI is given none,
+    since a profile named explicitly makes it ignore credentials held in the environment.
     """
     if args.profile:
         return args.profile, "--profile"
     if os.environ.get("AWS_PROFILE"):
         return os.environ["AWS_PROFILE"], "AWS_PROFILE"
-    return "default", "default"
+    return "", "environment"
+
+
+def _own_options(args: argparse.Namespace) -> None:
+    """Refuse an option the kind of probe asked for does not take, as `rotate plan` does, before anything is asked."""
+    for dest, (flag, kinds) in _PROBE_OPTIONS.items():
+        if getattr(args, dest) != args.probe_defaults[dest] and args.what not in kinds:
+            raise ValueError(
+                f"{flag} is not an option of probe {args.what}; it is for {', '.join(kinds)}"
+            )
+    if args.all_regions and args.region:
+        raise ValueError("--region and --all-regions are two ways to name the regions: give one")
+    if args.what == vault_audit.KIND and args.log and _same_file(args.log, args.out):
+        raise ValueError(
+            "--out names the same file as --log: the record would overwrite the log it reads"
+        )
+
+
+def _same_file(first: str, second: str) -> bool:
+    """Whether two paths name one file (a link or a second name for it too); false when either is not there."""
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
 
 
 def _probe(args: argparse.Namespace) -> int:
     """Ask a store what it holds that this login can see, slowly, and write down every answer."""
+    _own_options(args)
+    if (
+        args.what != vault_audit.KIND
+    ):  # a log is read, not asked: and its record may be written over the log's name
+        _can_write(
+            args.out
+        )  # before the first request: a record that cannot be written is not worth asking for
     with Progress(sys.stderr) as progress:
         if args.what == vault_audit.KIND:  # a log is read: no tool is run
             progress.stage("reading the log")
@@ -626,23 +732,55 @@ def _probe(args: argparse.Namespace) -> int:
     return 0 if document["complete"] else INCOMPLETE
 
 
-def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str, ...]) -> None:
+def _can_write(path: str) -> None:
+    """Refuse a file that cannot be written as `open_to_write` would open it, without emptying it."""
+    descriptor = os.open(
+        path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), 0o644
+    )
+    os.close(descriptor)
+
+
+def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str, ...]) -> str:
     """Refuse an aws probe before its first aws command where this shell or the profile names an endpoint.
 
     The probe's aws goes to AWS's own endpoint (`http.aws_environment`): where its user names a stand-in, AWS itself
-    is not asked unawares (`http.aws_place_refusal`).
+    is not asked unawares (`http.aws_place_refusal`). A CA bundle refuses no probe, which sends and reads no value:
+    the line returned says the probe trusts one, for the summary; empty where it trusts none.
     """
-    if not aws_probe.PROFILE.fullmatch(profile) or profile.startswith("-"):
+    if profile and (not aws_probe.PROFILE.fullmatch(profile) or profile.startswith("-")):
         raise ValueError("profile must be a plain profile name")
 
+    missing = False
+
     def ask(asked: str, setting: str) -> tuple[int | None, str, str]:
+        nonlocal missing
         code, out, error = run_tool(http.aws_setting(asked, setting))
+        missing = (
+            missing or code in probe_module.NO_ANSWER[1:]
+        )  # aws is not there, or was not started
         first = next(iter(error.strip().splitlines()), "")
         return code, out.decode("utf-8", "replace").strip(), bounded(first) or f"exit code {code}"
 
-    refused = http.aws_place_refusal([profile], ask, os.environ, services)
-    if refused:
+    refused = http.aws_place_refusal([profile], ask, os.environ, services, values=False)
+    # No aws command runs where aws is missing: the probe says so itself, in its record, as every other tool's does.
+    if refused and not missing:
         raise ValueError(refused)
+    if refused:
+        return ""
+    if os.environ.get(http.AWS_CA):
+        given = f"the CA bundle in {http.AWS_CA}"
+    else:
+        setting, _ = http.AWS_CA_SETTING
+        code, said, _ = ask(profile, setting)
+        # A question with no plain answer names no CA here: it refuses nothing, and no line is written.
+        if code != 0 or not said:
+            return ""
+        which = f"the aws profile {profile}" if profile else "the aws profile this shell selects"
+        given = f"the CA bundle {which} names ({setting})"
+    return (
+        f"note: aws trusted {given}, as behind a proxy that intercepts TLS: whoever holds that CA "
+        "could read what this probe lists, and change it. No value was sent or read.\n"
+    )
 
 
 def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict, str]:
@@ -654,7 +792,7 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
     if args.what == aws_reads.KIND:
         pause = aws_reads.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         profile, chosen = _aws_profile(args)
-        _aws_place(profile, run_tool, ("CLOUDTRAIL", "EC2", "STS"))
+        trusted = _aws_place(profile, run_tool, ("CLOUDTRAIL", "EC2", "STS"))
         regions = aws_probe.enabled_regions(profile, run_tool) if args.all_regions else args.region
         if not regions:
             raise ValueError(
@@ -670,7 +808,7 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
             args.max_events,
             pause,
         ) | {"profile_from": chosen}
-        shown = aws_reads.summary(document)
+        shown = aws_reads.summary(document) + trusted
     elif args.what == vault_audit.KIND:
         if not args.log:
             raise ValueError("vault-audit reads the log a file audit device wrote: give --log FILE")
@@ -694,6 +832,12 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
         pause = azure_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         document = azure_probe.probe_azure(run_tool, now, time.sleep, pause, args.max_vaults)
         shown = azure_probe.summary(document)
+    elif args.what == azure_entra_probe.KIND:
+        pause = azure_entra_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
+        document = azure_entra_probe.probe_azure_entra(
+            run_tool, now, time.sleep, pause, args.max_apps
+        )
+        shown = azure_entra_probe.summary(document)
     elif args.what == gcp_probe.KIND:
         pause = gcp_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         document = gcp_probe.probe_gcp(
@@ -703,12 +847,12 @@ def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict,
     elif args.what == aws_probe.KIND:
         pause = aws_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         profile, chosen = _aws_profile(args)
-        _aws_place(profile, run_tool, ("EC2", "SECRETS_MANAGER", "SSM", "STS"))
+        trusted = _aws_place(profile, run_tool, ("EC2", "SECRETS_MANAGER", "SSM", "STS"))
         regions = aws_probe.enabled_regions(profile, run_tool) if args.all_regions else args.region
         document = aws_probe.probe_aws(profile, regions, run_tool, now, time.sleep, pause) | {
             "profile_from": chosen
         }
-        shown = aws_probe.summary(document)
+        shown = aws_probe.summary(document) + trusted
     elif args.what == github_probe.KIND:
         pause = github_probe.DEFAULT_PAUSE_SECONDS if args.pause is None else args.pause
         bound = (
@@ -817,6 +961,13 @@ def _scan(
     for path in [root] if isinstance(root, str) else [item.path for item in root]:
         if not os.path.isdir(path):
             raise ValueError(f"{path} is not a directory")
+    written = getattr(args, "json", "")
+    if written and written != "-":
+        for path in [*given["probe"], given["copies"]]:
+            if path and _same_file(path, written):
+                raise ValueError(
+                    f"--json names the same file as an input, {bounded(path)}: the graph would overwrite it"
+                )
     renders = [rendered.load(stated) for stated in given["rendered"]]
     found = [probes.load(path) for path in given["probe"]]
     return scan(
@@ -1449,7 +1600,27 @@ def _write_whole(files: list[tuple[str, str]]) -> None:
 
 
 def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
-    """Make a rotation plan, check it, or run it once its hash is approved."""
+    """Make a rotation plan, check it, run it once its hash is approved, or export compliance evidence."""
+    if args.rotate_command == "evidence":
+        doc = evidence.collect_plan_evidence(
+            args.source,
+            category="cleanup" if cleanup else "rotation",
+            since=args.since,
+            until=args.until,
+            include_checks=args.include_checks,
+        )
+        if args.format == "csv":
+            exported = evidence.evidence_csv(doc)
+        elif args.format == "otel":
+            exported = evidence.evidence_otel(doc)
+        else:
+            exported = evidence.evidence_json(doc)
+        if args.out:
+            with open_to_write(args.out) as handle:
+                handle.write(exported)
+        else:
+            sys.stdout.write(exported)
+        return 0
     if args.rotate_command == "plan" and args.recipe != datadog.RECIPE:
         given = [
             option
@@ -1462,6 +1633,18 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
         ]
         if given:
             raise ValueError(f"{given[0]} is {datadog.RECIPE}'s: {args.recipe} takes no {given[0]}")
+    if args.rotate_command == "plan" and args.recipe != azure.APP:
+        given = [
+            option
+            for option, value in (
+                ("--azure-tenant", args.azure_tenant),
+                ("--azure-cloud", args.azure_cloud),
+                ("--check-permissions", args.check_permissions),
+            )
+            if value
+        ]
+        if given:
+            raise ValueError(f"{given[0]} is {azure.APP}'s: {args.recipe} takes no {given[0]}")
     if args.rotate_command == "plan" and args.recipe == kubernetes.RECIPE:
         return _kubernetes_sync(args)
     if args.rotate_command == "plan":
@@ -1602,26 +1785,74 @@ def _rotate(args: argparse.Namespace, cleanup: bool = False) -> int:
     # Where the plan sends each value it makes or copies: what a person approving a plan handed to them reads.
     for where in rotate_plan.destinations(plan):
         sys.stderr.write(f"keylineage: writes the value to: {_NOT_SHOWN.sub(' ', where)}\n")
-    with logged as handle:
-        with Progress(sys.stderr) as progress:
-            results = rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress)
+    results: list[rotate_run.StepResult] = []
+    with logged as handle, _as_interrupt():
+        try:
+            with Progress(sys.stderr) as progress:
+                rotate_run.execute(plan, reads_only, rotate_run.run_pipeline, progress, results)
+            interrupted = False
+        except BaseException as stopped:
+            # A run cut short, or ended by an error nobody caught, still leaves a line for each step that finished.
+            interrupted = isinstance(stopped, KeyboardInterrupt)
+            if not interrupted:
+                handle.write(_log_of(plan, results, reads_only))
+                raise
         sys.stdout.write(rotate_run.render(plan, results))
-        handle.write(
-            rotate_run.log_lines(
-                plan,
-                results,
-                reads_only,
-                datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                secrets.token_hex(8),
-            )
+        handle.write(_log_of(plan, results, reads_only))
+    if interrupted:
+        sys.stderr.write(
+            f"keylineage: interrupted: the steps that finished are shown and logged to {log}; "
+            "the step that was running may have changed something: check before running again\n"
         )
+        return 130
     sys.stderr.write(f"keylineage: logged to {log}\n")
     return 0 if rotate_run.succeeded(results, reads_only) else 1
+
+
+def _log_of(plan: rotate_plan.Plan, results: list[rotate_run.StepResult], reads_only: bool) -> str:
+    """The log lines of the steps that ended, stamped now, with an id of this run."""
+    return rotate_run.log_lines(
+        plan,
+        results,
+        reads_only,
+        datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        secrets.token_hex(8),
+    )
+
+
+@contextlib.contextmanager
+def _as_interrupt() -> Iterator[None]:
+    """For a run, a hangup or a termination is an interrupt, so that the run's log and report are still written."""
+
+    def stop(number: int, frame: object) -> None:
+        raise KeyboardInterrupt
+
+    before = {}
+    try:
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            before[number] = signal.signal(number, stop)
+    except ValueError:  # not the main thread: signals are not ours to take
+        pass
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 def _view(args: argparse.Namespace, document: dict) -> str | None:
     """What a command makes of a graph, as text; None when `explain` finds no such node."""
     if args.command == "audit":
+        if args.format == "sarif":
+            return sarif.dumps(
+                sarif.audit_sarif(document, args.repository, args.include_non_secrets)
+            )
+        if args.format == "json":
+            return evidence.audit_json(document, args.repository, args.include_non_secrets)
+        if args.format == "csv":
+            return evidence.audit_csv(document, args.repository, args.include_non_secrets)
+        if args.format == "otel":
+            return evidence.audit_otel(document, args.repository, args.include_non_secrets)
         return audit(document, args.repository, args.include_non_secrets)
     if args.command == "who-uses":
         entry = whouses.resolve(document, args.entry)
@@ -1630,8 +1861,53 @@ def _view(args: argparse.Namespace, document: dict) -> str | None:
         return markdown(document, args.title)
     if args.command == "ui":
         loaded_policy = naming.load_policy(args.policy) if args.policy else None
-        return ui_page(document, args.title, loaded_policy, args.policy or "naming.toml")
+        base_document = _load_graph(args.diff) if args.diff else None
+        return ui_page(
+            document,
+            args.title,
+            loaded_policy,
+            args.policy or "naming.toml",
+            base=base_document,
+        )
     return explain(document, args.name)
+
+
+def _add_evidence_parser(subparsers: argparse._SubParsersAction, help_text: str) -> None:
+    """Attach the shared `evidence` subcommand parser to `rotate` and `clean`."""
+    ev_parser = subparsers.add_parser("evidence", help=help_text)
+    ev_parser.add_argument(
+        "source",
+        help="a plan JSON file, or a directory containing plan JSON files and their .log files",
+    )
+    ev_parser.add_argument(
+        "--format",
+        default="json",
+        choices=EVIDENCE_FORMATS,
+        help="output format: structured JSON, compliance CSV, or OpenTelemetry OTLP/JSON (default: %(default)s)",
+    )
+    ev_parser.add_argument(
+        "--out",
+        default="",
+        metavar="FILE",
+        help="write the evidence export to FILE instead of printing it",
+    )
+    ev_parser.add_argument(
+        "--since",
+        default="",
+        metavar="DATE",
+        help="only include runs executed on or after this date (YYYY-MM-DD)",
+    )
+    ev_parser.add_argument(
+        "--until",
+        default="",
+        metavar="DATE",
+        help="only include runs executed on or before this date (YYYY-MM-DD)",
+    )
+    ev_parser.add_argument(
+        "--include-checks",
+        action="store_true",
+        help="include dry-run check executions alongside apply runs",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1832,7 +2108,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="a kind of finding to report; may be repeated (default: all three)",
     )
     check_parser.add_argument(
-        "--out", default="", metavar="FILE", help="also write the comment to FILE"
+        "--format",
+        default="markdown",
+        choices=prcheck.FORMATS,
+        help="output format: markdown PR comment, SARIF 2.1.0 for GitHub Code Scanning, or structured JSON (default: %(default)s)",
+    )
+    check_parser.add_argument(
+        "--out", default="", metavar="FILE", help="also write the output to FILE"
     )
     check_parser.add_argument(
         "--probe",
@@ -1865,6 +2147,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-non-secrets",
         action="store_true",
         help="include non-secret config entries stored in secret stores in normal audit sections",
+    )
+    audit_parser.add_argument(
+        "--format",
+        default="text",
+        choices=AUDIT_FORMATS,
+        help="output format: human text, structured JSON, SARIF 2.1.0, compliance CSV, or OpenTelemetry OTLP/JSON (default: %(default)s)",
+    )
+    audit_parser.add_argument(
+        "--out",
+        default="",
+        metavar="FILE",
+        help="write the output to FILE instead of printing it",
     )
     audit_parser.add_argument(
         "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
@@ -2020,6 +2314,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="treat this store entry or environment name as non-secret configuration; may be repeated",
     )
     ui_parser.add_argument(
+        "--diff",
+        default="",
+        metavar="BASE",
+        help="an earlier graph saved by `scan --json` to diff against `source` and overlay changes in the page (e.g. `keylineage ui --diff base.json head.json --out diff.html`)",
+    )
+    ui_parser.add_argument(
         "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
     )
     for with_jobs in (
@@ -2044,13 +2344,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     naming_commands = naming_parser.add_subparsers(dest="naming_command", required=True)
     naming_check = naming_commands.add_parser(
-        "check", help="check env-var names against naming.toml; changes nothing"
+        "check",
+        help="check env-var names against a naming policy (or the default); changes nothing",
     )
     naming_check.add_argument(
         "source", help="a directory to scan, or a graph saved by `scan --json`"
     )
     naming_check.add_argument(
-        "--policy", required=True, metavar="FILE", help="naming policy (TOML)"
+        "--policy",
+        default=None,
+        metavar="FILE",
+        help="naming policy (TOML); uses the default policy if not given",
     )
     naming_check.add_argument(
         "--repository", default="", metavar="NAME", help="only this one repository"
@@ -2091,7 +2395,12 @@ def build_parser() -> argparse.ArgumentParser:
         "plan", help="build a deterministic, hash-approved rename plan; changes nothing"
     )
     naming_plan.add_argument("root", help="the directory to scan and plan edits for")
-    naming_plan.add_argument("--policy", required=True, metavar="FILE", help="naming policy (TOML)")
+    naming_plan.add_argument(
+        "--policy",
+        default=None,
+        metavar="FILE",
+        help="naming policy (TOML); uses the default policy if not given",
+    )
     naming_plan.add_argument(
         "--name",
         action="append",
@@ -2168,7 +2477,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     naming_purgeable.add_argument("root", help="the directory to scan")
     naming_purgeable.add_argument(
-        "--policy", required=True, metavar="FILE", help="naming policy (TOML)"
+        "--policy",
+        default=None,
+        metavar="FILE",
+        help="naming policy (TOML); uses the default policy if not given",
     )
     naming_purgeable.add_argument("--copies", required=True, metavar="FILE", help=HELP_COPIES)
     naming_purgeable.add_argument(
@@ -2269,6 +2581,7 @@ def build_parser() -> argparse.ArgumentParser:
             github_probe.KIND,
             aws_probe.KIND,
             azure_probe.KIND,
+            azure_entra_probe.KIND,
             gcp_probe.KIND,
             vault_audit.KIND,
             aws_reads.KIND,
@@ -2326,13 +2639,19 @@ def build_parser() -> argparse.ArgumentParser:
     probe_parser.add_argument(
         "--profile",
         default=None,
-        help="aws: the profile of the aws tool to ask with (default: AWS_PROFILE, else default); databricks: the profile in ~/.databrickscfg that names the workspace (default: the tool's default profile)",
+        help="aws: the profile of the aws tool to ask with (default: AWS_PROFILE, else none, so the tool's own credentials apply); databricks: the profile in ~/.databrickscfg that names the workspace (default: the tool's default profile)",
     )
     probe_parser.add_argument(
         "--max-vaults",
         type=int,
         default=azure_probe.DEFAULT_MAX_VAULTS,
         help="azure: stop asking after this many vaults",
+    )
+    probe_parser.add_argument(
+        "--max-apps",
+        type=int,
+        default=azure_entra_probe.DEFAULT_MAX_APPS,
+        help="azure-entra: stop asking after this many Entra applications",
     )
     probe_parser.add_argument(
         "--region",
@@ -2355,7 +2674,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-events",
         type=int,
         default=aws_reads.DEFAULT_MAX_EVENTS,
-        help="aws-secret-reads: stop reading a region's events after this many",
+        help="aws-secret-reads: stop reading a region's events after this many (the aws tool has 60 seconds for a region, about 50 events a page: a busier region needs a lower number)",
     )
     probe_parser.add_argument(
         "--log",
@@ -2385,6 +2704,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="FILE",
         help="github: every repository of this host in an inventory `keylineage repos fetch` wrote",
+    )
+    probe_parser.set_defaults(
+        probe_defaults={dest: probe_parser.get_default(dest) for dest in _PROBE_OPTIONS}
     )
 
     clean_parser = commands.add_parser(
@@ -2467,6 +2789,10 @@ def build_parser() -> argparse.ArgumentParser:
                 metavar="HASH",
                 help="the plan hash that `clean plan` printed",
             )
+    _add_evidence_parser(
+        clean_commands,
+        "export structured JSON, CSV, or OpenTelemetry compliance evidence from dead-secret cleanup plans and logs",
+    )
     rotate_parser = commands.add_parser(
         "rotate", help="plan, check and run the replacement of a credential"
     )
@@ -2538,6 +2864,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="azure-storage-key, azure-ai-key: key1 or key2, the one consumers have today",
     )
     plan_parser.add_argument("--app-id", default="", help="azure-app-secret: the application's id")
+    plan_parser.add_argument(
+        "--azure-tenant",
+        default="",
+        metavar="TENANT_ID",
+        help="azure-app-secret: pin the Entra tenant id (a GUID) checked before any change",
+    )
+    plan_parser.add_argument(
+        "--azure-cloud",
+        default="",
+        metavar="CLOUD",
+        help="azure-app-secret: pin the Azure CLI cloud name (AzureCloud, AzureUSGovernment, AzureChinaCloud, AzureGermanCloud) checked before any change",
+    )
+    plan_parser.add_argument(
+        "--check-permissions",
+        action="store_true",
+        help="azure-app-secret: verify Entra application and service principal readability in Microsoft Graph during check and before apply",
+    )
     plan_parser.add_argument(
         "--project",
         default="",
@@ -2703,6 +3046,10 @@ def build_parser() -> argparse.ArgumentParser:
     apply_parser.add_argument(
         "--approve", required=True, metavar="HASH", help="the plan hash that `rotate plan` printed"
     )
+    _add_evidence_parser(
+        rotate_commands,
+        "export structured JSON, CSV, or OpenTelemetry compliance evidence from rotation plans and logs",
+    )
 
     return parser
 
@@ -2714,8 +3061,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         argv: Optional argument sequence; defaults to `sys.argv[1:]`.
 
     Returns:
-        Process exit code (`0` on success, `INCOMPLETE` for partial probes, non-zero on error).
+        Process exit code (`0` on success, `INCOMPLETE` for partial probes, non-zero on error). A closed
+        standard-output pipe (`keylineage ... | head`) ends quietly with `141`, as a process killed by SIGPIPE does.
     """
+    try:
+        code = _main(argv)
+        sys.stdout.flush()
+        return code
+    except BrokenPipeError:
+        # Point stdout at the null device so the flush at interpreter exit cannot fail again (exit 120).
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return BROKEN_PIPE
+
+
+def _main(argv: Sequence[str] | None) -> int:
     args = build_parser().parse_args(argv)
     try:
         validate_jobs(getattr(args, "jobs", None))
@@ -2810,17 +3169,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             made = _view(args, document)
             # What is printed for a person names a render by the file given on this run. A page or a chart is kept and
             # passed on: it names no file of this run, and is the same bytes as one made from the saved graph.
-            if made is not None and args.command not in ("ui", "diagram"):
+            if (
+                made is not None
+                and args.command not in ("ui", "diagram")
+                and not (args.command == "audit" and args.format != "text")
+            ):
                 made = rendered.shown(made, renders)
         if made is None:
             sys.stderr.write(f"keylineage: no node id contains {args.name!r}\n")
             return 1
-        if args.command in ("diagram", "ui") and args.out:
+        if args.command in ("audit", "diagram", "ui") and args.out:
             with open_to_write(args.out) as handle:
                 handle.write(made)
         else:
             sys.stdout.write(made)
         return 0
+    except BrokenPipeError:
+        raise
+    except concurrent.futures.BrokenExecutor:
+        sys.stderr.write(f"keylineage: {WORKER_DIED}\n")
+        return 1
     except (OSError, ValueError, remote_api.RemoteError) as err:
         sys.stderr.write(f"keylineage: {err}\n")
         return 1

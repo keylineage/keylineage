@@ -15,7 +15,7 @@ the client's key to the operation it names, and a route of ours that makes the c
   import starts at the package of the file that makes it: "One leading dot means the current
   package where the module making the import exists. Two dots means up one package level." An
   absolute import is searched for on `sys.path`, which no file states: so it is looked for under
-  each folder above the importing file, nearest first, and failing that anywhere in the
+  each folder above the importing file, and failing that anywhere in the
   repository, and it is resolved only where one module answers. `from package import name`
   takes an attribute of the package, and otherwise its submodule: "check if the imported module
   has an attribute by that name; if not, attempt to import a submodule with that name".
@@ -44,9 +44,10 @@ object, `import package.module` with no `as`, and CommonJS `module.exports`.
 from __future__ import annotations
 
 import posixpath
+import re
 from collections import defaultdict
 
-from . import sinks
+from . import entra, providers, sinks
 from .model import (
     ClientMade,
     ClientUse,
@@ -56,6 +57,7 @@ from .model import (
     HeaderHelperMade,
     IrBinding,
     IrSource,
+    Node,
     SessionCallForm,
     SessionKey,
     SessionMade,
@@ -63,6 +65,7 @@ from .model import (
     SinkCall,
     Unresolved,
     attrs,
+    azure_scope,
     bounded,
     file_node,
 )
@@ -102,7 +105,7 @@ class _Tree:
         self.files: dict[str, set[str]] = defaultdict(set)
         self.folders: dict[str, set[str]] = defaultdict(
             set
-        )  # each folder that holds a file read, at any depth
+        )  # each folder that holds a Python file, at any depth
         # By repository and a module's last name: each place a Python module of that name is, with no extension.
         self.modules_named: dict[tuple[str, str], set[str]] = defaultdict(set)
         for repository, rel in facts.file_words:
@@ -110,7 +113,7 @@ class _Tree:
             folder = posixpath.dirname(rel)
             if rel.endswith(".py") and posixpath.basename(rel) != "__init__.py":
                 self.modules_named[(repository, posixpath.basename(rel)[:-3])].add(rel[:-3])
-            while folder and folder not in self.folders[repository]:
+            while rel.endswith(".py") and folder and folder not in self.folders[repository]:
                 self.folders[repository].add(folder)
                 self.modules_named[(repository, posixpath.basename(folder))].add(folder)
                 folder = posixpath.dirname(folder)
@@ -139,15 +142,19 @@ class _Tree:
                     return []  # above the tree: no file of it
                 folder = posixpath.dirname(folder)
             return [posixpath.join(folder, path) if path else folder]
-        # Under each folder above the importing file, nearest first: what `sys.path` most often holds. Only the
-        # repository's own files are looked among, so a folder above the repository holds none of them.
+        # Under each folder above the importing file: what `sys.path` may hold, which no file states (the folder
+        # of a script, or the one `python -m` is run from). Where more than one answers, it is not one module. Only
+        # the repository's own files are looked among, so a folder above the repository holds none of them.
+        above = []
         while True:
             found = posixpath.join(folder, path)
             if self.is_module(repository, found):
-                return [found]
+                above.append(found)
             if not folder:
                 break
             folder = posixpath.dirname(folder)
+        if above:
+            return above
         # Nowhere above the file: each module of that name in the repository, a file or a folder.
         named = self.modules_named.get((repository, posixpath.basename(path)), ())
         return sorted(found for found in named if found.endswith(f"/{path}"))
@@ -163,7 +170,8 @@ class _Tree:
         self, repository: str, path: str, name: str, call: tuple[str, ...], hops: int
     ) -> Found | str | None:
         """What a name imported from a Python module is: a client the module makes, one it hands on, or one a submodule makes."""
-        for file in (f"{path}.py", f"{path}/__init__.py"):
+        # A package is found before a module file of its name.
+        for file in (f"{path}/__init__.py", f"{path}.py"):
             made = self.made.get((repository, file), {})
             if name in made:
                 return made[name], call
@@ -172,8 +180,9 @@ class _Tree:
             for module, other in self.facts.handed_on.get((repository, file), {}).get(name, ()):
                 return self.find(repository, file, "python", module, other, call, hops - 1)
         # Not an attribute of the module: its submodule of that name, as the import statement tries next.
-        sub = self.made.get((repository, f"{path}/{name}.py"), {}) | self.made.get(
-            (repository, f"{path}/{name}/__init__.py"), {}
+        inner = posixpath.join(path, name)
+        sub = self.made.get((repository, f"{inner}.py"), {}) | self.made.get(
+            (repository, f"{inner}/__init__.py"), {}
         )
         return (sub[call[0]], call[1:]) if name and call and call[0] in sub else None
 
@@ -292,23 +301,48 @@ def _join(facts: Facts, use: ClientUse, client: ClientMade, call: tuple[str, ...
     """One call, made on a client another file makes: each key the client was given goes to the operation the call names."""
     reader_key, reader_route = READERS[use.language]
     named = ".".join(call)
-    target = operation(client.provider, named)
-    for key, how, reader, written in client.keys:
-        said = f"{how}=<{written}>).{named}" if written else f"{how}.{named}"
-        facts.edge(
-            Edge(key, facts.node(target), "sent-to", "", attrs(through=how, made_in=client.file)),
-            Evidence(use.file, use.line, reader, bounded(said)),
-        )
-        shown = bounded(f"{client.provider} {named}")
-        facts.edge(
-            Edge(target.id, facts.node(provider(client.provider)), "on"),
-            Evidence(use.file, use.line, reader_key, shown),
-        )
-        for served, via in use.routes:
+    sink_label = client.host_name or client.provider
+    part_of = host(client.host_name) if client.host_name else provider(client.provider)
+    targets: list[tuple[Node, str, str]] = []
+    if client.provider == "azure-entra" and use.scopes:
+        for raw_scope in use.scopes:
+            if parsed := entra.parse_scope(raw_scope):
+                scope_str, resource, scope_host = parsed
+                targets.append(
+                    (azure_scope(scope_str, resource, scope_host), scope_host, scope_str)
+                )
+    if not targets:
+        targets.append((operation(sink_label, named), "", ""))
+    for target, scope_host, scope_str in targets:
+        for key, how, reader, written in client.keys:
+            said = f"{how}=<{written}>).{named}" if written else f"{how}.{named}"
             facts.edge(
-                Edge(facts.node(served), target.id, "calls", "", attrs(how=via, key=key)),
-                Evidence(use.file, use.line, reader_route, shown),
+                Edge(
+                    key, facts.node(target), "sent-to", "", attrs(through=how, made_in=client.file)
+                ),
+                Evidence(use.file, use.line, reader, bounded(said)),
             )
+            shown = bounded(f"{sink_label} {scope_str or named}")
+            facts.edge(
+                Edge(target.id, facts.node(part_of), "on"),
+                Evidence(use.file, use.line, reader_key, shown),
+            )
+            if scope_host:
+                facts.edge(
+                    Edge(
+                        target.id,
+                        facts.node(host(scope_host)),
+                        "allows",
+                        "",
+                        attrs(scope=scope_str),
+                    ),
+                    Evidence(use.file, use.line, reader_key, bounded(scope_str)),
+                )
+            for served, via in use.routes:
+                facts.edge(
+                    Edge(facts.node(served), target.id, "calls", "", attrs(how=via, key=key)),
+                    Evidence(use.file, use.line, reader_route, shown),
+                )
 
 
 def resolve(facts: Facts) -> None:
@@ -338,6 +372,7 @@ def resolve(facts: Facts) -> None:
     _resolve_sessions(facts, tree)
     _resolve_header_helpers(facts, tree)
     _resolve_ir(facts, tree)
+    _resolve_generic_sdk_calls(facts, tree)
 
 
 def _session_use_key(use: SessionUse) -> tuple[object, ...]:
@@ -919,7 +954,9 @@ class _FixpointSolver:
                 if self.taint_hop[src_key] + step > MAX_HOPS:
                     error = error or TOO_FAR
                 else:
-                    found.update(self.taint[src_key])
+                    # A computed source (`os.getenv(<not a name>)`) names no node: it is no key sent,
+                    # and the call is left to say what it is given is computed.
+                    found.update(s for s in self.taint[src_key] if s.kind != "computed")
         return sorted(found), error
 
     def _emit_to_target(
@@ -995,7 +1032,9 @@ class _FixpointSolver:
                     keys.append((how, item))
             elif err:
                 errors.append((err, f"{how}=...)"))
-            elif arg.dynamic or any(s.kind == "computed" for s in arg.sources):
+            else:
+                # A sink argument always holds a source, a reference or a dynamic part (the readers emit no other):
+                # with no source found and no error, the key is computed or comes from further away.
                 errors.append(
                     ("the key passed here is computed or comes from further away", f"{how}=...)")
                 )
@@ -1096,16 +1135,19 @@ class _FixpointSolver:
                     continue
                 op_name = _format_operation(sink.operation_style, mc.subscripts, mc.chain)
                 used_sinks.add(sc_key)
-                target_node = operation(sink.provider, op_name)
-                prov_node = provider(sink.provider)
-                shown = f"{sink.provider} {op_name}"
+                sink_label = sc_found.host_name or sink.provider
+                part_of_node = (
+                    host(sc_found.host_name) if sc_found.host_name else provider(sink.provider)
+                )
+                target_node = operation(sink_label, op_name)
+                shown = f"{sink_label} {op_name}"
                 for how, src in resolved_keys.get(sc_key, ()):
                     self._emit_to_target(
                         mc.file,
                         mc.line,
                         mc.language,
                         target_node,
-                        prov_node,
+                        part_of_node,
                         shown,
                         how,
                         src,
@@ -1123,15 +1165,16 @@ class _FixpointSolver:
                 )
             if sc_key in used_sinks and sink.operation_style != "none":
                 continue
-            prov_node = provider(sink.provider)
+            sink_node = host(sc.host_name) if sc.host_name else provider(sink.provider)
+            sink_label = sc.host_name or sink.provider
             for how, src in resolved_keys.get(sc_key, ()):
                 self._emit_to_target(
                     sc.file,
                     sc.line,
                     sc.language,
-                    prov_node,
+                    sink_node,
                     None,
-                    sink.provider,
+                    sink_label,
                     how,
                     src,
                     sc.file,
@@ -1179,6 +1222,38 @@ class _FixpointSolver:
                 self.facts.unresolved.add(
                     Unresolved(hr.file, hr.line, reader_key, err, bounded(f"{hr.how}=...)"))
                 )
+
+
+def _resolve_generic_sdk_calls(facts: Facts, tree: _Tree) -> None:
+    """Resolve candidate uncataloged third-party SDK calls, skipping any local repository modules."""
+    for call in sorted(set(facts.generic_sdk_calls)):
+        if tree.modules(call.repository, call.file, call.module):
+            continue
+        if call.package != call.module and tree.modules(call.repository, call.file, call.package):
+            continue
+        slug = providers.package_provider(call.package) or re.sub(
+            r"[^a-z0-9-]+", "-", call.package.lower()
+        ).strip("-")
+        if not slug or not re.fullmatch(r"[a-z0-9-]+", slug):
+            continue
+        reader_key, reader_route = READERS[call.language]
+        target = host(call.host_name) if call.host_name else provider(slug)
+        shown = bounded(call.host_name or slug)
+        facts.edge(
+            Edge(call.key_id, facts.node(target), "sent-to", "", attrs(through=bounded(call.how))),
+            Evidence(call.file, call.line, reader_key, bounded(f"{call.how}=<{call.written}>)")),
+        )
+        for served, via in call.routes:
+            facts.edge(
+                Edge(
+                    facts.node(served),
+                    target.id,
+                    "calls",
+                    "",
+                    attrs(how=via, key=call.key_id),
+                ),
+                Evidence(call.file, call.line, reader_route, shown),
+            )
 
 
 def _resolve_ir(facts: Facts, tree: _Tree) -> None:

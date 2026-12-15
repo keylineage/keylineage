@@ -120,6 +120,9 @@ RULES: dict[str, Rules] = {
     "az": Rules(
         commands={
             ("account", "show"): _command(_AZ_LIST),
+            ("cloud", "show"): _command(_AZ_LIST),
+            ("ad", "app", "show"): _command(f"--id {_AZ_LIST}"),
+            ("ad", "sp", "show"): _command(f"--id {_AZ_LIST}"),
             ("ad", "app", "credential", "list"): _command(f"--id {_AZ_LIST}"),
             ("ad", "app", "credential", "reset"): _command(
                 f"--id --display-name --years {_AZ_LIST}", "--append"

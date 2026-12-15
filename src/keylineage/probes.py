@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
-from . import aws_probe, aws_reads, azure_probe, gcp_probe, github_probe, vault_audit, vault_probe
+from . import (
+    aws_probe,
+    aws_reads,
+    azure_entra_probe,
+    azure_probe,
+    gcp_probe,
+    github_probe,
+    vault_audit,
+    vault_probe,
+)
 from . import probe as databricks_probe
 from .model import MARKER_KEY, read_json
 
@@ -12,6 +21,7 @@ LOADERS = {
     github_probe.KIND: github_probe.load,
     aws_probe.KIND: aws_probe.load,
     azure_probe.KIND: azure_probe.load,
+    azure_entra_probe.KIND: azure_entra_probe.load,
     gcp_probe.KIND: gcp_probe.load,
     vault_audit.KIND: vault_audit.load,
     aws_reads.KIND: aws_reads.load,

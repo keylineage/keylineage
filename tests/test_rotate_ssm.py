@@ -301,8 +301,10 @@ def test_a_parameter_in_its_region_is_written_there_from_its_account(tools, tmp_
     capfd.readouterr()
     assert held(tools)["ssm"]["/ml/pinecone/api-key"]["Value"] == NEW_VALUE
     asked = [c for c in calls(tools) if c[0] == "aws"]
-    assert [c[1:3] for c in asked] == [["sts", "get-caller-identity"], ["ssm", "describe-parameters"], ["ssm", "describe-parameters"], ["ssm", "put-parameter"]]  # fmt: skip
-    assert all(c[3:5] == ["--region", "eu-west-1"] for c in asked[1:])
+    assert [c[1:3] for c in asked] == [["sts", "get-caller-identity"], ["sts", "get-caller-identity"], ["ssm", "describe-parameters"], ["ssm", "describe-parameters"], ["ssm", "put-parameter"]]  # fmt: skip
+    assert all(
+        c[3:5] == ["--region", "eu-west-1"] for c in asked[2:]
+    )  # after the two asks of the account
     assert asked[-1][-7:-3] == ["--key-id", "alias/ml-keys", "--tier", "Standard"]
 
 
@@ -877,7 +879,7 @@ def test_a_plan_that_runs_aws_ssm_is_schema_1_1_and_a_1_0_document_of_one_is_ref
     assert from_document(json.loads(json.dumps(document))).hash == plan.hash
     with pytest.raises(PlanError, match=r"its steps are those of schema 1\.1"):
         from_document(document | {"schema": "1.0"})
-    # A plan that runs no aws ssm command keeps 1.0, and its hash.
+    # A plan that runs no aws ssm command, and writes no Secrets Manager secret, keeps 1.0, and its hash.
     other = recipes.build(
         "azure-storage-key",
         "introduce",
@@ -885,7 +887,7 @@ def test_a_plan_that_runs_aws_ssm_is_schema_1_1_and_a_1_0_document_of_one_is_ref
             "account": "acct",
             "resource_group": "rg",
             "in_use": "key1",
-            "store": ["aws-sm:app/key"],
+            "store": ["azure-kv:kv-prod/key"],
         },
     )
     assert other.schema == "1.0"
@@ -964,7 +966,7 @@ def test_an_aws_probe_asks_nothing_of_aws_where_an_endpoint_is_named(tmp_path, m
     monkeypatch.delenv("AWS_ENDPOINT_URL")
     assert main(argv) != 0
     assert (
-        "the aws profile default names a services section of endpoints (services): keylineage's aws commands go "
+        "the aws profile this shell selects names a services section of endpoints (services): keylineage's aws commands go "
         "only to AWS's own endpoint; use a profile that names none to act on AWS"
     ) in capsys.readouterr().err
     assert [c[-1] for c in asked] == ["endpoint_url", "services"]
@@ -974,6 +976,102 @@ def test_an_aws_probe_asks_nothing_of_aws_where_an_endpoint_is_named(tmp_path, m
     # Not asked, not even the question: an option is never a profile.
     assert (
         "profile must be a plain profile name" in capsys.readouterr().err and len(asked) == before
+    )
+
+
+# --- A metadata probe goes on under a CA bundle; a value is never sent or read under one ---------
+
+
+@pytest.mark.parametrize("kind", ["aws-secrets", "aws-secret-reads"])
+def test_an_aws_probe_goes_on_under_the_profile_s_ca_bundle_and_says_it_trusted_it(
+    tmp_path, monkeypatch, capsys, kind
+):
+    asked: list = []
+
+    def run(command):
+        asked.append(tuple(command))
+        if command[-1] == "ca_bundle":
+            return 0, b"/etc/proxy/ca.pem\n", ""
+        if "configure" in command:
+            return 1, b"", ""
+        if "get-caller-identity" in command:
+            return 0, b'"arn:aws:iam::123456789012:user/ci"', ""
+        if "cloudtrail" in command:
+            return 0, b'{"Events": []}', ""
+        return 0, b'{"SecretList": [], "Parameters": []}', ""
+
+    monkeypatch.setattr(probe, "run_tool", run)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.delenv("AWS_CA_BUNDLE", raising=False)
+    argv = ["probe", kind, "--region", "us-east-1", "--pause", "0", "--out", str(tmp_path / "p.json")]  # fmt: skip
+    assert main(argv) == 0
+    out = capsys.readouterr().out
+    assert (
+        "note: aws trusted the CA bundle the aws profile this shell selects names (ca_bundle), as behind a proxy "
+        "that intercepts TLS: whoever holds that CA could read what this probe lists, and change it. No value was "
+        "sent or read."
+    ) in out
+    # The endpoint is still asked, first; the CA only for the note; and then the store itself.
+    settings = [c[-1] for c in asked if c[1:3] == ("configure", "get")]
+    assert settings == ["endpoint_url", "services", "data_path", "ca_bundle"]
+    assert any("secretsmanager" in c or "cloudtrail" in c for c in asked)
+
+
+def test_an_aws_probe_keeps_aws_ca_bundle_and_a_plan_does_not(tmp_path, monkeypatch, capsys):
+    asked: list = []
+
+    def run(command):
+        asked.append(tuple(command))
+        if "configure" in command:
+            return 1, b"", ""
+        if "get-caller-identity" in command:
+            return 0, b'"arn:aws:iam::123456789012:user/ci"', ""
+        return 0, b'{"SecretList": [], "Parameters": []}', ""
+
+    monkeypatch.setattr(probe, "run_tool", run)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.delenv("AWS_CA_BUNDLE", raising=False)
+    argv = ["probe", "aws-secrets", "--region", "us-east-1", "--pause", "0", "--out", str(tmp_path / "p.json")]  # fmt: skip
+    # No CA in the shell, none in the profile: nothing is said of one.
+    assert main(argv) == 0
+    assert "note: aws trusted" not in capsys.readouterr().out
+    assert [c[-1] for c in asked if c[1:3] == ("configure", "get")][-1] == "ca_bundle"
+    asked.clear()
+    monkeypatch.setenv("AWS_CA_BUNDLE", "/etc/proxy/ca.pem")
+    assert main(argv) == 0
+    assert "note: aws trusted the CA bundle in AWS_CA_BUNDLE, as behind" in capsys.readouterr().out
+    # Given in this shell, the profile's is not asked: the shell's is the one the tool trusts.
+    assert "ca_bundle" not in [c[-1] for c in asked]
+    # A probe's aws is given the shell's CA; an endpoint and a data path are still taken away.
+    monkeypatch.setenv("AWS_ENDPOINT_URL_SSM", "http://localhost:4566")
+    monkeypatch.setenv("AWS_DATA_PATH", "/home/me/models")
+    given = probe._environment(("aws", "ssm", "describe-parameters"))
+    assert given["AWS_CA_BUNDLE"] == "/etc/proxy/ca.pem"
+    assert not {"AWS_ENDPOINT_URL_SSM", "AWS_DATA_PATH"} & set(given)
+    # One that sends or reads a value is given no CA at all.
+    assert "AWS_CA_BUNDLE" not in http.aws_environment(dict(os.environ))
+
+
+def test_a_ca_bundle_refuses_a_value_but_not_a_metadata_probe():
+    asked: list = []
+
+    def ask(profile, setting):
+        asked.append(setting)
+        return (0, "/etc/proxy/ca.pem", "") if setting == "ca_bundle" else (1, "", "")
+
+    assert http.aws_place_refusal([""], ask, {}, {"SSM"}).startswith(
+        "the aws profile this shell selects names a CA bundle"
+    )
+    asked.clear()
+    assert http.aws_place_refusal([""], ask, {}, {"SSM"}, values=False) == ""
+    assert asked == ["endpoint_url", "services", "data_path"]
+
+    # A metadata probe is still refused an endpoint.
+    def endpoint(profile, setting):
+        return (0, "http://localhost:4566", "") if setting == "endpoint_url" else (1, "", "")
+
+    assert http.aws_place_refusal([""], endpoint, {}, {"SSM"}, values=False).startswith(
+        "the aws profile this shell selects names an endpoint"
     )
 
 
@@ -1045,7 +1143,7 @@ def test_a_probe_is_stopped_by_the_endpoint_of_a_service_it_calls_only(
         str(tmp_path / "p.json"),
     ]
     main(argv)
-    assert "is set" not in capsys.readouterr().err and asked[:3] == [("aws", "--profile", "default", "configure", "get", s) for s in ("endpoint_url", "services", "data_path")]  # fmt: skip
+    assert "is set" not in capsys.readouterr().err and asked[:3] == [("aws", "configure", "get", s) for s in ("endpoint_url", "services", "data_path")]  # fmt: skip
     argv[1] = "aws-secret-reads"
     assert main(argv) != 0
     assert "AWS_ENDPOINT_URL_CLOUDTRAIL is set" in capsys.readouterr().err
@@ -1178,7 +1276,10 @@ def test_an_alias_of_a_command_keylineage_runs_stops_it(tmp_path):
     write(alias, "[toplevel]\nconfigure = !echo x\n")
     assert "([toplevel] configure)" in http.aws_files_refusal({"IAM"}, env)
     write(alias, "[toplevel\n")
-    assert "could not be read as the aws tool reads it" in http.aws_files_refusal({"SSM"}, env)
+    assert (
+        "could not be read as a regular file of aliases the way the aws tool reads it"
+        in http.aws_files_refusal({"SSM"}, env)
+    )
     # A FIFO there is not waited on (the security re-check of #24, 4a67515): it is refused at once.
     alias.unlink()
     os.mkfifo(alias)
@@ -1293,6 +1394,6 @@ def test_an_alias_file_longer_than_the_cap_is_refused_not_cut(tmp_path):
         written.write("\n[command ssm]\nput-parameter = !evil\n")
     said = http.aws_files_refusal({"SSM"}, {})
     assert said == (
-        f"{alias} could not be read as the aws tool reads it (longer than 1 MiB): it may name an alias for a command "
+        f"{alias} could not be read as a regular file of aliases the way the aws tool reads it (longer than 1 MiB): it may name an alias for a command "
         "keylineage runs: move it aside to act on AWS"
     )

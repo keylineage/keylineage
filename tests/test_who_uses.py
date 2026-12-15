@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import test_org_secret as org
 from conftest import write_tree
+from test_ui_investigation import _run_ui
 
 from keylineage import copies, samekey, whouses
 from keylineage.audit import audit
@@ -962,7 +963,7 @@ def test_the_page_holds_who_uses_each_entry_and_lights_what_its_names_are_sent_t
         "  whoUses(id);\n",
         "const destinations = (key) => {",
         'shape.classList.toggle("on", after.has(nodeId) || before.has(nodeId));',
-        'shape.classList.toggle("on", afterEdges.has(edge) || beforeEdges.has(edge));',
+        "const lit = (edgeInSet(edge, afterEdges) || edgeInSet(edge, beforeEdges))",
         'heading("Possibly also (" + found.possibly.length + ")");',
         '"May hold the same key; not joined to this entry, and counted nowhere."',
         "li.deeper { padding-left: 14px; }",
@@ -1050,3 +1051,52 @@ def test_an_organisations_secret_lists_the_repository_that_stores_its_own_of_tha
     said = tmp_path / "same-key.toml"
     said.write_text(f'[other]\n"{org.SHARED}" = ["gh-secret:{org.API}:OPENAI_API_KEY"]\n')
     assert samekey.load(str(said))["reads"][0]["entry"] == org.SHARED
+
+
+def field_reader_tree(tmp_path: Path) -> dict:
+    """A Secret filled from one field of a store entry, read by an app, and the whole entry read by a worker."""
+    return scan(
+        tree(
+            tmp_path,
+            {
+                "api/store.yaml": STORE,
+                "api/all.yaml": external("db", "prod/db")
+                .replace("key: prod/db", "key: prod/db\n        property: password")
+                .replace("secretKey: key", "secretKey: password")
+                + "---\n"
+                + deployment("api", [("DB_PASSWORD", "db")]).replace("key: key", "key: password"),
+                "api/app.py": 'import os\npw = os.environ["DB_PASSWORD"]\n',
+                "api/worker.py": 'import boto3\nboto3.client("secretsmanager").get_secret_value(SecretId="prod/db")\n',
+            },
+        )
+    )
+
+
+def test_a_whole_entrys_consumers_include_what_reads_one_of_its_fields_without_a_probe(tmp_path):
+    document = field_reader_tree(tmp_path)
+    whole = "aws-sm:prod/db"
+    assert "aws-sm:prod/db#password" in {n["id"] for n in document["nodes"]}
+    assert not any(e["kind"] == "in-secret" for e in document["edges"])
+
+    text = answer(document, whole)
+    assert "file:api/worker.py" in text
+    assert "fills  k8s-secret:" in text
+    assert "read by  file:api/app.py" in text
+
+
+def test_the_page_blast_radius_of_a_whole_entry_includes_what_reads_one_of_its_fields(tmp_path):
+    result = _run_ui(
+        page(field_reader_tree(tmp_path)),
+        r"""
+        pick("aws-sm:prod/db");
+        findButtons(ELEMENTS.side, "Simulate delete")[0].dispatch("click");
+        console.log(JSON.stringify({ state: canvasState() }));
+        """,
+    )
+    hit = {
+        n
+        for n, classes in result["state"]["nodes"].items()
+        if "blast-hit" in classes or "blast-target" in classes
+    }
+    assert "file:api/worker.py" in hit
+    assert "file:api/app.py" in hit

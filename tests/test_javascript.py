@@ -500,9 +500,9 @@ def test_every_known_client_sends_the_key_it_is_given_to_its_provider(
 
 
 def test_the_table_of_clients_holds_what_the_tests_take_it_to_hold():
-    assert len(CLIENTS) == 45 and len(CLIENT_CASES) == 67
+    assert len(CLIENTS) == 48 and len(CLIENT_CASES) == 71
     assert {name for name, _, _ in CLIENTS.values()} == {
-        "anthropic", "azure-openai", "cohere", "github", "google-genai", "groq", "huggingface", "langsmith", "mistral",
+        "anthropic", "azure-entra", "azure-openai", "cohere", "github", "google-genai", "groq", "huggingface", "langsmith", "mistral",
         "openai", "pinecone", "resend", "sendgrid", "slack", "snowflake", "stripe", "supabase", "twilio",
     }  # fmt: skip
     assert all(options or position is not None for _, options, position in CLIENTS.values())
@@ -2780,6 +2780,20 @@ def test_a_header_made_by_adding_is_looked_through_as_far_as_the_bound(tmp_path)
     ]
 
 
+def test_a_header_built_from_two_reads_records_both(tmp_path):
+    document = scanned(
+        tmp_path,
+        "fetch('https://api.example.com/a', { headers: { 'X-Api-Key': `${process.env.KEY_ID}:${process.env.KEY_SECRET}` } });\n"
+        "fetch('https://api.example.com/b', { headers: { Authorization: 'Basic ' + process.env.BASIC_USER + ':' + process.env.BASIC_PASS } });\n",
+    )
+    assert sent(document) == [
+        ("env:.:BASIC_PASS", "endpoint:GET:api.example.com/b"),
+        ("env:.:BASIC_USER", "endpoint:GET:api.example.com/b"),
+        ("env:.:KEY_ID", "endpoint:GET:api.example.com/a"),
+        ("env:.:KEY_SECRET", "endpoint:GET:api.example.com/a"),
+    ]
+
+
 def test_a_url_made_by_adding_is_read_as_far_as_the_bound(tmp_path):
     def call(operands: int) -> str:
         added = " + ".join(['"https://api.example.com"', *['"/a"'] * (operands - 1)])
@@ -3553,3 +3567,131 @@ def test_a_private_folder_of_next_serves_nothing():
         and next_path("app/api/_internal/x/route.ts", ".") is None
     )
     assert next_path("app/api/under_score/route.ts", ".") == "/api/under_score"
+
+
+def test_azure_entra_js_scopes_authority_and_downstream_client(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        import { ClientSecretCredential } from "@azure/identity";
+        import { SecretClient } from "@azure/keyvault-secrets";
+        import { ConfidentialClientApplication } from "@azure/msal-node";
+
+        const cred = new ClientSecretCredential(
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+            process.env.AZURE_CLIENT_SECRET,
+            { authorityHost: "https://login.microsoftonline.us" }
+        );
+        cred.getToken("https://graph.microsoft.com/.default");
+        const kv = new SecretClient("https://prod-kv.vault.azure.net", cred);
+
+        const cca = new ConfidentialClientApplication({
+            auth: {
+                clientId: "33333333-3333-3333-3333-333333333333",
+                clientSecret: process.env.MSAL_CLIENT_SECRET,
+            }
+        });
+        cca.acquireTokenByClientCredential({ scopes: ["https://management.azure.com/.default"] });
+        """,
+    )
+    sent_pairs = set(sent(document))
+    assert ("env:.:AZURE_CLIENT_SECRET", "host:login.microsoftonline.us") in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "entra-app:22222222-2222-2222-2222-222222222222",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://graph.microsoft.com/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://prod-kv.vault.azure.net/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:MSAL_CLIENT_SECRET",
+        "azure-scope:https://management.azure.com/.default",
+    ) in sent_pairs
+
+
+def test_azure_entra_js_token_provider_default_cred_and_crossfile(tmp_path):
+    files = {
+        "creds.ts": """
+        import { ClientSecretCredential, EnvironmentCredential, getBearerTokenProvider } from "@azure/identity";
+        import { SecretClient } from "@azure/keyvault-secrets";
+        import { ConfidentialClientApplication } from "@azure/msal-node";
+        import { AzureOpenAI } from "openai";
+
+        const SCOPE = "https://graph.microsoft.com/.default";
+        export const cred = new ClientSecretCredential(
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+            process.env.AZURE_CLIENT_SECRET,
+            { authorityHost: "not-a-url" }
+        );
+        cred.getToken(SCOPE);
+        cred.getToken("api://44444444-4444-4444-4444-444444444444/.default");
+        cred.getToken("not a valid scope");
+        cred.getToken(123);
+        cred.getToken();
+        cred.getToken({});
+        cred.getToken(unknownScope);
+        const tokenProvider = getBearerTokenProvider(cred, "https://cognitiveservices.azure.com/.default", "bad scope");
+        getBearerTokenProvider(unknownCred, "https://graph.microsoft.com/.default");
+        const oa = new AzureOpenAI({
+            endpoint: "https://my-aoai.openai.azure.com",
+            azureADTokenProvider: tokenProvider,
+        });
+        const oaNoEp = new AzureOpenAI({ azureADTokenProvider: tokenProvider });
+        const kvBad = new SecretClient("not_a_host!", cred);
+        const kvNone = new SecretClient();
+        const kvOther = new SecretClient("https://x.vault.azure.net", unknownCred);
+        const envCred = new EnvironmentCredential({ clientId: "55555555-5555-5555-5555-555555555555" });
+        envCred.getToken("https://management.azure.com/.default");
+        const envBadCid = new EnvironmentCredential({ clientId: "not-a-guid" });
+        const ccaNoAuth = new ConfidentialClientApplication({ auth: unknownAuth });
+        """,
+        "worker.ts": """
+        import { cred } from "./creds";
+        cred.getToken("https://vault.azure.net/.default");
+        cred.otherMethod();
+        """,
+    }
+    document = scan(write_tree(tmp_path, files))
+    sent_pairs = set(sent(document))
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://cognitiveservices.azure.com/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://my-aoai.openai.azure.com/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:https://vault.azure.net/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "azure-scope:api://44444444-4444-4444-4444-444444444444/.default",
+    ) in sent_pairs
+    assert (
+        "env:.:AZURE_CLIENT_SECRET",
+        "entra-app:55555555-5555-5555-5555-555555555555",
+    ) in sent_pairs
+
+
+def test_a_credential_written_into_a_url_path_never_reaches_an_endpoint_id(tmp_path: Path):
+    # Planted, fake values shaped as keys: the endpoint keeps its shape, each value put as `{}`.
+    document = scanned(
+        tmp_path,
+        'fetch("https://api.example.com/bot123456789:AAPLANTEDPLANTEDPLANTEDPLANTED0000/sendMessage?token=zz", { headers: { "X-Api-Key": process.env.URL_HDR_KEY } });\n'
+        'fetch("https://user:PLANTEDpass0rd@api.example.com/v1/tokens/ghp_PLANTEDPLANTEDPLANTEDPLANTED0001", { headers: { "X-Api-Key": process.env.GH_HDR_KEY } });\n',
+    )
+    assert sent(document) == [
+        ("env:.:GH_HDR_KEY", "endpoint:GET:api.example.com/v1/tokens/{}"),
+        ("env:.:URL_HDR_KEY", "endpoint:GET:api.example.com/{}/sendMessage"),
+    ]
+    for planted in ("AAPLANTED", "ghp_PLANTED", "PLANTEDpass"):
+        assert planted not in to_json(document)

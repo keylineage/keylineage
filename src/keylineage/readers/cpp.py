@@ -53,7 +53,7 @@ from ..model import (
     file_node,
 )
 from .javascript import MIN_STACK_BYTES, STACK_BYTES_PER_INPUT_BYTE, _on_own_stack
-from .python import _ENV_NAME, _place, endpoint, env, is_key_header
+from .python import _ENV_NAME, _place, endpoint, env, host, is_key_header
 from .shell import _writes_key
 from .written import _AWS_ID, _SM_ARN_WHOLE, _SSM_NAME, KV_NAME, KV_VAULT_URL
 
@@ -292,6 +292,17 @@ def _walk(root: Syntax, stop: frozenset[str] = frozenset()) -> list[Syntax]:
                 if child.type not in stop
             )
     return found
+
+
+def _too_deep(root: Syntax) -> bool:
+    """Whether `_walk` stops short of a node under `root`: something sits below `MAX_DEPTH`."""
+    work: list[tuple[Syntax, int]] = [(root, 0)]
+    while work:
+        node, depth = work.pop()
+        if depth >= MAX_DEPTH and node.named_children:
+            return True
+        work.extend((child, depth + 1) for child in node.named_children)
+    return False
 
 
 def _env_reads(f: _File, nodes: list[Syntax]) -> int:
@@ -708,6 +719,10 @@ def _curl(f: _File, function: _Function) -> None:
                 ),
                 Evidence(f.rel, line, READER_KEY, bounded(f"curl {how} <{name}> {shown}")),
             )
+        f.facts.edge(
+            Edge(f.facts.node(target), f.facts.node(host(place[0])), "on"),
+            Evidence(f.rel, line, READER_KEY, bounded(shown)),
+        )
 
 
 # --- a file --------------------------------------------------------------------------------------------------------
@@ -768,6 +783,14 @@ def _named_in_text(root: Syntax, data: bytes) -> int:
 def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
     root = _parsed(rel, data)
     f = _File(rel, repository, facts, root)
+    if _too_deep(root):
+        facts.notes.add(
+            Note(
+                rel,
+                "cpp-partly-parsed",
+                f"nested deeper than {MAX_DEPTH} levels; what is below that was not read",
+            )
+        )
     calls = _env_reads(f, _walk(root))
     named = _named_in_text(root, data) if root.has_error else calls
     if named > calls:

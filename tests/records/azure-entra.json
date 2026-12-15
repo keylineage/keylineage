@@ -1,0 +1,105 @@
+{
+ "$keylineage": "probe",
+ "apps": [
+  {
+   "app_id": "11111111-2222-3333-4444-555555555555",
+   "app_roles": {
+    "asked_at": "2026-12-09T18:30:02Z",
+    "command": [
+     "az",
+     "rest",
+     "--method",
+     "GET",
+     "--url",
+     "https://graph.microsoft.com/v1.0/servicePrincipals/22222222-3333-4444-5555-666666666666/appRoleAssignments",
+     "--query",
+     "value[].{appRoleId:appRoleId,resourceDisplayName:resourceDisplayName,resourceId:resourceId}",
+     "--output",
+     "json"
+    ],
+    "entries": [
+     {
+      "app_role_id": "df021288-bdef-4463-88db-98f22de89214",
+      "resource_display_name": "Microsoft Graph",
+      "resource_id": "00000003-0000-0000-c000-000000000000"
+     }
+    ],
+    "exit_code": 0,
+    "outcome": "listed",
+    "said": ""
+   },
+   "credentials": [
+    {
+     "display_name": "prod-secret",
+     "expires": "2027-01-01T00:00:00Z",
+     "key_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    }
+   ],
+   "display_name": "billing-api",
+   "object_id": "33333333-4444-5555-6666-777777777777",
+   "rbac": {
+    "asked_at": "2026-12-09T18:30:03Z",
+    "command": [
+     "az",
+     "role",
+     "assignment",
+     "list",
+     "--assignee",
+     "22222222-3333-4444-5555-666666666666",
+     "--all",
+     "--query",
+     "[].{roleDefinitionName:roleDefinitionName,scope:scope}",
+     "--output",
+     "json"
+    ],
+    "entries": [
+     {
+      "role": "Key Vault Secrets User",
+      "scope": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/prod-rg/providers/Microsoft.KeyVault/vaults/prod-kv"
+     }
+    ],
+    "exit_code": 0,
+    "outcome": "listed",
+    "said": ""
+   },
+   "required_resource_access": [
+    {
+     "id": "df021288-bdef-4463-88db-98f22de89214",
+     "resource_app_id": "00000003-0000-0000-c000-000000000000",
+     "type": "Role"
+    }
+   ],
+   "sign_in_audience": "AzureADMyOrg",
+   "sp_id": "22222222-3333-4444-5555-666666666666"
+  }
+ ],
+ "apps_listing": {
+  "asked_at": "2026-12-09T18:30:01Z",
+  "command": [
+   "az",
+   "ad",
+   "app",
+   "list",
+   "--all",
+   "--query",
+   "[].{appId:appId,id:id,displayName:displayName,signInAudience:signInAudience,passwordCredentials:passwordCredentials[].{keyId:keyId,displayName:displayName,endDateTime:endDateTime},requiredResourceAccess:requiredResourceAccess[].{resourceAppId:resourceAppId,resourceAccess:resourceAccess[].{id:id,type:type}}}",
+   "--output",
+   "json"
+  ],
+  "exit_code": 0,
+  "outcome": "listed",
+  "said": ""
+ },
+ "as": "operator@example.com",
+ "cloud": "AzureCloud",
+ "complete": true,
+ "finished_at": "2026-12-09T18:30:04Z",
+ "graph_host": "graph.microsoft.com",
+ "kind": "azure-entra",
+ "pause_seconds": 0.0,
+ "problems": [],
+ "schema": "1.0",
+ "started_at": "2026-12-09T18:30:00Z",
+ "subscription": "00000000-0000-0000-0000-000000000000",
+ "tenant": "44444444-5555-6666-7777-888888888888"
+}

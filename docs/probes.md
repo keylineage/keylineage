@@ -32,6 +32,7 @@ below.
 | `aws-secrets` | AWS Secrets Manager and SSM Parameter Store | `aws` | `secretsmanager:ListSecrets`, `ssm:DescribeParameters`; `ec2:DescribeRegions` with `--all-regions` | one request a second; `--region` or the profile's region |
 | `aws-secret-reads` | AWS CloudTrail (which secrets were read, and by whom) | `aws` | `cloudtrail:LookupEvents`, `sts:GetCallerIdentity` | at most 90 days; `--max-events` per region |
 | `azure-keyvault` | Azure Key Vault | `az` | list on each vault's secrets, for the vaults you want listed; a vault it cannot list is "not visible" | one request a second; `--max-vaults` (200 by default) |
+| `azure-entra` | Microsoft Entra ID applications, API permissions, and Azure RBAC assignments | `az` | `Application.Read.All` (Graph) and `Reader` on the subscription's RBAC assignments | one request a second; `--max-apps` (100 by default); reads metadata and expiry only, never secret hints or values |
 | `gcp-secrets` | Google Secret Manager | `gcloud` | `secretmanager.secrets.list`; `resourcemanager.projects.get` is optional | one request a second; `--location` for regional secrets |
 | `vault-kv` | HashiCorp Vault KV | `vault` | list on the KV paths; read on metadata with `--metadata` | 2,000 requests (default); 32 folders deep |
 | `vault-audit` | Vault's file audit log | a file you give it | none: Vault is not asked | reads `--log FILE` only |
@@ -43,7 +44,10 @@ A few specifics:
 - **AWS.** The probe asks `sts get-caller-identity` first, so the record says whom it asked as. It
   takes secrets scheduled for deletion too, so a reference to one is a broken reference. AWS
   records "the date that the secret was last accessed" and omits it if the secret was never
-  retrieved; the audit shows that beside each dead candidate.
+  retrieved; the audit shows that beside each dead candidate. Behind a proxy that intercepts TLS,
+  give aws the proxy's CA as usual (`AWS_CA_BUNDLE` or the profile's `ca_bundle`): the probe runs
+  under it, and its summary says so. A rotation does not: see "Behind a proxy that intercepts TLS"
+  in [Configuration](configuration.md).
 - **Google.** A secret's name may carry the project's number where a reference writes its id. A
   project number is learned from the listing when it can be; when it cannot, a reference the
   listing may hold is "not probed", never "not in store".
@@ -56,13 +60,17 @@ A few specifics:
   not store is "not visible", never "missing". `keylineage` never asks for more scopes; if you want
   the organization's secrets, run `gh auth refresh -s admin:org` yourself.
 - **Databricks.** Each workspace is a profile in `~/.databrickscfg`; pick one with `--profile`. A
-  scope the login cannot read is recorded as "not visible". Databricks scopes have no tags, so no
-  copy of a credential can be recorded there automatically.
+  scope the login cannot read is recorded as "not visible". Databricks does not tell scope names or
+  key names apart by case, so neither does the join: `ML-Scope/API-Key` in the code is the
+  `ml-scope/api-key` the workspace lists. Databricks scopes have no tags, so no copy of a credential
+  can be recorded there automatically.
 
 ## Examples
 
+An option that belongs to another kind of probe is refused, not ignored: `--region` on `gcp-secrets` (which takes `--location`) is an error, and so is `--region` together with `--all-regions`.
+
 ```sh
-# AWS: the profile in AWS_PROFILE, else default; its region, or several
+# AWS: the profile in AWS_PROFILE, else none (the tool's own credentials, those in the environment too); its region, or several
 keylineage probe aws-secrets --profile prod --region us-east-1 --region eu-west-1 --out aws.json
 keylineage probe aws-secrets --all-regions --out aws.json
 

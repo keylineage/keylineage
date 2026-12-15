@@ -333,6 +333,10 @@ def test_rust_uses_of_every_shape_and_calls_that_are_no_reads(tmp_path):
         "BRACED",
         "SELF",
     }
+    assert any(
+        n["kind"] == "rust-partly-parsed" and "nested deeper" in n["detail"]
+        for n in document["notes"]
+    )
 
 
 def test_go_calls_with_no_name_an_import_list_with_a_comment_and_deep_nesting(tmp_path):
@@ -342,6 +346,7 @@ def test_go_calls_with_no_name_an_import_list_with_a_comment_and_deep_nesting(tm
     assert reads(document, "go.env-read") == [] and [u["line"] for u in document["unresolved"]] == [
         8
     ]
+    assert [(n["kind"], n["file"]) for n in document["notes"]] == [("go-partly-parsed", "main.go")]
 
 
 # --- A Rust client's key --------------------------------------------------------------------------

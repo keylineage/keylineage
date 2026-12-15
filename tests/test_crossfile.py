@@ -177,6 +177,12 @@ PYTHON = [
         "app/clients.py",
     ),
     (
+        "a module beside a file at the root",
+        "chat.py",
+        "from . import clients\nclients." + CALL,
+        "clients.py",
+    ),
+    (
         "a module of a package, in full",
         "app/chat.py",
         "from app import clients\nclients." + CALL,
@@ -1099,3 +1105,151 @@ def test_a_pattern_with_more_than_one_star_is_not_kept():
     tsconfig.read("p/tsconfig.json", text, facts)
 
     assert facts.module_paths == {}
+
+
+def test_crossfile_entra_credential_propagates_token_scopes_and_handles_api_scopes(tmp_path):
+    files = {
+        "app/creds.py": (
+            "import os\n"
+            "from azure.identity import ClientSecretCredential\n"
+            "cred = ClientSecretCredential('t', 'c', os.environ['AZURE_CLIENT_SECRET'])\n"
+        ),
+        "app/worker.py": (
+            "from .creds import cred\n"
+            "cred.get_token('https://graph.microsoft.com/.default')\n"
+            "cred.get_token('api://11111111-1111-1111-1111-111111111111/.default')\n"
+        ),
+    }
+    document = scan(write_tree(tmp_path, files))
+    dsts = {e["dst"] for e in edges(document, "sent-to") if "made_in" in e["attrs"]}
+    assert "azure-scope:https://graph.microsoft.com/.default" in dsts
+    assert "azure-scope:api://11111111-1111-1111-1111-111111111111/.default" in dsts
+    allow_edges = {(e["src"], e["dst"]) for e in document["edges"] if e["kind"] == "allows"}
+    assert (
+        "azure-scope:https://graph.microsoft.com/.default",
+        "host:graph.microsoft.com",
+    ) in allow_edges
+
+    # Invalid scope string in ClientUse falls back cleanly to generic operation.
+    facts = Facts()
+    use_obj = crossfile.ClientUse(
+        ".",
+        "app/worker.py",
+        2,
+        "python",
+        ".creds",
+        "cred",
+        ("get_token",),
+        scopes=("",),
+    )
+    client_obj = crossfile.ClientMade(
+        ".",
+        "app/creds.py",
+        "cred",
+        "azure-entra",
+        (
+            (
+                "env:.:AZURE_CLIENT_SECRET",
+                "ClientSecretCredential(client_secret",
+                "python.key-sent",
+                "",
+            ),
+        ),
+    )
+    crossfile._join(facts, use_obj, client_obj, ("get_token",))
+    assert any(e.dst == "operation:azure-entra:get_token" for e in facts.edges)
+
+
+@pytest.mark.parametrize("credential", ["NOT_THERE", "config.MISSING", "DB_PASSWORD"])
+def test_a_key_of_a_non_direct_sink_that_no_import_resolves_is_unresolved(tmp_path, credential):
+    files = {
+        "app/config.py": "DB_PASSWORD = make_password()\n",
+        "app/main.py": (
+            "import redis\nfrom app import config\nfrom app.config import DB_PASSWORD\n\n"
+            f"redis.Redis(password={credential})\n"
+        ),
+    }
+    document = scan(write_tree(tmp_path, files))
+
+    assert [(u["file"], u["reason"]) for u in document["unresolved"]] == [
+        ("app/main.py", "the key passed here is computed or comes from further away")
+    ]
+
+
+def test_a_package_is_imported_in_place_of_a_module_file_of_its_name(tmp_path):
+    files = {
+        "app/clients.py": CLIENTS_PY,
+        "app/clients/__init__.py": CLIENTS_PY,
+        "app/chat.py": "from app.clients import client\n" + CALL,
+    }
+
+    use(tmp_path, files, "app/chat.py", 2, "app/clients/__init__.py")
+
+
+def test_a_name_that_two_folders_above_the_file_answer_to_joins_nothing(tmp_path):
+    files = {
+        "clients.py": CLIENTS_PY,
+        "app/api/clients.py": CLIENTS_PY,
+        "app/api/routes.py": "from clients import client\n" + CALL,
+    }
+    document = scan(write_tree(tmp_path, files))
+
+    assert [told for _, _, _, told in sent(document) if "made_in" in told] == []
+
+
+def test_a_folder_of_another_language_named_like_the_sdk_does_not_shadow_it(tmp_path):
+    files = {
+        "src/app.py": 'import os\n\nimport hubspot\n\nhubspot.Client.create(access_token=os.environ["HUBSPOT_TOKEN"])\n',
+        "web/integrations/hubspot/index.ts": "export const x = 1;\n",
+    }
+    document = scan(write_tree(tmp_path, files))
+    assert [e["src"] for e in edges(document, "sent-to", "provider:hubspot")] == [
+        "env:.:HUBSPOT_TOKEN"
+    ]
+
+
+def test_a_key_read_under_a_computed_name_reaches_nothing_from_an_empty_source(tmp_path):
+    """A read whose name is computed is a gap where it is read, never a `sent-to` from no node (found by the damaged-sample property)."""
+    files = {
+        "lib/keys.py": 'import os\nk = os.getenv("{{X")\nok = os.environ["GOOD_KEY"]\n',
+        "app.py": (
+            "import os, requests\n"
+            "from lib.keys import k, ok\n"
+            'here = os.getenv("{{Y")\n'
+            'requests.post("https://a.example.com/k", headers={"X-API-Key": k})\n'
+            'requests.post("https://a.example.com/ok", headers={"X-API-Key": ok})\n'
+            'requests.post("https://a.example.com/here", headers={"X-API-Key": here})\n'
+        ),
+    }
+    document = scan(write_tree(tmp_path, files))
+
+    assert all(edge["src"] and edge["dst"] for edge in document["edges"])
+    assert [(e["src"], e["dst"]) for e in edges(document, "sent-to")] == [
+        ("env:.:GOOD_KEY", "endpoint:POST:a.example.com/ok")
+    ]
+    assert ("app.py", 4, "requests.post(headers[X-API-Key]=...)") in [
+        (u["file"], u["line"], u["text"]) for u in document["unresolved"]
+    ]
+
+
+def test_a_key_held_in_a_variable_read_under_a_computed_name_starts_no_edge(tmp_path):
+    # `os.getenv` given a name that is not one is a computed read: it names no node, so the key the
+    # call sends is unresolved, not sent from an id that is not a node.
+    root = write_tree(
+        tmp_path,
+        {
+            "app.py": (
+                "import os\n\nimport requests\n\n"
+                'key = os.getenv("{{BAD_KEY")\n\n\n'
+                "def send() -> None:\n"
+                '    requests.post("https://api.example.com/runs", headers={"X-API-Key": key}, timeout=10)\n'
+            )
+        },
+    )
+    graph = scan(root)
+    ids = {node["id"] for node in graph["nodes"]}
+    assert all(edge["src"] in ids and edge["dst"] in ids for edge in graph["edges"])
+    assert not [edge for edge in graph["edges"] if edge["kind"] == "sent-to"]
+    assert ("app.py", 9, "the key passed here is computed or comes from further away") in {
+        (item["file"], item["line"], item["reason"]) for item in graph["unresolved"]
+    }

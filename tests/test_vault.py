@@ -1309,6 +1309,21 @@ def test_the_probe_command_writes_its_record_and_a_scan_joins_it(state, tmp_path
     } in graph["notes"]
 
 
+def test_an_out_that_cannot_be_written_is_refused_before_the_first_request(state, tmp_path, capfd):
+    assert (
+        main(["probe", "vault-kv", "--pause", "0", "--out", str(tmp_path / "no" / "x.json")]) == 1
+    )
+
+    assert "No such file or directory" in capfd.readouterr().err
+    assert not (state / "log").exists()  # not one vault command was run
+    kept = tmp_path / "kept.json"
+    kept.write_text("an earlier record")
+    assert (
+        main(["probe", "vault-kv", "--pause", "0", "--out", str(kept), "--mount", "bad mount"]) == 1
+    )
+    assert kept.read_text() == "an earlier record"  # the check does not empty it
+
+
 def test_the_probe_command_takes_mounts_a_bound_and_says_when_it_is_not_complete(
     state, tmp_path, capfd
 ):

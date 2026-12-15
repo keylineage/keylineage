@@ -87,6 +87,7 @@ def test_introduce_proves_the_old_key_s_scope_and_roles_then_makes_one_with_the_
     plan = plan_for(VAULT, "aws-sm:app/langsmith")
     assert [step.id for step in plan.steps] == [
         "vault-secret-there-1",
+        "aws-secret-version-before-1",
         "organization",
         "keys-may-make-keys",
         "old-key-is-in-the-organization",
@@ -98,6 +99,7 @@ def test_introduce_proves_the_old_key_s_scope_and_roles_then_makes_one_with_the_
         "create-and-store",
         "new-key-id",
         "copy-to-store-2",
+        "aws-secret-version-after-1",
     ]
     steps = {step.id: step for step in plan.steps}
     create = steps["create-and-store"]

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 from ..model import bounded
 from ..rotate.http import GITHUB_TOKENS, unshared
+from ..workdir import anchored, root
 from .config import Source
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
@@ -73,7 +74,7 @@ def run_cli(argv: Sequence[str], cwd: str | None = None) -> tuple[int, bytes, st
 
     Args:
         argv: The command and its arguments.
-        cwd: The directory to run it in; this process's when None.
+        cwd: The directory to run it in; `/` when None, with the environment's paths made absolute.
 
     Returns:
         The exit code, standard output and standard error.
@@ -90,6 +91,9 @@ def run_cli(argv: Sequence[str], cwd: str | None = None) -> tuple[int, bytes, st
         "GLAB_NO_PROMPT": "1",
     }
     try:
+        # Where no folder is asked for, in `/`, with each path the shell gave made absolute: as every other tool is run.
+        if cwd is None:
+            cwd, env = root(), anchored(env)
         done = subprocess.run(
             list(argv),
             env=env,

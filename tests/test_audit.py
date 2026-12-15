@@ -804,7 +804,7 @@ def test_every_kind_of_gap_the_linker_makes_has_its_place_in_the_audit():
         link_module.SEVERAL[kind][1] for kind in link_module.SEVERAL
     )  # held by some probes only
 
-    assert made == {group[0] for group in (*DEAD, *BROKEN, *NOT_KNOWN)} and len(made) == 33
+    assert made == {group[0] for group in (*DEAD, *BROKEN, *NOT_KNOWN)} and len(made) == 35
 
 
 def test_the_audit_never_holds_what_the_graph_does_not(estate, tmp_path):
@@ -1012,6 +1012,14 @@ def test_a_repository_the_graph_does_not_have_is_an_error_from_the_command_too(t
     assert main(["audit", root, "--repository", "."]) == 0
 
 
+def test_the_unknown_repository_error_shows_the_graphs_repository_names_without_control_characters():
+    document = {"repositories": ["svc-a\x1b[2J\r", "svc-b"]}
+    with pytest.raises(ValueError) as error:
+        audit(document, "nope")
+    assert "\x1b" not in str(error.value) and "\r" not in str(error.value)
+    assert "svc-b" in str(error.value)
+
+
 WHOLE_SECRET = """
 apiVersion: external-secrets.io/v1beta1
 kind: ExternalSecret
@@ -1136,13 +1144,13 @@ def test_a_name_code_holds_in_parts_that_go_together_is_not_known_and_not_dead(
 def test_a_graph_written_by_an_earlier_keylineage_says_so_in_its_audit():
     earlier = audit({"$keylineage": "graph", "schema": "1.0", "nodes": [], "edges": [], "gaps": []})
     assert (
-        "\n  this graph was written by an earlier keylineage (schema 1.0, now 1.9): what it could not tell then is not in it. Scan again for a full audit.\n"
+        "\n  this graph was written by an earlier keylineage (schema 1.0, now 1.10): what it could not tell then is not in it. Scan again for a full audit.\n"
         in earlier
     )
-    assert "(schema 1.4, now 1.9)" in audit(
+    assert "(schema 1.4, now 1.10)" in audit(
         {"$keylineage": "graph", "schema": "1.4", "nodes": [], "edges": [], "gaps": []}
     )
-    for schema in ("1.9", "2.0", "1", "", None, "1.x", ["1.0"]):
+    for schema in ("1.10", "2.0", "1", "", None, "1.x", ["1.0"]):
         assert "earlier keylineage" not in audit({"schema": schema, "nodes": []}), schema
 
 
@@ -1376,3 +1384,22 @@ def test_a_reference_deeper_than_the_probe_goes_is_not_asked_and_so_not_called_a
         ("not-in-store", VAULT_MAX_DEPTH + 2),
         ("not-probed", VAULT_MAX_DEPTH + 3),
     ]
+
+
+def test_nothing_is_called_dead_through_an_entry_set_aside_as_config(tmp_path):
+    es = (
+        "apiVersion: external-secrets.io/v1beta1\nkind: ExternalSecret\n"
+        "metadata: {name: cfg, namespace: prod}\n"
+        "spec:\n  secretStoreRef: {name: vault, kind: SecretStore}\n  target: {name: cfg}\n  data:\n"
+        "    - secretKey: AWS_REGION\n      remoteRef: {key: prod/payments-credentials}\n"
+        "    - secretKey: LOG_LEVEL\n      remoteRef: {key: prod/stripe, property: api_key}\n"
+    )
+    document = scan(write_tree(tmp_path, {"deploy/store.yaml": STORE, "deploy/es.yaml": es}))
+
+    text = audit(document)
+    # The two keys are listed as config, so the entries behind them are not "referenced only by one of the above".
+    assert "Config in secrets (2)" in text
+    assert "Dead candidates" not in text and "through" not in text
+    # With the keys counted as secrets, they are dead candidates and the entries are dead through them.
+    shown = audit(document, include_non_secrets=True)
+    assert "prod/stripe#api_key   through k8s-secret:deploy:prod/cfg#LOG_LEVEL" in shown

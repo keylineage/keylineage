@@ -50,6 +50,9 @@ MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 # the folder keylineage was started in gone), why being its error: no program exits with it (0 to 255, or a signal's
 # negative). 127 stays a program that could not be found or run.
 REFUSED = 1000
+# What `run_tool` gives when a tool gave no answer at all: it timed out, was not found, or was not started. Such a
+# request says nothing of what the login may list, so it is a problem of the probe (it is not complete), never a refusal.
+NO_ANSWER = (124, 127, REFUSED)
 
 NAME = PROBE_NAME
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -73,8 +76,9 @@ GH_UNSET = frozenset({"SSL_CERT_FILE", "SSL_CERT_DIR", "GH_HOST", "GH_REPO"})
 def _environment(argv: Sequence[str]) -> dict[str, str]:
     """A probe's tool's environment: no admin key, and no GitHub token but to `gh`, which asks GitHub with it.
 
-    Of `aws`, AWS's own endpoint and CA, as a plan's (`aws_environment`), and no instance metadata service for a
-    question of its settings (`asked_environment`). `gh` is given an enterprise token only for a command naming a
+    Of `aws`, AWS's own endpoint, as a plan's, but the CA this shell gives it (`AWS_CA_BUNDLE`), as a probe sends and
+    reads no value (`aws_environment`); and no instance metadata service for a question of its settings
+    (`asked_environment`). `gh` is given an enterprise token only for a command naming a
     host other than github.com with `--hostname`: the probe asks only a host the settings list (`cli`), so that is
     one of them. Both scrubs hold: #24's for aws, #25's for every tool but gh (their merge).
     """
@@ -82,7 +86,7 @@ def _environment(argv: Sequence[str]) -> dict[str, str]:
     if tuple(argv[:1]) != ("gh",):
         others = {name: value for name, value in plain.items() if name not in GITHUB_TOKENS}
         return (
-            asked_environment(argv, aws_environment(others))
+            asked_environment(argv, aws_environment(others, values=False))
             if tuple(argv[:1]) == ("aws",)
             else others
         )
@@ -121,7 +125,7 @@ def run_tool(argv: Sequence[str]) -> tuple[int, bytes, str]:
 
 
 def not_run(tool: str, code: int, error: str) -> str:
-    """Why a tool gave no answer at all (`code` 127 or `REFUSED`), as a probe says it.
+    """Why a tool gave no answer at all (`code` 124, 127 or `REFUSED`), as a probe says it.
 
     Args:
         tool: The tool's name.
@@ -133,6 +137,8 @@ def not_run(tool: str, code: int, error: str) -> str:
     """
     if code == REFUSED:
         return f"{tool} was not run: {bounded(error)}"
+    if code == 124:
+        return f"{tool} gave no answer in time for a request: run the probe again"
     return f"{tool} is not installed or cannot be run"
 
 
@@ -370,6 +376,11 @@ def probe_scopes(
         entry["asked_at"], entry["command"] = _stamp(now()), list(command)
         code, output, error = run(command)
         entry["exit_code"] = code
+        if code in NO_ANSWER:
+            entry["said"] = _said(error, code)
+            if (problem := not_run("databricks", code, error)) not in document["problems"]:
+                document["problems"].append(problem)
+            continue
         if code != 0:
             entry["said"] = _said(error, code)
             if any(word.lower() in error.lower() for word in _SLOW_DOWN):

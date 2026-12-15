@@ -1539,7 +1539,7 @@ def test_a_graph_of_schema_1_9_without_the_record_is_refused(tmp_path, capfd):
         changed = {k: v for k, v in document.items() if k != key} if value is None else document | {key: value}  # fmt: skip
         graph.write_text(json.dumps(changed))
         code, _, err = _plan(capfd, graph, space, "--env", "stage,prod", "--out", str(tmp_path / "sync.json"))  # fmt: skip
-        assert code == 1 and err == f"keylineage: {graph} does not record which folders hold a kustomization, and which kustomizations each takes in, as a graph of schema 1.9 does (the workspace declares 2 environments): scan again\n", (key, err)  # fmt: skip
+        assert code == 1 and err == f"keylineage: {graph} does not record which folders hold a kustomization, and which kustomizations each takes in, as a graph of schema 1.10 does (the workspace declares 2 environments): scan again\n", (key, err)  # fmt: skip
 
 
 def test_an_overlay_is_told_in_a_workspace_of_several_roots(tmp_path, capfd):

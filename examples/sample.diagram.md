@@ -24,12 +24,12 @@ flowchart LR
     n50["web/compose.yaml"]
     n51["web/env.ts"]
     n52["web/server.ts"]
-    n76["DELETE /admin/runs/{run_id}"]
-    n77["GET /cves/{cve_id}"]
-    n78["GET /v2/cves/:id"]
-    n79["POST /ask"]
-    n80["POST /v2/summaries"]
-    n85["Deployment rag-api (chart)"]
+    n77["DELETE /admin/runs/{run_id}"]
+    n78["GET /cves/{cve_id}"]
+    n79["GET /v2/cves/:id"]
+    n80["POST /ask"]
+    n81["POST /v2/summaries"]
+    n86["Deployment rag-api (chart)"]
   end
   subgraph env["Environment variables"]
     n20["ADMIN_API_KEY"]
@@ -49,23 +49,23 @@ flowchart LR
     n34["SMOKE_TIMEOUT"]
   end
   subgraph k8s["Kubernetes Secrets"]
-    n57["batch-providers (argo)"]
-    n58["batch-providers · langsmith (argo)"]
-    n59["batch-providers · pinecone (argo)"]
-    n60["rag-api-db (chart)"]
-    n61["rag-api-nist (chart)"]
-    n62["rag-api-nist · api_key (chart)"]
-    n63["rag-api-providers (chart)"]
-    n64["rag-api-providers · langsmith (chart)"]
-    n65["rag-api-providers · pinecone (chart)"]
-    n66["registry-credentials (chart)"]
-    n67["registry-credentials · .dockerconfigjson (chart)"]
+    n58["batch-providers (argo)"]
+    n59["batch-providers · langsmith (argo)"]
+    n60["batch-providers · pinecone (argo)"]
+    n61["rag-api-db (chart)"]
+    n62["rag-api-nist (chart)"]
+    n63["rag-api-nist · api_key (chart)"]
+    n64["rag-api-providers (chart)"]
+    n65["rag-api-providers · langsmith (chart)"]
+    n66["rag-api-providers · pinecone (chart)"]
+    n67["registry-credentials (chart)"]
+    n68["registry-credentials · .dockerconfigjson (chart)"]
   end
   subgraph vault["Vault"]
-    n81["[secret]ml/langsmith#35;api_key"]
-    n82["[secret]ml/nist"]
-    n83["[secret]ml/pinecone#35;api_key"]
-    n84["secret/data/ml/nist"]
+    n82["[secret]ml/langsmith#35;api_key"]
+    n83["[secret]ml/nist"]
+    n84["[secret]ml/pinecone#35;api_key"]
+    n85["secret/data/ml/nist"]
   end
   subgraph aws_sm["AWS Secrets Manager"]
     n3["arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rag-api/admin-Ab12Cd#35;key"]
@@ -103,56 +103,58 @@ flowchart LR
     n17["GET services.nvd.nist.gov/rest/json/cvehistory/2.0"]
     n18["GET services.nvd.nist.gov/rest/json/cves/2.0"]
     n19["POST api.smith.langchain.com/runs"]
-    n68["azure-openai: chat.completions.create"]
-    n69["openai: chat.completions.create"]
+    n69["azure-openai: chat.completions.create"]
+    n70["openai: chat.completions.create"]
   end
   subgraph sent["Sent to"]
-    n54["api.smith.langchain.com"]
-    n55["rag-api.internal.example"]
-    n56["services.nvd.nist.gov"]
-    n70["anthropic"]
-    n71["azure-openai"]
-    n72["openai"]
-    n73["pinecone"]
-    n74["resend"]
-    n75["twilio"]
+    n54["api.resend.com"]
+    n55["api.smith.langchain.com"]
+    n56["rag-api.internal.example"]
+    n57["services.nvd.nist.gov"]
+    n71["anthropic"]
+    n72["azure-openai"]
+    n73["openai"]
+    n74["pinecone"]
+    n75["resend"]
+    n76["twilio"]
   end
-  n13 -->|"on"| n54
-  n15 -->|"on"| n54
-  n16 -->|"on"| n55
-  n17 -->|"on"| n56
-  n18 -->|"on"| n56
-  n19 -->|"on"| n54
+  n13 -->|"on"| n55
+  n14 -->|"on"| n54
+  n15 -->|"on"| n55
+  n16 -->|"on"| n56
+  n17 -->|"on"| n57
+  n18 -->|"on"| n57
+  n19 -->|"on"| n55
   n20 -->|"bound-to"| n3
   n21 -->|"bound-to"| n9
-  n21 -->|"sent-to"| n70
+  n21 -->|"sent-to"| n71
   n22 -->|"bound-to"| n6
-  n22 -->|"sent-to"| n68
+  n22 -->|"sent-to"| n69
   n23 -->|"bound-to"| n8
   n23 -->|"bound-to"| n10
   n23 -->|"sent-to"| n13
   n23 -->|"sent-to"| n15
   n23 -->|"sent-to"| n19
-  n23 -->|"bound-to"| n64
+  n23 -->|"bound-to"| n65
   n24 -->|"bound-to"| n5
   n24 -->|"sent-to"| n17
   n24 -->|"sent-to"| n18
   n24 -->|"sent-to"| n18
   n24 -->|"sent-to"| n18
-  n24 -->|"bound-to"| n62
-  n25 -->|"sent-to"| n69
+  n24 -->|"bound-to"| n63
+  n25 -->|"sent-to"| n70
   n26 -->|"bound-to"| n7
   n26 -->|"bound-to"| n11
-  n26 -->|"bound-to"| n65
-  n26 -->|"sent-to"| n73
+  n26 -->|"bound-to"| n66
+  n26 -->|"sent-to"| n74
   n27 -->|"set-in"| n38
   n28 -->|"set-in"| n37
   n29 -->|"bound-to"| n12
-  n29 -->|"sent-to"| n75
+  n29 -->|"sent-to"| n76
   n30 -->|"set-in"| n36
   n31 -->|"sent-to"| n14
   n31 -->|"bound-to"| n53
-  n31 -->|"sent-to"| n74
+  n31 -->|"sent-to"| n75
   n32 -->|"set-in"| n50
   n33 -->|"sent-to"| n16
   n33 -->|"set-in"| n50
@@ -178,7 +180,7 @@ flowchart LR
   n44 -->|"mentions PINECONE_API_KEY"| n7
   n44 -->|"mentions LANGSMITH_API_KEY"| n8
   n45 -->|"csi-object"| n7
-  n47 -->|"mentions nist"| n84
+  n47 -->|"mentions nist"| n85
   n48 -->|"reads"| n30
   n48 -->|"reads"| n31
   n48 -->|"reads"| n34
@@ -192,42 +194,42 @@ flowchart LR
   n52 -->|"reads"| n24
   n52 -->|"reads"| n25
   n52 -->|"reads"| n33
-  n58 -->|"synced-from"| n1
-  n58 -.-> n57
-  n59 -->|"synced-from"| n2
-  n59 -.-> n57
-  n60 -->|"synced-from"| n35
-  n61 -->|"synced-from"| n82
-  n62 -.-> n61
-  n64 -.-> n63
-  n64 -->|"synced-from"| n81
-  n65 -.-> n63
-  n65 -->|"synced-from"| n83
-  n67 -->|"sealed-in-file"| n46
-  n67 -.-> n66
-  n68 -->|"on"| n71
+  n59 -->|"synced-from"| n1
+  n59 -.-> n58
+  n60 -->|"synced-from"| n2
+  n60 -.-> n58
+  n61 -->|"synced-from"| n35
+  n62 -->|"synced-from"| n83
+  n63 -.-> n62
+  n65 -.-> n64
+  n65 -->|"synced-from"| n82
+  n66 -.-> n64
+  n66 -->|"synced-from"| n84
+  n68 -->|"sealed-in-file"| n46
+  n68 -.-> n67
   n69 -->|"on"| n72
-  n76 -->|"calls"| n13
-  n76 -->|"calls"| n15
-  n76 -->|"reads"| n20
-  n76 -->|"reads"| n23
-  n77 -->|"calls"| n18
-  n77 -->|"reads"| n33
-  n78 -->|"calls"| n16
+  n70 -->|"on"| n73
+  n77 -->|"calls"| n13
+  n77 -->|"calls"| n15
+  n77 -->|"reads"| n20
+  n77 -->|"reads"| n23
   n78 -->|"calls"| n18
-  n78 -->|"reads"| n24
   n78 -->|"reads"| n33
-  n78 -->|"reads"| n33
-  n79 -->|"calls"| n17
+  n79 -->|"calls"| n16
+  n79 -->|"calls"| n18
+  n79 -->|"reads"| n24
   n79 -->|"reads"| n33
-  n79 -->|"calls"| n68
+  n79 -->|"reads"| n33
+  n80 -->|"calls"| n17
   n80 -->|"reads"| n33
   n80 -->|"calls"| n69
-  n85 -->|"env-from"| n60
-  n85 -->|"env NIST_API_KEY"| n62
-  n85 -->|"env LANGSMITH_API_KEY"| n64
-  n85 -->|"env PINECONE_API_KEY"| n65
-  n85 -->|"image-pull"| n66
+  n81 -->|"reads"| n33
+  n81 -->|"calls"| n70
+  n86 -->|"env-from"| n61
+  n86 -->|"env NIST_API_KEY"| n63
+  n86 -->|"env LANGSMITH_API_KEY"| n65
+  n86 -->|"env PINECONE_API_KEY"| n66
+  n86 -->|"image-pull"| n67
 ```
 
 A dotted line joins one key to its Secret or its scope.

@@ -559,3 +559,29 @@ def test_a_workload_with_no_pod_spec_reads_nothing(tree):
     )
 
     assert document["nodes"] == [] and document["edges"] == [] and document["unresolved"] == []
+
+
+def test_a_yaml_null_is_not_written_and_a_quoted_null_is_a_name(tree):
+    pod = """
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app
+  namespace: {namespace}
+spec:
+  containers:
+    - name: c
+      envFrom:
+        - secretRef:
+            name: {name}
+  volumes:
+    - name: v
+      secret:
+        secretName: {name}
+"""
+    for written in ("null", "~"):
+        document = scan(tree({"pod.yaml": pod.format(namespace=written, name=written)}))
+        assert "null" not in to_json(document)
+
+    quoted = scan(tree({"pod.yaml": pod.format(namespace='"null"', name='"null"')}))
+    assert "null" in to_json(quoted)

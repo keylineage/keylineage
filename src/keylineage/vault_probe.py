@@ -43,7 +43,7 @@ from datetime import datetime
 
 from .copies import TAG, label
 from .model import MARKER_KEY, NOT_DOTS, VAULT_MAX_DEPTH, bounded, read_json
-from .probe import MAX_OUTPUT_BYTES, NAME, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
+from .probe import MAX_OUTPUT_BYTES, NAME, NO_ANSWER, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
 
 KIND = "vault-kv"
 DEFAULT_PAUSE_SECONDS = 1.0
@@ -323,6 +323,10 @@ def probe_vault(
         if code == 0 or (code == 2 and output.strip() == b"{}" and not error.strip()):
             return output
         record["said"] = _said(error, code)
+        if code in NO_ANSWER:
+            if (problem := not_run("vault", code, error)) not in document["problems"]:
+                document["problems"].append(problem)
+            return None
         if any(word.lower() in error.lower() for word in _SLOW_DOWN):
             stopped = "not asked: the server said to slow down"
             document["problems"].append(
@@ -363,7 +367,7 @@ def probe_vault(
                 ("vault", "kv", "list", "-format=json", f"-mount={mount}", folder or "/"), record
             )
             if answer is None:
-                if record["exit_code"] is not None and not stopped:
+                if record["exit_code"] not in (None, *NO_ANSWER) and not stopped:
                     record["outcome"] = "not-listed"
                 continue
             names = _names(answer)

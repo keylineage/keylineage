@@ -35,6 +35,8 @@ UNAPPLIED_TRANSFORMS = frozenset(
         "transformers",
         "replacements",
         "configurations",
+        "helmCharts",
+        "helmChartInflationGenerator",
     }
 )
 # Transforms that rename or move every resource of a unit together, references included: a Secret's name in
@@ -53,6 +55,8 @@ STORE_TRANSFORMS = frozenset(
         "transformers",
         "replacements",
         "configurations",
+        "helmCharts",
+        "helmChartInflationGenerator",
     }
 )
 # A namespace a kustomization may give its objects: a plain DNS label, as Kubernetes takes it.

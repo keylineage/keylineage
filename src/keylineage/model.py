@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import IO
 
-SCHEMA = "1.9"  # 1.9: the folders that hold a kustomization file are listed (`kustomizations`) (1.8: a Kustomize object a `namePrefix` or `nameSuffix` renames is listed (`kustomize.renamed`), and a plain `namespace:` is applied to what a kustomization takes in (1.7: a Pinecone index a client opens is a node of its own, `pinecone-index:HOST` (1.6: `--serves` joins an endpoint to the route that serves it (`served-by`), and the keys on the two sides are compared (1.5: a Kustomize base's files are read in the unit of each overlay that takes them in, so their nodes are named by that unit (1.4: an organisation's GitHub Actions secret is one entry, `gh-org-secret:HOST/OWNER:NAME`, not one for each repository (1.3: shell scripts, a workflow's env, Compose files, Dockerfiles and .env files are read; 1.2: a Databricks key a probe listed is named by its workspace))))))
+SCHEMA = "1.10"  # 1.10: Entra ID permissions, token scopes, and allowed Azure endpoints (entra-app, azure-scope, azure-permission) (1.9: the folders that hold a kustomization file are listed (`kustomizations`) (1.8: a Kustomize object a `namePrefix` or `nameSuffix` renames is listed (`kustomize.renamed`), and a plain `namespace:` is applied to what a kustomization takes in (1.7: a Pinecone index a client opens is a node of its own, `pinecone-index:HOST` (1.6: `--serves` joins an endpoint to the route that serves it (`served-by`), and the keys on the two sides are compared (1.5: a Kustomize base's files are read in the unit of each overlay that takes them in, so their nodes are named by that unit (1.4: an organisation's GitHub Actions secret is one entry, `gh-org-secret:HOST/OWNER:NAME`, not one for each repository (1.3: shell scripts, a workflow's env, Compose files, Dockerfiles and .env files are read; 1.2: a Databricks key a probe listed is named by its workspace)))))))
 # A Pinecone index's host, as Pinecone gives one: `NAME-SUFFIX.svc[.private].REGION.pinecone.io`
 # ("Target an index", docs.pinecone.io, read 2026-12-01). What the suffix encodes is not said, so a
 # host is matched whole and never taken apart.
@@ -37,6 +37,9 @@ VAULT_MAX_DEPTH = (
 NOT_DOTS = r"(?!\.\.?(?:/|\Z))"
 # A name a probe records as it is listed: a secret's key, a scope, one part of a Vault path. Anything else is set aside.
 PROBE_NAME = re.compile(NOT_DOTS + r"[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127}")
+# The same, for a secret of AWS Secrets Manager and one of Azure Key Vault.
+AWS_SECRET_NAME = re.compile(r"[A-Za-z0-9/_+=.@][A-Za-z0-9/_+=.@-]{0,511}")
+AZURE_SECRET_NAME = re.compile(r"[0-9A-Za-z][0-9A-Za-z-]{0,126}")
 
 Attrs = tuple[tuple[str, str], ...]
 
@@ -55,6 +58,9 @@ _NOT_SHOWN = re.compile(
     "\u034f\u115f-\u1160\u17b4-\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef"
     "]"
 )
+
+# A lone UTF-16 surrogate, which a `\ud83d` escape in a JSON or YAML string yields and which cannot be written as UTF-8.
+_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 # What text quoted from a file never carries: a URL's user and password, a URL's query (a SAS
@@ -369,7 +375,7 @@ def bounded(text: str) -> str:
     Returns:
         The text on one line, without control characters, at most `MAX_TEXT` long.
     """
-    text = _NOT_SHOWN.sub(" ", text)
+    text = _SURROGATE.sub("\ufffd", _NOT_SHOWN.sub(" ", text))
     return text if len(text) <= MAX_TEXT else text[: MAX_TEXT - 1] + "…"
 
 
@@ -824,6 +830,7 @@ class ClientMade:
     name: str
     provider: str
     keys: tuple[tuple[str, str, str, str], ...] = ()
+    host_name: str = ""
 
 
 @dataclass(frozen=True, order=True)
@@ -840,6 +847,7 @@ class ClientUse:
             `import * as y`, a default import), and the first name of `call` may then be the export.
         call: The names after it, up to the call (`chat`, `completions`, `create`).
         routes: Each route of ours the call is made from, and how.
+        scopes: Literal Entra ID OAuth scopes extracted from token acquisition calls, when any.
     """
 
     repository: str
@@ -850,6 +858,7 @@ class ClientUse:
     name: str
     call: tuple[str, ...]
     routes: tuple[tuple[Node, str], ...] = ()
+    scopes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, order=True)
@@ -1001,6 +1010,7 @@ class SinkCall:
     exported_as: str = ""
     has_star_args: bool = False
     stated_params: tuple[str, ...] = ()
+    host_name: str = ""
 
 
 @dataclass(frozen=True, order=True)
@@ -1036,6 +1046,23 @@ class HttpKeyRef:
     refs: tuple[tuple[str, str, str], ...] = ()
     routes: tuple[tuple[Node, str], ...] = ()
     op_name: str = ""
+
+
+@dataclass(frozen=True, order=True)
+class GenericSdkCall:
+    """A call to an uncataloged imported third-party SDK passing a traced credential read."""
+
+    repository: str
+    file: str
+    line: int
+    language: str
+    module: str
+    package: str
+    how: str
+    key_id: str
+    written: str
+    host_name: str = ""
+    routes: tuple[tuple[Node, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1106,6 +1133,10 @@ class Facts:
     expansions: dict[str, set[str]] = field(default_factory=dict)
     # (repository, workflow file) for each reusable workflow a workflow of the same repository calls with `secrets: inherit`.
     inherits: set[tuple[str, str]] = field(default_factory=set)
+    # (repository, environment, workflow file, line, received) for each workflow read that may be of any secret of its
+    # repository: `toJSON(secrets)`, `secrets[...]` with a computed name, or `secrets: inherit` to a workflow of another
+    # repository. The environment is the one its job names, empty where the job names none, and `*` where it may be any.
+    unnamed_secret_reads: set[tuple[str, str, str, int, bool]] = field(default_factory=set)
     # Where a file sets a name and names no store: a workflow's env, a Compose file, a Dockerfile, a .env file.
     places: set[Place] = field(default_factory=set)
     # GitHub Actions workflow env: secret bindings and scope usage (for workflow-env-unused detection).
@@ -1148,6 +1179,7 @@ class Facts:
     ir_sink_calls: list[SinkCall] = field(default_factory=list)
     ir_method_calls: list[MethodCall] = field(default_factory=list)
     ir_http_refs: list[HttpKeyRef] = field(default_factory=list)
+    generic_sdk_calls: list[GenericSdkCall] = field(default_factory=list)
     # TypeScript: by the directory of each tsconfig.json or jsconfig.json, the directory bare module names are
     # resolved from (`baseUrl`, None when it states none) and its `paths`, each pattern with its targets as paths
     # from the tree's top.
@@ -1167,6 +1199,9 @@ class Facts:
     k8s_configmap_refs: list[tuple[str, str, str, str, str, str, str, Evidence]] = field(
         default_factory=list
     )
+    # Workload Secret references whose name or key is templated or missing: (unit, namespace, name,
+    # file), where name is "" when the Secret itself is not known (any Secret of the namespace).
+    k8s_secret_uncertain: list[tuple[str, str, str, str]] = field(default_factory=list)
     # Vault Agent and Nomad cross-file `template { source = "..." }` references.
     template_links: list[TemplateLink] = field(default_factory=list)
     # Summon provider hints (`summon -p <provider>`, `SUMMON_PROVIDER=...`) per repository, and deferred `!var` items.
@@ -1380,6 +1415,75 @@ def pinecone_index(host: str = "", name: str = "") -> Node:
         f"pinecone-index:{host}" if host else f"pinecone-index:name:{name}",
         "pinecone-index",
         attrs(host=host, name=name),
+    )
+
+
+def entra_app(app_id: str, display_name: str = "", object_id: str = "") -> Node:
+    """An Entra ID application (client) identity that credentials and permissions belong to.
+
+    Args:
+        app_id: Application (client) GUID or Terraform identifier.
+        display_name: Human-readable application display name, when known.
+        object_id: Directory object GUID of the application or service principal, when known.
+
+    Returns:
+        The Entra application node (`entra-app:APP_ID`).
+    """
+    clean = app_id.strip().lower()
+    return Node(
+        f"entra-app:{clean}",
+        "entra-app",
+        attrs(app_id=clean, display_name=display_name.strip(), object_id=object_id.strip().lower()),
+    )
+
+
+def azure_scope(scope: str, resource: str = "", host: str = "") -> Node:
+    """An Entra ID OAuth scope or target resource URI requested or permitted for a token.
+
+    Args:
+        scope: The requested or permitted OAuth scope string (for example `https://graph.microsoft.com/.default`).
+        resource: Human-readable resource or API name.
+        host: Target endpoint hostname, when URL- or resource-backed.
+
+    Returns:
+        The Azure scope node (`azure-scope:SCOPE`).
+    """
+    clean = scope.strip()
+    return Node(
+        f"azure-scope:{clean}",
+        "azure-scope",
+        attrs(scope=clean, resource=resource.strip(), host=host.strip().lower()),
+    )
+
+
+def azure_permission(
+    auth_kind: str, resource: str, permission: str, scope: str = "", host: str = ""
+) -> Node:
+    """An Entra ID API permission, app role, RBAC role assignment, or Key Vault access policy.
+
+    Args:
+        auth_kind: Permission category (`rbac`, `app-role`, `api-access`, or `keyvault-policy`).
+        resource: Target resource name, app name, or ARM resource scope.
+        permission: Granted role name, Graph permission value, or Key Vault permission list.
+        scope: Canonical ARM scope or OAuth scope URI, when known.
+        host: Target Azure endpoint hostname, when known.
+
+    Returns:
+        The Azure permission node (`azure-permission:KIND:RESOURCE:PERMISSION`).
+    """
+    clean_kind = auth_kind.strip().lower()
+    clean_res = resource.strip()
+    clean_perm = permission.strip()
+    return Node(
+        f"azure-permission:{clean_kind}:{clean_res}:{clean_perm}",
+        "azure-permission",
+        attrs(
+            auth_kind=clean_kind,
+            resource=clean_res,
+            permission=clean_perm,
+            scope=scope.strip(),
+            host=host.strip().lower(),
+        ),
     )
 
 

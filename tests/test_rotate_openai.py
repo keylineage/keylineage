@@ -84,6 +84,7 @@ def test_introduce_makes_a_key_for_the_service_account_and_stores_it_with_the_ad
     plan = plan_for(VAULT, "aws-sm:app/openai")
     assert [step.id for step in plan.steps] == [
         "vault-secret-there-1",
+        "aws-secret-version-before-1",
         "project",
         "service-account",
         "old-key-is-in-the-project",
@@ -93,6 +94,7 @@ def test_introduce_makes_a_key_for_the_service_account_and_stores_it_with_the_ad
         "create-and-store",
         "new-key-id",
         "copy-to-store-2",
+        "aws-secret-version-after-1",
     ]
     steps = {step.id: step for step in plan.steps}
     create = steps["create-and-store"]
@@ -459,6 +461,8 @@ def test_an_answer_about_another_object_stops_the_plan_before_a_key_is_made_or_d
 
     def answer(pipeline, secret):
         command = pipeline[0]
+        if command[:3] == ("aws", "secretsmanager", "list-secret-version-ids"):
+            return True, "0" * 32, ""
         named = command[-1].rsplit("/", 1)[-1].partition("?")[0]
         found = {"id": "proj_other" if command[-1] == url else named, "name": "prod", "data": [], "has_more": False, "status": "active"}  # fmt: skip
         return True, json.dumps(found), ""

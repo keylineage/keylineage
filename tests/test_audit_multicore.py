@@ -10,6 +10,7 @@ import json
 import os
 import stat
 from collections.abc import Callable
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from keylineage.model import (
     Edge,
     Evidence,
     Facts,
+    GenericSdkCall,
     HeaderHelperMade,
     HeaderHelperUse,
     HttpKeyRef,
@@ -575,6 +577,7 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         config_words={"repo1": {"cfg_a"}},
         expansions={"a.py": {"EXP_A"}},
         inherits={("repo1", ".github/workflows/a.yml")},
+        unnamed_secret_reads={("repo1", "", ".github/workflows/a.yml", 3, False)},
         places={Place("repo1", "A", "literal", ev1, "number")},
         workflow_envs=[WorkflowEnv("repo1", "wf1.yml", 1, "V1", "gh:1", "workflow")],
         workflow_usage={"wf1.yml": WorkflowUsage(env_refs={("workflow", "V1")})},
@@ -606,12 +609,18 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         ir_http_refs=[
             HttpKeyRef("repo1", "a.py", 3, "python", "urllib", "GET", "api.example.com", "/v1")
         ],
+        generic_sdk_calls=[
+            GenericSdkCall(
+                "repo1", "a.py", 4, "python", "gitlab", "gitlab", "Gitlab(token", "env:T", "A"
+            )
+        ],
         module_paths={"dir1": ("dir1", (("@/*", ("src/*",)),))},
         terraform_runs=[TerraformRun("infra1", "org1", "explicit", "wf1.yml", 1)],
         k8s_configmaps={
             ("u1", "ns1", "cm-shared"): {"K_SHARED": {("repo1", "literal", "domain", ev1)}},
         },
         k8s_configmap_refs=[("repo1", "u1", "ns1", "cm1", "key", "k1", "ENV1", ev1)],
+        k8s_secret_uncertain=[("u1", "ns1", "s1", "a.yml")],
         template_links=[
             TemplateLink(
                 "vault-agent", "a.hcl", 1, "repo1", "a.ctmpl", "/out/a", "", "", "", "", "line"
@@ -638,6 +647,7 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         config_words={"repo1": {"cfg_b"}, "repo2": {"cfg_c"}},
         expansions={"b.py": {"EXP_B"}},
         inherits={("repo2", ".github/workflows/b.yml")},
+        unnamed_secret_reads={("repo2", "*", ".github/workflows/b.yml", 4, False)},
         places={Place("repo1", "B", "empty", ev2)},
         workflow_envs=[WorkflowEnv("repo1", "wf2.yml", 2, "V2", "gh:2", "workflow")],
         workflow_usage={"wf2.yml": WorkflowUsage(env_refs={("workflow", "V2")})},
@@ -672,6 +682,11 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         ir_http_refs=[
             HttpKeyRef("repo1", "b.py", 3, "python", "urllib", "POST", "api.example.com", "/v2")
         ],
+        generic_sdk_calls=[
+            GenericSdkCall(
+                "repo1", "b.py", 4, "python", "jira", "jira", "JIRA(token_auth", "env:S", "B"
+            )
+        ],
         module_paths={"dir2": (None, ())},
         terraform_runs=[TerraformRun("infra2", "org2", "explicit", "wf2.yml", 2)],
         k8s_configmaps={
@@ -682,6 +697,7 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
             ("u2", "ns2", "cm2"): {"K2": {("repo2", "empty", "", ev2)}},
         },
         k8s_configmap_refs=[("repo2", "u2", "ns2", "cm2", "from", "", "PRE_", ev2)],
+        k8s_secret_uncertain=[("u2", "ns2", "s2", "b.yml")],
         template_links=[
             TemplateLink("nomad", "b.nomad", 2, "repo2", "b.tmpl", "/out/b", "", "", "", "", "line")
         ],
@@ -747,8 +763,13 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
     assert [s.sink_id for s in target.ir_sink_calls] == ["a.py:1:0", "b.py:1:0"]
     assert [m.receiver_symbol for m in target.ir_method_calls] == ["a.py:1:0", "b.py:1:0"]
     assert [r.path for r in target.ir_http_refs] == ["/v1", "/v2"]
+    assert [g.package for g in target.generic_sdk_calls] == ["gitlab", "jira"]
     assert [r.directory for r in target.terraform_runs] == ["infra1", "infra2"]
     assert [r[3] for r in target.k8s_configmap_refs] == ["cm1", "cm2"]
+    assert target.k8s_secret_uncertain == [
+        ("u1", "ns1", "s1", "a.yml"),
+        ("u2", "ns2", "s2", "b.yml"),
+    ]
     assert [t.source for t in target.template_links] == ["a.ctmpl", "b.tmpl"]
     assert target.summon_providers == {"repo1": {"vault", "conjur"}, "repo2": {"aws-secrets"}}
     assert [s.env_name for s in target.summon_vars] == ["V1", "V2"]
@@ -1227,6 +1248,33 @@ def test_worker_exception_propagates_without_silent_fallback(
 
     assert len(spy_pools) == 1
     assert spy_pools[0].shutdown_calls == [(True, True)]
+
+
+def test_a_worker_process_that_dies_is_one_line_on_the_command_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = write_tree(
+        tmp_path / "worker_died",
+        {f"f_{i}.py": f"import os\nos.environ['K_{i}']\n" for i in range(6)},
+    )
+
+    def dead_chunk(*args: Any, **kwargs: Any) -> Any:
+        raise BrokenProcessPool("terminated abruptly")
+
+    monkeypatch.setattr(
+        scan_module,
+        "_create_pool",
+        lambda max_workers: concurrent.futures.ThreadPoolExecutor(max_workers=max_workers),
+    )
+    monkeypatch.setattr(scan_module, "_read_files_chunk", dead_chunk)
+
+    assert main(["scan", root, "-j", "2"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("keylineage: a worker process ended abruptly")
+    assert "Traceback" not in captured.err
+    assert captured.err.count("\n") == 1
 
 
 def test_exception_between_stage_b_and_stage_c_still_shuts_down_pool(

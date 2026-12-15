@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import subprocess
 from pathlib import Path
 
@@ -95,6 +96,32 @@ def test_a_change_is_said_by_the_findings_it_makes_each_with_where_it_is_written
     assert "\n2 other new findings of other kinds: `keylineage diff` lists every one.\n" in text
     # The base's worktree is gone again.
     assert git(root, "worktree", "list").count("\n") == 0
+
+
+def test_a_base_that_moved_on_since_the_branch_left_it_is_not_the_changes_to_answer_for(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q")
+    commit(
+        root,
+        {
+            "app.py": "import os\nos.environ['GONE']\n",
+            "docs.md": "one\n",
+        },
+        "base",
+    )
+    git(root, "branch", "-m", "main")
+    git(root, "switch", "-q", "-c", "topic")
+    commit(root, {"docs.md": "two\n"}, "docs only")
+    git(root, "switch", "-q", "main")
+    commit(root, {"app.py": "import os\n"}, "main drops the read")
+    git(root, "switch", "-q", "topic")
+
+    # The branch changed only a docs file: the read main later dropped is not a finding of the branch.
+    text, found = prcheck.check(str(root), "main")
+    assert found == 0
+    assert "GONE" not in text
+    assert prcheck.check(str(root), git(root, "merge-base", "main", "HEAD"))[1] == 0
 
 
 def test_only_the_kinds_asked_are_reported_and_a_change_that_makes_none_says_so(change):
@@ -278,17 +305,45 @@ def test_where_a_finding_is_written_puts_the_binding_of_its_name_first_and_says_
 def test_the_github_action_is_a_composite_action_and_each_script_is_valid_shell():
     action = yaml.safe_load((REPO / "ci/github/action.yml").read_text())
     assert action["runs"]["using"] == "composite"
-    assert set(action["inputs"]) == {"kinds", "comment", "fail", "github-token", "comment-author"}
+    assert set(action["inputs"]) == {
+        "kinds",
+        "comment",
+        "fail",
+        "github-token",
+        "comment-author",
+        "sarif",
+    }
+    assert set(action["outputs"]) == {"findings", "sarif-file"}
     assert action["inputs"]["kinds"]["default"].split() == list(diff.PR_KINDS)
     scripts = [step["run"] for step in action["runs"]["steps"] if "run" in step]
-    assert len(scripts) == 4
+    assert len(scripts) == 5
     for script in scripts:
         # What the event says is handed in through the environment, never written into the script.
         assert "${{" not in script
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
-    assert diff.MARKER in scripts[2]
-    # Only the check's own comment is updated: by its author as well as its first line.
-    assert 'select(.user.login == \\"$AUTHOR\\"' in scripts[2]
+    assert "uv sync --frozen --no-dev" in scripts[0]
+    assert "--format sarif" in scripts[2]
+    assert diff.MARKER in scripts[3]
+    # Only the check's own comment is updated: by its author (passed via jq --arg) as well as its first line.
+    assert 'jq -r --arg author "$AUTHOR"' in scripts[3]
+    assert "select(.user.login == $author" in scripts[3]
+    # Every action referenced by ci/github/action.yml and our own workflows is pinned to a 40-char commit SHA.
+    sha_ref = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+    for rel in (
+        "ci/github/action.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+    ):
+        doc = yaml.safe_load((REPO / rel).read_text())
+        steps = (
+            doc["runs"]["steps"]
+            if "runs" in doc
+            else [step for job in doc["jobs"].values() for step in job.get("steps", [])]
+        )
+        uses = [step["uses"] for step in steps if "uses" in step]
+        assert uses, rel
+        for ref in uses:
+            assert sha_ref.fullmatch(ref), f"{rel}: {ref} is not pinned to a full commit SHA"
 
 
 def test_the_gitlab_template_runs_on_merge_requests_and_each_script_is_valid():

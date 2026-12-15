@@ -13,8 +13,12 @@
 - **Spring's configuration files**, `application*.properties` and `application*.yml` (and
   `bootstrap*`): a `${NAME}` placeholder in a value is a read of that name by the application.
 
+- **Keys sent.** A key an HTTP call carries, with the JDK's `HttpRequest`, OkHttp, and Spring's
+  `WebClient`, `RestClient` and `RestTemplate`, is followed to the endpoint it goes to
+  (`java_http.py`, which says what is read there).
+
 Not read yet: `@ConfigurationProperties` classes (Spring Boot binds those by a rule of its own),
-keys sent, store reads, routes, and other frameworks (Quarkus, Micronaut).
+store reads, routes, and other frameworks (Quarkus, Micronaut).
 
 The parser recurses on some inputs, so each file is parsed on a thread with a stack sized from
 the file, as the JavaScript reader does.
@@ -42,6 +46,7 @@ from ..model import (
     file_node,
     literal_shape,
 )
+from .java_http import Source, _string, _text, keys_sent
 from .javascript import MIN_STACK_BYTES, STACK_BYTES_PER_INPUT_BYTE, _on_own_stack
 from .k8s import compose, entries
 from .python import _ENV_NAME, env
@@ -285,19 +290,17 @@ def _read_yaml_places(rel: str, text: str, repository: str, facts: Facts, index:
                     )
 
 
-def _text(node: Syntax | None) -> str:
-    return (node.text or b"").decode("utf-8", "replace") if node is not None else ""
-
-
-def _string(node: Syntax | None) -> str | None:
-    """A string written out in full, with no escape in it. None for anything else."""
+def _value_written(annotation: Syntax) -> str | None:
+    """What `@Value("...")` is given, as a string written out; None when it is computed."""
+    listed = annotation.child_by_field_name("arguments")
+    first = listed.named_children[0] if listed is not None and listed.named_children else None
     if (
-        node is None
-        or node.type != "string_literal"
-        or any(child.type != "string_fragment" for child in node.named_children)
+        first is not None
+        and first.type == "element_value_pair"
+        and _text(first.child_by_field_name("key")) == "value"
     ):
-        return None
-    return "".join(_text(child) for child in node.named_children)
+        first = first.child_by_field_name("value")
+    return _string(first)
 
 
 def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
@@ -322,6 +325,13 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
     while work:
         node, depth = work.pop()
         if depth > MAX_DEPTH:
+            facts.notes.add(
+                Note(
+                    rel,
+                    "java-partly-parsed",
+                    f"nested deeper than {MAX_DEPTH} levels; what is below that was not read",
+                )
+            )
             continue
         nodes.append(node)
         work.extend((child, depth + 1) for child in node.named_children)
@@ -452,17 +462,7 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
             node.type == "annotation"
             and resolve_type(_text(node.child_by_field_name("name"))) == VALUE
         ):
-            listed = node.child_by_field_name("arguments")
-            first = (
-                listed.named_children[0] if listed is not None and listed.named_children else None
-            )
-            if (
-                first is not None
-                and first.type == "element_value_pair"
-                and _text(first.child_by_field_name("key")) == "value"
-            ):
-                first = first.child_by_field_name("value")
-            written = _string(first)
+            written = _value_written(node)
             if written is None:
                 facts.unresolved.add(
                     Unresolved(
@@ -472,6 +472,27 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
                 continue
             for name, _ in placeholders(written):
                 read(node, name, "@Value", READER, spring=True)
+
+    def value_reads(annotation: Syntax) -> list[str] | None:
+        """What Spring's `@Value` reads, by the names of the environment variables; None for any other annotation."""
+        if resolve_type(_text(annotation.child_by_field_name("name"))) != VALUE:
+            return None
+        written = _value_written(annotation) or ""
+        return [
+            named[0]
+            for name, _ in placeholders(written)
+            if (named := spring_name(name)) is not None
+        ]
+
+    # `import okhttp3.*;` names a package of one word, which is no scoped name: read from the import itself.
+    okhttp = any(
+        _text(child).split(".", 1)[0] == "okhttp3"
+        for node in nodes
+        if node.type == "import_declaration"
+        for child in node.named_children
+        if child.type in ("identifier", "scoped_identifier")
+    )
+    keys_sent(Source(rel, repository, facts, static_getenv, okhttp, value_reads), nodes)
 
 
 def _environment(target: Syntax) -> str:

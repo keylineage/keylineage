@@ -68,6 +68,7 @@ def test_introduce_reads_before_it_makes_the_key_and_pipes_the_key_file_into_the
     plan = plan_for(VAULT, "aws-sm:app/gcp")
     assert [step.id for step in plan.steps] == [
         "vault-secret-there-1",
+        "aws-secret-version-before-1",
         "who",
         "acting-as",
         "service-account",
@@ -77,6 +78,7 @@ def test_introduce_reads_before_it_makes_the_key_and_pipes_the_key_file_into_the
         "create-and-store",
         "new-key-id",
         "copy-to-store-2",
+        "aws-secret-version-after-1",
     ]
     steps = {step.id: step for step in plan.steps}
     create = steps["create-and-store"]
