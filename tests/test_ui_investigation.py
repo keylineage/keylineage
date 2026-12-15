@@ -1664,3 +1664,465 @@ def test_ui_js_edge_branches_blast_credential_nomad_shell_quote_and_escape():
     assert "endpoint:POST /internal" in res["fileBlastNodes"]
     assert "Clean plan unavailable:" in res["blockedSide"]
     assert res["fallbackLabel"] == "Select it and copy"
+
+
+def test_simulate_delete_and_rotate_cover_sinks_containers_and_parent_fields():
+    """Simulating delete/rotate on a provider, store container, or secret field propagates real consumers."""
+    doc = _investigation_graph()
+    # Add a whole-secret mount on a K8s Secret whose child key is simulated,
+    # and an AWS SM secret with an unused field alongside a used sibling field.
+    doc["nodes"].extend(
+        [
+            {
+                "id": "k8s-secret:service-a:_/whole-sec",
+                "kind": "k8s-secret",
+                "attrs": {"name": "whole-sec", "unit": "service-a"},
+            },
+            {
+                "id": "k8s-secret:service-a:_/whole-sec#TOKEN",
+                "kind": "k8s-secret",
+                "attrs": {"name": "whole-sec", "key": "TOKEN", "unit": "service-a"},
+            },
+            {
+                "id": "workload:service-a:Deployment/mounter",
+                "kind": "workload",
+                "attrs": {"workload_kind": "Deployment", "name": "mounter", "unit": "service-a"},
+            },
+            {
+                "id": "aws-sm:prod/db",
+                "kind": "aws-secretsmanager",
+                "attrs": {"secret_id": "prod/db"},
+            },
+            {
+                "id": "aws-sm:prod/db#password",
+                "kind": "aws-secretsmanager",
+                "attrs": {"secret_id": "prod/db", "field": "password"},
+            },
+            {
+                "id": "aws-sm:prod/db#unused_field",
+                "kind": "aws-secretsmanager",
+                "attrs": {"secret_id": "prod/db", "field": "unused_field"},
+            },
+            {
+                "id": "env:service-a:DB_PASS",
+                "kind": "env",
+                "attrs": {"name": "DB_PASS", "repository": "service-a"},
+            },
+        ]
+    )
+    doc["edges"].extend(
+        [
+            {
+                "src": "aws-sm:prod/openai",
+                "dst": "aws-store:prod:us-east-1",
+                "kind": "in-store",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "k8s-secret:service-a:_/whole-sec#TOKEN",
+                "dst": "k8s-secret:service-a:_/whole-sec",
+                "kind": "part-of",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "workload:service-a:Deployment/mounter",
+                "dst": "k8s-secret:service-a:_/whole-sec",
+                "kind": "env-from",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "aws-sm:prod/db#password",
+                "dst": "aws-sm:prod/db",
+                "kind": "in-secret",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "aws-sm:prod/db#unused_field",
+                "dst": "aws-sm:prod/db",
+                "kind": "in-secret",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "env:service-a:DB_PASS",
+                "dst": "aws-sm:prod/db#password",
+                "kind": "bound-to",
+                "attrs": {},
+                "evidence": [],
+            },
+        ]
+    )
+    res = _run_ui(
+        page(doc),
+        r"""
+        const cardClasses = () => {
+          const divs = ELEMENTS.side.querySelectorAll("div");
+          const card = divs.find((d) => d.classList.contains("blast-card"));
+          return card ? card.classList.toArray() : [];
+        };
+
+        // 1. Provider sink: Simulate delete must hit operation, env key, route, and file — NEVER safe!
+        pick("provider:openai");
+        findButtons(ELEMENTS.side, "Simulate delete")[0].dispatch("click");
+        const provDel = { state: canvasState(), card: cardClasses() };
+
+        // 2. Store container: Simulate delete on aws-store must hit secrets inside and their consumers!
+        pick("aws-store:prod:us-east-1");
+        findButtons(ELEMENTS.side, "Simulate delete")[0].dispatch("click");
+        const storeDel = { state: canvasState(), card: cardClasses() };
+
+        // 3. K8s Secret child key whose whole parent is mounted via env-from
+        pick("k8s-secret:service-a:_/whole-sec#TOKEN");
+        findButtons(ELEMENTS.side, "Simulate delete")[0].dispatch("click");
+        const k8sChildDel = { state: canvasState(), card: cardClasses() };
+
+        // 4. AWS SM unused field: Simulate rotate writes whole secret, hitting sibling field #password & DB_PASS!
+        pick("aws-sm:prod/db#unused_field");
+        findButtons(ELEMENTS.side, "Simulate rotate")[0].dispatch("click");
+        const fieldRot = { state: canvasState(), card: cardClasses() };
+
+        // 5. Non-rotatable node (file): Simulate rotate button is hidden, Simulate delete is NOT safe.
+        pick("file:service-a/other.py");
+        const fileRotBtns = findButtons(ELEMENTS.side, "Simulate rotate").length;
+        findButtons(ELEMENTS.side, "Simulate delete")[0].dispatch("click");
+        const fileDel = { sideText: ELEMENTS.side.textContent, card: cardClasses() };
+
+        console.log(JSON.stringify({ provDel, storeDel, k8sChildDel, fieldRot, fileRotBtns, fileDel }));
+        """,
+    )
+    assert "safe" not in res["provDel"]["card"]
+    for nid in (
+        "operation:openai:chat.completions.create",
+        "env:service-a:OPENAI_API_KEY",
+        "file:service-a/app.py",
+        "route:service-a:POST:/pay",
+    ):
+        assert "blast-hit" in res["provDel"]["state"]["nodes"][nid], nid
+
+    assert "safe" not in res["storeDel"]["card"]
+    assert "blast-hit" in res["storeDel"]["state"]["nodes"]["aws-sm:prod/openai"]
+    assert "blast-hit" in res["storeDel"]["state"]["nodes"]["file:service-a/app.py"]
+
+    assert "safe" not in res["k8sChildDel"]["card"]
+    assert (
+        "blast-hit" in res["k8sChildDel"]["state"]["nodes"]["workload:service-a:Deployment/mounter"]
+    )
+
+    assert "safe" not in res["fieldRot"]["card"]
+    assert "blast-hit" in res["fieldRot"]["state"]["nodes"]["aws-sm:prod/db#password"]
+    assert "blast-hit" in res["fieldRot"]["state"]["nodes"]["env:service-a:DB_PASS"]
+
+    assert res["fileRotBtns"] == 0
+    assert "safe" not in res["fileDel"]["card"]
+    assert "caution" in res["fileDel"]["card"]
+
+
+def test_simulate_delete_and_rotate_refuse_safe_green_when_blockers_or_blind_spots_exist():
+    """Simulate delete and rotate never flash safe/green when risks, blind spots, or rotation apply."""
+    doc = _investigation_graph()
+    # Add:
+    # - dead AWS secret WITH accessed_at runtime retrieval
+    # - dead Databricks secret (no-undo, no runtime logs)
+    # - dead AWS secret with sibling copy in use
+    # - dead AWS secret with file-not-read gap
+    # - Terraform-managed secret (refused by rotate guard) + pinned version read
+    doc["nodes"].extend(
+        [
+            {
+                "id": "aws-sm:prod/accessed-dead",
+                "kind": "aws-secretsmanager",
+                "attrs": {"secret_id": "prod/accessed-dead"},
+            },
+            {
+                "id": "databricks:team/dead-dbx",
+                "kind": "databricks",
+                "attrs": {"scope": "team", "key": "dead-dbx"},
+            },
+            {
+                "id": "databricks-scope:ws/team",
+                "kind": "databricks-scope",
+                "attrs": {"workspace": "ws", "scope": "team", "outcome": "readable"},
+            },
+            {
+                "id": "aws-sm:prod/copy-dead",
+                "kind": "aws-secretsmanager",
+                "attrs": {"secret_id": "prod/copy-dead"},
+            },
+            {
+                "id": "aws-sm:prod/unread-dead",
+                "kind": "aws-secretsmanager",
+                "attrs": {"secret_id": "prod/unread-dead"},
+            },
+            {
+                "id": "aws-ssm:/prod/tf-managed",
+                "kind": "aws-ssm",
+                "attrs": {"name": "/prod/tf-managed"},
+            },
+            {
+                "id": "file:service-a/main.tf",
+                "kind": "file",
+                "attrs": {"path": "service-a/main.tf", "repository": "service-a"},
+            },
+        ]
+    )
+    doc["edges"].extend(
+        [
+            {
+                "src": "aws-sm:prod/accessed-dead",
+                "dst": "aws-store:prod:us-east-1",
+                "kind": "in-store",
+                "attrs": {"accessed_at": "2026-12-10T00:00:00Z"},
+                "evidence": [],
+            },
+            {
+                "src": "databricks:team/dead-dbx",
+                "dst": "databricks-scope:ws/team",
+                "kind": "in-scope",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "aws-sm:prod/copy-dead",
+                "dst": "aws-store:prod:us-east-1",
+                "kind": "in-store",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "aws-sm:prod/copy-dead",
+                "dst": "credential:openai-prod",
+                "kind": "copy-of",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "aws-sm:prod/unread-dead",
+                "dst": "aws-store:prod:us-east-1",
+                "kind": "in-store",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "file:service-a/main.tf",
+                "dst": "aws-ssm:/prod/tf-managed",
+                "kind": "manages",
+                "attrs": {},
+                "evidence": [
+                    {
+                        "file": "service-a/main.tf",
+                        "line": 5,
+                        "reader": "terraform.resource",
+                        "text": "resource aws_ssm_parameter.key",
+                    }
+                ],
+            },
+            {
+                "src": "env:service-a:CACHE_KEY",
+                "dst": "aws-ssm:/prod/tf-managed",
+                "kind": "bound-to",
+                "attrs": {"version": "3"},
+                "evidence": [],
+            },
+        ]
+    )
+    doc["gaps"].extend(
+        [
+            {"kind": "no-reference-read", "node": "aws-sm:prod/accessed-dead", "detail": "unused"},
+            {"kind": "no-reference-read", "node": "databricks:team/dead-dbx", "detail": "unused"},
+            {"kind": "no-reference-read", "node": "aws-sm:prod/copy-dead", "detail": "unused"},
+            {
+                "kind": "file-not-read",
+                "was": "no-reference-read",
+                "node": "aws-sm:prod/unread-dead",
+                "detail": "a file was not read",
+            },
+        ]
+    )
+    doc["unresolved"] = [
+        {"file": "service-a/app.py", "line": 99, "text": "os.environ[k]", "reason": "dynamic key"}
+    ]
+    res = _run_ui(
+        page(doc),
+        r"""
+        const sim = (id, btnText) => {
+          pick(id);
+          findButtons(ELEMENTS.side, btnText)[0].dispatch("click");
+          const card = ELEMENTS.side.querySelectorAll("div").find((d) => d.classList.contains("blast-card"));
+          return { card: card ? card.classList.toArray() : [], text: card ? card.textContent : "" };
+        };
+        const out = {
+          deadDelWithUnresolved: sim("aws-sm:prod/dead-secret", "Simulate delete"),
+          deadRot: sim("aws-sm:prod/dead-secret", "Simulate rotate"),
+          accessedDel: sim("aws-sm:prod/accessed-dead", "Simulate delete"),
+          dbxDel: sim("databricks:team/dead-dbx", "Simulate delete"),
+          copyDel: sim("aws-sm:prod/copy-dead", "Simulate delete"),
+          unreadDel: sim("aws-sm:prod/unread-dead", "Simulate delete"),
+          tfRot: sim("aws-ssm:/prod/tf-managed", "Simulate rotate"),
+        };
+        console.log(JSON.stringify(out));
+        """,
+    )
+    # Even the dead AWS secret is NOT marked green/safe when unresolved dynamic refs exist in the graph!
+    assert "safe" not in res["deadDelWithUnresolved"]["card"]
+    assert "caution" in res["deadDelWithUnresolved"]["card"]
+    assert "unresolved dynamic reference" in res["deadDelWithUnresolved"]["text"]
+
+    # Simulate rotate is NEVER safe/green and never says "before deleting"
+    assert "safe" not in res["deadRot"]["card"]
+    assert "caution" in res["deadRot"]["card"]
+    assert "before deleting" not in res["deadRot"]["text"]
+    assert "rotating may still affect unscanned consumers" in res["deadRot"]["text"]
+
+    # Runtime retrieval recorded on in-store edge blocks safe delete
+    assert "safe" not in res["accessedDel"]["card"]
+    assert "2026-12-10T00:00:00Z" in res["accessedDel"]["text"]
+
+    # Irreversible store (Databricks) + no runtime logs blocks safe delete
+    assert "safe" not in res["dbxDel"]["card"]
+    assert "no recoverable delete" in res["dbxDel"]["text"]
+    assert "No runtime audit logs" in res["dbxDel"]["text"]
+
+    # Sibling copy in use blocks safe delete
+    assert "safe" not in res["copyDel"]["card"]
+    assert "Another copy of this credential exists" in res["copyDel"]["text"]
+
+    # file-not-read gap blocks safe delete
+    assert "safe" not in res["unreadDel"]["card"]
+    assert "file-not-read" in res["unreadDel"]["text"]
+
+    # Terraform-managed + pinned version shows blockers on rotate
+    assert "safe" not in res["tfRot"]["card"]
+    assert "terraform apply" in res["tfRot"]["text"]
+    assert "specific version" in res["tfRot"]["text"]
+
+
+def test_blast_radius_scopes_runtime_logs_expands_container_fields_and_survives_prototype_keys():
+    """Runtime logs apply only to their store kind, containers expand #fields, and prototype-key IDs never crash."""
+    doc = _investigation_graph()
+    doc["nodes"].extend(
+        [
+            {
+                "id": "runtime-reader:vault-app",
+                "kind": "runtime-reader",
+                "attrs": {"name": "vault-app"},
+            },
+            {
+                "id": "databricks:team/dead-dbx",
+                "kind": "databricks",
+                "attrs": {"scope": "team", "key": "dead-dbx"},
+            },
+            {
+                "id": "databricks-scope:ws/team",
+                "kind": "databricks-scope",
+                "attrs": {"workspace": "ws", "scope": "team", "outcome": "readable"},
+            },
+            # Secret inside aws-store whose `#token` field has no explicit `in-secret` edge
+            {
+                "id": "aws-sm:prod/nested",
+                "kind": "aws-secretsmanager",
+                "attrs": {"secret_id": "prod/nested"},
+            },
+            {
+                "id": "aws-sm:prod/nested#token",
+                "kind": "aws-secretsmanager",
+                "attrs": {"secret_id": "prod/nested", "field": "token"},
+            },
+            {
+                "id": "env:service-a:NESTED_TOKEN",
+                "kind": "env",
+                "attrs": {"name": "NESTED_TOKEN", "repository": "service-a"},
+            },
+            # Hostile prototype-property node IDs & XSS-like gap text
+            {
+                "id": "toString",
+                "kind": "vault",
+                "attrs": {},
+            },
+            {
+                "id": "constructor",
+                "kind": "vault",
+                "attrs": {},
+            },
+        ]
+    )
+    doc["edges"].extend(
+        [
+            {
+                "src": "runtime-reader:vault-app",
+                "dst": "vault:[secret]prod/openai#api_key",
+                "kind": "read-at-runtime",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "databricks:team/dead-dbx",
+                "dst": "databricks-scope:ws/team",
+                "kind": "in-scope",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "aws-sm:prod/nested",
+                "dst": "aws-store:prod:us-east-1",
+                "kind": "in-store",
+                "attrs": {},
+                "evidence": [],
+            },
+            {
+                "src": "env:service-a:NESTED_TOKEN",
+                "dst": "aws-sm:prod/nested#token",
+                "kind": "bound-to",
+                "attrs": {},
+                "evidence": [],
+            },
+        ]
+    )
+    doc["gaps"].extend(
+        [
+            {"kind": "no-reference-read", "node": "databricks:team/dead-dbx", "detail": "unused"},
+            {
+                "kind": "file-not-read",
+                "node": "toString",
+                "detail": "<img src=x onerror=alert(1)>",
+            },
+        ]
+    )
+    res = _run_ui(
+        page(doc),
+        r"""
+        const sim = (id, btnText) => {
+          pick(id);
+          findButtons(ELEMENTS.side, btnText)[0].dispatch("click");
+          const card = ELEMENTS.side.querySelectorAll("div").find((d) => d.classList.contains("blast-card"));
+          return {
+            card: card ? card.classList.toArray() : [],
+            text: card ? card.textContent : "",
+            nodes: canvasState().nodes,
+          };
+        };
+        const out = {
+          dbxDel: sim("databricks:team/dead-dbx", "Simulate delete"),
+          storeDel: sim("aws-store:prod:us-east-1", "Simulate delete"),
+          protoDel: sim("toString", "Simulate delete"),
+          protoRot: sim("constructor", "Simulate rotate"),
+        };
+        console.log(JSON.stringify(out));
+        """,
+    )
+    # Vault runtime-reader must NOT satisfy runtime-log coverage for a Databricks entry.
+    assert "safe" not in res["dbxDel"]["card"]
+    assert "No runtime audit logs or CloudTrail reads for this store" in res["dbxDel"]["text"]
+
+    # Deleting aws-store expands `#token` child of `aws-sm:prod/nested` even without an `in-secret` edge.
+    assert "blast-hit" in res["storeDel"]["nodes"]["aws-sm:prod/nested#token"]
+    assert "blast-hit" in res["storeDel"]["nodes"]["env:service-a:NESTED_TOKEN"]
+
+    # Prototype-property node IDs never throw and preserve gap detail as plain text.
+    assert "safe" not in res["protoDel"]["card"]
+    assert "<img src=x onerror=alert(1)>" in res["protoDel"]["text"]
+    assert "safe" not in res["protoRot"]["card"]
+    assert "No automated rotation recipe" in res["protoRot"]["text"]

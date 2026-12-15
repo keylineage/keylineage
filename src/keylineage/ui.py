@@ -185,7 +185,7 @@ button.action-btn.primary:hover { opacity: .92; color: #ffffff; }
 .cmd-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 2px; }
 .cmd-label { font-size: 12px; font-weight: 600; color: var(--muted); }
 .blast-card { border-radius: 8px; padding: 10px 12px; margin: 10px 0; border: 1px solid var(--bad); background: var(--bad-soft); }
-.blast-card.rotate { border-color: var(--warn); background: var(--warn-soft); }
+.blast-card.rotate, .blast-card.caution { border-color: var(--warn); background: var(--warn-soft); }
 .blast-card.safe { border-color: var(--ok); background: var(--ok-soft); }
 .blast-stats { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
 .stat-pill { font-size: 11.5px; padding: 2px 7px; border-radius: 9px; background: var(--panel); border: 1px solid var(--line); color: var(--ink); font-weight: 600; }
@@ -1049,6 +1049,123 @@ function narrowKeep(keep) {
   }
 }
 
+function ownProp(obj, key) {
+  return obj && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+}
+
+function edgeInSet(edge, set) {
+  return edge.raw ? edge.raw.some((raw) => set.has(raw)) : set.has(edge);
+}
+
+// Route `sent-to` links visually through the code (`route` via `calls`, or `file` via evidence)
+// that actually sends the key, so keys flow Key -> Code -> Endpoint instead of jumping across the code column.
+function routeDisplayEdges(shownEdges, shownIds) {
+  const isCodeNode = (id) => {
+    const node = byId.get(id);
+    return Boolean(node && readers.has(id) && !isTemplatedConfig(node));
+  };
+  const fileByPath = new Map();
+  for (const id of shownIds) {
+    const node = byId.get(id);
+    if (!node || node.kind !== "file" || isTemplatedConfig(node)) continue;
+    const p = typeof (node.attrs || {}).path === "string" && node.attrs.path
+      ? node.attrs.path : (id.startsWith("file:") ? id.slice(5) : "");
+    if (p) fileByPath.set(p, id);
+  }
+  const codeKeyPairs = new Map(); // codeId -> Set(keyId)
+  const addPair = (codeId, keyId) => {
+    let set = codeKeyPairs.get(codeId);
+    if (!set) { set = new Set(); codeKeyPairs.set(codeId, set); }
+    set.add(keyId);
+  };
+  const hasPair = (codeId, keyId) => Boolean(codeKeyPairs.has(codeId) && codeKeyPairs.get(codeId).has(keyId));
+  for (const edge of shownEdges) {
+    if ((edge.kind === "reads" || edge.kind === "sets" || edge.kind === "mentions") && isCodeNode(edge.src)) {
+      addPair(edge.src, edge.dst);
+    } else if (edge.kind === "set-in" && isCodeNode(edge.dst)) {
+      addPair(edge.dst, edge.src);
+    }
+  }
+  // Map key -> (dst -> { all: bool, files: Set(file), sites: Map(file, Set(line)) }) for connected `calls` edges.
+  const callsByKeyDst = new Map();
+  for (const edge of shownEdges) {
+    if (edge.kind !== "calls") continue;
+    const key = typeof (edge.attrs || {}).key === "string" ? edge.attrs.key : "";
+    if (!key || !hasPair(edge.src, key)) continue;
+    let byDst = callsByKeyDst.get(key);
+    if (!byDst) { byDst = new Map(); callsByKeyDst.set(key, byDst); }
+    let cov = byDst.get(edge.dst);
+    if (!cov) { cov = { all: false, files: new Set(), sites: new Map() }; byDst.set(edge.dst, cov); }
+    const evs = Array.isArray(edge.evidence) ? edge.evidence : [];
+    if (!evs.length) { cov.all = true; continue; }
+    for (const ev of evs) {
+      if (!ev || typeof ev.file !== "string" || !ev.file) continue;
+      if (typeof ev.line === "number" && ev.line > 0) {
+        let lines = cov.sites.get(ev.file);
+        if (!lines) { lines = new Set(); cov.sites.set(ev.file, lines); }
+        lines.add(ev.line);
+      } else {
+        cov.files.add(ev.file);
+      }
+    }
+  }
+  const isCoveredByCall = (cov, file, line) => {
+    if (!cov) return false;
+    if (cov.all) return true;
+    if (!file) return false;
+    if (cov.files.has(file)) return true;
+    const lines = cov.sites.get(file);
+    if (!lines) return false;
+    return typeof line === "number" && line > 0 ? lines.has(line) : lines.size > 0;
+  };
+  const out = [];
+  const routedMap = new Map(); // codeId -> Map(dst -> routed edge)
+  const addRouted = (codeId, edge) => {
+    let byDst = routedMap.get(codeId);
+    if (!byDst) { byDst = new Map(); routedMap.set(codeId, byDst); }
+    let entry = byDst.get(edge.dst);
+    if (!entry) {
+      entry = { src: codeId, dst: edge.dst, kind: "sent-to", name: edge.name || "", routed: true, raw: [] };
+      byDst.set(edge.dst, entry);
+      out.push(entry);
+    }
+    if (!entry.raw.includes(edge)) entry.raw.push(edge);
+  };
+  for (const edge of shownEdges) {
+    if (edge.kind !== "sent-to" || isCodeNode(edge.src)) {
+      out.push(edge);
+      continue;
+    }
+    const evs = Array.isArray(edge.evidence) ? edge.evidence : [];
+    const madeFile = typeof (edge.attrs || {}).made_in === "string" ? edge.attrs.made_in : "";
+    const madeId = madeFile ? (fileByPath.get(madeFile) || "") : "";
+    const madeOk = Boolean(madeId && hasPair(madeId, edge.src));
+    const cov = callsByKeyDst.has(edge.src) ? callsByKeyDst.get(edge.src).get(edge.dst) : null;
+    if (!evs.length) {
+      if (cov && cov.all) continue;
+      if (madeOk) { addRouted(madeId, edge); continue; }
+      out.push(edge);
+      continue;
+    }
+    let uncovered = false;
+    for (const ev of evs) {
+      const f = ev && typeof ev.file === "string" ? ev.file : "";
+      const line = ev && typeof ev.line === "number" ? ev.line : 0;
+      if (isCoveredByCall(cov, f, line)) continue;
+      const fid = f ? (fileByPath.get(f) || "") : "";
+      if (fid && hasPair(fid, edge.src)) {
+        addRouted(fid, edge);
+      } else if (madeOk) {
+        addRouted(madeId, edge);
+      } else {
+        uncovered = true;
+      }
+    }
+    if (uncovered) out.push(edge);
+  }
+  return out;
+}
+
 function draw() {
   const found = sharedNow(), marked = sharedIds(found);
   let baseKeep = shown(chosen);
@@ -1118,6 +1235,7 @@ function draw() {
     : showUnlinked ? inView : inView.filter((node) => !alone.has(node.id));
   const shownIds = new Set(nodes.map((node) => node.id));
   const shownEdges = edges.filter((edge) => shownIds.has(edge.src) && shownIds.has(edge.dst) && (!pickView || pickView.edges.has(edge)));
+  const displayEdges = routeDisplayEdges(shownEdges, shownIds);
   // One column per group that has nodes; within a column, a repository's nodes stay together.
   const order = (a, b) => ((repositoryOf(a) || "\\uffff") + "\\u0000" + label(a)).localeCompare((repositoryOf(b) || "\\uffff") + "\\u0000" + label(b));
   const inColumn = (node, title, kinds) => {
@@ -1136,7 +1254,7 @@ function draw() {
   const LETTERS = Math.max(12, Math.floor((WIDTH - 16) / 7.3));
   // With every repository shown, each column names the repository above its own boxes, and shared things come last.
   const headed = !current && repositories.length > 1;  // all, or several: each headed by its repository
-  const rows = arrange(used, shownEdges, headed), position = new Map(), headings = [];
+  const rows = arrange(used, displayEdges, headed), position = new Map(), headings = [];
   let tallest = 0;
   used.forEach(([, members], column) => {
     let previous = null;
@@ -1159,7 +1277,7 @@ function draw() {
   used.forEach(([title], column) => svg.append(make("text", { class: "column-title", x: LEFT + column * (WIDTH + GAP), y: 20 }, title)));
   for (const [column, row, name] of headings) svg.append(make("text", { class: "repository-title", x: LEFT + column * (WIDTH + GAP) + 2, y: TOP + row * ROW + 14 }, short(name, LETTERS)));
   edgeShapes = [];
-  for (const edge of shownEdges) {
+  for (const edge of displayEdges) {
     const from = position.get(edge.src), to = position.get(edge.dst);
     const y1 = from.y + BOX / 2, y2 = to.y + BOX / 2;
     let d;
@@ -1181,11 +1299,15 @@ function draw() {
         d += at % 2 ? " C" + middle + " " + py + "," + middle + " " + y + "," + x + " " + y : " L" + x + " " + y;
       }
     }
-    const ek = edgeKey(edge);
+    const rawEdges = edge.raw || [edge];
     const diffEdgeClass = DIFF && diffMode !== "off"
-      ? (diffAddedEdgeKeys.has(ek) ? " diff-added" : diffRemovedEdgeKeys.has(ek) ? " diff-removed" : "") : "";
+      ? (rawEdges.every((raw) => diffAddedEdgeKeys.has(edgeKey(raw))) ? " diff-added"
+        : rawEdges.every((raw) => diffRemovedEdgeKeys.has(edgeKey(raw))) ? " diff-removed" : "") : "";
     const shape = make("path", { class: "edge" + (DERIVED.has(edge.kind) ? " derived" : "") + diffEdgeClass, d });
-    shape.append(make("title", {}, edge.kind + (edge.name ? " " + edge.name : "") + (diffEdgeClass === " diff-added" ? " [added]" : diffEdgeClass === " diff-removed" ? " [removed]" : "")));
+    const tipBase = edge.raw
+      ? "sent-to (" + [...new Set(edge.raw.map((raw) => byId.has(raw.src) ? label(byId.get(raw.src)) : raw.src))].join(", ") + ")"
+      : edge.kind + (edge.name ? " " + edge.name : "");
+    shape.append(make("title", {}, tipBase + (diffEdgeClass === " diff-added" ? " [added]" : diffEdgeClass === " diff-removed" ? " [removed]" : "")));
     edgeLayer.append(shape);
     edgeShapes.push([edge, shape]);
   }
@@ -1247,7 +1369,23 @@ function reach(start, table, end) {
   const forward = end === "dst";
   const startKind = (byId.get(start) || {}).kind;
   const fromRoute = forward && startKind === "route";
+  const fromFile = forward && startKind === "file";
+  const filePathOf = (id) => {
+    const node = byId.get(id);
+    if (!node || node.kind !== "file") return "";
+    return typeof (node.attrs || {}).path === "string" && node.attrs.path
+      ? node.attrs.path : (id.startsWith("file:") ? id.slice(5) : "");
+  };
+  const startFilePath = fromFile ? filePathOf(start) : "";
   const fromSink = !forward && SINK_KINDS.has(startKind);
+  const edgeFiles = (edge) => {
+    const files = new Set();
+    for (const ev of Array.isArray(edge.evidence) ? edge.evidence : []) {
+      if (ev && typeof ev.file === "string" && ev.file) files.add(ev.file);
+    }
+    if (typeof (edge.attrs || {}).made_in === "string" && edge.attrs.made_in) files.add(edge.attrs.made_in);
+    return files;
+  };
   const visit = (id) => {
     if (seen.has(id)) return;
     seen.add(id);
@@ -1280,10 +1418,48 @@ function reach(start, table, end) {
     }
   };
   const hasRealOut = (id) => (outOf.get(id) || []).some((edge) => !CONTAINER_EDGES.has(edge.kind) && !PARENT_EDGES.has(edge.kind));
+  // When walking backward from a sink, gather all sending files per key across the sink closure first
+  // so clicking one operation does not drag in unrelated files that only read the same env name for other calls.
+  const sentFilesByKey = new Map();
+  if (fromSink) {
+    const sinkSeen = new Set([start]), sinkQ = [start];
+    while (sinkQ.length) {
+      for (const edge of table.get(sinkQ.pop()) || []) {
+        if ((edge.kind === "on" || edge.kind === "allows") && !sinkSeen.has(edge.src)) {
+          sinkSeen.add(edge.src);
+          sinkQ.push(edge.src);
+        } else if (edge.kind === "sent-to") {
+          const files = edgeFiles(edge);
+          if (!files.size) sentFilesByKey.set(edge.src, null);
+          else if (sentFilesByKey.get(edge.src) !== null) {
+            if (!sentFilesByKey.has(edge.src)) sentFilesByKey.set(edge.src, new Set());
+            const kept = sentFilesByKey.get(edge.src);
+            for (const f of files) kept.add(f);
+          }
+        }
+      }
+    }
+  }
+  const keyFileFilter = (key) => {
+    if (!fromSink || !sentFilesByKey.has(key)) return null;
+    const allowed = sentFilesByKey.get(key);
+    if (!allowed) return null;
+    const matched = (table.get(key) || []).some((e) => (e.kind === "reads" || e.kind === "sets" || e.kind === "mentions") && allowed.has(filePathOf(e.src)));
+    return matched ? allowed : null;
+  };
   if (!forward && !fromSink) callers(start);
   while (queue.length) {
-    for (const edge of table.get(queue.pop()) || []) {
+    const cur = queue.pop();
+    const allowedFiles = keyFileFilter(cur);
+    for (const edge of table.get(cur) || []) {
       if (fromRoute && edge.kind === "sent-to") continue;
+      if (fromFile && edge.kind === "sent-to") {
+        const files = edgeFiles(edge);
+        if (files.size && !files.has(startFilePath)) continue;
+      }
+      if (allowedFiles && (edge.kind === "reads" || edge.kind === "sets" || edge.kind === "mentions") && (byId.get(edge.src) || {}).kind === "file") {
+        if (!allowedFiles.has(filePathOf(edge.src))) continue;
+      }
       if (forward && CONTAINER_EDGES.has(edge.kind)) continue;
       if (forward && PARENT_EDGES.has(edge.kind) && !hasRealOut(edge.dst)) continue;
       found.add(edge);
@@ -1644,7 +1820,7 @@ function commandsSection(id) {
   if (Object.prototype.hasOwnProperty.call(who, id) || (QUERYABLE_STORE_KINDS.has(node.kind) && (node.attrs || {}).automatic !== "yes")) {
     side.append(copyable("keylineage who-uses <SOURCE> " + quoted, "Who uses"));
   }
-  const cleanInfo = cleanPlans[id];
+  const cleanInfo = ownProp(cleanPlans, id);
   if (cleanInfo) {
     if (cleanInfo.status === "ready" && cleanInfo.command) {
       side.append(copyable(cleanInfo.command, "Clean plan (recoverable delete)"));
@@ -1662,11 +1838,27 @@ let _fullGraphCache = null;
 function fullGraphIndex() {
   if (_fullGraphCache) return _fullGraphCache;
   const out = new Map(), inc = new Map(), carry = new Map(), credCopies = new Map(), nodeCreds = new Map();
+  const fieldsByBase = new Map(), runtimeKinds = new Set();
+  for (const n of graphNodes) {
+    const hash = typeof n.id === "string" ? n.id.indexOf("#") : -1;
+    if (hash > 0) {
+      const base = n.id.slice(0, hash);
+      const baseNode = byId.get(base);
+      if (!baseNode || baseNode.kind === n.kind) {
+        if (!fieldsByBase.has(base)) fieldsByBase.set(base, []);
+        fieldsByBase.get(base).push(n.id);
+      }
+    }
+  }
   for (const edge of graphEdges) {
     if (!out.has(edge.src)) out.set(edge.src, []);
     if (!inc.has(edge.dst)) inc.set(edge.dst, []);
     out.get(edge.src).push(edge);
     inc.get(edge.dst).push(edge);
+    if ((byId.get(edge.src) || {}).kind === "runtime-reader") {
+      const dstKind = (byId.get(edge.dst) || {}).kind;
+      if (dstKind) runtimeKinds.add(dstKind);
+    }
     const key = edge.kind === "calls" && (edge.attrs || {}).key;
     if (key) {
       if (!carry.has(key)) carry.set(key, []);
@@ -1679,26 +1871,46 @@ function fullGraphIndex() {
       nodeCreds.get(edge.src).add(edge.dst);
     }
   }
-  _fullGraphCache = { out, inc, carry, credCopies, nodeCreds };
+  _fullGraphCache = { out, inc, carry, credCopies, nodeCreds, fieldsByBase, runtimeKinds };
   return _fullGraphCache;
 }
 
 const BLAST_SKIP_IN = new Set(["sent-to", "on", "calls", "in-scope", "in-mount", "in-store", "copy-of"]);
+const CONTAINER_KINDS = new Set(["aws-store", "azure-vault", "vault-mount", "databricks-scope", "gcp-store", "github-store"]);
+const NON_UNREAD_NOTES = new Set(["keylineage-output", "bindings-not-compared", "probe-not-joined"]);
+const DEAD_GAP_KINDS = new Set(["no-reference-read", "no-consumer-read"]);
+const BLOCKER_GAP_KINDS = new Set([
+  "file-not-read", "organisation-not-named", "mount-not-written", "vault-not-written",
+  "name-not-written", "version-not-known", "backend-not-stated", "workspace-not-stated",
+  "account-not-stated", "server-not-stated", "not-probed", "not-visible",
+  "kustomization-not-applied", "read-not-used", "workflow-env-unused",
+  "multiple-bindings", "copies-disagree",
+]);
+const ROTATABLE_KINDS = new Set([
+  "vault", "aws-secretsmanager", "aws-ssm", "azure-keyvault", "databricks", "databricks-scope",
+  "vault-mount", "avp", "external", "github-actions-secret", "github-store", "aws-store",
+  "azure-vault", "gcp-secretmanager", "gcp-store", "sops", "kms-key", "k8s-secret", "env",
+  "shell-env", "credential", "provider", "host", "endpoint", "operation", "pinecone-index",
+  "action", "mcp-server", "entra-app", "azure-scope", "azure-permission",
+]);
 
 function blastRadius(id, mode) {
   const idx = fullGraphIndex();
+  const startNode = byId.get(id) || {};
+  const startKind = startNode.kind || "";
   const direct = new Set([id]), directEdges = new Set();
   const copyImpact = new Set(), copyEdges = new Set();
   const maybeImpact = new Set(), fallbackNotes = new Map();
   const baseId = id.split("#")[0];
+  // A field named `ENTRY#key` is a field of the entry even where no probe joined them.
+  const fieldsOf = (entry) => idx.fieldsByBase.get(entry) || [];
   const ownAndChildren = new Set([id, baseId]);
   for (const edge of idx.inc.get(id) || []) {
-    if (edge.kind === "in-secret") ownAndChildren.add(edge.src);
+    if (edge.kind === "in-secret" || (CONTAINER_KINDS.has(startKind) && CONTAINER_EDGES.has(edge.kind))) {
+      ownAndChildren.add(edge.src);
+      for (const field of fieldsOf(edge.src)) ownAndChildren.add(field);
+    }
   }
-  // A field named `ENTRY#key` is a field of the entry even where no probe joined them.
-  const fieldsOf = (entry) => (byId.get(entry) || {}).kind
-    ? graphNodes.filter((n) => n.kind === byId.get(entry).kind && n.id.startsWith(entry + "#")).map((n) => n.id)
-    : [];
   for (const field of fieldsOf(id)) ownAndChildren.add(field);
   const creds = new Set();
   for (const candidate of ownAndChildren) {
@@ -1710,12 +1922,44 @@ function blastRadius(id, mode) {
       if (!ownAndChildren.has(copyId)) siblingCopies.add(copyId);
     }
   }
-  const propagateFrom = (seeds, hitNodes, hitEdges) => {
-    const queue = [];
-    for (const s of seeds) { hitNodes.add(s); queue.push(s); }
-    for (const s of seeds) {
-      for (const field of fieldsOf(s)) if (!hitNodes.has(field)) { hitNodes.add(field); queue.push(field); }
+  const filePathOf = (nid) => {
+    const n = byId.get(nid);
+    if (!n || n.kind !== "file") return "";
+    return typeof (n.attrs || {}).path === "string" && n.attrs.path
+      ? n.attrs.path : (nid.startsWith("file:") ? nid.slice(5) : "");
+  };
+  const edgeFiles = (edge) => {
+    const files = new Set();
+    for (const ev of Array.isArray(edge.evidence) ? edge.evidence : []) {
+      if (ev && typeof ev.file === "string" && ev.file) files.add(ev.file);
     }
+    if (typeof (edge.attrs || {}).made_in === "string" && edge.attrs.made_in) files.add(edge.attrs.made_in);
+    return files;
+  };
+  const mergeWho = (targetId, hitNodes) => {
+    const w = ownProp(who, targetId);
+    if (!w) return;
+    for (const group of w.uses || []) {
+      for (const row of group.rows || []) if (byId.has(row.node)) hitNodes.add(row.node);
+    }
+    for (const item of w.stated || []) {
+      if (item.same) {
+        if (byId.has(item.node)) hitNodes.add(item.node);
+        for (const row of item.rows || []) if (byId.has(row.node)) hitNodes.add(row.node);
+      }
+    }
+    for (const item of w.possibly || []) {
+      if (byId.has(item.node)) maybeImpact.add(item.node);
+    }
+  };
+  const propagateFrom = (seeds, hitNodes, hitEdges, keyFileAllow) => {
+    const queue = [];
+    const enqueue = (nid) => {
+      if (hitNodes.has(nid)) return;
+      hitNodes.add(nid);
+      if (!LEAF_KINDS.has((byId.get(nid) || {}).kind)) queue.push(nid);
+    };
+    for (const s of seeds) { hitNodes.add(s); queue.push(s); }
     // Credential node: rotating/deleting breaks every store holding a copy.
     for (const s of seeds) {
       if ((byId.get(s) || {}).kind === "credential") {
@@ -1727,75 +1971,141 @@ function blastRadius(id, mode) {
         }
       }
     }
+    const wholeParentsSeen = new Set(), expandedFields = new Set(), whoCandidates = new Set(seeds);
     while (queue.length) {
       const cur = queue.pop();
+      const curKind = (byId.get(cur) || {}).kind;
+      whoCandidates.add(cur);
+      if (!expandedFields.has(cur)) {
+        expandedFields.add(cur);
+        for (const field of fieldsOf(cur)) enqueue(field);
+      }
+      const allowContainerIn = CONTAINER_KINDS.has(curKind);
+      let allowedFiles = null;
+      if (keyFileAllow && keyFileAllow.has(cur)) {
+        const cand = keyFileAllow.get(cur);
+        if (cand && (idx.inc.get(cur) || []).some((e) => (e.kind === "reads" || e.kind === "sets" || e.kind === "mentions") && cand.has(filePathOf(e.src)))) {
+          allowedFiles = cand;
+        }
+      }
       for (const edge of idx.inc.get(cur) || []) {
-        if (BLAST_SKIP_IN.has(edge.kind)) continue;
+        if (BLAST_SKIP_IN.has(edge.kind) && !(allowContainerIn && CONTAINER_EDGES.has(edge.kind))) continue;
+        if (allowedFiles && (edge.kind === "reads" || edge.kind === "sets" || edge.kind === "mentions") && (byId.get(edge.src) || {}).kind === "file") {
+          if (!allowedFiles.has(filePathOf(edge.src))) continue;
+        }
         hitEdges.add(edge);
         const src = edge.src;
         if ((edge.attrs || {}).binding === "one-of-several") {
           fallbackNotes.set(src, (edge.attrs || {}).where || "one of several bindings");
         }
-        if (!hitNodes.has(src)) {
-          hitNodes.add(src);
-          if (!LEAF_KINDS.has((byId.get(src) || {}).kind)) queue.push(src);
-        }
+        enqueue(src);
       }
-      // If deleting a file/workload/route/nomad-task itself, also inspect direct outgoing sets/serves/calls.
-      const curKind = (byId.get(cur) || {}).kind;
+      // A field/key (`part-of`, `in-secret`) is also consumed by anything that reads or mounts its whole parent secret.
+      for (const edge of idx.out.get(cur) || []) {
+        if (!PARENT_EDGES.has(edge.kind)) continue;
+        const parent = edge.dst;
+        if (wholeParentsSeen.has(parent)) continue;
+        wholeParentsSeen.add(parent);
+        let parentUsed = false;
+        for (const pEdge of idx.inc.get(parent) || []) {
+          if (BLAST_SKIP_IN.has(pEdge.kind) || PARENT_EDGES.has(pEdge.kind)) continue;
+          parentUsed = true;
+          hitEdges.add(edge);
+          hitNodes.add(parent);
+          hitEdges.add(pEdge);
+          if ((pEdge.attrs || {}).binding === "one-of-several") {
+            fallbackNotes.set(pEdge.src, (pEdge.attrs || {}).where || "one of several bindings");
+          }
+          enqueue(pEdge.src);
+        }
+        if (parentUsed) whoCandidates.add(parent);
+      }
+      // If deleting a file/workload/route/nomad-task itself, also inspect direct outgoing sets/serves/calls/manages.
       if (cur === id && (LEAF_KINDS.has(curKind) || curKind === "nomad-task")) {
         for (const edge of idx.out.get(cur) || []) {
-          if (edge.kind === "sets" || edge.kind === "calls" || edge.kind === "served-by") {
+          if (edge.kind === "sets" || edge.kind === "calls" || edge.kind === "served-by" || edge.kind === "manages") {
             hitEdges.add(edge);
             if (!hitNodes.has(edge.dst)) {
               hitNodes.add(edge.dst);
-              if (edge.kind === "sets") queue.push(edge.dst);
+              if (edge.kind === "sets" || edge.kind === "manages") queue.push(edge.dst);
             }
           }
         }
       }
     }
     // Add external destinations (`sent-to` -> `on`) and routes carrying any impacted key (`calls`).
-    for (const nodeId of [...hitNodes]) {
-      if (nodeId !== id && LEAF_KINDS.has((byId.get(nodeId) || {}).kind)) continue;
-      for (const edge of idx.out.get(nodeId) || []) {
-        if (edge.kind !== "sent-to") continue;
-        hitEdges.add(edge);
-        hitNodes.add(edge.dst);
-        for (const on of idx.out.get(edge.dst) || []) {
-          if (on.kind === "on") { hitEdges.add(on); hitNodes.add(on.dst); }
+    if (!SINK_KINDS.has(startKind)) {
+      for (const nodeId of [...hitNodes]) {
+        if (nodeId !== id && LEAF_KINDS.has((byId.get(nodeId) || {}).kind)) continue;
+        for (const edge of idx.out.get(nodeId) || []) {
+          if (edge.kind !== "sent-to") continue;
+          hitEdges.add(edge);
+          hitNodes.add(edge.dst);
+          for (const on of idx.out.get(edge.dst) || []) {
+            if (on.kind === "on") { hitEdges.add(on); hitNodes.add(on.dst); }
+          }
         }
-      }
-      for (const call of idx.carry.get(nodeId) || []) {
-        hitEdges.add(call);
-        hitNodes.add(call.src);
-        hitNodes.add(call.dst);
-        for (const on of idx.out.get(call.dst) || []) {
-          if (on.kind === "on") { hitEdges.add(on); hitNodes.add(on.dst); }
+        for (const call of idx.carry.get(nodeId) || []) {
+          hitEdges.add(call);
+          hitNodes.add(call.src);
+          hitNodes.add(call.dst);
+          for (const on of idx.out.get(call.dst) || []) {
+            if (on.kind === "on") { hitEdges.add(on); hitNodes.add(on.dst); }
+          }
         }
       }
     }
-    // Merge `who-uses` data (includes `--deploys` cross-repo links and stated same-key reads).
-    for (const s of seeds) {
-      const w = who[s];
-      if (!w) continue;
-      for (const group of w.uses || []) {
-        for (const row of group.rows || []) if (byId.has(row.node)) hitNodes.add(row.node);
-      }
-      for (const item of w.stated || []) {
-        if (item.same) {
-          if (byId.has(item.node)) hitNodes.add(item.node);
-          for (const row of item.rows || []) if (byId.has(row.node)) hitNodes.add(row.node);
-        }
-      }
-      for (const item of w.possibly || []) {
-        if (byId.has(item.node)) maybeImpact.add(item.node);
-      }
-    }
+    // Merge `who-uses` data after edge traversal so fallbackNotes and edge highlights are never skipped.
+    for (const candidate of whoCandidates) mergeWho(candidate, hitNodes);
   };
-  propagateFrom([id], direct, directEdges);
+  if (SINK_KINDS.has(startKind)) {
+    // Sink node (provider/host/operation/endpoint/...): walk backward through `on`/`allows`, then `calls`/`sent-to`, then consumers.
+    const sinkSeen = new Set([id]), sinkQ = [id];
+    while (sinkQ.length) {
+      const cur = sinkQ.pop();
+      for (const edge of idx.inc.get(cur) || []) {
+        if ((edge.kind === "on" || edge.kind === "allows") && !sinkSeen.has(edge.src)) {
+          sinkSeen.add(edge.src);
+          direct.add(edge.src);
+          directEdges.add(edge);
+          sinkQ.push(edge.src);
+        }
+      }
+    }
+    const callerSeeds = new Set(), keyFileAllow = new Map();
+    for (const sinkId of sinkSeen) {
+      for (const edge of idx.inc.get(sinkId) || []) {
+        if (edge.kind === "calls") {
+          directEdges.add(edge);
+          direct.add(edge.src);
+          callerSeeds.add(edge.src);
+          const key = (edge.attrs || {}).key;
+          if (key && byId.has(key)) { direct.add(key); callerSeeds.add(key); }
+        } else if (edge.kind === "sent-to") {
+          directEdges.add(edge);
+          direct.add(edge.src);
+          callerSeeds.add(edge.src);
+          const files = edgeFiles(edge);
+          if (!files.size) keyFileAllow.set(edge.src, null);
+          else if (keyFileAllow.get(edge.src) !== null) {
+            if (!keyFileAllow.has(edge.src)) keyFileAllow.set(edge.src, new Set());
+            const kept = keyFileAllow.get(edge.src);
+            for (const f of files) kept.add(f);
+          }
+        }
+      }
+    }
+    if (callerSeeds.size) propagateFrom([...callerSeeds], direct, directEdges, keyFileAllow);
+  } else {
+    const initialSeeds = [id];
+    // Rotating a `#field` of a non-Vault, non-K8s secret writes the whole entry, so its parent and sibling fields rotate too.
+    if (mode === "rotate" && baseId !== id && byId.has(baseId) && startKind !== "vault" && startKind !== "k8s-secret") {
+      initialSeeds.push(baseId);
+    }
+    propagateFrom(initialSeeds, direct, directEdges, null);
+  }
   if (mode === "rotate" && siblingCopies.size) {
-    propagateFrom([...siblingCopies], copyImpact, copyEdges);
+    propagateFrom([...siblingCopies], copyImpact, copyEdges, null);
     for (const n of direct) copyImpact.delete(n);
     for (const e of directEdges) copyEdges.delete(e);
   }
@@ -1817,9 +2127,113 @@ function blastRadius(id, mode) {
     else if (SINK_KINDS.has(n.kind)) sinks.push(nid);
     else bindings.push(nid);
   }
+
+  // Collect conservative blockers & blind-spot cautions so simulations never falsely mark an unverified change safe.
+  const blockers = [], cautions = [];
+  const addUnique = (arr, text) => { if (text && !arr.includes(text)) arr.push(text); };
+  const checkedIds = [...ownAndChildren].filter((nid) => byId.has(nid));
+  const unusedRefIds = new Set();
+  for (const cid of checkedIds) {
+    const w = ownProp(who, cid);
+    for (const row of (w && w.unused) || []) unusedRefIds.add(row.node);
+  }
+  const unusedRefs = [...unusedRefIds].sort();
+  let accessedAt = "";
+  let hasProbeStore = false;
+  for (const cid of checkedIds) {
+    for (const edge of idx.out.get(cid) || []) {
+      if (CONTAINER_EDGES.has(edge.kind)) {
+        hasProbeStore = true;
+        const when = typeof (edge.attrs || {}).accessed_at === "string" ? edge.attrs.accessed_at : "";
+        if (when && when > accessedAt) accessedAt = when;
+      }
+    }
+  }
+  const pinnedVersions = [];
+  for (const cid of checkedIds) {
+    for (const edge of idx.inc.get(cid) || []) {
+      const ver = typeof (edge.attrs || {}).version === "string" ? edge.attrs.version : "";
+      if (!ver || (cid.startsWith("gcp-sm:") && ver === "latest")) continue;
+      pinnedVersions.push(edge.src + " (version " + ver + ")");
+    }
+  }
+  let hasDeadGap = false;
+  for (const cid of checkedIds) {
+    for (const gap of gapsOf.get(cid) || []) {
+      if (DEAD_GAP_KINDS.has(gap.kind)) { hasDeadGap = true; continue; }
+      const msg = gap.kind + (gap.detail ? ": " + String(gap.detail) : "");
+      if (BLOCKER_GAP_KINDS.has(gap.kind)) addUnique(blockers, msg);
+      else addUnique(cautions, msg);
+    }
+  }
+  if (maybeImpact.size) {
+    addUnique(blockers, maybeImpact.size + " unverified possible consumer" + (maybeImpact.size === 1 ? "" : "s") + " may hold the same key.");
+  }
+  if (unusedRefs.length) {
+    addUnique(blockers, unusedRefs.length + " unused reference" + (unusedRefs.length === 1 ? " still points" : "s still point") + " here — remove " + (unusedRefs.length === 1 ? "it" : "them") + " and re-scan before " + (mode === "rotate" ? "rotating." : "deleting."));
+  }
+  if (accessedAt) {
+    addUnique(blockers, "Store recorded runtime retrieval on " + accessedAt + " — something outside the scanned repositories may still read it.");
+  }
+  const cleanInfo = ownProp(cleanPlans, id);
+  const rotateRefusals = ownProp(notOffered, id);
+  const rotInfo = ownProp(rotations, id);
+  if (mode === "delete") {
+    if (siblingCopies.size) {
+      addUnique(blockers, "Another copy of this credential exists (may be kept as a fallback or in another region). Verify before deleting.");
+    }
+    if (cleanInfo && cleanInfo.status === "blocked" && cleanInfo.reason) addUnique(blockers, cleanInfo.reason);
+    else if (cleanInfo && cleanInfo.status === "no-undo" && cleanInfo.reason) addUnique(cautions, cleanInfo.reason);
+    if (HELD.has(startKind) && !hasDeadGap && !hasProbeStore) {
+      addUnique(cautions, "This entry was not confirmed by a store probe; unscanned repositories or services may still read it.");
+    }
+    if (!HELD.has(startKind) && startKind !== "credential") {
+      addUnique(cautions, "Deleting a " + (startKind || "graph") + " node is not verified by a store probe; external callers, scripts, or dynamic code may still depend on it.");
+    }
+  } else {
+    for (const why of Array.isArray(rotateRefusals) ? rotateRefusals : []) addUnique(blockers, why);
+    if (rotInfo) {
+      for (const [copy, reasons] of Object.entries(rotInfo.refused || {})) {
+        addUnique(blockers, "Rotation leaves out " + copy + ": " + reasons.join(". ") + ".");
+      }
+      if ((rotInfo.by_hand || []).length) {
+        addUnique(cautions, "Copies not written by an automated plan must be replaced by hand: " + rotInfo.by_hand.join(", ") + ".");
+      }
+    } else if (!(Array.isArray(rotateRefusals) && rotateRefusals.length)) {
+      addUnique(cautions, "No automated rotation recipe covers this node; coordinate rotation at the credential source and verify every consumer.");
+    }
+    if (pinnedVersions.length) {
+      addUnique(blockers, pinnedVersions.length + " reference" + (pinnedVersions.length === 1 ? " pins" : "s pin") + " a specific version and will keep reading the old value after rotation until updated by hand.");
+    }
+    if (siblingCopies.size) {
+      addUnique(cautions, "Rotating invalidates the credential across " + siblingCopies.size + " sibling " + (siblingCopies.size === 1 ? "copy" : "copies") + " — every copy must be updated together.");
+    }
+  }
+  const unreadNotes = notes.filter((n) => n && !NON_UNREAD_NOTES.has(n.kind));
+  if (unreadNotes.length) {
+    addUnique(cautions, unreadNotes.length + " file" + (unreadNotes.length === 1 ? "" : "s") + " in this scan could not be read in full and may still reference this.");
+  }
+  if (unresolved.length) {
+    addUnique(cautions, unresolved.length + " unresolved dynamic reference" + (unresolved.length === 1 ? " exists" : "s exist") + " in the scanned repositories and could point here.");
+  }
+  const hasRuntimeSignal = idx.runtimeKinds.has(startKind)
+    || (startKind === "aws-secretsmanager" && hasProbeStore && !accessedAt);
+  if (!hasRuntimeSignal) {
+    addUnique(cautions, "No runtime audit logs or CloudTrail reads for this store are in this graph — unscanned repositories, external services, or manual jobs may still use this.");
+  }
+  const isCleanSafe = mode === "delete"
+    && affected.size === 0
+    && blockers.length === 0
+    && cautions.length === 0
+    && maybeImpact.size === 0
+    && siblingCopies.size === 0
+    && unusedRefs.length === 0
+    && Boolean(cleanInfo && cleanInfo.status === "ready");
+
   return {
     id, mode, direct, directEdges, copyImpact, copyEdges, siblingCopies, maybeImpact, fallbackNotes,
     affected, repos: [...repos].sort(), workloads, routes, files, bindings, sinks, runtime,
+    unusedRefs, blockers, cautions, isCleanSafe,
   };
 }
 
@@ -1843,20 +2257,29 @@ function applyBlastHighlights(id, mode) {
     shape.classList.toggle("blast-maybe", result.maybeImpact.has(nid));
   }
   for (const [edge, shape] of edgeShapes) {
-    shape.classList.toggle("blast-edge", result.directEdges.has(edge));
-    shape.classList.toggle("blast-copy-edge", result.copyEdges.has(edge));
+    const directHit = edgeInSet(edge, result.directEdges)
+      && (!edge.raw || (result.direct.has(edge.src) && result.direct.has(edge.dst)));
+    const copyHit = !directHit && edgeInSet(edge, result.copyEdges)
+      && (!edge.raw || ((result.copyImpact.has(edge.src) || result.direct.has(edge.src)) && (result.copyImpact.has(edge.dst) || result.direct.has(edge.dst))));
+    shape.classList.toggle("blast-edge", directHit);
+    shape.classList.toggle("blast-copy-edge", copyHit);
   }
   return result;
 }
 
 function renderBlastPanel(id, mode, result) {
   const totalImpact = result.affected.size;
-  const card = make("div", { class: "blast-card" + (totalImpact === 0 ? " safe" : mode === "rotate" ? " rotate" : "") });
+  const cardState = totalImpact === 0 ? (result.isCleanSafe ? " safe" : " caution") : (mode === "rotate" ? " rotate" : "");
+  const card = make("div", { class: "blast-card" + cardState });
   const verb = mode === "rotate" ? "Rotating" : "Deleting";
   card.append(make("h3", {}, "Blast radius: " + verb + " this node"));
   if (totalImpact === 0) {
-    card.append(make("p", { class: "summary" }, "No active consumers found in the scanned graph."));
-    card.append(make("p", { class: "caveat" }, "Check runtime logs and any unverified reads below before deleting."));
+    const suffix = result.isCleanSafe ? "."
+      : mode === "rotate" ? " — rotating may still affect unscanned consumers." : " — verify before deleting.";
+    card.append(make("p", { class: "summary" }, "No active consumers found in the scanned graph" + suffix));
+    if (result.isCleanSafe) {
+      card.append(make("p", { class: "caveat" }, "Only the scanned repositories were checked; confirm runtime activity before deleting."));
+    }
   } else {
     card.append(make("p", { class: "summary" }, totalImpact + " impacted node" + (totalImpact === 1 ? "" : "s") +
       (result.repos.length ? " across " + result.repos.length + " repositor" + (result.repos.length === 1 ? "y" : "ies") : "") + "."));
@@ -1870,7 +2293,28 @@ function renderBlastPanel(id, mode, result) {
   addPill(result.sinks.length, result.sinks.length === 1 ? "destination" : "destinations");
   addPill(result.runtime.length, "runtime");
   if (mode === "rotate" && result.copyImpact.size) addPill(result.copyImpact.size, "via sibling copies");
+  if (result.blockers.length) addPill(result.blockers.length, result.blockers.length === 1 ? "blocker" : "blockers");
+  if (result.cautions.length) addPill(result.cautions.length, result.cautions.length === 1 ? "caution" : "cautions");
   if (stats.children.length) card.append(stats);
+
+  if (result.blockers.length || result.cautions.length) {
+    const warnBox = make("details", { class: "rest" });
+    warnBox.open = result.blockers.length > 0 || totalImpact === 0;
+    warnBox.append(make("summary", {}, "Warnings & blind spots (" + (result.blockers.length + result.cautions.length) + ")"));
+    const list = make("ul");
+    for (const msg of result.blockers) {
+      const li = make("li");
+      li.append(make("span", { class: "tag bad" }, "blocker"), document.createTextNode(msg));
+      list.append(li);
+    }
+    for (const msg of result.cautions) {
+      const li = make("li");
+      li.append(make("span", { class: "tag" }, "caution"), document.createTextNode(msg));
+      list.append(li);
+    }
+    warnBox.append(list);
+    card.append(warnBox);
+  }
 
   let hiddenImpact = 0;
   for (const nid of result.affected) if (!nodeShapes.has(nid)) hiddenImpact += 1;
@@ -1920,6 +2364,9 @@ function renderBlastPanel(id, mode, result) {
   addSection("External destinations", result.sinks);
   addSection("Runtime readers", result.runtime);
   addSection("Bindings & secrets", result.bindings);
+  if (result.unusedRefs.length) {
+    addSection("Unused references still pointing here", result.unusedRefs, ["", "remove first"]);
+  }
   if (result.siblingCopies.size) {
     if (mode === "rotate") {
       addSection("Sibling copies also invalidated on rotate", [...result.siblingCopies].sort(), ["", "must rotate together"]);
@@ -1973,7 +2420,7 @@ function renderNodeDiff(id) {
 }
 
 function rotation(id) {
-  const found = rotations[id], against = notOffered[id];
+  const found = ownProp(rotations, id), against = ownProp(notOffered, id);
   if (!found && !against) return;
   heading("Rotate");
   if (!found) {
@@ -2040,7 +2487,7 @@ function whoGroups(groups) {
   }
 }
 function whoUses(id) {
-  const found = who[id];
+  const found = ownProp(who, id);
   if (!found) return;
   heading("Who uses it");
   if (!(found.uses || []).length) side.append(make("p", { class: "empty" }, "Nothing that was read."));
@@ -2086,7 +2533,7 @@ function whoUses(id) {
 
 function namingDetail(id) {
   if (!naming) return;
-  const item = (naming.by_node || {})[id];
+  const item = ownProp(naming.by_node, id);
   if (!item) return;
   heading("Key naming");
   const statusLine = make("p");
@@ -2144,7 +2591,11 @@ function pick(id, keepBlast) {
     clearBlastClasses();
     const [after, afterEdges] = reach(id, outOf, "dst"), [before, beforeEdges] = reach(id, into, "src");
     for (const [nodeId, shape] of nodeShapes) shape.classList.toggle("on", after.has(nodeId) || before.has(nodeId));
-    for (const [edge, shape] of edgeShapes) shape.classList.toggle("on", afterEdges.has(edge) || beforeEdges.has(edge));
+    for (const [edge, shape] of edgeShapes) {
+      const lit = (edgeInSet(edge, afterEdges) || edgeInSet(edge, beforeEdges))
+        && (!edge.raw || ((after.has(edge.src) || before.has(edge.src)) && (after.has(edge.dst) || before.has(edge.dst))));
+      shape.classList.toggle("on", lit);
+    }
     if (svg) svg.classList.add("picking");
   }
   side.replaceChildren();
@@ -2159,12 +2610,15 @@ function pick(id, keepBlast) {
       blastState = blastState && blastState.id === id && blastState.mode === "delete" ? null : { id, mode: "delete" };
       pick(id, Boolean(blastState));
     });
-    const rotBtn = make("button", { class: "action-btn warn" + (blastState && blastState.mode === "rotate" ? " active" : ""), type: "button" }, "Simulate rotate");
-    rotBtn.addEventListener("click", () => {
-      blastState = blastState && blastState.id === id && blastState.mode === "rotate" ? null : { id, mode: "rotate" };
-      pick(id, Boolean(blastState));
-    });
-    actions.append(delBtn, rotBtn);
+    actions.append(delBtn);
+    if (ROTATABLE_KINDS.has(node.kind)) {
+      const rotBtn = make("button", { class: "action-btn warn" + (blastState && blastState.mode === "rotate" ? " active" : ""), type: "button" }, "Simulate rotate");
+      rotBtn.addEventListener("click", () => {
+        blastState = blastState && blastState.id === id && blastState.mode === "rotate" ? null : { id, mode: "rotate" };
+        pick(id, Boolean(blastState));
+      });
+      actions.append(rotBtn);
+    }
   }
   const fromBtn = make("button", { class: "action-btn", type: "button" }, "Path from here");
   fromBtn.addEventListener("click", () => {

@@ -963,7 +963,7 @@ def test_the_page_holds_who_uses_each_entry_and_lights_what_its_names_are_sent_t
         "  whoUses(id);\n",
         "const destinations = (key) => {",
         'shape.classList.toggle("on", after.has(nodeId) || before.has(nodeId));',
-        'shape.classList.toggle("on", afterEdges.has(edge) || beforeEdges.has(edge));',
+        "const lit = (edgeInSet(edge, afterEdges) || edgeInSet(edge, beforeEdges))",
         'heading("Possibly also (" + found.possibly.length + ")");',
         '"May hold the same key; not joined to this entry, and counted nowhere."',
         "li.deeper { padding-left: 14px; }",
