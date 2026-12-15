@@ -93,6 +93,7 @@ def _place(
     line: int,
     reader: str,
     value: str = "",
+    gitignored: bool = False,
 ) -> None:
     """One place a file sets a name. Of a literal, only its shape is kept (`literal_shape`), never the value."""
     if _ENV_NAME.fullmatch(name):
@@ -106,6 +107,7 @@ def _place(
                 how,
                 Evidence(rel, line, reader, bounded(f"{name}=<{how}>")),
                 shape,
+                gitignored,
             )
         )
 
@@ -127,6 +129,20 @@ def read_compose(rel: str, text: str, repository: str, facts: Facts, index: Line
     if not isinstance(services, yaml.MappingNode):
         return
     for _, service in services.value:
+        env_file = child(service, "env_file")
+        if (
+            isinstance(env_file, yaml.ScalarNode)
+            and bool(env_file.value)
+            and env_file.tag != "tag:yaml.org,2002:null"
+        ) or (isinstance(env_file, yaml.SequenceNode) and bool(env_file.value)):
+            facts.local_env_loaders.setdefault(repository, set()).add(
+                Evidence(
+                    rel,
+                    index.line_of(env_file.start_mark.index),
+                    READER_COMPOSE,
+                    "compose env_file",
+                )
+            )
         environment = child(service, "environment")
         if isinstance(environment, yaml.MappingNode):
             for key, value in environment.value:
@@ -263,7 +279,9 @@ def read_dockerfile(rel: str, text: str, repository: str, facts: Facts) -> None:
                 )
 
 
-def read_dotenv(rel: str, text: str, repository: str, facts: Facts) -> None:
+def read_dotenv(
+    rel: str, text: str, repository: str, facts: Facts, gitignored: bool = False
+) -> None:
     """Parse a `.env` file and record variable assignment `Place` entries without values.
 
     Args:
@@ -271,6 +289,7 @@ def read_dotenv(rel: str, text: str, repository: str, facts: Facts) -> None:
         text: The file's text.
         repository: The repository the file belongs to.
         facts: The facts to record what is read in.
+        gitignored: Whether `rel` is matched by an enclosing in-repository `.gitignore`.
     """
     if "sops_version=" in text or "sops_mac=ENC[" in text or ("ENC[" in text and "sops_" in text):
         return
@@ -323,4 +342,4 @@ def read_dotenv(rel: str, text: str, repository: str, facts: Facts) -> None:
             )
         if is_sops_ciphertext(written):
             continue
-        _place(facts, repository, name, how, rel, number, READER_DOTENV, written)
+        _place(facts, repository, name, how, rel, number, READER_DOTENV, written, gitignored)

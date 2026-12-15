@@ -19,7 +19,7 @@ Dead candidates (7)
 Not known (10)
   Read by code, and bound by nothing read (2)
     In use as a key (1): sent where a credential goes, bound to a store entry, or named as its key by a vendor's own package
-      env:.:OPENAI_API_KEY   web/server.ts:7, web/server.ts:23
+      env:.:OPENAI_API_KEY   default key name for openai   web/server.ts:7, web/server.ts:23
     The rest (1)
       env:.:SMOKE_TIMEOUT   ci/smoke.sh:4
   Read by code, and bound in more than one place (3)

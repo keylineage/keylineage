@@ -78,6 +78,7 @@ from ..model import (
     vault_mount,
     vault_path,
 )
+from ..walk import is_dotenv
 from .javascript import MIN_STACK_BYTES, STACK_BYTES_PER_INPUT_BYTE, _on_own_stack
 from .python import _ENV_NAME, _place, endpoint, env, is_key_header
 from .written import (
@@ -1173,6 +1174,13 @@ def _read_tree(script: _Script, data: bytes) -> None:
         if depth > MAX_DEPTH:
             continue
         work.extend((child, depth + 1) for child in node.named_children)
+        if node.type == "command" and _text(node.child_by_field_name("name")) in ("source", "."):
+            args = _arguments(node)
+            first_arg = _literal(args[0]) if args else None
+            if first_arg and is_dotenv(first_arg):
+                script.facts.local_env_loaders.setdefault(script.repository, set()).add(
+                    Evidence(script.rel, script.line(node), READER, "source .env")
+                )
         if node.type == "command" and _text(node.child_by_field_name("name")) == "curl":
             _curl(script, node, made)
         if node.type == "command" and _text(node.child_by_field_name("name")) in STORE_TOOLS:

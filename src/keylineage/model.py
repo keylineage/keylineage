@@ -723,6 +723,9 @@ class Place:
     how: str
     evidence: Evidence
     shape: str = ""  # of a literal: `literal_shape`'s word for what it is, when it is plainly configuration; never the value
+    gitignored: bool = (
+        False  # True when the setting file is matched by an enclosing in-repository `.gitignore`
+    )
 
 
 @dataclass(frozen=True, order=True)
@@ -1169,6 +1172,10 @@ class Facts:
     # Summon provider hints (`summon -p <provider>`, `SUMMON_PROVIDER=...`) per repository, and deferred `!var` items.
     summon_providers: dict[str, set[str]] = field(default_factory=dict)
     summon_vars: list[SummonVar] = field(default_factory=list)
+    # Positive signals that a repository loads env vars from local `.env` files (e.g. `load_dotenv()`, `dotenv.config()`, Compose `env_file`, `source .env`).
+    local_env_loaders: dict[str, set[Evidence]] = field(default_factory=dict)
+    # `(repository, env_name)` pairs where a known SDK constructor explicitly suppressed a default env read via an `unless` argument.
+    suppressed_defaults: set[tuple[str, str]] = field(default_factory=set)
 
     def node(self, node: Node) -> str:
         """Register `node` if absent and return its canonical identifier.

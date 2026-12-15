@@ -619,6 +619,8 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         ],
         summon_providers={"repo1": {"vault"}},
         summon_vars=[SummonVar("repo1", "secrets.yml", 1, "V1", "secret/data/a#k", "", "")],
+        local_env_loaders={"repo1": {ev1}},
+        suppressed_defaults={("repo1", "OPENAI_API_KEY")},
     )
 
     source = Facts(
@@ -685,6 +687,8 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         ],
         summon_providers={"repo1": {"conjur"}, "repo2": {"aws-secrets"}},
         summon_vars=[SummonVar("repo2", "summon.yml", 2, "V2", "prod/b#k", "file", "prod")],
+        local_env_loaders={"repo1": {ev2}, "repo2": {ev2}},
+        suppressed_defaults={("repo2", "DATABRICKS_PASSWORD")},
     )
 
     # Every field of Facts must be populated in BOTH target and source so new fields cannot slip by.
@@ -710,6 +714,11 @@ def test_merge_facts_covers_every_facts_field_and_preserves_semantics() -> None:
         "repo2": {"C2": {None}},
     }
     assert target.kustomize_takes == {"folder1": {"base1", "base2"}, "folder2": {"base3"}}
+    assert target.local_env_loaders == {"repo1": {ev1, ev2}, "repo2": {ev2}}
+    assert target.suppressed_defaults == {
+        ("repo1", "OPENAI_API_KEY"),
+        ("repo2", "DATABRICKS_PASSWORD"),
+    }
     assert target.k8s_configmaps == {
         ("u1", "ns1", "cm-shared"): {
             "K_SHARED": {

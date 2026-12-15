@@ -13,6 +13,7 @@ import re
 from collections.abc import Mapping, Sequence
 
 from ..model import CONFIG_SHAPES, MARKER_KEY, bounded, says_key
+from ..providers import vendor_product_key
 from ..readers.python import KEY_HEADERS
 from ..readers.shell import SHELL_OWN
 from ..walk import (
@@ -449,6 +450,12 @@ def evaluate(
             if _parse_compliant(policy, name, "") is not None:
                 pass  # it already follows the policy: compliant, whatever it holds
             elif says_key(name) and node_id not in configuration:
+                product = vendor_product_key(name)
+                why_unproven = (
+                    f"default key name for {product.provider}, and nothing proves it is used as a secret here: no store binds it, and it is sent where no credential goes; list it in [naming.keys] to name it"
+                    if product is not None
+                    else "the name says it holds a key, and nothing proves it: no store binds it, and it is sent where no credential goes; list it in [naming.keys] to name it"
+                )
                 items.append(
                     _item(
                         node_id,
@@ -459,7 +466,7 @@ def evaluate(
                         "",
                         {},
                         [],
-                        "the name says it holds a key, and nothing proves it: no store binds it, and it is sent where no credential goes; list it in [naming.keys] to name it",
+                        why_unproven,
                     )
                 )
                 continue
@@ -515,7 +522,9 @@ def evaluate(
                 )
                 continue
 
-        # Explicit policy rules take precedence over inferred `sent-to` providers.
+        # Explicit policy rules take precedence over inferred `sent-to` providers,
+        # which in turn take precedence over reviewed vendor-catalog defaults.
+        provider_source = ""
         if explicit_provider:
             active_provider = explicit_provider
         elif len(proven) > 1:
@@ -535,6 +544,30 @@ def evaluate(
             continue
         elif unique_proven:
             active_provider = unique_proven
+        elif (catalog_entry := vendor_product_key(name)) is not None:
+            # Only resolve via catalog when the policy recognizes the provider segment (ensuring `naming apply`
+            # remains idempotent once renamed without a `sent-to` edge).
+            if (
+                provider_id_for_segment(policy, provider_segment(policy, catalog_entry.provider))
+                is not None
+            ):
+                active_provider = catalog_entry.provider
+                provider_source = "catalog"
+            else:
+                items.append(
+                    _item(
+                        node_id,
+                        repo,
+                        name,
+                        "missing-provider",
+                        "",
+                        "",
+                        {},
+                        [],
+                        f"default key name for {catalog_entry.provider} (catalog), but {catalog_entry.provider} is not declared in [naming.providers] and no sent-to proves it; declare it in [naming.providers] or set provider in naming.toml",
+                    )
+                )
+                continue
         else:
             items.append(
                 _item(
@@ -554,6 +587,7 @@ def evaluate(
         target, segments, missing = _compute_target(
             policy, active_provider, repo, projects, env_hosts.get(node_id, set()), rule
         )
+        source_note = " (catalog default)" if provider_source == "catalog" else ""
         if missing:
             items.append(
                 _item(
@@ -565,7 +599,8 @@ def evaluate(
                     "",
                     segments,
                     missing,
-                    f"missing required segment(s): {', '.join(missing)}",
+                    f"missing required segment(s): {', '.join(missing)}{source_note}",
+                    provider_source,
                 )
             )
         elif target == name:
@@ -579,7 +614,8 @@ def evaluate(
                     target,
                     segments,
                     [],
-                    "conforms to schema",
+                    f"conforms to schema{source_note}",
+                    provider_source,
                 )
             )
         else:
@@ -593,7 +629,8 @@ def evaluate(
                     target,
                     segments,
                     [],
-                    f"rename to {target}",
+                    f"rename to {target}{source_note}",
+                    provider_source,
                 )
             )
 
@@ -659,8 +696,9 @@ def _item(
     segments: dict[str, str],
     missing_fields: list[str],
     detail: str,
+    provider_source: str = "",
 ) -> dict:
-    return {
+    item = {
         "node": node,
         "repository": repository,
         "name": name,
@@ -672,6 +710,9 @@ def _item(
         "missing_fields": missing_fields,
         "detail": bounded(detail),
     }
+    if provider_source:
+        item["provider_source"] = provider_source
+    return item
 
 
 def _mark_collisions(

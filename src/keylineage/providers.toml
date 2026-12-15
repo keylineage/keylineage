@@ -1485,7 +1485,7 @@ example = "_upstash_qstash/package/nuxt.js:538"
 
 [[env]]
 name = "REGISTRY_PASSWORD"
-provider = "langsmith"
+provider = "generic"
 role = "secret"
 status = "reviewed"
 vendor_packages = 1

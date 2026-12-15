@@ -31,6 +31,7 @@ from collections import defaultdict
 
 from .audit import ENTRY_KINDS, _at, _Uses
 from .link import CONSUMES
+from .providers import vendor_product_key
 from .report import MAX_PLACES, _Index, _show
 from .walk import repository_of
 
@@ -313,7 +314,9 @@ class _Walk:
                 for place in edge.get("evidence", [])
             }
         )
-        return f"set only in {', '.join(places)}" if places else "nothing read binds it"
+        base = f"set only in {', '.join(places)}" if places else "nothing read binds it"
+        product = vendor_product_key(str(self.told(env_id).get("name", "")))
+        return f"default key name for {product.provider}; {base}" if product is not None else base
 
     def same_name(self, proven: dict[str, str]) -> list[dict]:
         """Reads of a name an entry's consumers read, sent to the same provider or host, and traced to no store entry."""

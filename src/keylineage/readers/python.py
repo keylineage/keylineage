@@ -1708,6 +1708,7 @@ def _by_default(
     found: list[tuple[str, str, str, str]] = []
     for index, (variable, unless) in enumerate(DEFAULTS.get(called, ())):
         if stated & set(unless):
+            f.facts.suppressed_defaults.add((f.repository, variable))
             continue
         read = f.facts.node(env(f.repository, variable))
         found.append((read, how, READER_DEFAULT, ""))
@@ -1758,6 +1759,10 @@ def _call(f: _File, node: ast.Call, scope: _Scope) -> None:
     if found is not None:
         _read(f, node, scope, found)
     called = f.dotted(node.func, scope)
+    if called in ("dotenv.load_dotenv", "dotenv.dotenv_values"):
+        f.facts.local_env_loaders.setdefault(f.repository, set()).add(
+            f.evidence(node, READER_ENV, f"{called.rsplit('.', 1)[-1]}()")
+        )
     if called in CLIENTS:
         _client(f, node, scope, called)
     elif called in HTTP_CALLS:
@@ -2345,6 +2350,18 @@ def _read_body(f: _File, model: _Model) -> _Model:
                     model.config[inner.targets[0].id] = (
                         inner.value.value if isinstance(inner.value, ast.Constant) else COMPUTED
                     )
+                    if (
+                        model.version > 0
+                        and inner.targets[0].id == "env_file"
+                        and not _is_none(inner.value)
+                        and not (
+                            isinstance(inner.value, ast.Constant)
+                            and inner.value.value in (False, "")
+                        )
+                    ):
+                        f.facts.local_env_loaders.setdefault(f.repository, set()).add(
+                            f.evidence(inner, READER_SETTINGS, "pydantic env_file")
+                        )
                 model.opaque |= (
                     isinstance(inner, ast.FunctionDef) and inner.name == "customise_sources"
                 )
@@ -2352,6 +2369,15 @@ def _read_body(f: _File, model: _Model) -> _Model:
             stated = _stated(value)
             model.opaque |= stated is None
             model.config.update(stated or {})
+            if (
+                model.version > 0
+                and stated is not None
+                and "env_file" in stated
+                and stated["env_file"] not in (None, False, "")
+            ):
+                f.facts.local_env_loaders.setdefault(f.repository, set()).add(
+                    f.evidence(item, READER_SETTINGS, "pydantic env_file")
+                )
         elif (
             name and not name.startswith("_") and not _class_level(f, annotation, value is not None)
         ):
@@ -2369,9 +2395,12 @@ def _read_body(f: _File, model: _Model) -> _Model:
     # `class Settings(BaseSettings, env_prefix="APP_")`: a setting given where the class is declared comes last.
     for keyword in model.node.keywords:
         model.opaque |= keyword.arg is None
-        model.config[str(keyword.arg)] = (
-            keyword.value.value if isinstance(keyword.value, ast.Constant) else COMPUTED
-        )
+        kw_val = keyword.value.value if isinstance(keyword.value, ast.Constant) else COMPUTED
+        model.config[str(keyword.arg)] = kw_val
+        if model.version > 0 and keyword.arg == "env_file" and kw_val not in (None, False, ""):
+            f.facts.local_env_loaders.setdefault(f.repository, set()).add(
+                f.evidence(model.node, READER_SETTINGS, "pydantic env_file")
+            )
     return model
 
 

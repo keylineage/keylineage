@@ -238,7 +238,7 @@ A dotted line joins one key to its Secret or its scope.
 - `k8s-secret:argo:_/batch-providers#pinecone`: filled here; no workload read in this unit reads it
 - `env:.:LANGSMITH_API_KEY`: bound in 3 places in this repository: azure-kv:langsmith-api-key, databricks:ml-scope/langsmith-api-key, k8s-secret:chart:\_/rag-api-providers\#langsmith
 - `env:.:NIST_API_KEY`: bound in 2 places in this repository: aws-ssm:/prod/nist/api-key, k8s-secret:chart:\_/rag-api-nist\#api\_key
-- `env:.:OPENAI_API_KEY`: code reads it; nothing read in this repository binds that name
+- `env:.:OPENAI_API_KEY`: code reads it; default key name for openai; nothing read in this repository binds that name
 - `env:.:PINECONE_API_KEY`: bound in 3 places in this repository: azure-kv:example-kv/pinecone-api-key, databricks:ml-scope/pinecone-api-key, k8s-secret:chart:\_/rag-api-providers\#pinecone
 - `env:.:RAG_PAGE_SIZE`: code reads it; nothing read in this repository binds it to a store, and it is set in app/Dockerfile \(literal\)
 - `env:.:RAG_TWILIO_SID`: code reads it; nothing read in this repository binds it to a store, and it is set in app/.env.example \(empty\)

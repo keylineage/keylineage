@@ -1602,6 +1602,7 @@ def _by_default(
     found: list[tuple[str, str, str, str]] = []
     for index, (variable, unless) in enumerate(DEFAULTS.get(dotted, ())):
         if stated & set(unless):
+            f.facts.suppressed_defaults.add((f.repository, variable))
             continue
         read = f.facts.node(env(f.repository, variable))
         found.append((read, how, READER_DEFAULT, ""))
@@ -1678,6 +1679,19 @@ def _call(f: _File, node: Syntax, scope: _Scope) -> None:
     called = _called(node)
     ref = _ref(f, called, scope)
     dotted = _dotted(ref)
+    if dotted in ("dotenv:config", "dotenv/config:config"):
+        f.facts.local_env_loaders.setdefault(f.repository, set()).add(
+            f.evidence(node, READER_ENV, "dotenv.config()")
+        )
+    elif (
+        node.type == "call_expression"
+        and called.type == "identifier"
+        and _str(called) == "require"
+        and _text(_at(_arguments(node), 0)) == "dotenv/config"
+    ):
+        f.facts.local_env_loaders.setdefault(f.repository, set()).add(
+            f.evidence(node, READER_ENV, "dotenv/config")
+        )
     if dotted in CLIENTS:
         _client(f, node, scope, dotted)
     elif node.type != "call_expression":
@@ -2433,6 +2447,10 @@ def _import(f: _File, node: Syntax) -> None:
     source = _text(_field(node, "source"))
     if not source or len(source) > 200:
         return
+    if source == "dotenv/config":
+        f.facts.local_env_loaders.setdefault(f.repository, set()).add(
+            f.evidence(node, READER_ENV, "dotenv/config")
+        )
     for clause in _named(node):
         for part in _named(clause) if clause.type == "import_clause" else []:
             if part.type == "identifier":

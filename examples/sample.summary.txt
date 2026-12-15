@@ -209,7 +209,7 @@ Gaps (13)
   no-consumer-read  k8s-secret:argo:_/batch-providers#pinecone: filled here; no workload read in this unit reads it
   multiple-bindings  env:.:LANGSMITH_API_KEY: bound in 3 places in this repository: azure-kv:langsmith-api-key, databricks:ml-scope/langsmith-api-key, k8s-secret:chart:_/rag-api-providers#langsmith
   multiple-bindings  env:.:NIST_API_KEY: bound in 2 places in this repository: aws-ssm:/prod/nist/api-key, k8s-secret:chart:_/rag-api-nist#api_key
-  no-binding-read  env:.:OPENAI_API_KEY: code reads it; nothing read in this repository binds that name
+  no-binding-read  env:.:OPENAI_API_KEY: code reads it; default key name for openai; nothing read in this repository binds that name
   multiple-bindings  env:.:PINECONE_API_KEY: bound in 3 places in this repository: azure-kv:example-kv/pinecone-api-key, databricks:ml-scope/pinecone-api-key, k8s-secret:chart:_/rag-api-providers#pinecone
   set-in-file  env:.:RAG_PAGE_SIZE: code reads it; nothing read in this repository binds it to a store, and it is set in app/Dockerfile (literal)
   set-in-file  env:.:RAG_TWILIO_SID: code reads it; nothing read in this repository binds it to a store, and it is set in app/.env.example (empty)
