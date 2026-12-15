@@ -55,6 +55,7 @@ from .readers import (
 from .walk import (
     MAX_FILE_BYTES,
     Root,
+    gitignored_dotenvs,
     is_buildkite_hook,
     is_c_family,
     is_compose,
@@ -295,6 +296,7 @@ def scan(
         _check_repository(code)
     # Which files kustomize finds under another name: each folder asked once, here.
     kustomized = kustomization_files(files, where)
+    ignored_dotenvs = gitignored_dotenvs(files, where, repositories)
     units = unit_roots(files, kustomized)
     routed_files = [rel for rel in files if routed(rel, kustomized)]
     facts = Facts()
@@ -320,7 +322,7 @@ def scan(
                 range(len(file_chunks)), key=lambda idx: file_chunks[idx][1], reverse=True
             )
             chunk_args: list[tuple[object, ...]] = [
-                (chunk, repositories, kustomized) for chunk, _ in file_chunks
+                (chunk, repositories, kustomized, ignored_dotenvs) for chunk, _ in file_chunks
             ]
             pool_workers = min(workers, len(file_chunks))
             max_in_flight = pool_workers * 2
@@ -372,6 +374,7 @@ def scan(
                     inner,
                     repositories,
                     kustomized,
+                    ignored_dotenvs,
                     facts,
                     hcl,
                     yaml_raw,
@@ -765,6 +768,7 @@ def _read_file(
     inner: str,
     repositories: frozenset[str],
     kustomized: frozenset[str],
+    ignored_dotenvs: frozenset[str],
     facts: Facts,
     hcl: list[tuple[str, str]],
     yaml_raw: list[tuple[str, str, str]],
@@ -811,7 +815,7 @@ def _read_file(
     if is_dockerfile(rel):
         places.read_dockerfile(rel, text, repository, facts)
     if is_dotenv(rel):
-        places.read_dotenv(rel, text, repository, facts)
+        places.read_dotenv(rel, text, repository, facts, gitignored=rel in ignored_dotenvs)
     if is_spring_config(rel):
         java.config(rel, text, repository, facts, index)
     if ecs.is_candidate(rel, text):
@@ -881,6 +885,7 @@ def _read_files_chunk(
     items: Sequence[_FileItem],
     repositories: frozenset[str],
     kustomized: frozenset[str],
+    ignored_dotenvs: frozenset[str] = frozenset(),
 ) -> _ChunkOutput:
     """Read a contiguous slice of routed files into a fresh `Facts` container."""
     chunk_facts = Facts()
@@ -890,7 +895,16 @@ def _read_files_chunk(
     kustomize_raw: list[tuple[str, str, str]] = []
     for rel, base, inner in items:
         files_read += _read_file(
-            rel, base, inner, repositories, kustomized, chunk_facts, hcl, yaml_raw, kustomize_raw
+            rel,
+            base,
+            inner,
+            repositories,
+            kustomized,
+            ignored_dotenvs,
+            chunk_facts,
+            hcl,
+            yaml_raw,
+            kustomize_raw,
         )
     return chunk_facts, files_read, hcl, yaml_raw, kustomize_raw
 
@@ -969,6 +983,9 @@ def _merge_facts(target: Facts, source: Facts) -> None:
     for repository, providers in source.summon_providers.items():
         target.summon_providers.setdefault(repository, set()).update(providers)
     target.summon_vars.extend(source.summon_vars)
+    for repository, loaders in source.local_env_loaders.items():
+        target.local_env_loaders.setdefault(repository, set()).update(loaders)
+    target.suppressed_defaults.update(source.suppressed_defaults)
 
 
 def to_json(document: dict) -> str:

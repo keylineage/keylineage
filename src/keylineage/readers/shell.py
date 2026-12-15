@@ -85,6 +85,7 @@ from ..model import (
     vault_mount,
     vault_path,
 )
+from ..walk import is_dotenv
 from .javascript import MIN_STACK_BYTES, STACK_BYTES_PER_INPUT_BYTE, _on_own_stack
 from .python import _ENV_NAME, _is_safe_host, _place, endpoint, env, host, is_key_header, provider
 from .written import (
@@ -2859,7 +2860,14 @@ def _read_tree(script: _Script, data: bytes) -> None:
         work.extend((child, depth + 1) for child in node.named_children)
         if node.type == "command":
             cmd_name = _text(node.child_by_field_name("name"))
-            if cmd_name == "curl":
+            if cmd_name in ("source", "."):
+                args = _arguments(node)
+                first_arg = _literal(args[0]) if args else None
+                if first_arg and is_dotenv(first_arg):
+                    script.facts.local_env_loaders.setdefault(script.repository, set()).add(
+                        Evidence(script.rel, script.line(node), READER, "source .env")
+                    )
+            elif cmd_name == "curl":
                 _curl(script, node, made, bindings)
             elif cmd_name == "wget":
                 _wget(script, node, bindings)

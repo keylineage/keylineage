@@ -1848,9 +1848,10 @@
       ]
     },
     {
-      "detail": "code reads it; nothing read in this repository binds that name",
+      "detail": "code reads it; default key name for openai; nothing read in this repository binds that name",
       "kind": "no-binding-read",
-      "node": "env:.:OPENAI_API_KEY"
+      "node": "env:.:OPENAI_API_KEY",
+      "vendor_default": "openai"
     },
     {
       "detail": "bound in 3 places in this repository: azure-kv:example-kv/pinecone-api-key, databricks:ml-scope/pinecone-api-key, k8s-secret:chart:_/rag-api-providers#pinecone",

@@ -59,7 +59,7 @@ from .model import (
     vault_kv_mount,
     vault_mount,
 )
-from .providers import vendor_key
+from .providers import AGGREGATOR_TOKENS, package_tokens, vendor_key, vendor_product_key
 from .readers import actions, buildkite, kustomize, terraform
 from .readers.actions import organisation_secret
 from .readers.actions import secret as github_secret
@@ -110,6 +110,7 @@ PROBE_READER = "probe.databricks-scopes"
 VAULT_READER = "probe.vault-kv"
 INJECT_READER = "vault.agent-inject-annotation"
 ENV_READER = "link.env-binding"
+MAX_LOCAL_SIGNALS = 3
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _VAULT_MOUNT = re.compile(
     r"(?!.*(?:^|/)\.\.?(?:/|$))[A-Za-z0-9_.][A-Za-z0-9_./-]{0,200}"
@@ -537,6 +538,44 @@ def _leads_to(
     return frozenset(fills.get(target, set()) | fills.get(whole, set()))
 
 
+def _local_signals(
+    loaders_by_repo: dict[str, set[Evidence]],
+    repository: str,
+    name: str,
+    case_any: bool,
+    shell_envs: dict[tuple[str, str], set[tuple[str, int]]],
+) -> list[str]:
+    """Return bounded, deterministically sorted positive local-environment signals for `(repository, name)`."""
+    signals: list[str] = []
+    shell_places: set[tuple[str, int]] = set()
+    if case_any:
+        folded = name.casefold()
+        for (srepo, sname), places in shell_envs.items():
+            if srepo == repository and sname.casefold() == folded:
+                shell_places |= places
+    else:
+        shell_places |= shell_envs.get((repository, name), set())
+    if shell_places:
+        first_file, first_line = min(shell_places)
+        signals.append(bounded(f"developer shell in {first_file}:{first_line}"))
+    loaders = sorted(
+        loaders_by_repo.get(repository, ()),
+        key=lambda ev: (ev.file, ev.line, ev.text),
+    )
+    seen_loader: set[tuple[str, int, str]] = set()
+    for ev in loaders:
+        key = (ev.file, ev.line, ev.text)
+        if key in seen_loader:
+            continue
+        seen_loader.add(key)
+        signals.append(bounded(f"{ev.text} in {ev.file}:{ev.line}"))
+    if len(signals) > MAX_LOCAL_SIGNALS:
+        shown = signals[:MAX_LOCAL_SIGNALS]
+        shown.append(f"+{len(signals) - MAX_LOCAL_SIGNALS} more")
+        return shown
+    return signals
+
+
 def _bind_env(
     facts: Facts, repositories: Sequence[str], deploys: Sequence[tuple[str, str]] = ()
 ) -> list[dict]:
@@ -639,6 +678,21 @@ def _bind_env(
     for place in facts.places:
         for code in served(place.evidence.file, place.repository):
             placed[(code, place.name)].add(place)
+
+    loaders_by_repo: dict[str, set[Evidence]] = defaultdict(set)
+    for loader_repo, loader_evs in facts.local_env_loaders.items():
+        for ev in loader_evs:
+            for code in served(ev.file, loader_repo):
+                loaders_by_repo[code].add(ev)
+
+    shell_envs: dict[tuple[str, str], set[tuple[str, int]]] = defaultdict(set)
+    for edge, found_ev in facts.edges.items():
+        src_node = facts.nodes.get(edge.src)
+        if src_node is not None and src_node.kind == "shell-env":
+            sa = dict(src_node.attrs)
+            shell_envs[(sa.get("repository", ""), sa.get("name", ""))].update(
+                (ev.file, ev.line) for ev in found_ev
+            )
 
     gaps: list[dict] = []
     sent = {edge.src for edge in facts.edges if edge.kind == "sent-to"}  # names code sends as a key
@@ -769,13 +823,16 @@ def _bind_env(
                     else "a script reads it with a default of its own"
                 )
             )
+            case_any = any(case == "any" for case, _ in ways[node.id])
+            lookup_name = node_attrs["name"].upper() if case_any else node_attrs["name"]
+            product = vendor_product_key(lookup_name)
             places = {
                 place
                 for (code, name), found_places in placed.items()
                 if code == node_attrs["repository"] and name in names
                 for place in found_places
             }
-            if any(case == "any" for case, _ in ways[node.id]):
+            if case_any:
                 places |= {
                     place
                     for (code, name), found_places in placed.items()
@@ -791,15 +848,37 @@ def _bind_env(
                             facts.node(file_node(place.evidence.file)),
                             "set-in",
                             "",
-                            attrs(how=place.how, shape=place.shape),
+                            attrs(
+                                how=place.how,
+                                shape=place.shape,
+                                gitignored="yes" if place.gitignored else "",
+                            ),
                         ),
                         place.evidence,
                     )
-                files = sorted({f"{place.evidence.file} ({place.how})" for place in places})
-                written_out = sorted(
-                    {place.evidence.file for place in places if place.how == "literal"}
+                files = sorted(
+                    {
+                        f"{place.evidence.file} ({place.how}, gitignored)"
+                        if place.gitignored
+                        else f"{place.evidence.file} ({place.how})"
+                        for place in places
+                    }
                 )
-                if written_out and (node.id in sent or says_key(node_attrs["name"])):
+                written_out = sorted(
+                    {
+                        place.evidence.file
+                        for place in places
+                        if place.how == "literal" and not place.gitignored
+                    }
+                )
+                gitignored_literal = any(
+                    place.how == "literal" and place.gitignored for place in places
+                )
+                if (
+                    written_out
+                    and (node.id in sent or says_key(node_attrs["name"]))
+                    and not (product is not None and product.role == "secret-file")
+                ):
                     # A key code reads, written out in a file (decision o): whoever reads the file has it.
                     gaps.append(
                         {
@@ -809,13 +888,22 @@ def _bind_env(
                         }
                     )
                 else:
-                    gaps.append(
-                        {
-                            "kind": "set-in-file",
-                            "node": node.id,
-                            "detail": f"{reads_it}; nothing read {where} binds it to a store, and it is set in {', '.join(files)}",
-                        }
+                    detail_parts = [reads_it]
+                    if product is not None:
+                        detail_parts.append(f"default key name for {product.provider}")
+                    detail_parts.append(
+                        f"nothing read {where} binds it to a store, and it is set in {', '.join(files)}"
                     )
+                    if gitignored_literal:
+                        detail_parts.append("matched by .gitignore; verify not tracked in git")
+                    gap: dict[str, object] = {
+                        "kind": "set-in-file",
+                        "node": node.id,
+                        "detail": bounded("; ".join(detail_parts)),
+                    }
+                    if product is not None:
+                        gap["vendor_default"] = product.provider
+                    gaps.append(gap)
             else:
                 if suppressed_units:
                     first_unit = sorted(suppressed_units)[0]
@@ -832,13 +920,29 @@ def _bind_env(
                         }
                     )
                 else:
-                    gaps.append(
-                        {
-                            "kind": "no-binding-read",
-                            "node": node.id,
-                            "detail": f"{reads_it}; nothing read {where} binds that name",
-                        }
+                    signals = _local_signals(
+                        loaders_by_repo,
+                        node_attrs["repository"],
+                        node_attrs["name"],
+                        case_any,
+                        shell_envs,
                     )
+                    detail_parts = [reads_it]
+                    if product is not None:
+                        detail_parts.append(f"default key name for {product.provider}")
+                    detail_parts.append(f"nothing read {where} binds that name")
+                    if signals:
+                        detail_parts.append(f"likely local: {', '.join(signals)}")
+                    gap = {
+                        "kind": "no-binding-read",
+                        "node": node.id,
+                        "detail": bounded("; ".join(detail_parts)),
+                    }
+                    if product is not None:
+                        gap["vendor_default"] = product.provider
+                    if signals:
+                        gap["local_signals"] = signals
+                    gaps.append(gap)
     for edge in [
         edge
         for edge in facts.edges
@@ -888,6 +992,15 @@ def _bind_env(
                 )
             )
             continue
+        elif (
+            (product := vendor_product_key(name)) is not None
+            and not any((code, name) in facts.suppressed_defaults for code in readers)
+            and ((package_tokens(product) | AGGREGATOR_TOKENS) & set().union(*words))
+        ):
+            kind, said = (
+                "bound-not-read",
+                f"default key name for {product.provider}, and {where} references its SDK or an aggregator, which may read it implicitly",
+            )
         else:
             kind, said = "bound-not-named", f"no code read in {where} names it"
         gaps.append(

@@ -8,6 +8,7 @@ import pytest
 from conftest import edges, node_ids, write_tree
 
 from keylineage.audit import audit
+from keylineage.providers import vendor_product_key
 from keylineage.readers.javascript import (
     CLIENTS,
     DEFAULTS,
@@ -659,13 +660,19 @@ def test_a_client_made_with_no_key_reads_the_name_its_library_fixes(tmp_path, do
             f"{short}() by its own default",
         )
     ]
-    assert document["gaps"] == [
-        {
-            "kind": "no-binding-read",
-            "node": f"env:.:{first}",
-            "detail": "a client reads it by its own default when it is given no key; nothing read in this repository binds that name",
-        }
-    ]
+    catalog_entry = vendor_product_key(first)
+    expected_gap = {
+        "kind": "no-binding-read",
+        "node": f"env:.:{first}",
+        "detail": (
+            f"a client reads it by its own default when it is given no key; default key name for {catalog_entry.provider}; nothing read in this repository binds that name"
+            if catalog_entry is not None
+            else "a client reads it by its own default when it is given no key; nothing read in this repository binds that name"
+        ),
+    }
+    if catalog_entry is not None:
+        expected_gap["vendor_default"] = catalog_entry.provider
+    assert document["gaps"] == [expected_gap]
     assert document["unresolved"] == []
 
 

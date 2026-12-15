@@ -27,7 +27,7 @@ from .copies import TAG
 from .link import CONSUMES, FILLS, NON_UNREAD_NOTES, RECORD_READERS, serves
 from .model import MARKER_KEY, SCHEMA, says_key, scrubbed
 from .naming.check import secret_proof
-from .providers import vendor_key, vendor_not_key
+from .providers import vendor_key, vendor_not_key, vendor_product_key
 from .report import MAX_PLACES, _Index, _show
 from .walk import repository_of
 
@@ -365,19 +365,34 @@ def _places(
 
 def _set_how(index: _Index, node: str) -> str:
     """How each file sets a name that nothing binds: with a literal, computed, a build argument, handed in, or empty."""
-    by_how: dict[str, set[tuple[str, int]]] = {}
+    by_how: dict[tuple[str, bool], set[tuple[str, int]]] = {}
     for edge in index.out.get(node, []):
         if edge.get("kind") == "set-in":
-            how = str((edge.get("attrs") or {}).get("how", ""))
-            by_how.setdefault(how, set()).update(_at(e) for e in edge.get("evidence", []))
+            ea = edge.get("attrs") or {}
+            how = str(ea.get("how", ""))
+            gitignored = ea.get("gitignored") == "yes"
+            by_how.setdefault((how, gitignored), set()).update(
+                _at(e) for e in edge.get("evidence", [])
+            )
     known = dict(SET_HOW)
+    ordered_keys = [
+        *(key for how in known for key in ((how, False), (how, True)) if key in by_how),
+        *sorted(key for key in by_how if key[0] not in known),
+    ]
     said = []
-    for how in [*(how for how in known if how in by_how), *sorted(set(by_how) - set(known))]:
-        found = sorted(by_how[how])
+    for how, gitignored in ordered_keys:
+        found = sorted(by_how[(how, gitignored)])
         shown = [f"{_show(file)}:{line}" for file, line in found[:MAX_PLACES]]
         if len(found) > MAX_PLACES:
             shown.append(f"+{len(found) - MAX_PLACES} more")
-        said.append(f"{known.get(how, _show(how) + ' in')} {', '.join(shown)}")
+        if gitignored and how == "literal":
+            label = "a local .env literal (gitignored; verify untracked) in"
+        elif gitignored:
+            base = known.get(how, f"{_show(how)} in")
+            label = f"{base} (gitignored)"
+        else:
+            label = known.get(how, f"{_show(how)} in")
+        said.append(f"{label} {', '.join(shown)}")
     return f"set: {'; '.join(said)}" if said else ""
 
 
@@ -455,6 +470,20 @@ def _line(
             else ""
         )
         parts.append(f"kustomization: {_show(gap['kustomization'])}{why}")
+    if gap.get("kind") in ("no-binding-read", "set-in-file"):
+        raw_vendor = gap.get("vendor_default")
+        vendor = raw_vendor if isinstance(raw_vendor, str) else ""
+        if not vendor:
+            node_name = str(
+                (index.nodes.get(str(gap.get("node", "")), {}).get("attrs") or {}).get("name", "")
+            )
+            product = vendor_product_key(node_name)
+            vendor = product.provider if product is not None else ""
+        if vendor:
+            parts.append(f"default key name for {_show(vendor)}")
+        local_signals = gap.get("local_signals")
+        if isinstance(local_signals, list) and local_signals:
+            parts.append(f"likely local: {', '.join(_show(s) for s in local_signals[:MAX_PLACES])}")
     how_set = _set_how(index, str(gap.get("node", ""))) if gap.get("kind") == "set-in-file" else ""
     if how_set:
         parts.append(how_set)

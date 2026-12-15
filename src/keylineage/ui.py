@@ -43,7 +43,7 @@ from .naming.check import secret_proof
 from .naming.policy import Policy
 from .overlap import shared as overlap_shared
 from .probe import PROFILE as _DBX_PROFILE
-from .providers import vendor_key, vendor_not_key
+from .providers import vendor_key, vendor_not_key, vendor_product_key
 from .rotate import guard
 from .rotate import stores as store_module
 from .rotate.plan import PlanError
@@ -2431,6 +2431,7 @@ function rotation(id) {
   const commands = found.commands || {};
   const recipes = (found.suggested || []).filter((recipe) => Object.prototype.hasOwnProperty.call(commands, recipe));
   const available = Object.keys(commands);
+  const catalogProviders = found.catalog_providers || [];
   if (!recipes.length && !available.length) {
     const why = found.providers.length
       ? "It is sent to " + found.providers.join(", ") + ". No rotation recipe is available for this credential type."
@@ -2438,7 +2439,11 @@ function rotation(id) {
     side.append(make("p", { class: "where" }, why));
     return;
   }
-  const told = found.providers.length ? "It is sent to " + found.providers.join(", ") + ". " : "Which credential this is, the files do not say. ";
+  const told = found.providers.length
+    ? "It is sent to " + found.providers.join(", ") + ". "
+    : catalogProviders.length
+      ? "Bound under a default key name for " + catalogProviders.join(", ") + " (not proven by a call site). "
+      : "Which credential this is, the files do not say. ";
   side.append(make("p", { class: "where" }, told + "Fill in what is in <ANGLE BRACKETS>, run it in a terminal, read the plan, then approve its hash with `keylineage rotate apply`. This page runs nothing."));
   if (found.copies.length) {
     const written = found.copies.filter((copy) => !found.by_hand.includes(copy));
@@ -2647,8 +2652,15 @@ function pick(id, keepBlast) {
   }
   for (const gap of gapsOf.get(id) || []) {
     const line = make("p");
-    line.append(make("span", { class: "tag" }, gap.kind), document.createTextNode(gap.detail || ""));
+    line.append(make("span", { class: "tag" }, gap.kind));
+    if (gap.vendor_default) {
+      line.append(make("span", { class: "tag" }, "default key name for " + gap.vendor_default));
+    }
+    line.append(document.createTextNode(gap.detail || ""));
     side.append(line);
+    if (Array.isArray(gap.local_signals) && gap.local_signals.length) {
+      side.append(make("div", { class: "where" }, "Likely local: " + gap.local_signals.join(", ")));
+    }
   }
   commandsSection(id);
   namingDetail(id);
@@ -2869,16 +2881,26 @@ def rotations(document: dict) -> dict[str, dict]:
         # Each copy, a field of it, or a reference joined to it, sent to a provider itself or through the environment name it
         # is bound to: the provider says which credential it is.
         providers = sent.providers({node_id, *siblings})
+        catalog_providers: list[str] = []
+        if not providers:
+            inferred: set[str] = set()
+            for env_id in sent.names({node_id, *siblings}):
+                env_name = str(((by_id.get(env_id) or {}).get("attrs") or {}).get("name", ""))
+                product = vendor_product_key(env_name)
+                if product is not None:
+                    inferred.add(product.provider)
+            catalog_providers = sorted(inferred)
         suggested = sorted(
             {BY_PROVIDER[provider] for provider in providers if provider in BY_PROVIDER}
         )
         # Known provider with a matching recipe -> only those recipe(s).
         # Known provider with no recipe (e.g. anthropic, twilio) -> no commands.
-        # Unknown credential type (no provider) -> all recipes for the UI drop-down picker.
+        # Unknown credential type (no proven provider) -> all recipes for the UI drop-down picker,
+        # even when catalog_providers offers a non-binding hint.
         offered = suggested if suggested else ([] if providers else sorted(RECIPE_OPTIONS))
         # Quoted for the shell it is pasted into: `[HOST]` is a pattern to zsh, which then runs nothing.
         stores = " ".join(f"--store {shlex.quote(store)}" for store in ordered)
-        found[node_id] = {
+        entry_payload: dict[str, object] = {
             "store": mine[0],
             "copies": siblings,
             "by_hand": sorted(by_hand),
@@ -2900,6 +2922,9 @@ def rotations(document: dict) -> dict[str, dict]:
                 if recipe in RECIPE_OPTIONS
             },
         }
+        if catalog_providers:
+            entry_payload["catalog_providers"] = catalog_providers
+        found[node_id] = entry_payload
     return found
 
 

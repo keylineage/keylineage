@@ -18,6 +18,8 @@ from .model import Note, bounded
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_DIR_DEPTH = 64
+MAX_GITIGNORE_RULES = 2000
+MAX_GITIGNORE_PATTERN = 512
 
 SKIP_DIRS = frozenset(
     {
@@ -301,6 +303,159 @@ def compile_glob(pattern: str) -> Glob:
         The glob, whose `fullmatch` says whether it matches a whole relative path.
     """
     return Glob(pattern)
+
+
+@dataclass(frozen=True)
+class _IgnoreRule:
+    """One parsed `.gitignore` line compiled onto a linear-time `Glob` automaton."""
+
+    glob: Glob
+    negated: bool
+    dir_only: bool
+    anchored: bool
+
+
+def _parse_gitignore(text: str) -> tuple[_IgnoreRule, ...]:
+    """Parse `.gitignore` text into bounded, linear-time `Glob` rules (no regexes, no backtracking)."""
+    rules: list[_IgnoreRule] = []
+    for raw_line in text.split("\n"):
+        line = raw_line.rstrip("\r")
+        # Strip trailing unescaped spaces per gitignore(5).
+        end = len(line)
+        while end > 0 and line[end - 1] == " ":
+            bs = 0
+            idx = end - 2
+            while idx >= 0 and line[idx] == "\\":
+                bs += 1
+                idx -= 1
+            if bs % 2 == 1:
+                break
+            end -= 1
+        line = line[:end]
+        if not line or line.startswith("#"):
+            continue
+        negated = False
+        if line.startswith("!"):
+            negated = True
+            line = line[1:]
+        elif line.startswith(("\\#", "\\!")):
+            line = line[1:]
+        if not line or len(line) > MAX_GITIGNORE_PATTERN:
+            continue
+        dir_only = line.endswith("/")
+        if dir_only:
+            line = line[:-1]
+        if not line:
+            continue
+        # Remove backslashes before spaces at the end (e.g. `foo\ ` -> `foo `).
+        line = line.replace("\\ ", " ")
+        anchored = "/" in line
+        if line.startswith("/"):
+            line = line[1:]
+        if not line:
+            continue
+        if len(rules) >= MAX_GITIGNORE_RULES:
+            # Fail closed: never apply a truncated ruleset that may have dropped trailing `!` negations.
+            return ()
+        rules.append(_IgnoreRule(Glob(line), negated, dir_only, anchored))
+    return tuple(rules)
+
+
+def _rule_matches(rule: _IgnoreRule, subpath: str, is_dir: bool) -> bool:
+    """Return whether `_IgnoreRule` matches `subpath` (relative to the `.gitignore` directory)."""
+    if rule.dir_only and not is_dir:
+        return False
+    if rule.anchored:
+        return rule.glob.fullmatch(subpath)
+    return rule.glob.fullmatch(posixpath.basename(subpath))
+
+
+def gitignored_dotenvs(
+    files: Sequence[str],
+    where: Mapping[str, tuple[str, str]],
+    repositories: Collection[str] = frozenset(),
+) -> frozenset[str]:
+    """Return the dotenv files in `files` matched by an enclosing in-repository `.gitignore`.
+
+    Reads `.gitignore` files strictly inside the already-walked tree via `read_text` (regular
+    files only, `O_NOFOLLOW`, bounded bytes, never runs external programs) and evaluates patterns using
+    non-backtracking `Glob` automata scoped to each `.gitignore`'s directory and repository.
+
+    Args:
+        files: Walked relative POSIX file paths in the tree.
+        where: Mapping from relative path to `(root_dir, inner_rel)` as returned by `walk_roots`.
+        repositories: Known repository root paths in the tree, for cross-repo isolation.
+
+    Returns:
+        Frozenset of dotenv relative paths matched by an enclosing `.gitignore`.
+    """
+    dotenvs = [rel for rel in files if is_dotenv(rel)]
+    if not dotenvs:
+        return frozenset()
+    repos = frozenset(repositories)
+    rules_by_dir: dict[str, tuple[_IgnoreRule, ...]] = {}
+    for rel in files:
+        if posixpath.basename(rel) != ".gitignore" or rel not in where:
+            continue
+        base, inner = where[rel]
+        text = read_text(base, rel, inner)
+        if not isinstance(text, str):
+            continue
+        parsed = _parse_gitignore(text)
+        if parsed:
+            folder = posixpath.dirname(rel)
+            rules_by_dir[folder] = parsed
+    if not rules_by_dir:
+        return frozenset()
+
+    def _ancestors(folder: str, repo: str) -> list[str]:
+        """Directories from the repository root down to `folder` that hold parsed `.gitignore` rules."""
+        chain: list[str] = []
+        cur = folder
+        repo_prefix = "" if repo in ("", ".") else repo
+        while True:
+            if cur in rules_by_dir:
+                chain.append(cur)
+            if cur == repo_prefix or cur == "":
+                break
+            parent = posixpath.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        chain.reverse()
+        return chain
+
+    def _is_ignored(target: str, is_dir: bool, repo: str) -> bool:
+        folder = posixpath.dirname(target)
+        ignored = False
+        for rule_dir in _ancestors(folder, repo):
+            subpath = target[len(rule_dir) + 1 :] if rule_dir else target
+            for rule in rules_by_dir[rule_dir]:
+                if _rule_matches(rule, subpath, is_dir):
+                    ignored = not rule.negated
+        return ignored
+
+    ignored_files: set[str] = set()
+    for rel in dotenvs:
+        repo = repository_of(rel, repos) if repos else "."
+        # First check whether any ancestor directory inside the repo is ignored (git does not descend into ignored dirs).
+        repo_prefix = "" if repo in ("", ".") else repo
+        inner_rel = (
+            rel[len(repo_prefix) + 1 :]
+            if repo_prefix and rel.startswith(repo_prefix + "/")
+            else rel
+        )
+        parts = inner_rel.split("/")
+        dir_ignored = False
+        for depth in range(1, len(parts)):
+            anc = "/".join(parts[:depth])
+            anc_full = f"{repo_prefix}/{anc}" if repo_prefix else anc
+            if _is_ignored(anc_full, True, repo):
+                dir_ignored = True
+                break
+        if dir_ignored or _is_ignored(rel, False, repo):
+            ignored_files.add(rel)
+    return frozenset(ignored_files)
 
 
 def _plain_name(name: str) -> bool:

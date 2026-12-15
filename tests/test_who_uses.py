@@ -996,7 +996,7 @@ def test_two_operations_of_one_provider_are_the_same_place(tmp_path):
 
     assert (found["node"], found["why"]) == (
         "env:jobs:OPENAI_API_KEY",
-        "the same name, sent to the same place (provider:openai); nothing read binds it",
+        "the same name, sent to the same place (provider:openai); default key name for openai; nothing read binds it",
     )
     assert [(row["what"], row["node"]) for row in found["rows"]] == [
         ("read by", "file:jobs/embed.py"),

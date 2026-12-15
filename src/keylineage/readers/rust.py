@@ -85,6 +85,7 @@ import tree_sitter_rust
 from tree_sitter import Language, Parser
 from tree_sitter import Node as Syntax
 
+from .. import sinks
 from ..model import Edge, Evidence, Facts, Note, Unresolved, attrs, bounded, file_node
 from .http_sent import OTHER, WRITTEN, Piece, held, send
 from .javascript import MIN_STACK_BYTES, STACK_BYTES_PER_INPUT_BYTE, _on_own_stack
@@ -94,14 +95,10 @@ READER = "rust.env-read"
 READER_KEY = "rust.key-sent"
 READER_DEFAULT = "rust.default-read"
 # what makes a client with no key, and so reads its key by its own default -> (provider, the name it reads)
-DEFAULTS = {
-    f"async_openai::{path}::{made}": (name, "OPENAI_API_KEY")
-    for path, name in (
-        ("Client", "openai"),
-        ("config::OpenAIConfig", "openai"),
-        ("config::AzureConfig", "azure-openai"),
-    )
-    for made in ("new", "default")
+DEFAULTS: dict[str, tuple[str, str]] = {
+    symbol: (sink.provider, sink.defaults[0].env)
+    for symbol, sink in sinks.for_language("rust").items()
+    if sink.defaults
 }
 # what leaves a value as it was, to follow a key through
 _THROUGH = frozenset(

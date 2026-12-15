@@ -39,7 +39,7 @@ def test_what_is_in_use_as_a_key_comes_first_then_what_is_spelled_like_one_then_
     assert (
         "  Read by code, and bound by nothing read (5)\n"
         f"    {KEY.format(1)}\n"
-        "      env:.:OPENAI_API_KEY   app.py:7\n"
+        "      env:.:OPENAI_API_KEY   default key name for openai   app.py:7\n"
         f"    {SPELLED.format(1)}\n"
         "      env:.:SESSION_SECRET   app.py:6\n"
         "    The rest (3)\n"

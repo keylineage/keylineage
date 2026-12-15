@@ -1044,6 +1044,7 @@ class _FixpointSolver:
             source_file = file_node(sc.file)
             for idx, default in enumerate(sink.defaults):
                 if stated & set(default.unless):
+                    self.facts.suppressed_defaults.add((sc.repository, default.env))
                     continue
                 read_id = self.facts.node(env(sc.repository, default.env))
                 self.facts.node(source_file)
