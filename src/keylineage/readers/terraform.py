@@ -1935,6 +1935,10 @@ def _containers(
         # Where the binding is written: the module's file, or the JSON file it reads.
         rel = rel or block.rel
         if not _ENV_NAME.fullmatch(name) or not isinstance(found, tuple):
+            # What the entry says: the name it was written under, and where it was read from. The
+            # text of a binding this did not read is empty, so a plaintext `value` where a
+            # `valueFrom` belongs, and a `valueFrom` that named no entry, are never quoted back.
+            said = f"{name}: {text}" if text else name
             facts.unresolved.add(
                 Unresolved(
                     rel,
@@ -1945,7 +1949,7 @@ def _containers(
                         if isinstance(found, str)
                         else "the name or the value is computed, or not written"
                     ),
-                    bounded(f"{name}: {text}"),
+                    bounded(said),
                 )
             )
             return
@@ -2042,12 +2046,16 @@ def _jsonencoded(
                         values.string(pair_at, fields_of["name"]) if "name" in fields_of else None
                     )
                     value = fields_of.get("valueFrom")
-                    at_node = value if value is not None else pair
+                    found = _value_from(values, pair_at, value) if value is not None else None
                     bind(
                         name or "",
-                        _value_from(values, pair_at, value) if value is not None else None,
-                        pair_at.line(at_node),
-                        _text(pair_at, at_node),
+                        found,
+                        pair_at.line(value if value is not None else pair),
+                        # The `valueFrom` as written is the evidence of a binding that was
+                        # read; one that was not read is not quoted back.
+                        _text(pair_at, value)
+                        if value is not None and isinstance(found, tuple)
+                        else "",
                         container_name or "",
                     )
         if "environment" in fields:
@@ -2171,14 +2179,17 @@ def _json_containers(
             if not isinstance(secret, dict):
                 continue
             name, value = secret.get("name"), secret.get("valueFrom")
+            resolved = ecs_entry(value) if isinstance(value, str) else None
             # The line of the value, the next place its JSON is written after the one before.
             found = text.find(json.dumps(value), seen) if isinstance(value, str) else -1
             seen = found + 1 if found >= 0 else seen
             bind(
                 name if isinstance(name, str) else "",
-                ecs_entry(value) if isinstance(value, str) else None,
+                resolved,
                 first + text.count("\n", 0, found) if found >= 0 else fallback,
-                str(value),
+                # The `valueFrom` as written is the evidence of a binding that was read; one
+                # that was not read is not quoted back.
+                str(value) if isinstance(resolved, tuple) else "",
                 str(container.get("name") or ""),
                 rel,
             )
