@@ -14,6 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - **Refreshed `README.md` and UI screenshot** (`README.md`, `docs/images/ui-sample.jpg`): replaced the `v0.2.1` screenshot with the `v0.2.4` showcase graph, added a "not a secret scanner / not a secret manager" positioning note and a sample `keylineage audit` output excerpt, and listed LangSmith and Datadog alongside OpenAI for `curl`-based rotation recipes.
 
+### Fixed
+- **`naming check` reads a workspace file, and the naming commands that name one repository refuse one clearly** (`cli.py`, `naming/check.py`, `docs/configuration.md`): a workspace file given to `naming check` was taken for a graph saved by `scan --json`, and the command stopped with the parser's own message (`Expecting value: line 1 column 1 (char 0)`); given to `naming plan`, `naming purgeable` or `naming apply`, it was taken for a directory, and the command stopped with "is not a directory". `naming check` now reads the workspace file in the tree's place, as `audit` and `who-uses` do: the tree its `root` names, or its several `[[roots]]` as one tree, with its probes, `serves` and every other input the file names. The three commands that name the files of one repository say what they take instead: "is a workspace file, which is not taken here: give the directory of one repository". A source that is neither a tree nor a workspace file is now refused by name, as "`notes.txt` is not JSON", rather than with the parser's message alone.
+
 ## [0.2.4] - 2026-12-12
 
 ### Added
