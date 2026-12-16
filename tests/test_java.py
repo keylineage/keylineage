@@ -9,7 +9,7 @@ from conftest import edges, write_tree
 
 from keylineage.model import Facts
 from keylineage.readers import java
-from keylineage.readers.java import spring_name
+from keylineage.readers.java import spring_names
 from keylineage.scan import scan
 from keylineage.walk import is_spring_config, routed
 
@@ -65,6 +65,7 @@ def test_java_reads_each_way_a_name_is_read_and_spring_names_by_springs_own_rule
     document = scan(write_tree(tmp_path, {"src/Keys.java": JAVA}))
 
     assert reads(document, "java.env-read") == [
+        ("APP_APIKEY", 12, {"spring": "relaxed"}),
         ("APP_API_KEY", 12, {"spring": "relaxed"}),
         ("DIRECT", 21, {}),
         ("FROM_A_CONSTANT", 24, {}),
@@ -87,16 +88,20 @@ def test_java_reads_each_way_a_name_is_read_and_spring_names_by_springs_own_rule
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
-        ("OPENAI_API_KEY", ("OPENAI_API_KEY", False)),
-        ("database", ("DATABASE", True)),
-        ("app.api-key", ("APP_API_KEY", True)),
+        ("OPENAI_API_KEY", [("OPENAI_API_KEY", False)]),
+        ("database", [("DATABASE", True)]),
+        # A dash is read by both forms: Spring's own lookup keeps the underscore, Boot drops the dash.
+        ("app.api-key", [("APP_API_KEY", True), ("APP_APIKEY", True)]),
+        ("app.foo-bar", [("APP_FOO_BAR", True), ("APP_FOOBAR", True)]),
+        # Both forms become one where there is no dash to drop.
+        ("spring.datasource.password", [("SPRING_DATASOURCE_PASSWORD", True)]),
         ("list[0].key", None),
         ("a b", None),
         ("9lives", None),
     ],
 )
-def test_springs_rule_names_the_variable_a_shell_would_set(name, expected):
-    assert spring_name(name) == expected
+def test_springs_rule_names_each_variable_a_shell_would_set(name, expected):
+    assert spring_names(name) == expected
 
 
 CONFIG = """
@@ -118,6 +123,7 @@ def test_a_spring_configuration_files_placeholders_are_reads_by_the_application(
     document = scan(write_tree(tmp_path, files))
 
     assert reads(document, "spring.placeholder") == [
+        ("APP_APIKEY", 2, {"spring": "relaxed"}),
         ("APP_API_KEY", 2, {"spring": "relaxed"}),
         ("DB_PASSWORD", 1, {}),
         ("PROD_PASSWORD", 2, {}),
@@ -162,6 +168,33 @@ def test_a_name_bound_for_java_code_is_compared_with_it(tmp_path):
     ]
     assert [(g["kind"], g["name"]) for g in document["gaps"] if g["kind"].startswith("bound-")] == [
         ("bound-not-named", "DEAD_KEY")
+    ]
+
+
+def test_a_dashed_property_is_read_by_boots_environment_name_and_its_binding_is_named(tmp_path):
+    # Spring Boot reads `demo.item-price` from the environment as `DEMO_ITEMPRICE` (dots to underscores,
+    # dashes removed); Spring's own lookup accepts `DEMO_ITEM_PRICE` too. Both are reads, so a binding of
+    # either is named, and neither is a dead candidate.
+    job = '{"env": {\n  "DEMO_ITEMPRICE": "{{secrets/s/demo}}"\n}}\n'
+    code = (
+        "import org.springframework.beans.factory.annotation.Value;\n"
+        "class A {\n"
+        '  @Value("${demo.item-price}") String price;\n'
+        "}\n"
+    )
+    document = scan(write_tree(tmp_path, {"job.json": job, "src/main/java/A.java": code}))
+
+    assert reads(document, java.READER) == [
+        ("DEMO_ITEMPRICE", 3, {"spring": "relaxed"}),
+        ("DEMO_ITEM_PRICE", 3, {"spring": "relaxed"}),
+    ]
+    assert [(e["src"], e["dst"]) for e in edges(document, "bound-to")] == [
+        ("env:.:DEMO_ITEMPRICE", "databricks:s/demo")
+    ]
+    # The binding is named, so it is no longer a candidate for removal. `DEMO_ITEM_PRICE`, the form
+    # nothing here binds, is still read without a binding of its own.
+    assert [(g["kind"], g["node"]) for g in document["gaps"]] == [
+        ("no-binding-read", "env:.:DEMO_ITEM_PRICE")
     ]
 
 
