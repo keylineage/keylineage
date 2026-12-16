@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
 ### Added
 - **Auto-discovering workspace setup (`keylineage init`)** (`init_workspace.py`, `cli.py`): read-only discovery of single- or multi-repository trees that generates a self-validated `keylineage.toml` wiring Git origin addresses (from `.git/config`, without running `git`), Helm charts and existing `# Source:` renders (plus opt-in local `--render-helm` via sanitized `helm template`), Terraform root modules and explicit `.tfvars` files, Kustomize overlay skeletons, existing probes/statements/ignore files, inferred `deploys`/`serves` statements, recommended `keylineage probe` commands, and optional one-command `--baseline` generation.
 - **Baseline and suppression files (`.keylineage-ignore.toml`)** (`ignore.py`, `workspace.py`, `audit.py`, `sarif.py`, `diff.py`, `prcheck.py`): strict TOML suppression rules (`keylineage = "ignore"`, `version = 1`) requiring an explicit `reason` and concrete selector (`kind`, `node`, `name`, `repository`, or `path` via linear-time globs), optional `expires = "YYYY-MM-DD"` dates (`--as-of`), workspace `ignore = "..."` and root auto-discovery (`--ignore`, `--no-ignore`), transparent suppression/expiry reporting (`--show-suppressed`, OASIS SARIF `suppressions`), and one-command baseline export (`audit --write-baseline FILE`).
