@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **GitHub Actions supply-chain hardening** (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `ci/github/action.yml`): pinned every third-party GitHub Action to its full 40-character commit SHA; switched `ci/github/action.yml` to install `keylineage` via `uv sync --frozen --no-dev` against `uv.lock` (pinning and hash-verifying all transitive dependencies); and passed `$AUTHOR` via `jq --arg author` rather than interpolating it into the jq filter string.
 - **Updated `SECURITY.md`**: updated Supported Versions to `0.2.x / main` and documented `classify --read-values` alongside `copies verify` and `copies find` under the value-reading boundary.
 
+### Fixed
+- **`rotate` with a `gh-secret:` store: an owner with an underscore** (`rotate/stores.py`): a `gh-secret:HOST/OWNER/REPO:NAME` whose owner's login holds `_` was refused, though an Enterprise Managed User's login is `name_shortcode`, and `probe github-actions-secrets` and `--address` already accept one. `_` is now accepted, never as the first character.
+
 ### Changed
 - **Refreshed `README.md` and UI screenshot** (`README.md`, `docs/images/ui-sample.jpg`): replaced the `v0.2.1` screenshot with the `v0.2.4` showcase graph, added a "not a secret scanner / not a secret manager" positioning note and a sample `keylineage audit` output excerpt, and listed LangSmith and Datadog alongside OpenAI for `curl`-based rotation recipes.
 
