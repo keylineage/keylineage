@@ -82,6 +82,7 @@ from ..model import (
     databricks_secret,
     file_node,
     gcp_secret,
+    scrubbed,
     vault_mount,
     vault_path,
 )
@@ -417,6 +418,18 @@ _READS = {
     ("vault", "kv", "get"), ("vault", "read"), ("gcloud", "secrets", "versions", "access"), ("gcloud", "secrets", "describe"),
     ("az", "keyvault", "secret", "show"), ("az", "keyvault", "secret", "download"), ("databricks", "secrets", "get-secret"),
 }  # fmt: skip
+# The words of a store command after its operation that name the entry it reads (`vault kv get PATH`): a word
+# past them is another argument the reader never read, and is not quoted into an evidence or an unresolved entry.
+_ENTRY_WORDS = {"aws": 0, "vault": 1, "gcloud": 1, "az": 0, "databricks": 2}
+# The options of each store tool whose value names the entry a command reads (`--secret-id`): a value the command
+# reads, where the options of its own (`--endpoint-url`, `--profile`, `-version`) may hold a literal of the file's.
+_NAMING_OPTIONS = {
+    "aws": frozenset({"--secret-id", "--name", "--names"}),
+    "vault": frozenset({"-mount", "--mount", "-field", "--field"}),
+    "gcloud": frozenset({"--secret", "--project"}),
+    "az": frozenset({"--id", "--vault-name", "--name", "-n"}),
+    "databricks": frozenset(),
+}
 _COMPUTED = object()  # an argument with a part the script computes
 _VAULT_WORDS = re.compile(r"(?!.*(?:^|/)\.\.?(?:/|$))/?[A-Za-z0-9_.@-]+(?:/[A-Za-z0-9_.@-]+)*/?")
 _DATABRICKS_WORD = re.compile(r"[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127}")
@@ -2464,26 +2477,63 @@ def _words(tool: str, arguments: list[Syntax]) -> tuple[list[object], dict[str, 
     return positional, options
 
 
+def _store_verb(tool: str, positional: list[object]) -> tuple[str, ...] | None:
+    """The words of the operation a store's own tool reads by (`secretsmanager get-secret-value`), or None when it reads by none."""
+    said = tuple(
+        word for word in positional[: 4 if tool in ("gcloud", "az") else 3] if isinstance(word, str)
+    )
+    return next(
+        (found[1:] for found in _READS if found[0] == tool and said[: len(found) - 1] == found[1:]),
+        None,
+    )
+
+
+def _store_shown(
+    tool: str,
+    operation: tuple[str, ...],
+    positional: list[object],
+    options: dict[str, list[object]],
+) -> str:
+    """A store command as the reader understood it: the tool, its operation, and the entry it reads.
+
+    Nothing else the command was written with is quoted. An argument the reader did not read — an endpoint
+    URL, a profile, a header, an environment assignment — may hold a literal of the file's own, and no
+    literal may reach the graph, an evidence line or an unresolved entry.
+
+    Args:
+        tool: The store's own tool, such as `aws`.
+        operation: The words the reader read by, such as `secretsmanager get-secret-value`.
+        positional: The words of the command that are not an option's value.
+        options: Each option's values, a computed one as `_COMPUTED`.
+
+    Returns:
+        The tool, its operation, the words naming its entry, and the options that name it, bounded.
+    """
+    words = [
+        scrubbed(word)
+        for word in positional[len(operation) : len(operation) + _ENTRY_WORDS[tool]]
+        if isinstance(word, str)
+    ]
+    for name, values in options.items():
+        if name in _NAMING_OPTIONS[tool]:
+            words += [f"{name}={scrubbed(value)}" for value in values if isinstance(value, str)]
+    return bounded(" ".join([tool, *operation, *words]))
+
+
 def _store_entries(
     tool: str, positional: list[object], options: dict[str, list[object]]
 ) -> list[Node] | str | None:
     """The entries one store tool's command reads, or why they cannot be told; None when it reads none."""
-    said = tuple(
-        word for word in positional[: 4 if tool in ("gcloud", "az") else 3] if isinstance(word, str)
-    )
-    verb = next(
-        (found for found in _READS if found[0] == tool and said[: len(found) - 1] == found[1:]),
-        None,
-    )
+    verb = _store_verb(tool, positional)
     if verb is None:
         return None
-    rest = positional[len(verb) - 1 :]
+    rest = positional[len(verb) :]
 
     def one(name: str) -> object:
         values = options.get(name, [])
         return values[-1] if values else None
 
-    if tool == "aws" and verb[1] == "secretsmanager":
+    if tool == "aws" and verb[0] == "secretsmanager":
         secret_id = one("--secret-id")
         if secret_id is _COMPUTED:
             return "the secret id is computed"
@@ -2495,7 +2545,7 @@ def _store_entries(
     if tool == "aws":
         names = (
             options.get("--names", [])
-            if verb[2] == "get-parameters"
+            if verb[1] == "get-parameters"
             else options.get("--name", [])[-1:]
         )
         if any(name is _COMPUTED for name in names):
@@ -2523,15 +2573,15 @@ def _store_entries(
         ):
             return "no path is written plainly"
         key_field = str(field) if isinstance(field, str) else ""
-        if verb[1] == "read":
+        if verb[0] == "read":
             return [vault_path(path.strip("/"), key_field)]
         # `vault kv get PATH` takes the mount from the path's start, which the server says: a mount not written.
         return [vault_mount(str(mount).strip("/") if mount else "", path.strip("/"), key_field)]
     if tool == "gcloud":
         name, project = one("--secret"), one("--project")
-        whole = rest[0] if verb[2] == "versions" and rest else rest[0] if rest else None
+        whole = rest[0] if verb[1] == "versions" and rest else rest[0] if rest else None
         if (
-            verb[2] == "versions"
+            verb[1] == "versions"
             and isinstance(whole, str)
             and (matched := GCP_NAME.fullmatch(whole)) is not None
             and name is None
@@ -2543,7 +2593,7 @@ def _store_entries(
                     matched["location"] or "",
                 )
             ]
-        if verb[2] == "describe" or (whole is _COMPUTED and name is None):
+        if verb[1] == "describe" or (whole is _COMPUTED and name is None):
             name = whole
         if name is _COMPUTED or project is _COMPUTED:
             return "the secret is computed"
@@ -2633,14 +2683,11 @@ def _cloud_run(
 ) -> bool:
     """A Cloud Run deploy's secrets: each variable it binds (`mentions`, with the name), and each file it mounts. False when it is no deploy."""
     said = tuple(word for word in positional[:3] if isinstance(word, str))
-    if not any(said[: len(verb)] == verb for verb in _CLOUD_RUN):
+    verb = next((found for found in _CLOUD_RUN if said[: len(found)] == found), None)
+    if verb is None:
         return False
     project = options.get("--project", [None])[-1]
-    shown = bounded(
-        " ".join(
-            _text(part) for part in [command.child_by_field_name("name"), *_arguments(command)]
-        )
-    )
+    shown = _store_shown("gcloud", verb, positional, options)
     line = script.line(command)
     for value in options.get("--set-secrets", []) + options.get("--update-secrets", []):
         if value is _COMPUTED or project is _COMPUTED:
@@ -2678,11 +2725,7 @@ def _store_read(script: _Script, command: Syntax) -> None:
     found = _store_entries(tool, positional, options)
     if found is None:
         return
-    shown = bounded(
-        " ".join(
-            _text(part) for part in [command.child_by_field_name("name"), *_arguments(command)]
-        )
-    )
+    shown = _store_shown(tool, _store_verb(tool, positional) or (), positional, options)
     line = script.line(command)
     if isinstance(found, str):
         script.facts.unresolved.add(Unresolved(script.rel, line, READER_STORE, found, shown))

@@ -156,7 +156,7 @@ def test_a_substitution_passes_on_a_variable_only_when_it_copies_one():
         ("Z", "endpoint:GET:api.example.com/z", "curl -H authorization"),
     ]
     assert unresolved(facts) == [
-        (9, "the secret id is computed", 'aws secretsmanager get-secret-value --secret-id "$ID"'),
+        (9, "the secret id is computed", "aws secretsmanager get-secret-value"),
         (13, "the name is computed", "${!ZI}"),
         (15, "the key is held in a variable the script makes", "curl -H authorization $P"),
         (16, "the key is held in a variable the script makes", "curl -H authorization $Q"),
