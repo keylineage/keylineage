@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 
-from conftest import edges, unresolved
+from conftest import edges, node_ids, unresolved
 
 from keylineage.scan import scan
 
@@ -50,6 +50,30 @@ Resources:
           Secrets:
             - Name: NOT_A_TASK
               ValueFrom: /not/read
+"""
+
+INTRINSICS = """
+Resources:
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: prod/api
+  TokenParam:
+    Type: AWS::SSM::Parameter
+  ApiTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      ContainerDefinitions:
+        - Name: worker
+          Secrets:
+            - Name: REF
+              ValueFrom: !Ref DbSecret
+            - Name: IMPORTED
+              ValueFrom: !ImportValue shared-api-key-arn
+            - Name: ATTRIBUTE
+              ValueFrom: !GetAtt TokenParam.Name
+            - Name: PLAIN
+              ValueFrom: /prod/flags
 """
 
 
@@ -135,6 +159,20 @@ def test_what_cannot_be_told_is_unresolved(tree):
             "the name or the value is computed, or not written",
         ]
     )
+
+
+def test_an_intrinsic_in_valuefrom_is_not_read_as_its_argument(tree):
+    # `!Ref DbSecret` holds a logical id, `!GetAtt TokenParam.Name` an attribute, `!ImportValue
+    # shared-api-key-arn` an export name: none of them is the entry's written value, so binding
+    # one would name a store entry the template holds nowhere.
+    document = scan(tree({"stack.yaml": INTRINSICS}))
+
+    assert [name for name, _, _ in bound(document)] == ["PLAIN"]
+    assert node_ids(document, "aws-ssm") == ["aws-ssm:/prod/flags"]
+    reasons = sorted(
+        u["reason"] for u in document["unresolved"] if u["reader"] == "ecs.task-definition"
+    )
+    assert reasons == ["the name or the value is computed, or not written"] * 3
 
 
 def test_a_file_that_names_no_container_definitions_is_not_read(tree):
