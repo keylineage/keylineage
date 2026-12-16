@@ -11,10 +11,11 @@ import hashlib
 import json
 import posixpath
 import re
+from datetime import date
 from typing import Any
 from urllib.parse import quote
 
-from . import __version__
+from . import __version__, ignore
 from .audit import BROKEN, DEAD, NOT_KNOWN, ONLY_DEAD, ORGANISATION_ONLY_DEAD, structured
 from .diff import PR_KINDS, pr_findings
 from .model import bounded, scrubbed
@@ -228,6 +229,7 @@ def _to_sarif(
             ("name", "bindingName"),
             ("repository", "repository"),
             ("rank", "rank"),
+            ("risk", "risk"),
             ("written", "written"),
             ("retrieved", "retrieved"),
             ("state", "state"),
@@ -236,6 +238,12 @@ def _to_sarif(
             val = item.get(key)
             if val:
                 props[prop_key] = scrubbed(bounded(str(val)))
+        risk_score = item.get("risk_score")
+        if isinstance(risk_score, int) and not isinstance(risk_score, bool):
+            props["riskScore"] = risk_score
+        risk_reasons = item.get("risk_reasons")
+        if isinstance(risk_reasons, list) and risk_reasons:
+            props["riskReasons"] = [scrubbed(bounded(str(r))) for r in risk_reasons]
 
         result: dict[str, Any] = {
             "ruleId": rule_id,
@@ -248,6 +256,15 @@ def _to_sarif(
             },
             "properties": props,
         }
+        suppression = item.get("suppression")
+        if isinstance(suppression, dict):
+            result["suppressions"] = [
+                {
+                    "kind": "external",
+                    "status": "accepted",
+                    "justification": scrubbed(bounded(str(suppression.get("reason", "")))),
+                }
+            ]
         if len(normalized_places) > 1:
             result["relatedLocations"] = [
                 {
@@ -286,7 +303,14 @@ def _to_sarif(
 
 
 def audit_sarif(
-    document: dict, repository: str = "", include_non_secrets: bool = False
+    document: dict[str, Any],
+    repository: str = "",
+    include_non_secrets: bool = False,
+    *,
+    ignore_file: ignore.IgnoreFile | None = None,
+    as_of: date | None = None,
+    min_risk: str = "",
+    show_suppressed: bool = False,
 ) -> dict[str, Any]:
     """Build a SARIF 2.1.0 document from a scanned graph's audit findings.
 
@@ -294,25 +318,45 @@ def audit_sarif(
         document: A graph document, as `scan` writes it.
         repository: Only the findings about this repository; empty for all.
         include_non_secrets: Whether non-secret configuration in secret stores is included in normal groups.
+        ignore_file: Optional loaded `.keylineage-ignore.toml` suppression file.
+        as_of: Optional reference date for checking suppression `expires` dates.
+        min_risk: Optional minimum risk tier (`critical`, `high`, `medium`, `low`, `info`).
+        show_suppressed: When True, include suppressed findings with SARIF `suppressions` metadata.
 
     Returns:
         An OASIS SARIF 2.1.0 dictionary suitable for GitHub Code Scanning and DefectDojo.
     """
-    report = structured(document, repository, include_non_secrets)
+    report = structured(
+        document,
+        repository,
+        include_non_secrets,
+        ignore_file=ignore_file,
+        as_of=as_of,
+        min_risk=min_risk,
+    )
+    items = [*report["findings"], *(report["suppressed"] if show_suppressed else ())]
     return _to_sarif(
-        report["findings"],
+        items,
         command="audit",
         run_properties={
             "summary": report["summary"],
             "scope": report["scope"],
             "counts": report["counts"],
             "restsOn": report["rests_on"],
+            "suppressedCount": report["suppressions"]["suppressed"],
+            "expiredSuppressionCount": len(report["suppressions"]["expired"]),
         },
     )
 
 
 def pr_check_sarif(
-    old: dict, new: dict, kinds: tuple[str, ...] = PR_KINDS, base: str = ""
+    old: dict[str, Any],
+    new: dict[str, Any],
+    kinds: tuple[str, ...] = PR_KINDS,
+    base: str = "",
+    *,
+    ignore_file: ignore.IgnoreFile | None = None,
+    as_of: date | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Build a SARIF 2.1.0 document for new findings introduced between `old` and `new`.
 
@@ -320,12 +364,14 @@ def pr_check_sarif(
         old: The earlier (base) graph document.
         new: The later (head) graph document.
         kinds: The kinds of finding to report.
-        base: Optional base revision identifier recorded in run metadata.
+        base: Optional base revision identifier recorded in the output.
+        ignore_file: Optional loaded `.keylineage-ignore.toml` suppression file.
+        as_of: Optional reference date for checking suppression `expires` dates.
 
     Returns:
         A tuple of `(sarif_document, finding_count)`.
     """
-    report = pr_findings(old, new, kinds, base=base)
+    report = pr_findings(old, new, kinds, base=base, ignore_file=ignore_file, as_of=as_of)
     sarif_doc = _to_sarif(
         report["findings"],
         command="pr-check",
@@ -333,6 +379,8 @@ def pr_check_sarif(
             "base": report["base"],
             "kinds": report["kinds"],
             "findingCount": report["count"],
+            "suppressedCount": report["suppressed_count"],
+            "expiredSuppressionCount": report["expired_suppressions"],
             "otherBrokenCount": report["other_broken"],
             "otherFindingsCount": report["other_findings"],
         },

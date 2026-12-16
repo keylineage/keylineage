@@ -7,7 +7,7 @@ from conftest import write_tree
 from test_gcp import gcloud, probed  # noqa: F401  (the stand-in gcloud and a probe of it)
 
 from keylineage.gcp_probe import load
-from keylineage.scan import scan
+from keylineage.scan import scan, to_json
 
 
 def reads(script: str, tmp_path) -> tuple[dict[str, list[int]], list[tuple[int, str, str]]]:
@@ -90,55 +90,108 @@ def test_each_store_tool_s_read_is_a_reference_to_its_entry(tmp_path, command, e
 
 
 @pytest.mark.parametrize(
-    ("command", "reason"),
+    ("command", "reason", "text"),
     [
         (
             'aws secretsmanager get-secret-value --secret-id "$SECRET_ID"',
             "the secret id is computed",
+            "aws secretsmanager get-secret-value",
         ),
         (
             "aws secretsmanager get-secret-value --query SecretString",
             "no secret id is written plainly",
+            "aws secretsmanager get-secret-value",
         ),
         (
             "aws secretsmanager get-secret-value --secret-id file:///etc/passwd",
             "no secret id is written plainly",
+            "aws secretsmanager get-secret-value --secret-id=file:///etc/passwd",
         ),
-        ('aws ssm get-parameters --names /app/a "$OTHER"', "a parameter's name is computed"),
-        ("aws ssm get-parameter --with-decryption", "no parameter is named plainly"),
-        ('vault kv get -mount=secret "$PATH_TO"', "the path is computed"),
-        ("vault kv get -mount=secret ../up", "no path is written plainly"),
-        ("vault kv get -field=x", "no path is written plainly"),
-        ("vault kv get -mount=bad,mount app/x", "no path is written plainly"),
-        ('gcloud secrets versions access latest --secret="$NAME"', "the secret is computed"),
+        (
+            'aws ssm get-parameters --names /app/a "$OTHER"',
+            "a parameter's name is computed",
+            "aws ssm get-parameters --names=/app/a",
+        ),
+        (
+            "aws ssm get-parameter --with-decryption",
+            "no parameter is named plainly",
+            "aws ssm get-parameter",
+        ),
+        (
+            'vault kv get -mount=secret "$PATH_TO"',
+            "the path is computed",
+            "vault kv get -mount=secret",
+        ),
+        (
+            "vault kv get -mount=secret ../up",
+            "no path is written plainly",
+            "vault kv get ../up -mount=secret",
+        ),
+        ("vault kv get -field=x", "no path is written plainly", "vault kv get -field=x"),
+        (
+            "vault kv get -mount=bad,mount app/x",
+            "no path is written plainly",
+            "vault kv get app/x -mount=bad,mount",
+        ),
+        (
+            'gcloud secrets versions access latest --secret="$NAME"',
+            "the secret is computed",
+            "gcloud secrets versions access latest",
+        ),
         # In a script, `$PROJECT_ID` is the shell's to expand: a name computed, not Cloud Build's project.
         (
             "gcloud secrets versions access projects/$PROJECT_ID/secrets/built/versions/latest",
             "the secret is computed",
+            "gcloud secrets versions access",
         ),
         (
             "gcloud secrets versions access latest --secret=api-key --project=Bad_Project",
             "no secret is named plainly",
+            "gcloud secrets versions access latest --secret=api-key --project=Bad_Project",
         ),
-        ("gcloud secrets versions access latest", "no secret is named plainly"),
-        ('az keyvault secret show --vault-name "$VAULT" --name k', "the secret is computed"),
+        (
+            "gcloud secrets versions access latest",
+            "no secret is named plainly",
+            "gcloud secrets versions access latest",
+        ),
+        (
+            'az keyvault secret show --vault-name "$VAULT" --name k',
+            "the secret is computed",
+            "az keyvault secret show --name=k",
+        ),
         (
             "az keyvault secret show --id https://example.com/x",
             "the secret's id is not a Key Vault URI",
+            "az keyvault secret show --id=https://example.com/x",
         ),
-        ("az keyvault secret show --vault-name kv-prod", "no vault and secret are named plainly"),
+        (
+            "az keyvault secret show --vault-name kv-prod",
+            "no vault and secret are named plainly",
+            "az keyvault secret show --vault-name=kv-prod",
+        ),
         (
             "az keyvault secret show --vault-name x --name k",
             "no vault and secret are named plainly",
+            "az keyvault secret show --vault-name=x --name=k",
         ),
-        ('databricks secrets get-secret ml "$KEY"', "the scope or the key is computed"),
-        ("databricks secrets get-secret ml", "no scope and key are named plainly"),
+        (
+            'databricks secrets get-secret ml "$KEY"',
+            "the scope or the key is computed",
+            "databricks secrets get-secret ml",
+        ),
+        (
+            "databricks secrets get-secret ml",
+            "no scope and key are named plainly",
+            "databricks secrets get-secret ml",
+        ),
     ],
 )
-def test_a_read_whose_entry_cannot_be_told_is_unresolved_with_why(tmp_path, command, reason):
+def test_a_read_whose_entry_cannot_be_told_is_unresolved_with_why(tmp_path, command, reason, text):
+    """The entry is read by the tool, its operation and the words naming it: another argument of the command is not read."""
     found, unresolved = reads(f"{command}\n", tmp_path)
-    assert found == {} and [(line, why) for line, why, _ in unresolved] == [(1, reason)]
-    assert unresolved[0][2] == command.replace('"$', '"$')
+    assert found == {} and [(line, why, said) for line, why, said in unresolved] == [
+        (1, reason, text)
+    ]
 
 
 @pytest.mark.parametrize(
@@ -160,6 +213,21 @@ def test_a_command_that_reads_no_value_is_no_reference(tmp_path, command):
     assert reads(f"{command}\n", tmp_path) == ({}, [])
 
 
+def test_a_literal_in_an_argument_the_reader_did_not_read_stays_out_of_the_graph(tmp_path):
+    """Another argument of a store command — an endpoint, a profile, a header, an environment assignment — is not read."""
+    script = (
+        "#!/bin/sh\n"
+        'gcloud run deploy api --set-env-vars=LOG_LEVEL=PLANTEDENVVAR --set-secrets="DB_PASSWORD=$NAME:latest"\n'
+        'aws secretsmanager get-secret-value --secret-id "$SECRET_ID" --endpoint-url https://PLANTEDUSER:PLANTEDPASS@aws.example.com\n'
+        'vault kv get -field=pw "secret/$APP" -header "X-Vault-Token=PLANTEDHEADER"\n'
+        'az keyvault secret show --id "https://kv.vault.azure.net/secrets/db?sig=PLANTEDQUERY"\n'
+        "aws ssm get-parameter --name /prod/db/password --with-decryption --profile prod "
+        "--endpoint-url https://PLANTEDUSER:PLANTEDPASS@ssm.example.com\n"
+    )
+    document = scan(write_tree(tmp_path / "t", {"fetch.sh": script}))
+    assert "PLANTED" not in to_json(document)
+
+
 def test_a_workflow_step_s_script_is_read_the_same_way(tmp_path):
     workflow = "on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: |\n          echo start\n          aws secretsmanager get-secret-value --secret-id prod/deploy\n"
     document = scan(write_tree(tmp_path / "t", {".github/workflows/ci.yml": workflow}))
@@ -168,7 +236,7 @@ def test_a_workflow_step_s_script_is_read_the_same_way(tmp_path):
         "file": ".github/workflows/ci.yml",
         "line": 8,
         "reader": "shell.store-read",
-        "text": "aws secretsmanager get-secret-value --secret-id prod/deploy",
+        "text": "aws secretsmanager get-secret-value --secret-id=prod/deploy",
     }
 
 
@@ -229,14 +297,10 @@ def test_a_cloud_run_deploy_binds_each_variable_to_its_secret_and_mounts_the_res
         for u in document["unresolved"]
         if u["reader"] == "shell.store-read"
     ) == [
-        (
-            4,
-            "the secrets are computed",
-            'gcloud run services update api --update-secrets "TOKEN=$SECRET:latest"',
-        ),
+        (4, "the secrets are computed", "gcloud run services update api"),
         (5, "a secret is not written NAME=SECRET:VERSION", "ALSO=has space:1"),
         (5, "a secret is not written NAME=SECRET:VERSION", "BAD=:1"),
-        (6, "the secrets are computed", 'gcloud run deploy y --project "$P" --set-secrets K=s:1'),
+        (6, "the secrets are computed", "gcloud run deploy y"),
     ]
 
 

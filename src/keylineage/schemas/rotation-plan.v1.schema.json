@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://keylineage.dev/schemas/rotation-plan.v1.schema.json",
+  "title": "keylineage Rotation & Cleanup Plan Document (v1)",
+  "description": "Content-hashed plan JSON emitted by `keylineage rotate plan` and `keylineage clean plan`.",
+  "type": "object",
+  "required": [
+    "$keylineage",
+    "schema",
+    "recipe",
+    "phase",
+    "inputs",
+    "steps",
+    "hash"
+  ],
+  "properties": {
+    "$keylineage": { "const": "rotation-plan" },
+    "schema": { "type": "string", "enum": ["1.0", "1.1"] },
+    "recipe": { "type": "string", "minLength": 1 },
+    "phase": { "type": "string", "minLength": 1 },
+    "inputs": { "type": "object" },
+    "steps": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/step" }
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "step": {
+      "type": "object",
+      "required": ["id", "says", "effect", "pipeline", "carries_secret"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,47}$" },
+        "says": { "type": "string", "minLength": 1 },
+        "effect": { "type": "string", "enum": ["read", "create", "write", "delete"] },
+        "pipeline": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "carries_secret": { "type": "boolean" },
+        "expect": { "type": ["string", "null"] },
+        "matches": { "type": ["string", "null"] },
+        "capture": { "type": ["string", "null"] },
+        "select": { "type": ["object", "null"] },
+        "undo": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/step" }
+        },
+        "by_name": { "type": "boolean" },
+        "retry": { "type": "boolean" },
+        "waits": { "type": ["integer", "null"], "minimum": 0 },
+        "differs": { "type": ["string", "null"] },
+        "fails": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    }
+  }
+}

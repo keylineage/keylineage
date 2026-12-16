@@ -1,26 +1,20 @@
-"""Break one guarantee at a time in a copy of the tree and say whether a test notices.
+"""AST-based mutation testing engine with diff-scoped CI execution (plus legacy catalog).
 
-    uv run python scripts/mutation_check.py              # every mutation, one per core at a time
-    uv run python scripts/mutation_check.py walk link    # only those whose label or file matches a word
-    uv run python scripts/mutation_check.py --jobs 4     # four at once
-    uv run python scripts/mutation_check.py --full       # each against the whole suite: slower, for a last check
+Primary AST mode (default):
+    uv run python scripts/mutation_check.py --diff origin/main --max-mutants 40
+    uv run python scripts/mutation_check.py --files src/keylineage/risk.py --tests tests/test_risk.py
+    uv run python scripts/mutation_check.py --dry-run
+
+Legacy literal-patch catalog mode (`--legacy` or `--full`):
+    uv run python scripts/mutation_check.py --legacy              # every legacy mutation
+    uv run python scripts/mutation_check.py --legacy walk link    # matching legacy entries
+    uv run python scripts/mutation_check.py --full                # legacy entries against whole suite
 
 A line reading SURVIVED means a deliberate bug went unnoticed: add a test, then run this again.
 A line reading ERROR means the tests did not run to a verdict (interrupted, an internal error, a signal):
 it is neither caught nor missed, and it fails the run. A bug is caught only when a test fails (exit 1),
 or when it breaks an import (exit 2, "errors during collection"). No bytecode is written, so a bug put
 back within the second is never tested again from a stale `.pyc`.
-A line reading DID NOT APPLY means the source moved: fix the entry below. Either one fails the run.
-The suite is run once with nothing broken first, with each test's coverage recorded. If that fails
-the script stops: every bug would look caught, and none would have been tested.
-Each bug is then run against only the tests that run a line it changes; for a line run only on
-import (a constant, a pattern), the tests that run any line of its file. A bug those tests miss is
-run against the whole suite before it is called a survivor. Fewer tests can only miss a bug the
-whole suite would catch, never catch one it would miss: so the verdicts are those of --full.
-The generated tests run with fewer cases here (KEYLINEAGE_FUZZ_CASES=25) to keep this to minutes.
-The tree is copied once, when the run starts, and once more for each worker; each bug is put back
-after its run, so the tree may be edited while this runs. The bugs wait in one queue, the longest
-first, and each worker takes the next when it is done.
 """
 
 from __future__ import annotations
@@ -320,7 +314,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("vault join: a version 2 path keeps data/ in the secret's name", L, '                return mount, rest.removeprefix("data/")', "                return mount, rest"),
     ("vault join: a placeholder is joined with no backend stated", L, '        if node.kind == "avp" and avp_backend != "vault":', "        if False:"),
     ("vault join: a secret a placeholder may name is called unreferenced", L, "                unstated.add(stored)", "                pass"),
-    ("vault join: a reference under a folder not listed is called absent", L, '        if outcome != "listed":\n            return outcome', '        if False:\n            return outcome'),
+    ("vault join: a reference under a folder not listed is called absent", L, '        if outcome != "listed":\n            return str(outcome)', '        if False:\n            return str(outcome)'),
     ("vault join: a mount never asked is called listed", L, '            return "listed" if 0 < depth <= VAULT_MAX_DEPTH else "not-asked"', '            return "listed" if depth <= VAULT_MAX_DEPTH else "not-asked"'),
     ('vault join: an unreferenced secret is not a gap', L, '            gaps.append(gap | {"state": gone[node_id]} if node_id in gone else gap)\n    return gaps\n\n\ndef vault_scope(', '            pass\n    return gaps\n\n\ndef vault_scope('),
     ('vault join: a mount nothing points at is dropped', L, '        in (\n            "databricks-scope",\n            "vault-mount",\n            "github-store",\n            "aws-store",\n            "azure-vault",\n            "gcp-store",\n        )\n', '        in ("databricks-scope", "github-store", "aws-store", "azure-vault", "gcp-store")\n'),
@@ -353,7 +347,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("a saved graph's repositories are not checked", CLI, '    if not isinstance(repositories, list) or not all(\n        isinstance(name, str) for name in repositories\n    ):\n', '    if False:\n'),
     ("a saved graph's stated links are not checked", CLI, "    if not isinstance(deploys, list) or not all(isinstance(pair, dict) for pair in deploys):", "    if False:"),
     ('audit: a saved graph takes a probe silently', CLI, '        if (\n            args.command in ("audit", "who-uses")\n            and not tree\n            and (\n                args.probe\n                or args.avp_backend\n                or args.deploys\n                or args.copies\n                or args.non_secret\n                or args.address\n                or args.same_key\n                or args.serves\n                or args.probe_for\n                or args.rendered\n                or args.var_file\n                or args.github_owner\n            )\n        ):\n', '        if False:\n'),
-    ("bind: an unbound name is not a gap", L, '                else:\n                    gaps.append(\n                        {\n                            "kind": "no-binding-read",', '                else:\n                    pass\n                    (\n                        {\n                            "kind": "no-binding-read",'),
+    ("bind: an unbound name is not a gap", L, '                    gap = {\n                        "kind": "no-binding-read",\n                        "node": node.id,\n                        "detail": bounded("; ".join(detail_parts)),\n                    }\n                    if product is not None:\n                        gap["vendor_default"] = product.provider\n                    if signals:\n                        gap["local_signals"] = signals\n                    gaps.append(gap)', '                    pass'),
     ("ui: an angle bracket in the data closes the data block", "src/keylineage/ui.py", r'''    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")''', "    return text"),
     ("ui: the title is put in the page as markup", "src/keylineage/ui.py", 'html.escape(bounded(title))', "bounded(title)"),
     ("ui: the title is not bounded", "src/keylineage/ui.py", 'html.escape(bounded(title))', "html.escape(title)"),
@@ -455,6 +449,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('vault probe: names set aside are not mentioned', VP, '        if mount.get("names_not_plain"):', '        if False:'),
     ('cli: any keylineage document is taken for a graph', CLI, ' or document.get(MARKER_KEY) != "graph":', ':'),
     ('a file that nests too deeply is a traceback', MODEL, '    except RecursionError:\n        raise ValueError', '    except KeyError:\n        raise ValueError'),
+    ('a file that is not JSON is the parser\'s own message', MODEL, '    except json.JSONDecodeError as err:\n        raise ValueError(\n            f"{bounded(os.path.basename(path))} is not JSON: {bounded(str(err))}"\n        ) from None\n', '    except json.JSONDecodeError:\n        raise\n'),
     ('a saved file of any size is read', MODEL, '        data = handle.read(limit + 1)\n    if len(data) > limit:\n        raise ValueError(f"the {what} file is too large")', '        data = handle.read()\n    if False:\n        raise ValueError(f"the {what} file is too large")'),
     ('scan: the names a manifest hands on are not gathered', SCAN, '    if expanded:\n        facts.expansions[rel] = expanded', '    if False:\n        facts.expansions[rel] = expanded'),
     ('the schema says nothing changed', MODEL, 'SCHEMA = "1.10"', 'SCHEMA = "1.0"'),
@@ -539,7 +534,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("settings: pydantic 1's own sources are not looked for", PY, '                model.opaque |= (\n                    isinstance(inner, ast.FunctionDef) and inner.name == "customise_sources"\n                )\n', '                pass\n'),
     ("settings: a table of names in the class is ignored", PY, '        or "fields" in config\n', ""),
     ("settings: an alias generator is ignored", PY, '        or config.get("alias_generator") is not None\n', ""),
-    ("settings: what is given where the class is declared is not read", PY, '        model.config[str(keyword.arg)] = (\n            keyword.value.value if isinstance(keyword.value, ast.Constant) else COMPUTED\n        )\n', '        pass\n'),
+    ("settings: what is given where the class is declared is not read", PY, '        kw_val = keyword.value.value if isinstance(keyword.value, ast.Constant) else COMPUTED\n        model.config[str(keyword.arg)] = kw_val\n', '        kw_val = None\n'),
     ("settings: a private name is a field", PY, '        elif (\n            name and not name.startswith("_") and not _class_level(f, annotation, value is not None)\n        ):\n', '        elif name and not _class_level(f, annotation, value is not None):\n'),
     ("settings: a class variable is a field", PY, '    return last == "ClassVar" or (last == "Final" and has_value)', "    return False"),
     ("settings: a final name with no value is not a field", PY, '    return last == "ClassVar" or (last == "Final" and has_value)', '    return last in ("ClassVar", "Final")'),
@@ -572,7 +567,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("settings: a route does not read the field it uses", PY, "        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):", "        elif False:"),
     ("default: a client given a key reads the default as well", PY, "    if all(key is None for _, key in keys):", "    if True:"),
     ("default: arguments spread in are taken to hold no key", PY, "    if None in stated or any(isinstance(argument, ast.Starred) for argument in node.args):\n        return", "    if False:\n        return"),
-    ("default: an argument that gives the credential is ignored", PY, "        if stated & set(unless):\n            continue", "        if False:\n            continue"),
+    ("default: an argument that gives the credential is ignored", PY, "        if stated & set(unless):\n            f.facts.suppressed_defaults.add((f.repository, variable))\n            continue", "        if False:\n            continue"),
     ("default: every name is the one the library documents", PY, 'rank = attrs(default="also" if index else "first")', 'rank = attrs(default="first")'),
     ("default: a route that makes the client does not read the name", PY, '                Edge(f.facts.node(served), read, "reads", "", attrs(how=via, **dict(rank))),\n', '                Edge(f.facts.node(served), read, "ignored", "", attrs(how=via, **dict(rank))),\n'),
     ("default: a module attribute that no library has is a key", PY, 'KEY_ATTRIBUTES = {"stripe.api_key": "stripe", "openai.api_key": "openai"}', 'KEY_ATTRIBUTES = {"stripe.api_key": "stripe", "openai.api_key": "openai", "sendgrid.api_key": "sendgrid"}'),
@@ -589,7 +584,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("js default: an argument spread in is taken to hold no key", JS, '    if any(argument.type == "spread_element" for argument in arguments):\n        return []\n    stated: set[str] = set()', "    stated: set[str] = set()"),
     ("js default: options written to again are taken to hold no key", JS, '        if (\n            written is None\n            or written[0].id in f.rewritten\n            or len(_pairs(f, written[0])) != len(_named(written[0]))\n        ):\n', '        if written is None or len(_pairs(f, written[0])) != len(_named(written[0])):\n'),
     ("js default: options not written out in full are taken to hold no key", JS, '        if (\n            written is None\n            or written[0].id in f.rewritten\n            or len(_pairs(f, written[0])) != len(_named(written[0]))\n        ):\n', '        if written is None or written[0].id in f.rewritten:\n'),
-    ("js default: an option that gives the credential is ignored", JS, "        if stated & set(unless):\n            continue", "        if False:\n            continue"),
+    ("js default: an option that gives the credential is ignored", JS, "        if stated & set(unless):\n            f.facts.suppressed_defaults.add((f.repository, variable))\n            continue", "        if False:\n            continue"),
     ("js default: a client that wants no options reads the environment beside them", JS, "        stated = {ANY_OPTION, *_pairs(f, written[0])}", "        stated = {*_pairs(f, written[0])}"),
     ("js default: every name is the one the library documents", JS, 'rank = attrs(default="also" if index else "first")', 'rank = attrs(default="first")'),
     ("js schema: a schema run over anything reads the environment", JS, "    if method in ZOD_PARSERS and target is not None and where:", "    if method in ZOD_PARSERS and target is not None:"),
@@ -735,7 +730,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("azp: the pause is not kept", AZP, "        if requests:\n            sleep(pause_seconds)", "        if False:\n            sleep(pause_seconds)"),
     ('azp: throttling does not stop the probe',  AZP, '            if any(word.lower() in error.lower() for word in _SLOW_DOWN):', '            if False:'),
     ("azp: the bound on vaults is not kept", AZP, "            if index >= max_vaults:", "            if False:"),
-    ("azp: a vault name keeps its case", AZP, '        entry: dict = {"vault": vault.lower()}', '        entry: dict = {"vault": vault}'),
+    ("azp: a vault name keeps its case", AZP, '        entry: dict[str, Any] = {"vault": vault.lower()}', '        entry: dict[str, Any] = {"vault": vault}'),
     ("azp: a disabled secret is enabled", AZP, '"enabled": item.get("enabled") is not False,', '"enabled": True,'),
     ("azure join: a disabled secret is usable", L, '            if not entry["enabled"]:\n', '            if False:\n'),
     ("azure join: an expired secret is usable", L, '            elif entry["expires"] and finished and entry["expires"] < finished:', "            elif False:"),
@@ -762,9 +757,10 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("tools: a tool that answers nothing is logged in", TOOLS, '    state["logged_in"] = code == 0 and bool(shown)', '    state["logged_in"] = code == 0'),
     ("tools: a command that cannot run exits zero", CLI, "            return 0 if able or not args.wanted else 1", "            return 0"),
     # Java and Spring.
-    ("java: Spring's relaxed rule is not applied", JAVA, '    relaxed = name.replace(".", "_").replace("-", "_").upper()', '    relaxed = name.upper()'),
+    ("java: Spring's relaxed rule is not applied", JAVA, '        name.replace(".", "_").replace("-", "_").upper()', '        name.upper()'),
     ("java: a lower-case name is kept as written", JAVA, "    if _ENV_NAME.fullmatch(name) and name == name.upper():", "    if _ENV_NAME.fullmatch(name):"),
-    ("java: a relaxed name does not say so", JAVA, '            Edge(\n                source.id,\n                facts.node(env(repository, named[0])),\n                "reads",\n                "",\n                attrs(spring="relaxed" if named[1] else ""),\n            ),\n', '            Edge(source.id, facts.node(env(repository, named[0])), "reads", "", attrs()),\n'),
+    ('java: the environment name Boot drops the dashes for is not read', JAVA, '        name.replace("-", "").replace(".", "_").upper(),', '        name.replace(".", "_").upper(),'),
+    ("java: a relaxed name does not say so", JAVA, '            facts.edge(\n                Edge(\n                    source.id,\n                    facts.node(env(repository, env_name)),\n                    "reads",\n                    "",\n                    attrs(spring="relaxed" if relaxed else ""),\n                ),\n                Evidence(rel, line, reader, bounded(f"{how}({name})")),\n            )\n', '            facts.edge(\n                Edge(\n                    source.id,\n                    facts.node(env(repository, env_name)),\n                    "reads",\n                    "",\n                    attrs(),\n                ),\n                Evidence(rel, line, reader, bounded(f"{how}({name})")),\n            )\n'),
     ("java: a constant that is not final is followed", JAVA, '                if node.field_declaration if False else node.type == "field_declaration" and final:' if False else '                if node.type == "field_declaration" and final:', '                if node.type == "field_declaration":'),
     ('java: any getProperty is an environment read', JAVA, '            elif method in GETTERS and target is not None and _environment(target) in environments:', '            elif method in GETTERS and target is not None:'),
     ("java: a ConfigurableEnvironment is not one", JAVA, 'ENVIRONMENTS = frozenset(\n    f"org.springframework.core.env.{name}"\n    for name in (\n        "Environment",\n        "ConfigurableEnvironment",\n        "StandardEnvironment",\n        "AbstractEnvironment",\n    )\n) | {\n', 'ENVIRONMENTS = frozenset(f"org.springframework.core.env.{name}" for name in ("Environment",)) | {\n'),
@@ -1440,7 +1436,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('shell store: a write is a read', SH, '    ("aws", "secretsmanager", "get-secret-value"), ("aws", "secretsmanager", "describe-secret"),', '    ("aws", "secretsmanager", "get-secret-value"), ("aws", "secretsmanager", "describe-secret"), ("aws", "secretsmanager", "put-secret-value"),'),
     ("shell store: gcloud's describe is not read", SH, ' ("gcloud", "secrets", "describe"),', ''),
     ('shell store: az download is not read', SH, ' ("az", "keyvault", "secret", "download"),', ''),
-    ('shell store: the verb is any prefix', SH, '    verb = next(\n        (found for found in _READS if found[0] == tool and said[: len(found) - 1] == found[1:]),\n        None,\n    )\n', '    verb = next((found for found in _READS if found[0] == tool and said[:1] == found[1:2]), None)\n'),
+    ('shell store: the verb is any prefix', SH, '    return next(\n        (found[1:] for found in _READS if found[0] == tool and said[: len(found) - 1] == found[1:]),\n        None,\n    )\n', '    return next((found[1:] for found in _READS if found[0] == tool and said[:1] == found[1:2]), None)\n'),
     ('shell store: a joined word is computed', SH, '        return None if any(part is None for part in parts) else "".join(parts)  # type: ignore[arg-type]', '        return None'),
     ('shell store: a computed option value is a stray word', SH, '        if first is not None and first.startswith("-") and "=" in first:\n            # `--secret="$NAME"`', '        if False:\n            # `--secret="$NAME"`'),
     ('shell store: --opt=value is not read', SH, '            if equals:\n                options.setdefault(name, []).append(value)', '            if False:\n                options.setdefault(name, []).append(value)'),
@@ -1450,19 +1446,20 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('shell store: any secret id', SH, '        if not isinstance(secret_id, str) or not (\n            _AWS_ID.fullmatch(secret_id) or _SM_ARN_WHOLE.fullmatch(secret_id)\n        ):\n', '        if not isinstance(secret_id, str):\n'),
     ('shell store: an ssm version stays', SH, '        found = [\n            name.rsplit(":", 1)[0] if name.rsplit(":", 1)[-1].isdigit() else name\n            for name in names\n            if isinstance(name, str)\n        ]\n', '        found = [name for name in names if isinstance(name, str)]\n'),
     ('shell store: a computed parameter is dropped', SH, '        if any(name is _COMPUTED for name in names):\n            return "a parameter\'s name is computed"', '        if False:\n            return "a parameter\'s name is computed"'),
-    ('shell store: --names is --name', SH, '        names = (\n            options.get("--names", [])\n            if verb[2] == "get-parameters"\n            else options.get("--name", [])[-1:]\n        )\n', '        names = options.get("--name", [])[-1:]\n'),
+    ('shell store: --names is --name', SH, '        names = (\n            options.get("--names", [])\n            if verb[1] == "get-parameters"\n            else options.get("--name", [])[-1:]\n        )\n', '        names = options.get("--name", [])[-1:]\n'),
     ('shell store: a vault path may step up', SH, '_VAULT_WORDS = re.compile(r"(?!.*(?:^|/)\\.\\.?(?:/|$))/?[A-Za-z0-9_.@-]+(?:/[A-Za-z0-9_.@-]+)*/?")', '_VAULT_WORDS = re.compile(r"/?[A-Za-z0-9_.@-]+(?:/[A-Za-z0-9_.@-]+)*/?")'),
-    ('shell store: vault read is a kv get', SH, '        if verb[1] == "read":\n            return [vault_path(path.strip("/"), key_field)]', '        if False:\n            return [vault_path(path.strip("/"), key_field)]'),
+    ('shell store: vault read is a kv get', SH, '        if verb[0] == "read":\n            return [vault_path(path.strip("/"), key_field)]', '        if False:\n            return [vault_path(path.strip("/"), key_field)]'),
     ('shell store: the vault mount is dropped', SH, '        return [vault_mount(str(mount).strip("/") if mount else "", path.strip("/"), key_field)]', '        return [vault_mount("", path.strip("/"), key_field)]'),
     ('shell store: --mount is not read', SH, '        path, mount = (rest[0] if rest else None), one("-mount") or one("--mount")', '        path, mount = (rest[0] if rest else None), one("-mount")'),
     ('shell store: a google project is dropped', SH, '        return [gcp_secret(str(project or ""), name)]', '        return [gcp_secret("", name)]'),
-    ('shell store: a whole google name is a version', SH, '            verb[2] == "versions"\n', '            verb[2] == "versions"\n            and False\n'),
-    ('shell store: a computed google name is said not plain', SH, '        if verb[2] == "describe" or (whole is _COMPUTED and name is None):', '        if verb[2] == "describe":'),
+    ('shell store: a whole google name is a version', SH, '            verb[1] == "versions"\n', '            verb[1] == "versions"\n            and False\n'),
+    ('shell store: a computed google name is said not plain', SH, '        if verb[1] == "describe" or (whole is _COMPUTED and name is None):', '        if verb[1] == "describe":'),
     ('shell store: az --id is not read', SH, '        if isinstance(identifier, str):\n            uri = KV_URI.fullmatch', '        if False:\n            uri = KV_URI.fullmatch'),
     ('shell store: az -n is not read', SH, '        identifier, vault, name = one("--id"), one("--vault-name"), one("--name") or one("-n")', '        identifier, vault, name = one("--id"), one("--vault-name"), one("--name")'),
     ('shell store: any vault name', SH, '        if (\n            not isinstance(vault, str)\n            or not isinstance(name, str)\n            or not KV_NAME.fullmatch(name)\n            or not re.fullmatch(r"[A-Za-z0-9-]{3,24}", vault)\n        ):\n', '        if not isinstance(vault, str) or not isinstance(name, str) or not KV_NAME.fullmatch(name):\n'),
     ('shell store: a computed databricks key is plain', SH, '    if scope is _COMPUTED or key is _COMPUTED:\n        return "the scope or the key is computed"', '    if False:\n        return "the scope or the key is computed"'),
     ('shell store: an unresolved read is dropped', SH, '        script.facts.unresolved.add(Unresolved(script.rel, line, READER_STORE, found, shown))\n        return', '        return'),
+    ('shell store: a read quotes the whole command line', SH, '    shown = _store_shown(tool, _store_verb(tool, positional) or (), positional, options)', '    shown = bounded(" ".join(_text(part) for part in [command.child_by_field_name("name"), *_arguments(command)]))'),
     ('shell store: a read is a mention', SH, '            Edge(source.id, script.facts.node(node), "reads"),\n', '            Edge(source.id, script.facts.node(node), "mentions"),\n'),
     ("cloud run: a deploy's secrets are not read", SH, '    if tool == "gcloud" and _cloud_run(script, command, positional, options):\n        return', '    if False:\n        return'),
     ('cloud run: --update-secrets is not read', SH, '    for value in options.get("--set-secrets", []) + options.get("--update-secrets", []):', '    for value in options.get("--set-secrets", []):'),
@@ -1474,6 +1471,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('cloud run: a computed value is read', SH, '        if value is _COMPUTED or project is _COMPUTED:\n            script.facts.unresolved.add(\n                Unresolved(script.rel, line, READER_STORE, "the secrets are computed", shown)\n            )\n', '        if value is _COMPUTED:\n'),
     ('cloud run: a bad pair is bound', SH, '        if (\n            found is None\n            or not GCP_SECRET.fullmatch(name)\n            or (where and not GCP_PROJECT.fullmatch(where))\n        ):\n', '        if found is None:\n'),
     ('cloud run: the version is dropped', SH, '            (\n                pair,\n                gcp_secret(where, name, whole["location"] or "" if whole else ""),\n                bound,\n                found["version"] or "",\n            )\n', '            (pair, gcp_secret(where, name, whole["location"] or "" if whole else ""), bound, "")\n'),
+    ('cloud run: a deploy quotes the whole command line', SH, '    shown = _store_shown("gcloud", verb, positional, options)', '    shown = bounded(" ".join(_text(part) for part in [command.child_by_field_name("name"), *_arguments(command)]))'),
     ('cloud run: the location is dropped', SH, 'gcp_secret(where, name, whole["location"] or "" if whole else "")', 'gcp_secret(where, name)'),
     ('deploy-cloudrun: its secrets are not read', GHA, '        if (\n            path[-2:] == ("with", "secrets")\n            and len(path) == 6\n            and _DEPLOY_CLOUDRUN.fullmatch(context.get("uses", ""))\n        ):\n', '        if False:\n'),
     ("deploy-cloudrun: any action's secrets are read", GHA, '        if (\n            path[-2:] == ("with", "secrets")\n            and len(path) == 6\n            and _DEPLOY_CLOUDRUN.fullmatch(context.get("uses", ""))\n        ):\n', '        if path[-2:] == ("with", "secrets") and len(path) == 6:\n'),
@@ -1516,10 +1514,10 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('run log: what a step printed is not scrubbed', RRUN, '            "output": scrubbed(bounded(_shown(result, unshown)[0])),', '            "output": _shown(result, unshown)[0],'),
     ('run log: a check is an apply', RRUN, '            "run": "check" if reads_only else "apply",', '            "run": "apply",'),
     ('run log: the plan is not named', RRUN, '            "plan": plan.hash,\n', ''),
-    ('key in file: a literal key is only set in a file', L, '                if written_out and (node.id in sent or says_key(node_attrs["name"])):', '                if False:'),
-    ('key in file: any literal is a key', L, '                if written_out and (node.id in sent or says_key(node_attrs["name"])):', '                if written_out:'),
-    ('key in file: a key handed in is written out', L, '                written_out = sorted(\n                    {place.evidence.file for place in places if place.how == "literal"}\n                )\n', '                written_out = sorted({place.evidence.file for place in places})\n'),
-    ('key in file: a name sent as a key is not one', L, '                if written_out and (node.id in sent or says_key(node_attrs["name"])):', '                if written_out and says_key(node_attrs["name"]):'),
+    ('key in file: a literal key is only set in a file', L, '                if (\n                    written_out\n                    and (node.id in sent or says_key(node_attrs["name"]))\n                    and not (product is not None and product.role == "secret-file")\n                ):', '                if False:'),
+    ('key in file: any literal is a key', L, '                if (\n                    written_out\n                    and (node.id in sent or says_key(node_attrs["name"]))\n                    and not (product is not None and product.role == "secret-file")\n                ):', '                if written_out:'),
+    ('key in file: a key handed in is written out', L, '                written_out = sorted(\n                    {\n                        place.evidence.file\n                        for place in places\n                        if place.how == "literal" and not place.gitignored\n                    }\n                )\n', '                written_out = sorted({place.evidence.file for place in places})\n'),
+    ('key in file: a name sent as a key is not one', L, '                if (\n                    written_out\n                    and (node.id in sent or says_key(node_attrs["name"]))\n                    and not (product is not None and product.role == "secret-file")\n                ):', '                if written_out and says_key(node_attrs["name"]):'),
     ('key in file: a literal passed as a key is no finding', L, '    gaps += _keys_in_files(facts)\n', ''),
     ('key in file: the audit has no place for it', AUD, '    ),\n    (\n        "key-in-file",\n        "A key written out in a file, where whoever reads the file has it, not taken from a store",\n', ''),
     ('key in file: a blanked expression is a key', SH, '        if not names and not _writes_key(said):\n            continue', '        if False:\n            continue'),
@@ -1692,18 +1690,23 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('naming: not-checked names are not said', 'src/keylineage/naming/check.py', '    if skipped:\n        lines += [', '    if False:\n        lines += ['),
     ('naming plan: a skipped name is unknown', 'src/keylineage/naming/plan.py', '        if any(n in not_checked for n in unknown):', '        if False:'),
     ('naming cli: --all-names is ignored', 'src/keylineage/cli.py', '            report = naming.evaluate(\n                document, policy, args.repository, extra_words=words, all_names=args.all_names\n            )\n', '            report = naming.evaluate(\n                document, policy, args.repository, extra_words=words\n            )\n'),
+    ('naming cli: a workspace file is taken for a graph', 'src/keylineage/cli.py', '        tree = os.path.isdir(args.source) or workspace.is_workspace(args.source)\n        with Progress(sys.stderr) as progress:\n            if tree:\n', '        tree = os.path.isdir(args.source)\n        with Progress(sys.stderr) as progress:\n            if tree:\n'),
+    ('naming plan: a workspace file is taken for a directory', 'src/keylineage/cli.py', '    if args.naming_command == "plan":\n        if workspace.is_workspace(args.root):\n            raise _workspace_not_taken(args.root)\n', '    if args.naming_command == "plan":\n        if False:\n            raise _workspace_not_taken(args.root)\n'),
+    ('naming purgeable: a workspace file is taken for a directory', 'src/keylineage/cli.py', '    if args.naming_command == "purgeable":\n        if workspace.is_workspace(args.root):\n            raise _workspace_not_taken(args.root)\n', '    if args.naming_command == "purgeable":\n        if False:\n            raise _workspace_not_taken(args.root)\n'),
+    ('naming apply: a workspace file is taken for a tree', 'src/keylineage/cli.py', '    if workspace.is_workspace(args.root):\n        raise _workspace_not_taken(args.root)\n    plan = naming.load_plan(args.plan)\n', '    if False:\n        raise _workspace_not_taken(args.root)\n    plan = naming.load_plan(args.plan)\n'),
+    ('naming: the words of a workspace of several roots are only the first root\'s', 'src/keylineage/naming/check.py', '        files, _, repositories, where = walk_roots(list(root), exclude)\n        places = where', '        files, _, repositories, where = walk_roots(list(root[:1]), exclude)\n        places = where'),
     ('shape: a number is not configuration', 'src/keylineage/model.py', '    ("number", re.compile(r"[-+]?[0-9]+(?:\\.[0-9]+)?")),\n', ''),
     ('shape: a yes or no is not configuration', 'src/keylineage/model.py', '    ("boolean", re.compile(r"(?i)true|false|yes|no|on|off")),\n', ''),
     ('shape: an email address is not configuration', 'src/keylineage/model.py', '    ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}")),\n', ''),
     ('shape: a duration is not configuration', 'src/keylineage/model.py', '    ("duration", re.compile(r"[0-9]+(?:ms|s|m|h|d)")),\n', ''),
     ('shape: quotes count', 'src/keylineage/model.py', '    text = value.strip().strip("\'\\"")', '    text = value.strip()'),
     ('shape: a part of a value is its shape', 'src/keylineage/model.py', '    return next((word for word, pattern in _SHAPES if pattern.fullmatch(text)), "")', '    return next((word for word, pattern in _SHAPES if pattern.match(text)), "")'),
-    ('shape: the graph is not told', 'src/keylineage/link.py', '                            attrs(how=place.how, shape=place.shape),\n', '                            attrs(how=place.how),\n'),
+    ('shape: the graph is not told', 'src/keylineage/link.py', '                            attrs(\n                                how=place.how,\n                                shape=place.shape,\n                                gitignored="yes" if place.gitignored else "",\n                            ),\n', '                            attrs(\n                                how=place.how,\n                                gitignored="yes" if place.gitignored else "",\n                            ),\n'),
     ("shape: compose's map form is not read", 'src/keylineage/readers/places.py', '                    value.value if plain else "",\n', ''),
     ("shape: compose's list form is not read", 'src/keylineage/readers/places.py', '                        value,\n', ''),
     ("shape: a dockerfile's older form is not read", 'src/keylineage/readers/places.py', '            _place(\n                facts, repository, words[0], how, rel, line, READER_DOCKERFILE, " ".join(words[1:])\n            )\n', '            _place(facts, repository, words[0], how, rel, line, READER_DOCKERFILE)\n'),
     ("shape: a dockerfile's name=value is not read", 'src/keylineage/readers/places.py', '                _place(\n                    facts, repository, name, _how(value, "\\\\$"), rel, line, READER_DOCKERFILE, value\n                )\n', '                _place(facts, repository, name, _how(value, "\\\\$"), rel, line, READER_DOCKERFILE)\n'),
-    ("shape: a .env file's value is not read", 'src/keylineage/readers/places.py', '        _place(facts, repository, name, how, rel, number, READER_DOTENV, written)', '        _place(facts, repository, name, how, rel, number, READER_DOTENV)'),
+    ("shape: a .env file's value is not read", 'src/keylineage/readers/places.py', '        _place(facts, repository, name, how, rel, number, READER_DOTENV, written, gitignored)', '        _place(facts, repository, name, how, rel, number, READER_DOTENV, "", gitignored)'),
     ('shape: a .env comment is part of the value', 'src/keylineage/readers/places.py', '                unquoted,\n', '                value,\n'),
     ('shape: a quoted .env value keeps its comment', 'src/keylineage/readers/places.py', '                quoted[1],\n', '                value,\n'),
     # Dead-code secret reads (`read-not-used`), unused workflow env (`workflow-env-unused`), and narrow Actions non-secret filtering
@@ -1716,8 +1719,9 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('deadcode: non-secret env vars like PORT are flagged', 'src/keylineage/deadcode.py', '            is_secret = (\n                nid in bound_secret\n                or nid in sent_secret\n                or (says_key(dr.env_name) and nid not in config_only)\n            )\n', '            is_secret = True\n'),
     ('deadcode: config-only literal env vars are flagged', 'src/keylineage/deadcode.py', ' or (says_key(dr.env_name) and nid not in config_only)', ' or says_key(dr.env_name)'),
     ('deadcode: Rust attributed route functions are flagged', 'src/keylineage/deadcode.py', '            if name_node is not None and not _has_pub(node) and not _has_attr(node):', '            if name_node is not None and not _has_pub(node):'),
-    ('deadcode: Go exported functions are flagged', 'src/keylineage/deadcode.py', '                if (\n                    fname\n                    and fname[0].islower()\n                    and fname not in _ENTRYPOINT_NAMES\n                    and _count_ident(raw, root, fname) <= 1\n                ):\n', '                if fname and fname not in _ENTRYPOINT_NAMES and _count_ident(raw, root, fname) <= 1:\n'),
-    ('deadcode: Go read used through its second name is flagged', 'src/keylineage/deadcode.py', '                        if all(var == "_" or _count_ident(raw, node, var) <= 1 for var in texts):', '                        if texts[0] == "_" or _count_ident(raw, node, texts[0]) <= 1:'),
+    ('deadcode: Go exported functions are flagged', 'src/keylineage/deadcode.py', '                if (\n                    fname\n                    and fname[0].islower()\n                    and fname not in _ENTRYPOINT_NAMES\n                    and idents.count(root, fname) <= 1\n                ):\n', '                if fname and fname not in _ENTRYPOINT_NAMES and idents.count(root, fname) <= 1:\n'),
+    ('deadcode: Go read used through its second name is flagged', 'src/keylineage/deadcode.py', '                        if all(var == "_" or idents.count(node, var) <= 1 for var in texts):', '                        if texts[0] == "_" or idents.count(node, texts[0]) <= 1:'),
+    ('deadcode: ident index ignores scope bounds', 'src/keylineage/deadcode.py', '        return bisect_left(positions, scope.end_byte) - bisect_left(positions, scope.start_byte)', '        return len(positions)'),
     ('deadcode: Shell function run by trap or as an argument is flagged', 'src/keylineage/deadcode.py', '        return len(re.findall(rf"(?<![\\w.:-]){re.escape(fname)}(?![\\w.:-])", text)) > 1', '        return False'),
     ('deadcode: Shell variable the script sets is read in an uncalled function', 'src/keylineage/deadcode.py', '                        if var_node is not None and _text(raw, var_node) not in assigned:', '                        if var_node is not None:'),
     ('deadcode: Shell copy of a variable the script sets is flagged', 'src/keylineage/deadcode.py', '                    if m and m.group(1) != var and m.group(1) not in assigned:', '                    if m and m.group(1) != var:'),
@@ -2134,7 +2138,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('item30: a name bound to a secret something fills may hold this key', 'src/keylineage/whouses.py', '                or (self.kind(target) == "k8s-secret" and self.index.sources(target))', '                or False'),
     ('item30: a name bound to a secret nothing fills is traced', 'src/keylineage/whouses.py', '                or (self.kind(target) == "k8s-secret" and self.index.sources(target))', '                or self.kind(target) == "k8s-secret"'),
     ('item30: what an untraced name is bound to is not said', 'src/keylineage/whouses.py', '        if bound:\n            return f"bound to {\', \'.join(map(_show, bound))}, which nothing read fills"\n', ''),
-    ('item30: the files that set an untraced name are not said', 'src/keylineage/whouses.py', '        return f"set only in {\', \'.join(places)}" if places else "nothing read binds it"', '        return "nothing read binds it"'),
+    ('item30: the files that set an untraced name are not said', 'src/keylineage/whouses.py', '        base = f"set only in {\', \'.join(places)}" if places else "nothing read binds it"', '        base = "nothing read binds it"'),
     ('item30: any read of the same name may hold the key', 'src/keylineage/whouses.py', '            if self.kind(node_id) not in NAMES or not shared or self.traced(node_id):', '            if self.kind(node_id) not in NAMES or self.traced(node_id):'),
     ("item30: a read traced to an entry may hold another's key", 'src/keylineage/whouses.py', '            if self.kind(node_id) not in NAMES or not shared or self.traced(node_id):', '            if self.kind(node_id) not in NAMES or not shared:'),
     ('item30: a name sent to the same place under another name may hold the key', 'src/keylineage/whouses.py', '            shared = sorted(self.sinks(node_id) & sinks.get(name, set()))', '            shared = sorted(self.sinks(node_id) & set().union(*sinks.values()))'),
@@ -2205,11 +2209,11 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('item33: how a file sets a name is not said', AUD, '    if how_set:\n        parts.append(how_set)\n', ''),
     ('item33: how a file sets a name is said of every finding', AUD, ' if gap.get("kind") == "set-in-file" else ""\n    if how_set:', '\n    if how_set:'),
     ('item33: a place that sets a name is listed twice', AUD, '    apart = "set-in" if gap.get("kind") == "set-in-file" else None\n', '    apart = None\n'),
-    ('item33: any edge of a name is a place that sets it', AUD, '        if edge.get("kind") == "set-in":\n            how = ', '        if True:\n            how = '),
-    ('item33: the ways a name is set are said in no order', AUD, '    for how in [*(how for how in known if how in by_how), *sorted(set(by_how) - set(known))]:', '    for how in sorted(by_how):'),
-    ('item33: a way this build has no word for is left out', AUD, '    for how in [*(how for how in known if how in by_how), *sorted(set(by_how) - set(known))]:', '    for how in [how for how in known if how in by_how]:'),
-    ('item33: every place that sets a name is listed, however many', AUD, '        shown = [f"{_show(file)}:{line}" for file, line in found[:MAX_PLACES]]\n        if len(found) > MAX_PLACES:\n            shown.append(f"+{len(found) - MAX_PLACES} more")\n        said.append(', '        shown = [f"{_show(file)}:{line}" for file, line in found]\n        said.append('),
-    ('item33: how many more places set a name is not said', AUD, '        shown = [f"{_show(file)}:{line}" for file, line in found[:MAX_PLACES]]\n        if len(found) > MAX_PLACES:\n            shown.append(f"+{len(found) - MAX_PLACES} more")\n        said.append(', '        shown = [f"{_show(file)}:{line}" for file, line in found[:MAX_PLACES]]\n        said.append('),
+    ('item33: any edge of a name is a place that sets it', AUD, '        if edge.get("kind") == "set-in":\n            ea = ', '        if True:\n            ea = '),
+    ('item33: the ways a name is set are said in no order', AUD, '    ordered_keys = [\n        *(key for how in known for key in ((how, False), (how, True)) if key in by_how),\n        *sorted(key for key in by_how if key[0] not in known),\n    ]', '    ordered_keys = sorted(by_how)'),
+    ('item33: a way this build has no word for is left out', AUD, '    ordered_keys = [\n        *(key for how in known for key in ((how, False), (how, True)) if key in by_how),\n        *sorted(key for key in by_how if key[0] not in known),\n    ]', '    ordered_keys = [key for how in known for key in ((how, False), (how, True)) if key in by_how]'),
+    ('item33: every place that sets a name is listed, however many', AUD, '        shown = [f"{_show(file)}:{line}" for file, line in found[:MAX_PLACES]]\n        if len(found) > MAX_PLACES:\n            shown.append(f"+{len(found) - MAX_PLACES} more")\n        if gitignored and how == "literal":', '        shown = [f"{_show(file)}:{line}" for file, line in found]\n        if gitignored and how == "literal":'),
+    ('item33: how many more places set a name is not said', AUD, '        shown = [f"{_show(file)}:{line}" for file, line in found[:MAX_PLACES]]\n        if len(found) > MAX_PLACES:\n            shown.append(f"+{len(found) - MAX_PLACES} more")\n        if gitignored and how == "literal":', '        shown = [f"{_show(file)}:{line}" for file, line in found[:MAX_PLACES]]\n        if gitignored and how == "literal":'),
     ("item33: a name handed in is said in the graph's word", AUD, '    ("handed-in", "handed in by"),\n', ''),
     ('item33: an empty line is said before a value written out', AUD, '    ("literal", "a literal in"),\n    ("computed", "computed in"),\n    ("for-later-steps", "written for later steps by"),\n    ("build-arg", "a build argument of"),\n    ("handed-in", "handed in by"),\n    ("empty", "empty in"),\n', '    ("empty", "empty in"),\n    ("literal", "a literal in"),\n    ("computed", "computed in"),\n    ("for-later-steps", "written for later steps by"),\n    ("build-arg", "a build argument of"),\n    ("handed-in", "handed in by"),\n'),
     ('item33: the page does not fold the rest', UI, '        if (rank.rank === "rest") {', '        if (false) {'),
@@ -2375,6 +2379,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('ecs: the family is not said', 'src/keylineage/readers/ecs.py', '                    tuple(sorted((*edge_attrs, ("container", container_name), ("family", family)))),\n', '                    tuple(sorted((*edge_attrs, ("container", container_name)))),\n'),
     ('ecs: a name is not bound', 'src/keylineage/readers/ecs.py', '                    "mentions",\n                    name,\n', '                    "mentions",\n                    "",\n'),
     ('ecs: a bad name is bound', 'src/keylineage/readers/ecs.py', '            if not _ENV.fullmatch(name) or isinstance(found, str) or found is None:\n', '            if isinstance(found, str) or found is None:\n'),
+    ("ecs: an intrinsic's argument is read as the value", 'src/keylineage/readers/ecs.py', '            found = (\n                entry(value)\n                if isinstance(value_node, yaml.ScalarNode) and value_node.tag in _YAML_SCALAR_TAGS\n                else None\n            )\n', '            found = (\n                entry(value)\n                if isinstance(value_node, yaml.ScalarNode)\n                else None\n            )\n'),
     ('ecs: a JSON key is dropped', 'src/keylineage/readers/ecs.py', '        return aws_secret(secret_id, key), attrs(\n', '        return aws_secret(secret_id), attrs(\n'),
     ('ecs: the version stage is dropped', 'src/keylineage/readers/ecs.py', '            region=found["region"], version_stage=found["stage"] or "", version_id=found["id"] or ""\n', '            region=found["region"], version_id=found["id"] or ""\n'),
     ('ecs: the region is dropped', 'src/keylineage/readers/ecs.py', '            region=found["region"], version_stage=found["stage"] or "", version_id=found["id"] or ""\n', '            version_stage=found["stage"] or "", version_id=found["id"] or ""\n'),
@@ -2482,7 +2487,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('workspace: a value given twice is taken', 'src/keylineage/cli.py', '        if getattr(found, key) and given[key]:\n', '        if False:\n'),
     ('workspace: its single values are dropped', 'src/keylineage/cli.py', '        given[key] = given[key] or getattr(found, key)\n', '        given[key] = given[key]\n'),
     ('workspace: any avp backend is taken', 'src/keylineage/cli.py', '    if given["avp_backend"] not in AVP_BACKENDS:\n', '    if False:\n'),
-    ('workspace: a command reads it as a graph', 'src/keylineage/cli.py', '        tree = os.path.isdir(args.source) or workspace.is_workspace(args.source)\n', '        tree = os.path.isdir(args.source)\n'),
+    ('workspace: a command reads it as a graph', 'src/keylineage/cli.py', '        tree = os.path.isdir(args.source) or workspace.is_workspace(args.source)\n        if (\n            args.command in ("audit", "who-uses")\n', '        tree = os.path.isdir(args.source)\n        if (\n            args.command in ("audit", "who-uses")\n'),
     ('workspace: suggest leaves out what it excludes', 'src/keylineage/cli.py', '                found = suggest.suggest(root, given["exclude"])\n', '                found = suggest.suggest(root, args.exclude)\n'),
     ("roots: a root's own exclude is not read", 'src/keylineage/walk.py', '        ) or any(p.fullmatch(rel) or (is_dir and p.fullmatch(rel + "/")) for p in owned)', '        )'),
     ("roots: the tree's exclude is matched from the root's top", 'src/keylineage/walk.py', '        tree = lead + rel\n', '        tree = rel\n'),
@@ -2702,6 +2707,9 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('tf ecs: a suffix that is not plain is taken', 'src/keylineage/readers/terraform.py', '        if named.kind != "aws-secretsmanager" or found is None:', '        if named.kind != "aws-secretsmanager":'),
     ('tf ecs: the JSON key is not kept', 'src/keylineage/readers/terraform.py', '        return aws_secret(dict(named.attrs)["secret_id"], found["key"]), attrs(', '        return aws_secret(dict(named.attrs)["secret_id"], ""), attrs('),
     ('tf ecs: a name not an environment name is bound', 'src/keylineage/readers/terraform.py', '        if not _ENV_NAME.fullmatch(name) or not isinstance(found, tuple):', '        if not isinstance(found, tuple):'),
+    ('tf ecs: the text beside a secret is quoted back', 'src/keylineage/readers/terraform.py', '            said = f"{name}: {text}" if text else name', '            said = f"{name}: {text}"'),
+    ('tf ecs: an unread valueFrom is quoted back', 'src/keylineage/readers/terraform.py', '                        if value is not None and isinstance(found, tuple)', '                        if value is not None'),
+    ('tf ecs: an unread JSON valueFrom is quoted back', 'src/keylineage/readers/terraform.py', '                str(value) if isinstance(resolved, tuple) else "",', '                str(value),'),
     ('tf ecs: the family is not kept', 'src/keylineage/readers/terraform.py', '("family", family or "")', '("family", "")'),
     ('tf ecs: a heredoc with an interpolation is read', 'src/keylineage/readers/terraform.py', '    if not parts or not all(part.type == "template_literal" for part in parts):', '    if not parts:'),
     ('tf ecs: a heredoc of an object is read', 'src/keylineage/readers/terraform.py', '    if not isinstance(loaded, list):\n        return False', '    if not isinstance(loaded, (list, dict)):\n        return False'),
@@ -3015,7 +3023,8 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('github: a name not in capitals is a secret', RSTORES, '(?P<secret>(?!GITHUB_)[A-Z_][A-Z0-9_]{0,254})', '(?P<secret>(?!GITHUB_)[A-Za-z_][A-Za-z0-9_]{0,254})'),
     ("github: GitHub's own names are secrets", RSTORES, '(?P<secret>(?!GITHUB_)', '(?P<secret>'),
     ('github: a host may be one word', RSTORES, r'(?:\.[a-z0-9-]+)+)/(?P<owner>', r'(?:\.[a-z0-9-]+)*)/(?P<owner>'),
-    ('github: an owner may be an option', RSTORES, '(?P<owner>[A-Za-z0-9][A-Za-z0-9-]{0,38})', '(?P<owner>[A-Za-z0-9-]{1,39})'),
+    ('github: an owner may be an option', RSTORES, '(?P<owner>[A-Za-z0-9][A-Za-z0-9_-]{0,38})', '(?P<owner>[A-Za-z0-9_-]{1,39})'),
+    ('github: an owner with an underscore is refused', RSTORES, '(?P<owner>[A-Za-z0-9][A-Za-z0-9_-]{0,38})', '(?P<owner>[A-Za-z0-9][A-Za-z0-9-]{0,38})'),
     ('github: a repository may be . or ..', RSTORES, r'/(?P<name>(?!\.\.?:)', '/(?P<name>'),
     ('github: a secret is copied from', RSTORES, '        if self.kind == "gh-secret":\n            raise PlanError(', '        if False:\n            raise PlanError('),
     ('github: a gh read is taken in any shape it names a secret in', 'src/keylineage/rotate/stores.py', 'if store is not None and any(store.described(f) == tuple(command) for f in GITHUB_FIELDS):', 'if store is not None:'),
@@ -3428,6 +3437,9 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('graph: a ClusterExternalSecret is not recorded', 'src/keylineage/readers/k8s.py', '    if kind == "ClusterExternalSecret" and api.startswith("external-secrets.io/"):', '    if False:'),
     ('graph: a kind not read is not looked at', 'src/keylineage/readers/k8s.py', '        _unread(c, obj, kind, api)\n', ''),
     ('graph: a file of a kind not read alone is not read', 'src/keylineage/readers/k8s.py', '    + r"|\\bcontainers[\\"\']?[ \\t]*:"\n', ''),
+    ('graph: a workload or ExternalSecret with a templated name drops what it reads', 'src/keylineage/readers/k8s.py', '    reads = kind in _POD_SPEC or kind == "ExternalSecret"', '    reads = False'),
+    ('graph: a workload with a templated name is restarted', 'src/keylineage/rotate/kubernetes.py', '        if name == TEMPLATED:', '        if False:'),
+    ('graph: an ExternalSecret with a templated name is refreshed', 'src/keylineage/rotate/kubernetes.py', '            unnamed = _unnamed(edge)', '            unnamed = False'),
     ('run: a check waits', 'src/keylineage/rotate/run.py', '    waits = step.waits if here is None else 0', '    waits = step.waits'),
     ('run: a failure that cannot change is waited out', 'src/keylineage/rotate/run.py', '        if result.status == "ok" or kubectl.lasting(result.detail):', '        if result.status == "ok":'),
     ('run: a plan may ask several contexts', 'src/keylineage/rotate/run.py', '    if len(contexts) > 1:', '    if False:'),
@@ -3456,7 +3468,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('k8s-sync: a CronJob is taken for a workload rollout restarts', 'src/keylineage/rotate/kubernetes.py', '            elif kind in kubectl.WORKLOADS:', '            elif True:'),
     ("k8s-sync: a whole secret is not a copy's", 'src/keylineage/rotate/kubernetes.py', ' or f.startswith(f"{entry}#")', ''),
     ('k8s-sync: a Vault path is not the same secret', 'src/keylineage/rotate/kubernetes.py', '    return {entry, f"vault:{mount}/data/{key}{field}", f"vault:{mount}/{key}{field}"}', '    return {entry}'),
-    ('k8s-sync: an old graph is read as having no ExternalSecret', 'src/keylineage/rotate/kubernetes.py', '            if not made_by and "eso.external-secret" in readers:', '            if False:'),
+    ('k8s-sync: an old graph is read as having no ExternalSecret', 'src/keylineage/rotate/kubernetes.py', '            if not made_by and not unnamed and "eso.external-secret" in readers:', '            if False:'),
     ('k8s-sync: the CSI driver is left out', 'src/keylineage/rotate/kubernetes.py', '        elif kind == "csi-object":', '        elif kind == "csi-object-x":'),
     ('k8s-sync: the injector is left out', 'src/keylineage/rotate/kubernetes.py', '        elif readers & set(INJECTED):', '        elif False:'),
     ('k8s-sync: a Secret stated as a copy is left out', 'src/keylineage/rotate/kubernetes.py', '            elsewhere.setdefault(\n                place(attrs, entry), "written another way, not by an ExternalSecret"\n            )', '            pass'),
@@ -3866,7 +3878,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('k8s-18b render: a graph of another render is taken', 'src/keylineage/cli.py', '                if digest not in scanned:', '                if False:'),
     ('k8s-18b renamed: a renamed ExternalSecret is planned', 'src/keylineage/rotate/kubernetes.py', '            elif str(edge.get("src", "")).split("#", 1)[0] in renamed:', '            elif False:'),
     ('k8s-18b renamed: a renamed workload is restarted', 'src/keylineage/rotate/kubernetes.py', '            if str(edge.get("src", "")) in renamed:', '            if False:'),
-    ('k8s-18b renamed: the reader records nothing', 'src/keylineage/readers/k8s.py', '    if c.renamed and (kind in _POD_SPEC or kind == "ExternalSecret"):', '    if False:'),
+    ('k8s-18b renamed: the reader records nothing', 'src/keylineage/readers/k8s.py', '    if c.renamed and _NAME.fullmatch(name) and (kind in _POD_SPEC or kind == "ExternalSecret"):', '    if False:'),
     ('k8s-18b renamed: a suffix renames nothing', 'src/keylineage/readers/kustomize.py', '            if key in RENAMES:\n                info.renames.add(key)', '            if key == "namePrefix":\n                info.renames.add(key)'),
     ("k8s-18b renamed: a base's rename is not carried", 'src/keylineage/readers/kustomize.py', '                queue.append((child_dir, renames | parsed[child_dir].renames))', '                queue.append((child_dir, renames))'),
     ("k8s-18b renamed: two ways' renames are not joined", 'src/keylineage/readers/kustomize.py', 'sorted(set(before.split(" and ")) - {""} | renames)', 'sorted(renames)'),
@@ -4720,7 +4732,11 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("js http #54: a computed path in Node's options is no path", JS, "{path or '/{}'}", "{path or '/'}"),
     ("js http #54: Node's http and https are not read", JS, '    elif ref is not None and ref[0] in NODE_HTTP and ref[1] in NODE_HTTP_CALLS:\n', '    elif False:\n'),
     ('js http #54: spreads of spreads are looked through again for each way down', JS, '    known = f.held.get((written[0].id, hops))\n', '    known = None\n'),
-    ('js http #54: spreads nested too deep are read as holding nothing more', JS, '            held, unread = _entries(f, inner, hops - 1) if inner is not None else ({}, True)\n', '            held, unread = _entries(f, inner, hops - 1) if inner is not None else ({}, False)\n'),
+    ('js http #54: spreads nested too deep are read as holding nothing more', JS, '                _entries(f, inner, hops - 1) if inner is not None else ({}, True, set())\n', '                _entries(f, inner, hops - 1) if inner is not None else ({}, False, set())\n'),
+    ('js http #54: a spread in after a name does not replace it', JS, '                replaced |= set(found) | inner_replaced\n', '                pass\n'),
+    ('js http #54: a key header a spread in after it may replace is still sent', JS, '            if check(name) and not (argument == "headers" and name in replaced):\n', '            if check(name):\n'),
+    ('js http #54: superagent .set of an object spreading in after a key is read as sent', JS, '                if check(key) and not (name == "set" and key in replaced):\n', '                if check(key):\n'),
+    ('js client: a key option a spread in after it may replace is sent', JS, '        if parameter in replaced:\n', '        if False:\n'),
     ('js http #54: a property written again is not said to be unread', JS, '        hidden = hidden or name in names or name in found\n', '        hidden = hidden\n'),
     ('js http #54: a spread-in property written again is still what was spread in', JS, '        hidden = hidden or name in names or name in found\n        found.pop(name, None)\n', '        hidden = hidden or name in names or name in found\n'),
     ('js http #54: an object assigned to is read as holding what it wrote', JS, '    hidden, names = again is None, set()\n', '    hidden, names = False, set()\n'),
@@ -4818,6 +4834,19 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('go-http: the calls of a chain are taken in the order they are found', GO, '                self.on_variable.get(self.variable(node) or ("", -1), []), key=_written_at\n', '                self.on_variable.get(self.variable(node) or ("", -1), []),\n                key=lambda call: call.start_byte,\n'),
     ('go-http: no setting is in the block of the call it is on: none surely runs', GO, '        while outer is not None and outer.type != "block":\n', '        while False:\n'),
     ('ui: the page has no Content Security Policy', UI, '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; connect-src \'none\'; img-src \'none\'; base-uri \'none\'; form-action \'none\'">\n', ''),
+    # Risk scoring, `.keylineage-ignore.toml`, and `keylineage init`.
+    ('risk: workload exposure does not raise risk score', 'src/keylineage/risk.py', '        score += 10\n        reasons.append("reaches active workload or route")', '        reasons.append("reaches active workload or route")'),
+    ('risk: never-retrieved dead secret does not raise risk score', 'src/keylineage/risk.py', '    if kind in _DEAD_STORE_KINDS and str(record.get("retrieved", "")) == "never":\n        score += 10', '    if False:\n        score += 10'),
+    ('risk: local gitignored env does not lower risk score', 'src/keylineage/risk.py', '    if kind in _RANKED_KINDS and node and node in local_nodes:\n        score -= 15', '    if False:\n        score -= 15'),
+    ('risk: min_risk filter lets lower-risk findings through', 'src/keylineage/risk.py', '    return TIER_ORDER.get(tier, len(TIERS)) <= TIER_ORDER[threshold]', '    return True'),
+    ('ignore: blanket wildcard rule without selector is allowed', 'src/keylineage/ignore.py', '        if kind == "*" and not (node or name or repository or path_pat):', '        if False:'),
+    ('ignore: expired rule still suppresses findings', 'src/keylineage/ignore.py', '        return as_of is not None and self.expires_date is not None and self.expires_date < as_of', '        return False'),
+    ('ignore: symlinked .keylineage-ignore.toml is auto-discovered', 'src/keylineage/ignore.py', '    return candidate if stat.S_ISREG(info.st_mode) else ""', '    return candidate'),
+    ('ignore: unknown key in ignore file is silently accepted', 'src/keylineage/ignore.py', '    unknown = sorted(set(found) - TOP_KEYS)\n    if unknown:', '    unknown = sorted(set(found) - TOP_KEYS)\n    if False:'),
+    ('ignore: path glob does not strip #rendered: suffix', 'src/keylineage/ignore.py', '                found.append(raw.split("#rendered:", 1)[0])', '                found.append(raw)'),
+    ('init: git config follows symlinks', 'src/keylineage/init_workspace.py', '        with open_regular(config_path, follow=False) as handle:', '        with open_regular(config_path, follow=True) as handle:'),
+    ('init: helm template output without # Source: is accepted', 'src/keylineage/init_workspace.py', '        if rendered._SOURCE.search(text) is None:', '        if False:'),
+    ('init: auto-loaded terraform.tfvars is wired as explicit var_file', 'src/keylineage/init_workspace.py', '        if not name.lower().endswith((".tfvars", ".tfvars.json")) or _is_auto_tfvars(name):', '        if not name.lower().endswith((".tfvars", ".tfvars.json")):'),
 ]
 
 
@@ -4858,6 +4887,16 @@ def _reaching(base: Path, env: dict[str, str]) -> dict[str, dict[int, set[str]]]
 
 
 def main(words: list[str]) -> int:
+    if "--legacy" not in words and "--full" not in words:
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import ast_mutation
+
+        ast_args = [w for w in words if w != "--ast"]
+        return ast_mutation.main(ast_args)
+
+    words = [w for w in words if w != "--legacy"]
     full = "--full" in words
     jobs = os.cpu_count() or 1
     if "--jobs" in words:

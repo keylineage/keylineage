@@ -1,0 +1,211 @@
+name: Live Integration Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 5 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: integration-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hosted-github-action:
+    name: Hosted GitHub Action & pr-check E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run live pr-check & CI template integration tests
+        run: uv run pytest -m integration -v tests/integration/test_ci_templates_live.py
+
+      - name: Execute composite GitHub Action on PR event
+        if: github.event_name == 'pull_request'
+        id: kl
+        uses: ./ci/github
+        with:
+          comment: "false"
+          fail: "false"
+          sarif: "true"
+
+      - name: Verify composite GitHub Action outputs
+        if: github.event_name == 'pull_request'
+        env:
+          FINDINGS: ${{ steps.kl.outputs.findings }}
+          SARIF_FILE: ${{ steps.kl.outputs.sarif-file }}
+        run: |
+          test -n "$FINDINGS"
+          test -f "$SARIF_FILE"
+          python3 -c '
+          import json, os
+          doc = json.load(open(os.environ["SARIF_FILE"], encoding="utf-8"))
+          assert doc["version"] == "2.1.0", doc.get("version")
+          print("Verified composite action SARIF output:", os.environ["SARIF_FILE"])
+          '
+
+  gitlab-template-smoke:
+    name: GitLab CI template smoke test
+    runs-on: ubuntu-latest
+    container:
+      image: python:3.12-slim
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Smoke-test GitLab CI template commands in python:3.12-slim
+        run: |
+          set -eu
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends git > /dev/null
+          python -m pip install --quiet --disable-pip-version-check .
+          tmpdir=$(mktemp -d)
+          cd "$tmpdir"
+          git init -q
+          git config user.email "ci@keylineage.dev"
+          git config user.name "keylineage-ci"
+          printf "def ok():\n    return True\n" > app.py
+          git add app.py
+          git commit -q -m "base"
+          base_sha=$(git rev-parse HEAD)
+          printf "import os\nKEY = os.environ['GITLAB_SMOKE_API_KEY']\n" > app.py
+          git add app.py
+          git commit -q -m "pr"
+          status=0
+          keylineage pr-check --base "$base_sha" --kind no-binding-read --out keylineage-comment.md || status=$?
+          test "$status" -eq 1
+          grep -q "<!-- keylineage pr-check -->" keylineage-comment.md
+          grep -q "GITLAB_SMOKE_API_KEY" keylineage-comment.md
+
+  vault-integration:
+    name: Live HashiCorp Vault KV v2
+    if: false # Disabled until Vault integration resources are enabled
+    runs-on: ubuntu-latest
+    services:
+      vault:
+        image: hashicorp/vault:1.18
+        ports:
+          - 8200:8200
+        env:
+          VAULT_DEV_ROOT_TOKEN_ID: kl-it-root
+          VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Extract matching vault CLI binary from service image
+        run: |
+          set -eu
+          cid=$(docker create hashicorp/vault:1.18)
+          docker cp "$cid:/bin/vault" /tmp/vault
+          docker rm "$cid" >/dev/null
+          chmod +x /tmp/vault
+          mkdir -p "$RUNNER_TEMP/vault-bin"
+          mv /tmp/vault "$RUNNER_TEMP/vault-bin/vault"
+          echo "$RUNNER_TEMP/vault-bin" >> "$GITHUB_PATH"
+
+      - name: Wait for Vault dev server
+        env:
+          VAULT_ADDR: http://127.0.0.1:8200
+          VAULT_TOKEN: kl-it-root
+        run: |
+          for i in $(seq 1 30); do
+            if vault status >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Vault did not become ready in time" >&2
+          exit 1
+
+      - name: Run live Vault integration tests
+        env:
+          VAULT_ADDR: http://127.0.0.1:8200
+          VAULT_TOKEN: kl-it-root
+        run: uv run pytest -m integration -v tests/integration/test_vault_live.py
+
+  localstack-integration:
+    name: Live LocalStack (AWS SM & SSM)
+    if: false # Disabled until LocalStack integration resources are enabled
+    runs-on: ubuntu-latest
+    services:
+      localstack:
+        image: localstack/localstack:4.0
+        ports:
+          - 4566:4566
+        env:
+          SERVICES: secretsmanager,ssm
+          DEFAULT_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Wait for LocalStack readiness
+        run: |
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:4566/_localstack/health >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "LocalStack did not become ready in time" >&2
+          exit 1
+
+      - name: Run live LocalStack integration tests
+        env:
+          LOCALSTACK_ENDPOINT: http://127.0.0.1:4566
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_DEFAULT_REGION: us-east-1
+        run: uv run pytest -m integration -v tests/integration/test_localstack_live.py
+
+  kind-integration:
+    name: Live Kubernetes (kind)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Start ephemeral kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: keylineage-it
+
+      - name: Run live kind kubernetes-sync integration tests
+        env:
+          KIND_CONTEXT: kind-keylineage-it
+        run: uv run pytest -m integration -v tests/integration/test_kind_live.py

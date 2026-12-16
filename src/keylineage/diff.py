@@ -13,6 +13,10 @@ takes the base in), so a change between them can be a rename; the diff says so f
 
 from __future__ import annotations
 
+from datetime import date
+from typing import Any
+
+from . import ignore, risk
 from .audit import BROKEN, DEAD, NOT_KNOWN
 from .link import RECORD_READERS
 from .model import MARKER_KEY, SCHEMA, bounded, scrubbed
@@ -51,7 +55,7 @@ MAX_ROWS = 50
 MAX_PLACES = 3
 
 
-def _facts(document: dict) -> set[tuple[str, str, str, str]]:
+def _facts(document: dict[str, Any]) -> set[tuple[str, str, str, str]]:
     return {
         (
             str(e.get("kind", "")),
@@ -67,7 +71,7 @@ def _facts(document: dict) -> set[tuple[str, str, str, str]]:
 Gap = tuple[str, str, str, str]  # kind, node, the name a binding binds, its repository
 
 
-def _gaps(document: dict) -> dict[Gap, str]:
+def _gaps(document: dict[str, Any]) -> dict[Gap, str]:
     return {
         (
             str(g.get("kind", "")),
@@ -94,7 +98,7 @@ def _group(kind: str) -> str:
     return next((name for name, kinds in GROUPS if kind in {entry[0] for entry in kinds}), "other")
 
 
-def diff(old: dict, new: dict) -> str:
+def diff(old: dict[str, Any], new: dict[str, Any]) -> str:
     """The changes from `old` to `new`, as text: one line for each, grouped, most pressing first.
 
     Args:
@@ -154,7 +158,7 @@ def diff(old: dict, new: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def overlay(old: dict, new: dict) -> dict:
+def overlay(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     """Structured diff data between `old` and `new` for the interactive UI diff overlay.
 
     Compares nodes by id, edges by `(kind, src, dst)`, facts by `FACTS`, and findings by
@@ -175,8 +179,8 @@ def overlay(old: dict, new: dict) -> dict:
     removed_node_ids = sorted(old_nodes.keys() - new_nodes.keys())
     removed_nodes = [old_nodes[node_id] for node_id in removed_node_ids]
 
-    def edge_map(document: dict) -> dict[tuple[str, str, str], dict]:
-        found: dict[tuple[str, str, str], dict] = {}
+    def edge_map(document: dict[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
+        found: dict[tuple[str, str, str], dict[str, Any]] = {}
         for edge in document.get("edges", []):
             key = (str(edge.get("kind", "")), str(edge.get("src", "")), str(edge.get("dst", "")))
             found.setdefault(key, edge)
@@ -272,7 +276,11 @@ def _code(text: object) -> str:
 
 
 def _gap_places(
-    document: dict, gap: Gap, limit: int | None = MAX_PLACES, *, exclude_records: bool = False
+    document: dict[str, Any],
+    gap: Gap,
+    limit: int | None = MAX_PLACES,
+    *,
+    exclude_records: bool = False,
 ) -> list[tuple[str, int]]:
     """Where a finding is written as `(file, line)` pairs, a binding's own place first."""
     _kind, node, name, _repository = gap
@@ -301,7 +309,7 @@ def _gap_places(
     return seen if limit is None else seen[:limit]
 
 
-def places(document: dict, gap: Gap, limit: int = MAX_PLACES) -> list[str]:
+def places(document: dict[str, Any], gap: Gap, limit: int = MAX_PLACES) -> list[str]:
     """Where a finding is written: the places of the edges at its node, a binding's own first.
 
     Args:
@@ -315,7 +323,15 @@ def places(document: dict, gap: Gap, limit: int = MAX_PLACES) -> list[str]:
     return [f"{file}:{line}" if line else file for file, line in _gap_places(document, gap, limit)]
 
 
-def pr_findings(old: dict, new: dict, kinds: tuple[str, ...] = PR_KINDS, base: str = "") -> dict:
+def pr_findings(
+    old: dict[str, Any],
+    new: dict[str, Any],
+    kinds: tuple[str, ...] = PR_KINDS,
+    base: str = "",
+    *,
+    ignore_file: ignore.IgnoreFile | None = None,
+    as_of: date | None = None,
+) -> dict[str, Any]:
     """Structured pull-request findings introduced between `old` and `new` for `kinds`.
 
     Args:
@@ -323,6 +339,8 @@ def pr_findings(old: dict, new: dict, kinds: tuple[str, ...] = PR_KINDS, base: s
         new: The later (head) graph document.
         kinds: The kinds of finding to report.
         base: Optional base revision identifier recorded in the output.
+        ignore_file: Optional loaded `.keylineage-ignore.toml` suppression file.
+        as_of: Optional reference date for checking suppression `expires` dates.
 
     Returns:
         A structured `pr-check` document with counts and per-finding locations.
@@ -336,45 +354,65 @@ def pr_findings(old: dict, new: dict, kinds: tuple[str, ...] = PR_KINDS, base: s
         for n in new.get("nodes", [])
         if isinstance(n, dict)
     }
-    items = []
+    active_nodes = risk.active_exposure_nodes(new)
+    local_nodes = risk.local_env_nodes(new)
+    items: list[dict[str, object]] = []
     for gap in opened:
         kind, node, name, repository = gap
         group = _group(kind)
-        items.append(
-            {
-                "group": group.replace(" ", "-"),
-                "kind": kind,
-                "severity": "error" if group == "broken" else "warning",
-                "node": bounded(node),
-                "node_kind": node_kinds.get(node, ""),
-                "name": bounded(name),
-                "repository": bounded(repository),
-                "detail": scrubbed(bounded(new_gaps[gap])),
-                "places": [
-                    {"file": file, "line": line}
-                    for file, line in _gap_places(new, gap, limit=None, exclude_records=True)
-                ],
-            }
+        item: dict[str, object] = {
+            "group": group.replace(" ", "-"),
+            "kind": kind,
+            "severity": "error" if group == "broken" else "warning",
+            "node": bounded(node),
+            "node_kind": node_kinds.get(node, ""),
+            "name": bounded(name),
+            "repository": bounded(repository),
+            "detail": scrubbed(bounded(new_gaps[gap])),
+            "places": [
+                {"file": file, "line": line}
+                for file, line in _gap_places(new, gap, limit=None, exclude_records=True)
+            ],
+        }
+        tier, score, reasons = risk.score_finding(
+            item, active_nodes=active_nodes, local_nodes=local_nodes
         )
+        item["risk"] = tier
+        item["risk_score"] = score
+        item["risk_reasons"] = reasons
+        items.append(item)
+    evaluation = ignore.apply(items, ignore_file, as_of=as_of)
     return {
         MARKER_KEY: "pr-check",
         "schema": "1.0",
         "base": bounded(base),
         "kinds": list(kinds),
-        "count": len(items),
+        "count": len(evaluation.active),
+        "suppressed_count": len(evaluation.suppressed),
+        "expired_suppressions": len(evaluation.expired_rules),
         "other_broken": broken,
         "other_findings": len(rest) - broken,
-        "findings": items,
+        "findings": evaluation.active,
+        "suppressed": evaluation.suppressed,
     }
 
 
-def comment(old: dict, new: dict, kinds: tuple[str, ...] = PR_KINDS) -> tuple[str, int]:
+def comment(
+    old: dict[str, Any],
+    new: dict[str, Any],
+    kinds: tuple[str, ...] = PR_KINDS,
+    *,
+    ignore_file: ignore.IgnoreFile | None = None,
+    as_of: date | None = None,
+) -> tuple[str, int]:
     """A pull request's comment: the findings of `kinds` the change makes, each with where it is written. And how many there are.
 
     Args:
         old: The earlier graph document.
         new: The later graph document.
         kinds: The kinds of finding to report.
+        ignore_file: Optional loaded `.keylineage-ignore.toml` suppression file.
+        as_of: Optional reference date for checking suppression `expires` dates.
 
     Returns:
         The pull request comment, and how many findings it reports.
@@ -383,6 +421,21 @@ def comment(old: dict, new: dict, kinds: tuple[str, ...] = PR_KINDS) -> tuple[st
     opened = sorted(gap for gap in new_gaps.keys() - old_gaps.keys() if gap[0] in kinds)
     rest = [gap for gap in new_gaps.keys() - old_gaps.keys() if gap[0] not in kinds]
     others = len(rest)
+    suppressed_count = 0
+    expired_count = 0
+    if ignore_file is not None:
+        report = pr_findings(old, new, kinds, ignore_file=ignore_file, as_of=as_of)
+        kept_keys = {
+            (str(it["kind"]), str(it["node"]), str(it["name"]), str(it["repository"]))
+            for it in report["findings"]
+        }
+        opened = [
+            gap
+            for gap in opened
+            if (gap[0], bounded(gap[1]), bounded(gap[2]), bounded(gap[3])) in kept_keys
+        ]
+        suppressed_count = int(report["suppressed_count"])
+        expired_count = int(report["expired_suppressions"])
     broken = sum(1 for gap in rest if _group(gap[0]) == "broken")
     lines = [MARKER]
     if not opened:
@@ -405,6 +458,16 @@ def comment(old: dict, new: dict, kinds: tuple[str, ...] = PR_KINDS) -> tuple[st
             )
         if len(opened) > MAX_ROWS:
             lines.append(f"| | | and {len(opened) - MAX_ROWS} more: run `keylineage diff` | |")
+    if suppressed_count and ignore_file is not None:
+        lines += [
+            "",
+            f"Suppressed {suppressed_count} {'finding' if suppressed_count == 1 else 'findings'} via `{ignore_file.source}`.",
+        ]
+    if expired_count and ignore_file is not None:
+        lines += [
+            "",
+            f"{expired_count} suppression {'rule' if expired_count == 1 else 'rules'} in `{ignore_file.source}` expired and {'was' if expired_count == 1 else 'were'} not applied.",
+        ]
     if broken:
         lines += [
             "",

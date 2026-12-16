@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import datetime
+from typing import Any
 
 from .aws_probe import when
 from .model import MARKER_KEY, PROBE_NAME, bounded, open_regular, read_json
@@ -41,7 +42,7 @@ MAX_READERS = 20  # the readers kept for each secret; the count is of all of the
 MAX_SECRETS = 20_000  # the paths kept, so that a record stays one `load` reads
 
 
-def _holds_data(response: dict) -> bool:
+def _holds_data(response: dict[str, Any]) -> bool:
     """Whether a read's response holds the secret's data: a KV version 2 one whose `data` is null holds none (a deleted version)."""
     data = response.get("data")
     if not isinstance(data, dict):
@@ -51,7 +52,7 @@ def _holds_data(response: dict) -> bool:
     )
 
 
-def read_log(path: str, now: datetime) -> dict:
+def read_log(path: str, now: datetime) -> dict[str, Any]:
     """The record of a file audit device's log: each KV secret read, how often, when, and by whom.
 
     Args:
@@ -61,7 +62,7 @@ def read_log(path: str, now: datetime) -> dict:
     Returns:
         The record of each KV secret read: how often, when, and by whom.
     """
-    document: dict = {
+    document: dict[str, Any] = {
         MARKER_KEY: "probe",
         "schema": PROBE_SCHEMA,
         "kind": KIND,
@@ -72,7 +73,7 @@ def read_log(path: str, now: datetime) -> dict:
         "secrets": [],
         "problems": [],
     }
-    found: dict[tuple[str, str, str], dict] = {}
+    found: dict[tuple[str, str, str], dict[str, Any]] = {}
     read = 0
     # A regular file only, read a bounded line at a time: a line longer than any entry is skipped in blocks, never held (S5).
     with open_regular(path) as handle:
@@ -182,7 +183,7 @@ def read_log(path: str, now: datetime) -> dict:
     return document
 
 
-def summary(document: dict) -> str:
+def summary(document: dict[str, Any]) -> str:
     """Format a human-readable summary of a Vault audit-log record.
 
     Args:
@@ -203,7 +204,7 @@ def summary(document: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def load(path: str) -> dict:
+def load(path: str) -> dict[str, Any]:
     """A record read back and checked for shape. Its file name goes with it, as its evidence.
 
     Args:

@@ -26,6 +26,7 @@ import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
+from typing import Any
 
 from .model import MARKER_KEY, bounded, read_json
 from .probe import MAX_OUTPUT_BYTES, NO_ANSWER, PROBE_SCHEMA, REFUSED, Runner, _stamp, not_run
@@ -54,7 +55,7 @@ def _said(error: str, code: int) -> str:
     return bounded(said) if said else f"exit code {code}"
 
 
-def _secrets(output: bytes) -> list | None:
+def _secrets(output: bytes) -> list[Any] | None:
     if len(output) > MAX_OUTPUT_BYTES:
         return None
     try:
@@ -107,7 +108,7 @@ def probe_github(
     pause_seconds: float = DEFAULT_PAUSE_SECONDS,
     max_requests: int = DEFAULT_MAX_REQUESTS,
     environ: Mapping[str, str] | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Ask the host `gh` is logged in to, and give the record of what it answered. `environ` is the shell gh runs in: by default this one.
 
     Args:
@@ -135,7 +136,7 @@ def probe_github(
             "name at least one repository, with --repository OWNER/NAME or --inventory FILE"
         )
     chosen = sorted({repository for repository in repositories if split(repository)}, key=str.lower)
-    document: dict = {
+    document: dict[str, Any] = {
         MARKER_KEY: "probe",
         "schema": PROBE_SCHEMA,
         "kind": KIND,
@@ -149,7 +150,7 @@ def probe_github(
         "problems": [],
     }
 
-    def finish() -> dict:
+    def finish() -> dict[str, Any]:
         document["finished_at"] = _stamp(now())
         document["complete"] = not document["problems"]
         return document
@@ -167,7 +168,7 @@ def probe_github(
     document["as"] = login
     stopped = ""
 
-    def ask(command: tuple[str, ...], record: dict) -> bytes | None:
+    def ask(command: tuple[str, ...], record: dict[str, Any]) -> bytes | None:
         nonlocal stopped
         if not stopped and document["requests"] >= max_requests:
             stopped = f"over the bound of {max_requests} requests"
@@ -197,8 +198,8 @@ def probe_github(
             )
         return None
 
-    def listing(command: tuple[str, ...], fields: tuple[str, ...]) -> dict:
-        record: dict = {
+    def listing(command: tuple[str, ...], fields: tuple[str, ...]) -> dict[str, Any]:
+        record: dict[str, Any] = {
             "outcome": "not-asked",
             "said": "",
             "asked_at": "",
@@ -248,7 +249,7 @@ def probe_github(
             ),
             ("name", "updatedAt"),
         )
-        environments: dict = {
+        environments: dict[str, Any] = {
             "outcome": "not-asked",
             "said": "",
             "asked_at": "",
@@ -350,7 +351,7 @@ def probe_github(
     return finish()
 
 
-def summary(document: dict) -> str:
+def summary(document: dict[str, Any]) -> str:
     """Format a human-readable summary of a GitHub Actions secrets probe document.
 
     Args:
@@ -406,7 +407,7 @@ def _record_ok(record: object, fields: tuple[str, ...] = ()) -> bool:
     )
 
 
-def load(path: str) -> dict:
+def load(path: str) -> dict[str, Any]:
     """A probe document read back and checked for shape. Its file name goes with it, as its evidence.
 
     Args:

@@ -11,12 +11,14 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 from ..model import CONFIG_SHAPES, MARKER_KEY, bounded, says_key
 from ..providers import vendor_product_key
 from ..readers.python import KEY_HEADERS
 from ..readers.shell import SHELL_OWN
 from ..walk import (
+    Root,
     is_go,
     is_java,
     is_javascript,
@@ -26,12 +28,14 @@ from ..walk import (
     read_text,
     repository_of,
     walk,
+    walk_roots,
 )
 from .policy import (
     _CAMEL_A,
     _CAMEL_B,
     _NON_ALNUM,
     MAX_NAME_LENGTH,
+    KeyRule,
     Policy,
     PolicyError,
     Schema,
@@ -79,17 +83,25 @@ SECRET_STORES = frozenset(
 )
 
 
-def collect_repo_words(root: str, exclude: Sequence[str] = ()) -> dict[str, set[str]]:
+def collect_repo_words(
+    root: str | Sequence[Root], exclude: Sequence[str] = ()
+) -> dict[str, set[str]]:
     """Collect casefolded identifier words from source files per repository (matching `scan.py`).
 
     Args:
-        root: The tree to read.
+        root: The tree to read, or several roots read as one tree, each under its `as`, as `scan`
+            reads a workspace's (`walk.Root`): the words are named as the graph names repositories.
         exclude: Path globs to leave out.
 
     Returns:
         The casefolded identifier words of each repository's source files.
     """
-    files, _, repositories = walk(root, exclude)
+    if isinstance(root, str):
+        files, _, repositories = walk(root, exclude)
+        places = {rel: (root, rel) for rel in files}
+    else:
+        files, _, repositories, where = walk_roots(list(root), exclude)
+        places = where
     words: dict[str, set[str]] = {}
     for rel in files:
         if not (
@@ -101,7 +113,8 @@ def collect_repo_words(root: str, exclude: Sequence[str] = ()) -> dict[str, set[
             or is_shell(rel)
         ):
             continue
-        text = read_text(root, rel)
+        base, inner = places[rel]
+        text = read_text(base, rel, inner)
         if not isinstance(text, str):
             continue
         repo = repository_of(rel, repositories)
@@ -114,7 +127,7 @@ def _is_reserved(name: str) -> bool:
     return upper in SHELL_OWN or upper.startswith("GITHUB_")
 
 
-def _closures(document: dict) -> dict[str, frozenset[str]]:
+def _closures(document: dict[str, Any]) -> dict[str, frozenset[str]]:
     """Connected components of repositories linked by `stated.deploys`."""
     repos = {str(r) for r in document.get("repositories", [])}
     for node in document.get("nodes", []):
@@ -165,9 +178,9 @@ def _closures(document: dict) -> dict[str, frozenset[str]]:
 
 
 def _graph_index(
-    document: dict,
+    document: dict[str, Any],
 ) -> tuple[
-    dict[str, dict],
+    dict[str, dict[str, Any]],
     dict[str, set[str]],
     dict[str, set[str]],
     dict[str, set[str]],
@@ -272,7 +285,7 @@ def _graph_index(
     return nodes, sent_providers, env_hosts, existing_by_repo, binding_edges
 
 
-def _credential(edge: dict) -> bool:
+def _credential(edge: dict[str, Any]) -> bool:
     """Return whether a `sent-to` edge sends its value to a credential sink.
 
     Code readers emit `sent-to` only for credential sinks; MCP server entries count
@@ -285,7 +298,7 @@ def _credential(edge: dict) -> bool:
     return field == "headers" and item.lower() in KEY_HEADERS
 
 
-def secret_proof(document: dict) -> tuple[dict[str, str], set[str]]:
+def secret_proof(document: dict[str, Any]) -> tuple[dict[str, str], set[str]]:
     """Classify each env node by secret proof and configuration-only literal shape.
 
     Returns `(proof_by_node, config_shaped_nodes)` where proof is `'bound'` or
@@ -361,14 +374,14 @@ def _infer_instance(policy: Policy, provider: str, hosts: set[str]) -> str:
 
 
 def evaluate(
-    document: dict,
+    document: dict[str, Any],
     policy: Policy,
     repository: str = "",
     extra_words: Mapping[str, set[str]] | None = None,
     allow_existing_targets: bool = False,
     include_bound_only: bool = False,
     all_names: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Classify each `env` node that holds a secret against `policy`, and detect cross-closure collisions.
 
     A name is checked when the graph proves it holds a secret (a store binds it, or it is sent where a credential goes),
@@ -389,7 +402,7 @@ def evaluate(
     """
     nodes, sent_providers, env_hosts, existing_by_repo, binding_edges = _graph_index(document)
     proof, configuration = secret_proof(document)
-    not_checked: list[dict] = []
+    not_checked: list[dict[str, Any]] = []
     closures = _closures(document)
     projects = policy.project_map()
     word_map = extra_words or {}
@@ -432,7 +445,7 @@ def evaluate(
         )
     )
 
-    items: list[dict] = []
+    items: list[dict[str, Any]] = []
     for node in env_nodes:
         node_id = str(node["id"])
         attrs = node.get("attrs") or {}
@@ -660,7 +673,7 @@ def _compute_target(
     repo: str,
     projects: dict[str, str],
     hosts: set[str],
-    rule,
+    rule: KeyRule | None,
 ) -> tuple[str, dict[str, str], list[str]]:
     schema = schema_for(policy, provider)
     values: dict[str, str] = {"provider": provider}
@@ -707,7 +720,7 @@ def _item(
     missing_fields: list[str],
     detail: str,
     provider_source: str = "",
-) -> dict:
+) -> dict[str, Any]:
     item = {
         "node": node,
         "repository": repository,
@@ -726,14 +739,14 @@ def _item(
 
 
 def _mark_collisions(
-    items: list[dict],
+    items: list[dict[str, Any]],
     closures: dict[str, frozenset[str]],
     existing_by_repo: dict[str, set[str]],
     word_map: Mapping[str, set[str]],
     allow_existing_targets: bool = False,
 ) -> None:
     """Fail closed on reserved names, existing names/words in the closure, or duplicate targets."""
-    by_closure_target: dict[tuple[frozenset[str], str], list[dict]] = {}
+    by_closure_target: dict[tuple[frozenset[str], str], list[dict[str, Any]]] = {}
     for item in items:
         if item["status"] not in ("rename", "wrong-provider") or not item["target"]:
             continue
@@ -776,7 +789,7 @@ def _mark_collisions(
             entry["detail"] = bounded(f"target {target} already appears as an identifier in code")
 
 
-def _read_lines(document: dict) -> dict[tuple[str, str], set[tuple[str, int]]]:
+def _read_lines(document: dict[str, Any]) -> dict[tuple[str, str], set[tuple[str, int]]]:
     """Where code reads each name: `(repository, name)` -> its `(file, line)`s."""
     names = {
         str(n.get("id", "")): (
@@ -800,7 +813,9 @@ def _read_lines(document: dict) -> dict[tuple[str, str], set[tuple[str, int]]]:
     return found
 
 
-def _mark_overlaps(document: dict, items: list[dict], closures: dict[str, frozenset[str]]) -> None:
+def _mark_overlaps(
+    document: dict[str, Any], items: list[dict[str, Any]], closures: dict[str, frozenset[str]]
+) -> None:
     """Say so where a name collides with its target because the rename is under way.
 
     After `naming plan --mode introduce`, code reads the new name and falls back to the old on the
@@ -821,7 +836,7 @@ def _mark_overlaps(document: dict, items: list[dict], closures: dict[str, frozen
             )
 
 
-def _summarize(items: list[dict], policy_sha256: str) -> dict:
+def _summarize(items: list[dict[str, Any]], policy_sha256: str) -> dict[str, Any]:
     by_status: dict[str, int] = {}
     for item in items:
         by_status[item["status"]] = by_status.get(item["status"], 0) + 1
@@ -840,7 +855,7 @@ def _summarize(items: list[dict], policy_sha256: str) -> dict:
     }
 
 
-def check_text(report: dict) -> str:
+def check_text(report: dict[str, Any]) -> str:
     """Render a `naming check` report as deterministic, human-readable text.
 
     Args:
@@ -853,7 +868,7 @@ def check_text(report: dict) -> str:
     lines = [
         f"keylineage naming check: {counts['compliant']} compliant, {counts['non_compliant']} non-compliant ({counts['total']} total)",
     ]
-    by_status: dict[str, list[dict]] = {}
+    by_status: dict[str, list[dict[str, Any]]] = {}
     for item in report["items"]:
         by_status.setdefault(item["status"], []).append(item)
     for status in STATUS_ORDER:
@@ -887,7 +902,7 @@ def check_text(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def check_json(report: dict) -> str:
+def check_json(report: dict[str, Any]) -> str:
     """Render a `naming check` report as deterministic canonical JSON.
 
     Args:
@@ -943,7 +958,7 @@ def _toml_string(text: str) -> str:
     return f'"{escaped}"'
 
 
-def derive_default_policy(document: dict, include_bound_only: bool = False) -> Policy:
+def derive_default_policy(document: dict[str, Any], include_bound_only: bool = False) -> Policy:
     """Derive a deterministic naming policy from a scanned graph using the default schema.
 
     Starts from `default_policy()` (`PROVIDER__INSTANCE__ROLE`, optional `__SUB_CATEGORY`).

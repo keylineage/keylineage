@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import shlex
 from collections.abc import Sequence
+from typing import Any
 
 from ..model import MARKER_KEY, bounded
 from . import entries as entries_module
@@ -59,7 +60,7 @@ def _command(entry: Entry) -> str:
     )
 
 
-def _runtime_reads(document: dict, entry: Entry) -> list[str]:
+def _runtime_reads(document: dict[str, Any], entry: Entry) -> list[str]:
     """For a Vault field, each runtime read of its secret that an audit log shows: by whom, how often, and when last."""
     if entry.kind != "vault":
         return []
@@ -86,10 +87,10 @@ def _runtime_reads(document: dict, entry: Entry) -> list[str]:
     return sorted(found)
 
 
-def _not_read(document: dict, entry: Entry) -> list[dict]:
+def _not_read(document: dict[str, Any], entry: Entry) -> list[dict[str, Any]]:
     """What the scan could not read in full and may refer to an entry: each file, or kustomization, the graph names for it."""
     nodes = entries_module.stored(document, entry)
-    found: list[dict] = []
+    found: list[dict[str, Any]] = []
     for gap in document.get("gaps", []):
         if str(gap.get("node", "")) not in nodes:
             continue
@@ -113,7 +114,9 @@ def _not_read(document: dict, entry: Entry) -> list[dict]:
     return found
 
 
-def purgeable(root: str, document: dict, policy: Policy, labels: Sequence[str] = ()) -> dict:
+def purgeable(
+    root: str, document: dict[str, Any], policy: Policy, labels: Sequence[str] = ()
+) -> dict[str, Any]:
     """The log: each old entry with a standardized twin, eligible to be purged or held, and why.
 
     Args:
@@ -137,7 +140,7 @@ def purgeable(root: str, document: dict, policy: Policy, labels: Sequence[str] =
         raise PurgeError(
             f"no entry is a copy of {bounded(unknown[0])}: give the statement of copies that lists it (--copies FILE)"
         )
-    found: list[dict] = []
+    found: list[dict[str, Any]] = []
     for label in labels or stated:
         pairs, skipped = entries_module.twins(document, label, policy)
         for item in skipped:
@@ -184,7 +187,7 @@ def purgeable(root: str, document: dict, policy: Policy, labels: Sequence[str] =
     }
 
 
-def render(log: dict) -> str:
+def render(log: dict[str, Any]) -> str:
     """The log as text: each entry, eligible or held, with why and, for an eligible one, the command that would remove it.
 
     Args:

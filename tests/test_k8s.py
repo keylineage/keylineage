@@ -442,6 +442,112 @@ def test_templated_names_are_unresolved_and_a_template_is_still_read_by_line(tre
     assert node_ids(document, "vault") == ["vault:secret/data/ml/pinecone"]
 
 
+def test_a_workload_whose_own_name_is_templated_still_reads_the_secret_it_names(tree):
+    root = tree(
+        {
+            "deploy.yaml": """
+            apiVersion: apps/v1
+            kind: Deployment
+            metadata:
+              name: "{{ .Release.Name }}-app"
+            spec:
+              template:
+                spec:
+                  containers:
+                    - name: app
+                      env:
+                        - name: PASSWORD
+                          valueFrom:
+                            secretKeyRef:
+                              name: app-secrets
+                              key: password
+            """,
+            "secret.yaml": """
+            apiVersion: v1
+            kind: Secret
+            metadata:
+              name: app-secrets
+            data:
+              password: cGFzc3dvcmQ=
+            """,
+        }
+    )
+    document = scan(root)
+
+    # The Deployment has no name the graph can use, but the Secret it reads is literal: the read is
+    # kept under an unnamed workload, so the key is not left looking like nothing reads it.
+    assert [(e["src"], e["dst"]) for e in edges(document, "env")] == [
+        ("workload:.:Deployment/_/(templated)", "k8s-secret:.:_/app-secrets#password")
+    ]
+    assert [g for g in document["gaps"] if g["kind"] == "no-consumer-read"] == []
+    assert unresolved(document) == [("deploy.yaml", 4, "k8s.object")]
+
+
+def test_an_external_secret_whose_own_name_is_templated_still_reads_its_remote_key(tree):
+    root = tree(
+        {
+            "es.yaml": """
+            apiVersion: external-secrets.io/v1
+            kind: ExternalSecret
+            metadata:
+              name: "{{ .Release.Name }}-nist"
+              namespace: prod
+            spec:
+              secretStoreRef: {name: aws, kind: ClusterSecretStore}
+              target: {name: nist}
+              data:
+                - secretKey: password
+                  remoteRef: {key: /prod/nist}
+            ---
+            apiVersion: external-secrets.io/v1
+            kind: ClusterSecretStore
+            metadata:
+              name: aws
+            spec:
+              provider:
+                aws:
+                  service: ParameterStore
+                  region: us-east-1
+            """,
+        }
+    )
+    probe = {
+        "$keylineage": "probe",
+        "schema": "1.0",
+        "kind": "aws-secrets",
+        "account": "111122223333",
+        "as": "arn:aws:iam::111122223333:user/operator",
+        "complete": True,
+        "file": "aws.json",
+        "profile": "",
+        "regions": [
+            {
+                "region": "us-east-1",
+                "secrets": {"outcome": "listed", "entries": []},
+                "parameters": {
+                    "outcome": "listed",
+                    "entries": [
+                        {
+                            "name": "/prod/nist",
+                            "type": "SecureString",
+                            "modified": "2026-01-15T12:00:00+00:00",
+                        }
+                    ],
+                },
+            }
+        ],
+        "problems": [],
+    }
+    document = scan(root, probes=[probe])
+
+    # The ExternalSecret has no name the graph can use, but its remote key is literal: the read is
+    # kept under an unnamed ExternalSecret, so the probed entry is not left looking unreferenced.
+    assert [(e["src"], e["dst"]) for e in edges(document, "synced-from")] == [
+        ("k8s-secret:.:prod/nist#password", "aws-ssm:/prod/nist")
+    ]
+    assert [g for g in document["gaps"] if g["kind"] == "no-reference-read"] == []
+
+
 def test_a_list_and_a_cron_job_are_read(tree):
     root = tree(
         {

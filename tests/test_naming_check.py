@@ -800,3 +800,67 @@ def test_a_derived_policy_writes_any_repository_path_as_toml_reads_it():
         assert derived.key_rule(repo, "OPENAI_API_KEY") is not None
         if repo == "svc-🚀":
             assert '[naming.keys."svc-🚀:OPENAI_API_KEY"]' in derived.raw_toml
+
+
+PINE_CONSUMER = (
+    "import os\n"
+    "from pinecone import Pinecone\n"
+    "\n"
+    "client = Pinecone(api_key=os.environ['VECTOR_STORE_PC'])\n"
+)
+
+
+def test_a_workspace_file_is_read_in_the_tree_s_place(tmp_path, capsys):
+    """`naming check` takes a workspace file, as `audit` does: the tree its `root` names, with its inputs."""
+    root = write_tree(tmp_path / "repo", {"app.py": PINE_CONSUMER})
+    policy = tmp_path / "naming.toml"
+    policy.write_text(POLICY_TOML)
+    path = tmp_path / "keylineage.toml"
+    path.write_text('keylineage = "workspace"\nversion = 1\nroot = "repo"\n')
+
+    assert main(["naming", "check", root, "--policy", str(policy)]) == 0
+    by_flags = capsys.readouterr()
+    assert main(["naming", "check", str(path), "--policy", str(policy)]) == 0
+    by_file = capsys.readouterr()
+
+    assert by_file == by_flags
+    assert "VECTOR_STORE_PC -> PINECONE__SEMANTIC_SEARCH__PROJECT_EDITOR" in by_file.out
+
+
+def test_a_workspace_of_several_roots_is_checked_as_one_tree(tmp_path, capsys):
+    """Every root is read under its `as`, and the words of the last root's code block a rename in it."""
+    policy = tmp_path / "naming.toml"
+    policy.write_text(POLICY_TOML)
+    write_tree(tmp_path / "api", {"app.py": "import os\nos.environ['API_KEY']\n"})
+    write_tree(
+        tmp_path / "web",
+        {
+            "app.py": (
+                "PINECONE__SEMANTIC_SEARCH__PROJECT_EDITOR = os.environ['VECTOR_STORE_PC']\n"
+                + PINE_CONSUMER
+            )
+        },
+    )
+    path = tmp_path / "keylineage.toml"
+    path.write_text(
+        'keylineage = "workspace"\nversion = 1\n'
+        '[[roots]]\npath = "api"\nas = "github.com/acme/api"\n'
+        '[[roots]]\npath = "web"\nas = "github.com/acme/web"\n'
+    )
+
+    assert main(["naming", "check", str(path), "--policy", str(policy)]) == 0
+    out = capsys.readouterr().out
+
+    assert "github.com/acme/api:API_KEY" in out  # the first root is read too
+    assert "github.com/acme/web:VECTOR_STORE_PC -> PINECONE__SEMANTIC_SEARCH__PROJECT_EDITOR" in out
+    assert "already appears as an identifier in code" in out
+
+
+def test_a_source_that_is_no_graph_says_the_file_is_not_json(tmp_path, capsys):
+    """A source that is neither a directory nor a workspace file is read as a graph: say what it is not."""
+    notes = tmp_path / "notes.txt"
+    notes.write_text("the naming report\n")
+
+    assert main(["naming", "check", str(notes)]) == 1
+    err = capsys.readouterr().err
+    assert "notes.txt is not JSON" in err

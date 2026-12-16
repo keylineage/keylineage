@@ -15,6 +15,7 @@ import os
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
+from typing import Any
 
 import tree_sitter_bash
 import tree_sitter_go
@@ -115,7 +116,7 @@ class EditSpan:
     role: str  # "code" or "config"
     kind: str  # "replace", "insert", or "delete"
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this edit span to a JSON-compatible dictionary.
 
         Returns:
@@ -133,7 +134,7 @@ class EditSpan:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> EditSpan:
+    def from_dict(cls, data: dict[str, Any]) -> EditSpan:
         """Deserialize an `EditSpan` from a validated plan dictionary.
 
         Args:
@@ -162,7 +163,7 @@ class ManualHit:
     line: int
     excerpt: str
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this manual-review hit to a JSON-compatible dictionary.
 
         Returns:
@@ -740,7 +741,7 @@ def _scalar_inner_bytes(
     return None
 
 
-def _yaml_parsed(text: str) -> list | None:
+def _yaml_parsed(text: str) -> list[Any] | None:
     try:
         return list(yaml.safe_load_all(text)) or [None]
     except yaml.YAMLError:
@@ -1337,7 +1338,7 @@ def collect_file_spans(
 
 def collect_key_plan_edits(
     root: str,
-    document: dict,
+    document: dict[str, Any],
     env_node_id: str,
     repository: str,
     old_name: str,

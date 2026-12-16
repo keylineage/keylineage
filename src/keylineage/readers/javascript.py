@@ -468,8 +468,11 @@ class _File:
         # by object literal: the properties written again after it, or None when any of them may have been;
         # by call: that what it returns is written to through the name it is given
         self.rewritten: dict[int, set[str] | None] = {}
-        # by (object literal, hops left): what it holds, and whether it may hold what cannot be read
-        self.held: dict[tuple[int, int], tuple[dict[str, tuple[Syntax, _Scope]], bool]] = {}
+        # by (object literal, hops left): what it holds, whether it may hold what cannot be read, and
+        # which names a spread written after them may replace
+        self.held: dict[
+            tuple[int, int], tuple[dict[str, tuple[Syntax, _Scope]], bool, set[str]]
+        ] = {}
         # by function: what its one `return` gives, None when it is not one this reader follows
         self.returns: dict[int, Syntax | None] = {}
         self.sessions: dict[int, _Session] = {}  # by the call that made the session
@@ -601,15 +604,17 @@ def _key_name(child: Syntax) -> str | None:
 
 def _entries(
     f: _File, written: tuple[Syntax, _Scope], hops: int = MAX_HOPS
-) -> tuple[dict[str, tuple[Syntax, _Scope]], bool]:
-    """What an object literal holds by name, with the scope each value was written in, and whether it may hold more than that.
+) -> tuple[dict[str, tuple[Syntax, _Scope]], bool, set[str]]:
+    """What an object literal holds by name, with the scope each value was written in, whether it may hold more than that, and which names a spread written after them may replace.
 
     It holds its own properties and those of each object it spreads in, the later winning as they
     do when run, less each property written again after it. It may hold what this reader cannot
     read when it spreads in something that is not an object literal, or one nested deeper than
     MAX_HOPS, or when a property it holds is written again (any of them, after
-    `Object.assign(...)`). Each literal is looked through once for each number of hops left, so
-    spreads of spreads cost no more than the literals as written.
+    `Object.assign(...)`). A name written before such a spread in is one that spread may replace,
+    so the value read for it is not what the code certainly gives. Each literal is looked through
+    once for each number of hops left, so spreads of spreads cost no more than the literals as
+    written.
     """
     known = f.held.get((written[0].id, hops))
     if known is not None:
@@ -617,12 +622,18 @@ def _entries(
     pairs = _pairs(f, written[0])
     again = f.rewritten.get(written[0].id, set())
     found: dict[str, tuple[Syntax, _Scope]] = {}
+    replaced: set[str] = set()
     hidden, names = again is None, set()
     for child in _named(written[0]):
         if child.type == "spread_element":
             spread = _named(child)
             inner = _object(f, spread[0], written[1]) if spread and hops > 0 else None
-            held, unread = _entries(f, inner, hops - 1) if inner is not None else ({}, True)
+            held, unread, inner_replaced = (
+                _entries(f, inner, hops - 1) if inner is not None else ({}, True, set())
+            )
+            if unread or inner_replaced:
+                # This spread holds a name it may put over one already read from here.
+                replaced |= set(found) | inner_replaced
             found.update(held)
             hidden = hidden or unread
             continue
@@ -631,10 +642,12 @@ def _entries(
         if name is not None and name in pairs:
             found.pop(name, None)  # a name written again goes where it is written last
             found[name] = pairs[name], written[1]
+            replaced.discard(name)  # written here, after anything spread in before it
     for name in again if again is not None else ():
         hidden = hidden or name in names or name in found
         found.pop(name, None)
-    result = ({} if again is None else found), hidden
+        replaced.discard(name)
+    result = ({} if again is None else found), hidden, replaced
     f.held[(written[0].id, hops)] = result
     return result
 
@@ -1572,8 +1585,12 @@ def _keys_in(
             if options is not None and argument
             else None
         )
-        for name, (value, value_scope) in _entries(f, written)[0].items() if written else ():
-            if check(name):
+        if written is None:
+            continue
+        held, _unread, replaced = _entries(f, written)
+        for name, (value, value_scope) in held.items():
+            # A key header a spread in later may replace is not one the call certainly sends.
+            if check(name) and not (argument == "headers" and name in replaced):
                 found.append((f"{argument}[{name}]", value, value_scope))
     made = _headers_of(f, given.get("headers"), options[1]) if options is not None else None
     known = made is not None and made[0].id not in f.opaque_header_objects
@@ -1802,8 +1819,11 @@ def _superagent(f: _File, node: Syntax, scope: _Scope, verb: str) -> None:
             opaque_headers = opaque_headers or (
                 name == "set" and (written is None or _unreadable(f, written))
             )
-            for key, (value, value_scope) in _entries(f, written)[0].items() if written else ():
-                keys += [(f"{label}[{key}]", value, value_scope)] if check(key) else []
+            held, _unread, replaced = _entries(f, written) if written else ({}, False, set())
+            for key, (value, value_scope) in held.items():
+                # A key header a spread in later may replace is not one the call certainly sends.
+                if check(key) and not (name == "set" and key in replaced):
+                    keys.append((f"{label}[{key}]", value, value_scope))
         elif name == "auth":
             keys += _superagent_auth(f, one, two, call_scope)
     how = f"superagent.{verb}" if verb else "superagent"
@@ -2221,6 +2241,7 @@ def _client(f: _File, node: Syntax, scope: _Scope, dotted: str) -> None:
     arguments = _arguments(node)
     written = _object(f, _at(arguments, 0), scope) if options else None
     given = _pairs(f, written[0]) if written is not None else {}
+    replaced = _entries(f, written)[2] if written is not None else set()
     keys = [(option, given[option], written[1]) for option in options if option in given]  # type: ignore[index]
     if not keys and "msal-node" in dotted and "auth" in given and written is not None:
         auth_obj = _object(f, given["auth"], written[1])
@@ -2240,6 +2261,15 @@ def _client(f: _File, node: Syntax, scope: _Scope, dotted: str) -> None:
         carried += _by_default(f, node, scope, dotted, uses, written)
     for parameter, key, key_scope in keys:
         how = f"{short}({parameter}"
+        if parameter in replaced:
+            # A spread in after the key may replace it, so the key this option gives is not certain.
+            f.unresolved(
+                node,
+                READER_KEY,
+                "the key passed here is computed or comes from further away",
+                f"{how}=...)",
+            )
+            continue
         traced = _trace(f, key, key_scope)
         if isinstance(traced, tuple):
             key_id = f.facts.node(traced[0])

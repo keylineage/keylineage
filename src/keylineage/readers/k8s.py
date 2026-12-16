@@ -12,7 +12,8 @@ only its key name.
 The YAML is composed to nodes, never constructed to objects, so every finding has its line and
 no value is turned into a Python object. Lookups follow known key paths only; nothing walks the
 whole tree, so an alias-heavy file costs no more than its size. A name reaches a node id only
-when it is plain; anything templated is listed as unresolved.
+when it is plain; anything templated is listed as unresolved, though a workload or ExternalSecret
+whose own name is templated still reads what its references name, under an object with no name.
 
 What fills a Secret includes the Vault Secrets Operator's `VaultStaticSecret`, `VaultDynamicSecret`
 and `VaultPKISecret` (`secrets.hashicorp.com/`), read by the operator's own types and controllers
@@ -302,7 +303,7 @@ def scalar(node: yaml.Node | None) -> str:
     """
     if not isinstance(node, yaml.ScalarNode) or node.tag == _NULL_TAG:
         return ""
-    return node.value
+    return str(node.value)
 
 
 # --- The reader ------------------------------------------------------------------------------
@@ -431,16 +432,23 @@ def _object(c: _Context, obj: yaml.Node) -> None:
     metadata = child(obj, "metadata")
     name_node = child(metadata, "name")
     name = scalar(name_node)
+    # A workload or ExternalSecret reads what its references name, and those are read even when its own
+    # name is templated: the object is recorded without a name, and the plan lists it as not known. For
+    # any other kind the name is the object's identity — which Secret it is, which store — so a
+    # templated one leaves nothing to record.
+    reads = kind in _POD_SPEC or kind == "ExternalSecret"
     if not _NAME.fullmatch(name):
         c.unresolved(name_node or obj, READER_OBJECT, f"{kind} name is templated or missing", name)
-        return
+        if not reads:
+            return
+        name = TEMPLATED
     namespace_node = child(metadata, "namespace")
     namespace = scalar(namespace_node)
     if namespace_node is not None and namespace and not _NAME.fullmatch(namespace):
         c.unresolved(namespace_node, READER_OBJECT, f"{kind} namespace is templated", namespace)
         return
     namespace = c.namespace or namespace or NOT_WRITTEN
-    if c.renamed and (kind in _POD_SPEC or kind == "ExternalSecret"):
+    if c.renamed and _NAME.fullmatch(name) and (kind in _POD_SPEC or kind == "ExternalSecret"):
         _renamed(c, obj, kind, namespace, name, name_node or obj)
     if kind in _POD_SPEC:
         _workload(c, obj, kind, namespace, name)

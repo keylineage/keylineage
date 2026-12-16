@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable
+from typing import Any
 
 from .walk import repository_of
 
@@ -34,7 +35,7 @@ NO_REPOSITORY = ""
 UNITS = frozenset({"workload", "k8s-secret", "external"})
 
 
-def _repository(node: dict, repositories: frozenset[str]) -> str:
+def _repository(node: dict[str, Any], repositories: frozenset[str]) -> str:
     """The repository a node is in, as the page's `repositoryOf` has it; "" for a shared node.
 
     What it says, else the one its file's path lies in, else the one its unit lies in (a workload,
@@ -56,7 +57,9 @@ def _repository(node: dict, repositories: frozenset[str]) -> str:
     return inside if inside in repositories else NO_REPOSITORY
 
 
-def shared(document: dict, who: dict[str, dict]) -> dict[str, list[dict]]:
+def shared(
+    document: dict[str, Any], who: dict[str, dict[str, Any]]
+) -> dict[str, list[dict[str, Any]]]:
     """Everything two or more repositories of the graph share, by the four rules above.
 
     Args:
@@ -70,9 +73,9 @@ def shared(document: dict, who: dict[str, dict]) -> dict[str, list[dict]]:
     nodes = {str(node.get("id", "")): node for node in document.get("nodes", [])}
     edges = document.get("edges", [])
 
-    uses: dict[str, dict[str, dict]] = {}
+    uses: dict[str, dict[str, dict[str, Any]]] = {}
     for entry, said in sorted(who.items()):
-        by: dict[str, dict] = {}
+        by: dict[str, dict[str, Any]] = {}
         for group in said.get("uses") or []:
             repository = str(group.get("repository", ""))
             if repository == NO_REPOSITORY:
@@ -102,7 +105,7 @@ def shared(document: dict, who: dict[str, dict]) -> dict[str, list[dict]]:
         for edge in edges
         if edge.get("kind") == "in-secret" and str(edge.get("dst", "")) in listed
     }
-    entries: list[dict] = []
+    entries: list[dict[str, Any]] = []
     fields: dict[str, list[str]] = defaultdict(list)
     for entry in sorted(listed - pointing):
         whole = entry.split("#", 1)[0]
@@ -192,7 +195,9 @@ def shared(document: dict, who: dict[str, dict]) -> dict[str, list[dict]]:
     return {"entries": entries, "credentials": credentials, "names": names, "calls": calls}
 
 
-def among(found: dict[str, list[dict]], chosen: Iterable[str]) -> dict[str, list[dict]]:
+def among(
+    found: dict[str, list[dict[str, Any]]], chosen: Iterable[str]
+) -> dict[str, list[dict[str, Any]]]:
     """What two or more of the chosen repositories share, from `shared`: each list kept to them alone.
 
     Args:

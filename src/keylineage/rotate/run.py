@@ -785,7 +785,7 @@ def _capacity(stream: object) -> int:
     return size - PAGE_BYTES
 
 
-def _wait(process: subprocess.Popen, output: object | None) -> int | None:
+def _wait(process: subprocess.Popen[bytes], output: object | None) -> int | None:
     """The program's exit code once it ends; None when its output fills the pipe and it can go no further."""
     deadline = time.monotonic() + STEP_TIMEOUT_SECONDS
     held, since = -1, time.monotonic()

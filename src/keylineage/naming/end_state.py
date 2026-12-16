@@ -24,6 +24,7 @@ import tempfile
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from .. import diff as diff_module
 from .. import scan as scan_module
@@ -52,8 +53,8 @@ class EndState:
         projected_graph: The scanned graph of the edited copy, marked `"projected": True`.
     """
 
-    document: dict
-    projected_graph: dict
+    document: dict[str, Any]
+    projected_graph: dict[str, Any]
 
 
 def _prefix(repository: str, name: str) -> str:
@@ -67,7 +68,7 @@ def _entry_key_without_host(entry: Entry) -> tuple[str, ...]:
 
 
 def _store_links(
-    document: dict,
+    document: dict[str, Any],
 ) -> tuple[
     dict[str, set[str]],
     dict[str, set[str]],
@@ -154,14 +155,14 @@ def _store_links(
 
 
 def _collect_store_candidates(
-    document: dict,
+    document: dict[str, Any],
     policy: Policy,
     avp_backend: str,
     store_envs: dict[str, set[str]],
     cred_of: dict[str, set[str]],
     in_secret: dict[str, set[str]],
     in_secret_vault: dict[str, list[str]],
-) -> tuple[list[tuple[Entry, set[str], set[str]]], list[dict]]:
+) -> tuple[list[tuple[Entry, set[str], set[str]]], list[dict[str, Any]]]:
     """Discover old Vault fields and Databricks keys from `--copies` and graph references."""
     nodes = {str(n["id"]): n for n in document.get("nodes", [])}
     # Referenced nodes in the graph (avoid unreferenced probe-only entries unless stated in --copies).
@@ -174,7 +175,7 @@ def _collect_store_candidates(
     candidates: dict[str, tuple[Entry, set[str], set[str]]] = {}
     by_bare: dict[tuple[str, ...], list[str]] = defaultdict(list)
     hostless_meta: dict[tuple[str, ...], tuple[set[str], set[str]]] = {}
-    unplaced: list[dict] = []
+    unplaced: list[dict[str, Any]] = []
 
     def _add(entry: Entry, envs: set[str], creds: set[str]) -> None:
         if entries_module._standardized(policy, entry.name):
@@ -243,7 +244,7 @@ def _collect_store_candidates(
             _add(entry, envs, creds)
 
     # 3. Vault fields (and AVP fields when `avp_backend == "vault"`).
-    deferred_paths: list[tuple[str, dict, str]] = []
+    deferred_paths: list[tuple[str, dict[str, Any], str]] = []
     for node_id in sorted(nodes):
         node = nodes[node_id]
         kind = node.get("kind")
@@ -403,10 +404,10 @@ def _twin_status(
 
 
 def _project_probes_and_copies(
-    probes: Sequence[dict],
-    copies: dict | None,
+    probes: Sequence[dict[str, Any]],
+    copies: dict[str, Any] | None,
     moved_pairs: Sequence[tuple[Entry, Entry, str]],
-) -> tuple[list[dict], dict | None]:
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """Clone probes and copies, adding projected twins so scanning the edited copy joins them."""
     projected_probes = copy.deepcopy(list(probes))
     for old, twin, _ in moved_pairs:
@@ -480,10 +481,10 @@ def _build_steps(
     repositories: frozenset[str],
     has_introduce: bool,
     has_retire: bool,
-    moved_entries: Sequence[dict],
-) -> list[dict]:
+    moved_entries: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
     """Ordered planning commands to reach the projected end state."""
-    steps: list[dict] = []
+    steps: list[dict[str, Any]] = []
     base = _shared_flags(
         policy_display,
         exclude,
@@ -634,10 +635,10 @@ def build_end_state(
     policy_toml: str,
     names: Sequence[str] = (),
     exclude: Sequence[str] = (),
-    probes: Sequence[dict] = (),
+    probes: Sequence[dict[str, Any]] = (),
     avp_backend: str = "",
     deploys: Sequence[tuple[str, str]] = (),
-    copies: dict | None = None,
+    copies: dict[str, Any] | None = None,
     progress: Progress = QUIET,
     rewrite_default_reads: bool = False,
     rename_globals: bool = False,
@@ -720,9 +721,9 @@ def build_end_state(
             )
 
     spans_by_file: dict[str, list[EditSpan]] = {}
-    keys_out: list[dict] = []
-    not_changed_out: list[dict] = []
-    manual_review_out: list[dict] = []
+    keys_out: list[dict[str, Any]] = []
+    not_changed_out: list[dict[str, Any]] = []
+    manual_review_out: list[dict[str, Any]] = []
     env_end_targets: dict[str, tuple[str, str, str]] = {}
     selected_env_ids: set[str] = set()
     has_introduce = False
@@ -878,9 +879,9 @@ def build_end_state(
         in_secret_vault,
     )
 
-    entries_out: list[dict] = []
-    entries_not_moved_out: list[dict] = []
-    purgeable_out: list[dict] = []
+    entries_out: list[dict[str, Any]] = []
+    entries_not_moved_out: list[dict[str, Any]] = []
+    purgeable_out: list[dict[str, Any]] = []
     moved_pairs: list[tuple[Entry, Entry, str]] = []
 
     for item_unplaced in unplaced_entries:

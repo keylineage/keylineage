@@ -66,18 +66,28 @@ jobs:
       - name: Run test suite with 100% line and branch coverage
         run: uv run pytest --cov --cov-report=term-missing
 
-      - name: Verify mutation targets match uniquely
-        run: |
-          uv run python -c '
-          import pathlib, sys
-          import scripts.mutation_check as m
-          bad = [(lbl, rel, pathlib.Path(rel).read_text(encoding="utf-8").count(old)) for lbl, rel, old, _ in m.MUTATIONS if pathlib.Path(rel).read_text(encoding="utf-8").count(old) != 1]
-          print(f"Checked {len(m.MUTATIONS)} mutation targets")
-          if bad:
-              for item in bad:
-                  print("BAD:", item)
-              sys.exit(1)
-          '
+      - name: Verify AST mutation engine (dry-run)
+        run: uv run python scripts/mutation_check.py --max-mutants 200 --dry-run
+
+  mutation:
+    name: Diff-scoped AST mutation testing
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run diff-scoped AST mutations against PR base
+        run: uv run python scripts/mutation_check.py --diff "${{ github.event.pull_request.base.sha }}" --max-mutants 40
 
   package:
     name: Build & smoke-test package
@@ -103,6 +113,8 @@ jobs:
               names = set(zf.namelist())
               assert "keylineage/py.typed" in names
               assert "keylineage/__init__.py" in names
+              for schema_name in ("graph", "audit", "pr-check", "rotation-plan", "workspace", "ignore"):
+                  assert f"keylineage/schemas/{schema_name}.v1.schema.json" in names, schema_name
           with tarfile.open(sdists[0]) as tf:
               members = tf.getnames()
               assert not any(".worktrees" in m or ".coverage" in m or "keylineage-work" in m for m in members), members

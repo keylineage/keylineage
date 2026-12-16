@@ -17,6 +17,7 @@ the first store only when no other copy can be read back.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 from ..model import bounded
 from . import stores as store_module
@@ -47,10 +48,10 @@ def _gcp_why_not(entry: str) -> str:
 
 def _why_not(
     entry: str,
-    node: dict,
+    node: dict[str, Any],
     levels: Sequence[str],
     types: set[str],
-    github: tuple[dict | None, set[str]] = (None, set()),
+    github: tuple[dict[str, Any] | None, set[str]] = (None, set()),
 ) -> str:
     """Why no recipe writes to this entry; empty when one does.
 
@@ -83,7 +84,9 @@ def _why_not(
     return ""
 
 
-def _github_why_not(levels: Sequence[str], store: dict | None, environments: set[str]) -> str:
+def _github_why_not(
+    levels: Sequence[str], store: dict[str, Any] | None, environments: set[str]
+) -> str:
     """Why a repository's GitHub secret is not written: what a probe listed, or a job that reads it, says another is."""
     # A job is given an environment's secret before the repository's: a plan writes the repository's alone.
     held = sorted(level for level in levels if level.startswith("environment "))
@@ -111,7 +114,7 @@ def _github_why_not(levels: Sequence[str], store: dict | None, environments: set
     return ""
 
 
-def _unwritable(document: dict, copies: Sequence[str]) -> dict[str, str]:
+def _unwritable(document: dict[str, Any], copies: Sequence[str]) -> dict[str, str]:
     """Of these copies, those no recipe writes to, with why, as the graph tells it."""
     nodes = {str(node.get("id", "")): node for node in document.get("nodes", [])}
     levels: dict[str, list[str]] = {}
@@ -148,7 +151,7 @@ def _unwritable(document: dict, copies: Sequence[str]) -> dict[str, str]:
     }
 
 
-def written_by_hand(document: dict, by_hand: Sequence[str]) -> list[str]:
+def written_by_hand(document: dict[str, Any], by_hand: Sequence[str]) -> list[str]:
     """Of the copies named `--by-hand`, those a plan could write: the approver is told each is left out all the same.
 
     Args:
@@ -163,7 +166,7 @@ def written_by_hand(document: dict, by_hand: Sequence[str]) -> list[str]:
 
 
 def stores_of(
-    document: dict, label: str, by_hand: Sequence[str] = ()
+    document: dict[str, Any], label: str, by_hand: Sequence[str] = ()
 ) -> tuple[list[str], list[str]]:
     """The stores a rotation of a credential writes to, readable ones first; and the copies replaced by hand.
 

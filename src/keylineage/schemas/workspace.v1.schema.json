@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://keylineage.dev/schemas/workspace.v1.schema.json",
+  "title": "keylineage Workspace Configuration (v1)",
+  "description": "TOML workspace file (`keylineage.toml`) declaring scan inputs and rotation environments.",
+  "type": "object",
+  "required": ["keylineage", "version"],
+  "properties": {
+    "keylineage": { "const": "workspace" },
+    "version": { "const": 1 },
+    "root": { "type": "string", "minLength": 1 },
+    "avp_backend": { "type": "string", "minLength": 1 },
+    "copies": { "type": "string", "minLength": 1 },
+    "same_key": { "type": "string", "minLength": 1 },
+    "ignore": { "type": "string", "minLength": 1 },
+    "exclude": { "$ref": "#/$defs/stringList" },
+    "address": { "$ref": "#/$defs/stringList" },
+    "probe": { "$ref": "#/$defs/stringList" },
+    "deploys": { "$ref": "#/$defs/stringList" },
+    "serves": { "$ref": "#/$defs/stringList" },
+    "non_secret": { "$ref": "#/$defs/stringList" },
+    "rendered": { "$ref": "#/$defs/stringList" },
+    "probe_for": { "$ref": "#/$defs/stringList" },
+    "var_file": { "$ref": "#/$defs/stringList" },
+    "github_owner": { "$ref": "#/$defs/stringList" },
+    "roots": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/rootEntry" }
+    },
+    "environments": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/environment" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "stringList": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "rootEntry": {
+      "type": "object",
+      "required": ["path", "as"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "as": { "type": "string" },
+        "exclude": { "$ref": "#/$defs/stringList" },
+        "repositories": { "$ref": "#/$defs/stringList" }
+      },
+      "additionalProperties": false
+    },
+    "environment": {
+      "type": "object",
+      "required": ["context", "namespaces"],
+      "properties": {
+        "context": { "type": "string", "minLength": 1 },
+        "namespaces": {
+          "anyOf": [
+            { "$ref": "#/$defs/stringList" },
+            {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/stringList" }
+            }
+          ]
+        },
+        "paths": { "$ref": "#/$defs/stringList" },
+        "renders": { "$ref": "#/$defs/stringList" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

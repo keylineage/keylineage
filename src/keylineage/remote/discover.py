@@ -16,7 +16,7 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TypeGuard
+from typing import Any, TypeGuard
 
 from ..model import bounded
 from .api import MAX_PAGES, Client, RateLimit, RemoteError, Transport, decode, describe, login_hint
@@ -138,7 +138,7 @@ class Discovery:
         )
 
 
-def _object(client: Client, path: str) -> dict:
+def _object(client: Client, path: str) -> dict[str, Any]:
     reply = client.get(client.url(path))
     limit = client.limited(reply)
     if limit:
@@ -155,12 +155,12 @@ def _object(client: Client, path: str) -> dict:
 
 def _list(
     client: Client, path: str, params: dict[str, str], limit: int, found: Discovery
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Fetch items across paginated API responses up to `limit`.
 
     Stops and records a problem on any unreadable page while preserving earlier items.
     """
-    items: list[dict] = []
+    items: list[dict[str, Any]] = []
     url: str | None = client.url(path, params)
     seen_urls: set[str] = set()
     for _ in range(MAX_PAGES):
@@ -206,7 +206,9 @@ def _owned(path: str, owners: Sequence[str]) -> bool:
     return any(lowered.startswith(owner.lower() + "/") for owner in owners)
 
 
-def _candidate(found: Discovery, item: dict, path_key: str, most: int) -> Repository | None:
+def _candidate(
+    found: Discovery, item: dict[str, Any], path_key: str, most: int
+) -> Repository | None:
     source = found.source
     path = item.get(path_key)
     if not plain_path(path, 2, most):
@@ -235,7 +237,9 @@ def _candidate(found: Discovery, item: dict, path_key: str, most: int) -> Reposi
     return Repository(source.host, path, branch, source.select, item.get("fork") is True)
 
 
-def _candidates(found: Discovery, items: list[dict], path_key: str, most: int) -> list[Repository]:
+def _candidates(
+    found: Discovery, items: list[dict[str, Any]], path_key: str, most: int
+) -> list[Repository]:
     unique: dict[str, Repository] = {}
     for item in items:
         repository = _candidate(found, item, path_key, most)

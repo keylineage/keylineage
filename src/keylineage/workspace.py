@@ -82,6 +82,7 @@ import os
 import re
 import tomllib
 from dataclasses import dataclass, field
+from typing import Any
 
 from .model import bounded, open_regular, unshown
 from .rotate import kubectl, kubernetes
@@ -93,7 +94,7 @@ MAX_BYTES = 256 * 1024
 MAX_ITEMS = 1000
 MAX_ITEM = 1024
 # One value each, and lists of values; the paths among them are from the workspace file's directory.
-SINGLE = ("root", "avp_backend", "copies", "same_key")
+SINGLE = ("root", "avp_backend", "copies", "same_key", "ignore")
 LISTS = (
     "exclude",
     "address",
@@ -106,7 +107,7 @@ LISTS = (
     "var_file",
     "github_owner",
 )
-PATHS = frozenset({"root", "probe", "copies", "same_key"})
+PATHS = frozenset({"root", "probe", "copies", "same_key", "ignore"})
 LATER = frozenset({"sources"})
 ROOT_KEYS = frozenset({"path", "as", "exclude", "repositories"})
 MAX_ROOTS = 64
@@ -152,6 +153,7 @@ class Workspace:
     avp_backend: str = ""
     copies: str = ""
     same_key: str = ""
+    ignore: str = ""
     exclude: tuple[str, ...] = field(default=())
     address: tuple[str, ...] = field(default=())
     probe: tuple[str, ...] = field(default=())
@@ -251,7 +253,7 @@ def load(path: str) -> Workspace:
     def one(key: str) -> str:
         return place(key, _text(key, found[key])) if key in found else ""
 
-    def many(key: str, table: dict = found) -> tuple[str, ...]:
+    def many(key: str, table: dict[str, Any] = found) -> tuple[str, ...]:
         values = table.get(key, [])
         if not isinstance(values, list) or len(values) > MAX_ITEMS:
             raise ValueError(f"the workspace's {key} is a list of at most {MAX_ITEMS}")
@@ -288,6 +290,7 @@ def load(path: str) -> Workspace:
         avp_backend=one("avp_backend"),
         copies=one("copies"),
         same_key=one("same_key"),
+        ignore=one("ignore"),
         exclude=many("exclude"),
         address=many("address"),
         probe=many("probe"),
@@ -329,7 +332,7 @@ def _environments(name: str, tables: object, here: str) -> tuple[Environment, ..
             key: str,
             pattern: str,
             what: str,
-            entry: dict = entry,
+            entry: dict[str, Any] = entry,
             env: str = env,
             label: str = "",
         ) -> tuple[str, ...]:

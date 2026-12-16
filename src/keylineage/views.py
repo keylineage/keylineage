@@ -10,6 +10,7 @@ and none would ever return a secret value.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from .model import Facts
 
@@ -80,7 +81,7 @@ def collect(source: str, view: str = ENTERPRISE) -> Facts:
     raise NotBuilt(f"the {view} view of {source} is not built")
 
 
-def merge(operator_graph: dict, enterprise_graph: dict) -> dict:
+def merge(operator_graph: dict[str, Any], enterprise_graph: dict[str, Any]) -> dict[str, Any]:
     """One graph from an operator's and an owner's, each edge keeping the view that saw it. Not built.
 
     Args:

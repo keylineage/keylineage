@@ -542,6 +542,20 @@ def test_a_client_is_known_however_it_is_imported_and_however_its_options_are_wr
     assert document["unresolved"] == []
 
 
+def test_a_client_key_a_spread_in_after_it_may_replace_is_unresolved(tmp_path):
+    document = scanned(
+        tmp_path,
+        'import OpenAI from "openai";\n'
+        "new OpenAI({ apiKey: process.env.REPLACED_KEY, ...overrides });\n"
+        "new OpenAI({ ...overrides, apiKey: process.env.KEPT_KEY });\n",
+        "app.mjs",
+    )
+    # A spread written after the key may put its own value there, so the key the option gives is not
+    # certain; one written before it cannot replace it, so that key is still sent.
+    assert unresolved(document) == [(2, "javascript.key-sent", "openai(apiKey=...)")]
+    assert sent(document) == [("env:.:KEPT_KEY", "provider:openai")]
+
+
 @pytest.mark.parametrize(
     "code",
     [
