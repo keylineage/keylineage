@@ -92,6 +92,7 @@ jobs:
 
   vault-integration:
     name: Live HashiCorp Vault KV v2
+    if: false # Disabled until Vault integration resources are enabled
     runs-on: ubuntu-latest
     services:
       vault:
@@ -145,6 +146,7 @@ jobs:
 
   localstack-integration:
     name: Live LocalStack (AWS SM & SSM)
+    if: false # Disabled until LocalStack integration resources are enabled
     runs-on: ubuntu-latest
     services:
       localstack:

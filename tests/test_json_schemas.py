@@ -83,6 +83,11 @@ def test_real_workspace_and_ignore_toml_validate(tmp_path: Path) -> None:
     ws_path.write_text(init_workspace.render_toml(plan), encoding="utf-8")
     assert schemas.validate_file("workspace", str(ws_path)) == []
 
+    # TOML schema validated even when filename lacks a `.toml` suffix
+    ws_non_toml_ext = tmp_path / "workspace.cfg"
+    ws_non_toml_ext.write_text(init_workspace.render_toml(plan), encoding="utf-8")
+    assert schemas.validate_file("workspace", str(ws_non_toml_ext)) == []
+
     # Multi-root workspace with both list and table environment namespaces
     multi_ws = tmp_path / "multi.toml"
     multi_ws.write_text(
@@ -198,6 +203,13 @@ def test_validator_catches_every_constraint_violation() -> None:
     assert any("not in ['error', 'warning', 'note']" in e for e in audit_errors)
     assert any("exceeds maximum 100" in e for e in audit_errors)
 
+    # Boundary test: risk_score == 100 is valid (kills `> -> >=` on maximum)
+    exact_max_audit = audit.structured(
+        json.loads((ROOT / "examples" / "sample.graph.json").read_text(encoding="utf-8"))
+    )
+    exact_max_audit["findings"][0]["risk_score"] = 100
+    assert schemas.validate(exact_max_audit, "audit") == []
+
     # Graph: boolean and null type checks (step nullable field + probe boolean field)
     bad_graph = json.loads((ROOT / "examples" / "sample.graph.json").read_text(encoding="utf-8"))
     bad_graph["probes"] = [
@@ -245,7 +257,11 @@ def test_validate_file_error_handling(tmp_path: Path, monkeypatch: pytest.Monkey
         schemas.validate_file("workspace", str(bad_toml))
 
     big = tmp_path / "big.json"
-    big.write_text("0123456789", encoding="utf-8")
+    big.write_text('{"a": 1}', encoding="utf-8")
+    monkeypatch.setattr(schemas, "MAX_VALIDATE_BYTES", len('{"a": 1}'))
+    # Exact MAX_VALIDATE_BYTES is accepted (fails schema, not size check)
+    assert schemas.validate_file("graph", str(big))
+
     monkeypatch.setattr(schemas, "MAX_VALIDATE_BYTES", 4)
     with pytest.raises(schemas.SchemaError, match="exceeds 4 bytes"):
         schemas.validate_file("graph", str(big))

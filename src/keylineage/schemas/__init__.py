@@ -193,7 +193,7 @@ def _validate_node(
         if pattern is not None and re.search(pattern, value) is None:
             errors.append(f"{path}: string {value!r} does not match pattern {pattern!r}")
 
-    if isinstance(value, int) and not isinstance(value, bool):
+    if type(value) is int:
         minimum = subschema.get("minimum")
         if minimum is not None and value < minimum:
             errors.append(f"{path}: integer {value} is less than minimum {minimum}")
