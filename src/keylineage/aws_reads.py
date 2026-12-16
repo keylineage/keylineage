@@ -25,6 +25,7 @@ import json
 import os
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
+from typing import Any
 
 from .aws_probe import ACCOUNT, ARN, PROFILE, REGION, SECRET_NAME, profile_words, when
 from .model import MARKER_KEY, bounded, read_json
@@ -74,7 +75,7 @@ def probe_reads(
     days: int = DEFAULT_DAYS,
     max_events: int = DEFAULT_MAX_EVENTS,
     pause_seconds: float = DEFAULT_PAUSE_SECONDS,
-) -> dict:
+) -> dict[str, Any]:
     """Ask CloudTrail, region by region, which secrets were read in the last `days`, and by whom.
 
     Args:
@@ -103,7 +104,7 @@ def probe_reads(
             "days must be between 1 and 90, max-events between 1 and 1000000, and the pause between 0 and 3600 seconds"
         )
     started = now()
-    document: dict = {
+    document: dict[str, Any] = {
         MARKER_KEY: "probe",
         "schema": PROBE_SCHEMA,
         "kind": KIND,
@@ -136,11 +137,11 @@ def probe_reads(
     if account is not None:
         document["account"] = account[1]
     start_time = _stamp(started - timedelta(days=days))
-    found: dict[tuple[str, str], dict] = {}
+    found: dict[tuple[str, str], dict[str, Any]] = {}
     stopped = ""
     asked = 0
     for region in dict.fromkeys(regions):
-        record: dict = {
+        record: dict[str, Any] = {
             "region": region,
             "outcome": "not-asked",
             "said": "",
@@ -305,7 +306,7 @@ def probe_reads(
     return document
 
 
-def summary(document: dict) -> str:
+def summary(document: dict[str, Any]) -> str:
     """Format a human-readable summary of an AWS CloudTrail secret-reads record.
 
     Args:
@@ -327,7 +328,7 @@ def summary(document: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def load(path: str) -> dict:
+def load(path: str) -> dict[str, Any]:
     """A record read back and checked for shape. Its file name goes with it, as its evidence.
 
     Args:

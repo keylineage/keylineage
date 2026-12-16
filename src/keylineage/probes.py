@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from . import (
     aws_probe,
     aws_reads,
@@ -28,7 +30,7 @@ LOADERS = {
 }
 
 
-def load(path: str) -> dict:
+def load(path: str) -> dict[str, Any]:
     """The probe document in `path`, checked by the reader for its kind.
 
     Args:

@@ -8,8 +8,11 @@
   environment by Spring's own rule (`SystemEnvironmentPropertySource.resolvePropertyName`,
   spring-core 6.2.0 and 7.0.0-M6, read 2026-11-27): the name as written, then with `.` and `-`
   made `_`, then the same in upper case. So `${app.api-key}` reads `APP_API_KEY` (the edge says
-  `spring: relaxed`), and `${OPENAI_API_KEY}` reads `OPENAI_API_KEY` as it is. Only the form a
-  variable can have in a shell is recorded: `app_api_key` is not.
+  `spring: relaxed`), and `${OPENAI_API_KEY}` reads `OPENAI_API_KEY` as it is. Spring Boot, when a
+  property is read from the environment, also drops the dashes (`demo.item-price` is
+  `DEMO_ITEMPRICE`, its own example, read 2026-12-15), so a name with a dash in it is read under
+  both forms: `${app.foo-bar}` reads `APP_FOO_BAR` and `APP_FOOBAR`. Only the form a variable can
+  have in a shell is recorded: `app_api_key` is not.
 - **Spring's configuration files**, `application*.properties` and `application*.yml` (and
   `bootstrap*`): a `${NAME}` placeholder in a value is a read of that name by the application.
 
@@ -132,22 +135,32 @@ def placeholders(text: str, depth: int = 0) -> list[tuple[str, int]]:
     return found
 
 
-def spring_name(name: str) -> tuple[str, bool] | None:
-    """Map a Spring property name to `(env_var_name, used_relaxed_binding)` or `None`.
+def spring_names(name: str) -> list[tuple[str, bool]] | None:
+    """Every environment variable a Spring property name is read by, or `None` when it is not a property name.
 
-    Returns exact uppercase env names unchanged (`used_relaxed_binding=False`) and
-    otherwise normalizes `.` and `-` to `_` in uppercase per Spring relaxed binding.
+    Two rules are at work, so a name with a dash in it has two environment forms. Spring's own
+    lookup (`SystemEnvironmentPropertySource.resolvePropertyName`, spring-core 6.2.0 and 7.0.0-M6,
+    read 2026-11-27) tries the name with `.` and `-` made `_`, in the same case and upper-cased;
+    Spring Boot's relaxed binding, for a property read from the environment, drops the dashes
+    (`demo.item-price` is `DEMO_ITEMPRICE`, its own example, read 2026-12-15). `app.foo-bar` is
+    therefore read as `APP_FOO_BAR` and as `APP_FOOBAR`. A name already written as an environment
+    variable's is returned as it is, and one without a dash in it has one form.
 
     Args:
         name: A Spring property name.
 
     Returns:
-        The environment variable name, and whether a relaxed binding was used; None when the name is not a property name.
+        Each environment variable name, and whether a relaxed binding was used; None when the name is not a property name.
     """
     if _ENV_NAME.fullmatch(name) and name == name.upper():
-        return name, False
-    relaxed = name.replace(".", "_").replace("-", "_").upper()
-    return (relaxed, True) if _PROPERTY.fullmatch(name) and _ENV_NAME.fullmatch(relaxed) else None
+        return [(name, False)]
+    if not _PROPERTY.fullmatch(name):
+        return None
+    forms = (
+        name.replace(".", "_").replace("-", "_").upper(),  # Spring: dots and dashes to underscores
+        name.replace("-", "").replace(".", "_").upper(),  # Boot: drops the dashes
+    )
+    return list(dict.fromkeys((form, True) for form in forms if _ENV_NAME.fullmatch(form))) or None
 
 
 def config(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -> None:
@@ -167,7 +180,7 @@ def config(rel: str, text: str, repository: str, facts: Facts, index: LineIndex)
         if not stripped.startswith(("#", "!")):
             for name, start in placeholders(line):
                 at = index.line_of(offset + start)
-                named = spring_name(name)
+                named = spring_names(name)
                 if named is None:
                     facts.unresolved.add(
                         Unresolved(
@@ -180,16 +193,17 @@ def config(rel: str, text: str, repository: str, facts: Facts, index: LineIndex)
                     )
                     continue
                 facts.node(source)
-                facts.edge(
-                    Edge(
-                        source.id,
-                        facts.node(env(repository, named[0])),
-                        "reads",
-                        "",
-                        attrs(spring="relaxed" if named[1] else ""),
-                    ),
-                    Evidence(rel, at, READER_SPRING, bounded(f"${{{name}}}")),
-                )
+                for env_name, relaxed in named:
+                    facts.edge(
+                        Edge(
+                            source.id,
+                            facts.node(env(repository, env_name)),
+                            "reads",
+                            "",
+                            attrs(spring="relaxed" if relaxed else ""),
+                        ),
+                        Evidence(rel, at, READER_SPRING, bounded(f"${{{name}}}")),
+                    )
         offset += len(line) + 1
     if rel.endswith(".properties"):
         _read_properties_places(rel, text, repository, facts)
@@ -200,10 +214,9 @@ def config(rel: str, text: str, repository: str, facts: Facts, index: LineIndex)
 def _record_spring_place(
     rel: str, repository: str, prop_name: str, raw: str, line: int, facts: Facts
 ) -> None:
-    named = spring_name(prop_name)
+    named = spring_names(prop_name)
     if named is None:
         return
-    env_name = named[0]
     stripped = raw.strip()
     if stripped.lower().startswith(_SECRET_PREFIXES):
         return
@@ -213,15 +226,16 @@ def _record_spring_place(
         how = "handed-in"
     else:
         how = "literal" if stripped else "empty"
-    facts.places.add(
-        Place(
-            repository,
-            env_name,
-            how,
-            Evidence(rel, line, READER_SPRING_PLACE, bounded(f"{env_name}=<{how}>")),
-            literal_shape(stripped) if how == "literal" else "",
+    for env_name, _ in named:
+        facts.places.add(
+            Place(
+                repository,
+                env_name,
+                how,
+                Evidence(rel, line, READER_SPRING_PLACE, bounded(f"{env_name}=<{how}>")),
+                literal_shape(stripped) if how == "literal" else "",
+            )
         )
-    )
 
 
 def _split_property_line(line: str) -> tuple[str, str] | None:
@@ -397,9 +411,9 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
     ) -> None:
         line = at.start_point[0] + 1
         named = (
-            spring_name(name)
+            spring_names(name)
             if name is not None and spring
-            else ((name, False) if name is not None and _ENV_NAME.fullmatch(name) else None)
+            else ([(name, False)] if name is not None and _ENV_NAME.fullmatch(name) else None)
         )
         if named is None:
             facts.unresolved.add(
@@ -407,16 +421,17 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
             )
             return
         facts.node(source)
-        facts.edge(
-            Edge(
-                source.id,
-                facts.node(env(repository, named[0])),
-                "reads",
-                "",
-                attrs(spring="relaxed" if named[1] else ""),
-            ),
-            Evidence(rel, line, reader, bounded(f"{how}({name})")),
-        )
+        for env_name, relaxed in named:
+            facts.edge(
+                Edge(
+                    source.id,
+                    facts.node(env(repository, env_name)),
+                    "reads",
+                    "",
+                    attrs(spring="relaxed" if relaxed else ""),
+                ),
+                Evidence(rel, line, reader, bounded(f"{how}({name})")),
+            )
 
     def argument(call: Syntax, max_args: int = 1, min_args: int = 1) -> tuple[bool, str | None]:
         """Whether a call has between `min_args` and `max_args` arguments, and the first argument's name: a string, or a constant of the file holding one."""
@@ -479,9 +494,9 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
             return None
         written = _value_written(annotation) or ""
         return [
-            named[0]
+            env_name
             for name, _ in placeholders(written)
-            if (named := spring_name(name)) is not None
+            for env_name, _ in spring_names(name) or ()
         ]
 
     # `import okhttp3.*;` names a package of one word, which is no scoped name: read from the import itself.

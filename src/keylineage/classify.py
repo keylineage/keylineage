@@ -24,6 +24,7 @@ import re
 import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from . import copies, copyfind, link, vault_probe, verify
 from .model import CONFIG_SHAPES, CREDENTIAL_SHAPES, bounded, says_key
@@ -127,7 +128,7 @@ def _structurally_readable(base: str) -> bool:
     return isinstance(verify.how_to_read(base, options), verify.Read)
 
 
-def _node_is_ambiguous(node: dict, sinks: set[str]) -> bool:
+def _node_is_ambiguous(node: dict[str, Any], sinks: set[str]) -> bool:
     """Whether a store node has an ambiguous name (not non-secret, not sink, not says_key/vendor_key)."""
     nid = str(node.get("id", ""))
     raw_attrs = node.get("attrs")
@@ -149,7 +150,9 @@ def _node_is_ambiguous(node: dict, sinks: set[str]) -> bool:
     return bool(own) and not says_key(own) and not vendor_key(own)
 
 
-def candidates(document: dict, named: Sequence[str] = (), every: bool = False) -> list[Candidate]:
+def candidates(
+    document: dict[str, Any], named: Sequence[str] = (), every: bool = False
+) -> list[Candidate]:
     """Select remote store entries to classify, grouped by base entry so multi-key secrets are read once.
 
     By default (when neither `named` nor `every` is given), selects structurally readable remote
@@ -188,7 +191,7 @@ def candidates(document: dict, named: Sequence[str] = (), every: bool = False) -
         for edge in document.get("edges", [])
         if isinstance(edge, dict) and edge.get("kind") == "in-secret"
     }
-    units: dict[str, list[dict]] = {}
+    units: dict[str, list[dict[str, Any]]] = {}
     for node in document.get("nodes", []):
         if not isinstance(node, dict):
             continue
@@ -492,7 +495,7 @@ def plan(found: Sequence[Candidate], options: verify.Options) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def profiles(document: dict) -> dict[str, str]:
+def profiles(document: dict[str, Any]) -> dict[str, str]:
     """Databricks workspace profiles recorded by probes in `document`, mapped by workspace host.
 
     Args:

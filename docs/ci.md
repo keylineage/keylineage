@@ -111,9 +111,9 @@ comment by `comment-author` is updated: anyone may write the first line of the c
 else's is overwritten. A pull request from a fork has a token that cannot write, and then the job
 summary alone holds the comment.
 
-**Status.** The action and the template are checked by the test suite for syntax, and
-`keylineage pr-check` itself is tested against real git repositories. Neither has yet been run on a
-hosted runner. Run it on one repository before you rely on it.
+**Status.** The composite action is exercised end-to-end on hosted `ubuntu-latest` runners in
+`.github/workflows/integration.yml` (including SARIF output verification) alongside real git
+repository tests in `tests/integration/test_ci_templates_live.py`.
 
 ## GitLab CI
 
@@ -138,8 +138,9 @@ installs keylineage from `KEYLINEAGE_SOURCE`.
 keylineage is installed and run without the token: only the template's posting step sees it. The note
 is updated only when its author is the token's own user, over every page of notes.
 
-**Status.** As for GitHub, the template is checked for syntax but has not been run on a GitLab
-runner yet.
+**Status.** The template's container workflow (`python:3.12-slim` + `keylineage pr-check` artifact
+generation) is smoke-tested in `.github/workflows/integration.yml`. The GitLab notes API posting
+step still requires a project access token on your own GitLab instance.
 
 ## Compliance and security exports
 
@@ -147,10 +148,19 @@ For full-repository Code Scanning, DefectDojo, SIEM / OpenTelemetry pipelines, a
 
 ```sh
 # Full repository audit as SARIF 2.1.0, structured JSON, spreadsheet-safe CSV, or OTLP/JSON
-keylineage audit . --format sarif --out keylineage.sarif
-keylineage audit . --format json  --out audit-evidence.json
+keylineage audit . --format sarif --min-risk medium --out keylineage.sarif
+keylineage audit . --format json  --by-risk --out audit-evidence.json
 keylineage audit . --format csv   --out audit-evidence.csv
 keylineage audit . --format otel  --out audit-otel.json
+
+# Baseline legacy findings so CI fails only on new or expired issues
+keylineage audit . --write-baseline .keylineage-ignore.toml --baseline-expires 2027-06-01
+keylineage pr-check --base origin/main --ignore .keylineage-ignore.toml
+
+# Validate generated JSON/TOML artifacts against bundled Draft 2020-12 JSON Schemas
+keylineage schema list
+keylineage schema validate audit audit-evidence.json
+keylineage schema validate ignore .keylineage-ignore.toml
 
 # Rotation and dead-secret cleanup evidence from hash-verified plans and execution logs
 keylineage rotate evidence ./plans/ --since 2026-01-01 --until 2026-03-31 --format csv --out q1-rotations.csv

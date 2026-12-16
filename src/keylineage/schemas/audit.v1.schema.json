@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://keylineage.dev/schemas/audit.v1.schema.json",
+  "title": "keylineage Audit Report Document (v1)",
+  "description": "Structured JSON report emitted by `keylineage audit --format json`.",
+  "type": "object",
+  "required": [
+    "$keylineage",
+    "schema",
+    "graph_schema",
+    "tool",
+    "scope",
+    "repositories",
+    "counts",
+    "in_use",
+    "findings",
+    "suppressed",
+    "suppressions",
+    "copies",
+    "probes",
+    "rests_on",
+    "summary"
+  ],
+  "properties": {
+    "$keylineage": { "const": "audit" },
+    "schema": { "type": "string", "pattern": "^1\\.[0-9]+$" },
+    "graph_schema": { "type": "string", "pattern": "^1\\.[0-9]+$" },
+    "tool": {
+      "type": "object",
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "const": "keylineage" },
+        "version": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "scope": { "type": "string", "minLength": 1 },
+    "repositories": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "counts": {
+      "type": "object",
+      "properties": {
+        "by_risk": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "additionalProperties": { "type": "integer", "minimum": 0 }
+    },
+    "in_use": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "findings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/finding" }
+    },
+    "suppressed": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/finding" }
+    },
+    "suppressions": {
+      "type": "object",
+      "required": ["source", "suppressed", "expired", "filtered_below_min_risk"],
+      "properties": {
+        "source": { "type": "string" },
+        "suppressed": { "type": "integer", "minimum": 0 },
+        "expired": { "type": "array", "items": { "type": "object" } },
+        "filtered_below_min_risk": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "copies": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "probes": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "rests_on": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "summary": { "type": "string" }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "place": {
+      "type": "object",
+      "required": ["file", "line"],
+      "properties": {
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "finding": {
+      "type": "object",
+      "required": [
+        "group",
+        "kind",
+        "severity",
+        "node",
+        "node_kind",
+        "name",
+        "repository",
+        "detail",
+        "places",
+        "risk",
+        "risk_score",
+        "risk_reasons"
+      ],
+      "properties": {
+        "group": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "minLength": 1 },
+        "severity": { "type": "string", "enum": ["error", "warning", "note"] },
+        "node": { "type": "string" },
+        "node_kind": { "type": "string" },
+        "name": { "type": "string" },
+        "repository": { "type": "string" },
+        "rank": { "type": "string" },
+        "detail": { "type": "string" },
+        "places": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/place" }
+        },
+        "written": { "type": "string" },
+        "retrieved": { "type": "string" },
+        "state": { "type": "string" },
+        "visibility": { "type": "string" },
+        "risk": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
+        "risk_score": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "risk_reasons": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

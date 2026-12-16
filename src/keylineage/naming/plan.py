@@ -9,6 +9,7 @@ import os
 import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from ..model import MARKER_KEY, bounded, read_json, scrubbed
 from ..progress import QUIET, Progress
@@ -70,7 +71,7 @@ class PlannedRename:
     fallbacks: int = 0
     through_names: int = 0
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this planned rename into a JSON-compatible dictionary.
 
         Returns:
@@ -106,7 +107,7 @@ class PlannedFile:
     patched_sha256: str
     spans: tuple[EditSpan, ...]
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this planned file into a JSON-compatible dictionary.
 
         Returns:
@@ -156,14 +157,14 @@ class NamingPlan:
     deploys: tuple[tuple[str, str], ...]
     renames: tuple[PlannedRename, ...]
     files: tuple[PlannedFile, ...]
-    skipped: tuple[dict, ...]
+    skipped: tuple[dict[str, Any], ...]
     rewrite_default_reads: bool = False
     rename_globals: bool = False
     credential: str = ""
     entries: tuple[PlannedEntry, ...] = ()
     entries_review: tuple[ManualHit, ...] = ()
 
-    def body_document(self) -> dict:
+    def body_document(self) -> dict[str, Any]:
         """Build the canonical plan dictionary prior to adding `plan_hash`.
 
         Returns:
@@ -207,7 +208,7 @@ class NamingPlan:
         ).encode("utf-8")
         return hashlib.sha256(canonical).hexdigest()
 
-    def to_document(self) -> dict:
+    def to_document(self) -> dict[str, Any]:
         """Build the complete `naming-plan` JSON document including `plan_hash`.
 
         Returns:
@@ -240,10 +241,10 @@ def build_plan(
     mode: str = "introduce",
     scope: str = "all",
     exclude: Sequence[str] = (),
-    probes: Sequence[dict] = (),
+    probes: Sequence[dict[str, Any]] = (),
     avp_backend: str = "",
     deploys: Sequence[tuple[str, str]] = (),
-    copies: dict | None = None,
+    copies: dict[str, Any] | None = None,
     progress: Progress = QUIET,
     rewrite_default_reads: bool = False,
     rename_globals: bool = False,
@@ -323,7 +324,7 @@ def build_plan(
 
     planned_renames: list[PlannedRename] = []
     spans_by_file: dict[str, list[EditSpan]] = {}
-    skipped: list[dict] = []
+    skipped: list[dict[str, Any]] = []
 
     for item in progress.track("finding where each name is written", items):
         repo = item["repository"]
@@ -451,10 +452,10 @@ def build_entries_plan(
     policy_toml: str,
     credential: str,
     exclude: Sequence[str] = (),
-    probes: Sequence[dict] = (),
+    probes: Sequence[dict[str, Any]] = (),
     avp_backend: str = "",
     deploys: Sequence[tuple[str, str]] = (),
-    copies: dict | None = None,
+    copies: dict[str, Any] | None = None,
     progress: Progress = QUIET,
     derive_default: bool = False,
 ) -> NamingPlan:
@@ -765,7 +766,7 @@ def _hits(raw: object) -> tuple[ManualHit, ...] | None:
     return tuple(ManualHit(h["file"], h["line"], h["excerpt"]) for h in raw)
 
 
-def _entries_of(doc: dict) -> tuple[str, tuple[PlannedEntry, ...], tuple[ManualHit, ...]]:
+def _entries_of(doc: dict[str, Any]) -> tuple[str, tuple[PlannedEntry, ...], tuple[ManualHit, ...]]:
     """A plan of entries' credential, its entries' moves and its references for review, checked."""
     credential, raw = doc.get("credential"), doc.get("entries")
     review = _hits(doc.get("entries_review"))

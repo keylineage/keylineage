@@ -33,6 +33,7 @@ import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from . import copies, vault_probe, verify
 from .model import bounded
@@ -79,7 +80,7 @@ def _plain(text: str) -> str:
 
 
 def candidates(
-    document: dict, provider: str = "", named: Sequence[str] = (), every: bool = False
+    document: dict[str, Any], provider: str = "", named: Sequence[str] = (), every: bool = False
 ) -> list[Candidate]:
     """The store entries worth reading to find the copies of one credential, each with why.
 
@@ -138,7 +139,7 @@ def candidates(
     return found
 
 
-def profiles(document: dict) -> dict[str, str]:
+def profiles(document: dict[str, Any]) -> dict[str, str]:
     """By Databricks workspace host, the profile its probe asked with, where the graph records one.
 
     Args:
@@ -221,7 +222,7 @@ def _of(held: Held) -> str:
     return f" ({', '.join(said for said in (shape, part) if said)})" if shape or part else ""
 
 
-def stated_copies(document: dict) -> dict[str, str]:
+def stated_copies(document: dict[str, Any]) -> dict[str, str]:
     """By entry, the credential a statement or a store's tag already calls it a copy of.
 
     Args:

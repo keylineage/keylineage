@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Any
 
 from . import crossfile, deadcode, entra, serving
 from .copies import READER as COPIES_READER
@@ -383,7 +384,7 @@ def _part_of(facts: Facts) -> None:
             facts.edge(Edge(node.id, facts.node(parent), "part-of"))
 
 
-def _gaps(facts: Facts) -> list[dict]:
+def _gaps(facts: Facts) -> list[dict[str, Any]]:
     consumed: dict[str, set[str]] = defaultdict(set)
     filled: dict[str, set[str]] = defaultdict(set)
     scope: dict[str, tuple[str, str, str]] = {}
@@ -411,7 +412,7 @@ def _gaps(facts: Facts) -> list[dict]:
     for unit, namespace, name, file in facts.k8s_secret_uncertain:
         uncertain[(unit, namespace, name)].add(file)
 
-    gaps: list[dict] = []
+    gaps: list[dict[str, Any]] = []
     for whole in sorted(set(consumed) | set(filled)):
         reads, fills = consumed.get(whole, set()), filled.get(whole, set())
         for key in sorted(reads):
@@ -578,7 +579,7 @@ def _local_signals(
 
 def _bind_env(
     facts: Facts, repositories: Sequence[str], deploys: Sequence[tuple[str, str]] = ()
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Join each environment name that code reads to what binds that name for that code.
 
     A binding is a workload's `env` entry, a workflow's `env:` entry, or a reference written as
@@ -694,7 +695,7 @@ def _bind_env(
                 (ev.file, ev.line) for ev in found_ev
             )
 
-    gaps: list[dict] = []
+    gaps: list[dict[str, Any]] = []
     sent = {edge.src for edge in facts.edges if edge.kind == "sent-to"}  # names code sends as a key
     read: set[tuple[str, str]] = set()
     read_in_any_case: set[tuple[str, str]] = set()
@@ -1016,7 +1017,7 @@ def _bind_env(
     return gaps
 
 
-def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, str]]:
+def _apply_databricks(facts: Facts, probes: Sequence[dict[str, Any]]) -> list[dict[str, str]]:
     """Join what probes of Databricks secret scopes saw, one probe for each workspace, to what the repositories reference.
 
     A scope and a key belong to a workspace, named by its host: the same names in two workspaces
@@ -1032,7 +1033,7 @@ def _apply_databricks(facts: Facts, probes: Sequence[dict]) -> list[dict[str, st
     """
     referenced = sorted(n for n in facts.nodes.values() if n.kind == "databricks")
     workspaces: list[
-        tuple[str, dict, dict[str, dict], dict[str, str], dict[str, str]]
+        tuple[str, dict[str, Any], dict[str, dict[str, Any]], dict[str, str], dict[str, str]]
     ] = []  # host, probe, scopes by name, scope node ids, each scope's name by its name in lower case
     gaps: list[dict[str, str]] = []
     for probe in probes:
@@ -1167,7 +1168,7 @@ def _told(value: object) -> str:
     return bounded(str(value or ""))
 
 
-def _vault_address(node: Node, mounts: dict[str, dict]) -> tuple[str, str] | None:
+def _vault_address(node: Node, mounts: dict[str, dict[str, Any]]) -> tuple[str, str] | None:
     """The probed mount and the secret under it that a written reference names, if it names one.
 
     A reference written as a mount and a key names them itself. One written as a path is read
@@ -1192,7 +1193,7 @@ def _vault_address(node: Node, mounts: dict[str, dict]) -> tuple[str, str] | Non
     return None
 
 
-def _vault_folder_state(mount: dict, secret: str) -> str:
+def _vault_folder_state(mount: dict[str, Any], secret: str) -> str:
     """Whether the folders above a secret were listed: "listed", or the outcome of the first that was not."""
     folders = {folder["path"]: folder["outcome"] for folder in mount["folders"]}
     parts = secret.split("/")[:-1]
@@ -1203,13 +1204,13 @@ def _vault_folder_state(mount: dict, secret: str) -> str:
             # or this folder lies deeper than the probe goes.
             return "listed" if 0 < depth <= VAULT_MAX_DEPTH else "not-asked"
         if outcome != "listed":
-            return outcome
+            return str(outcome)
     return "listed"
 
 
 def _apply_vault(
     facts: Facts,
-    probe: dict,
+    probe: dict[str, Any],
     avp_backend: str,
     scope: str = "",
     references: Sequence[Node] | None = None,
@@ -1239,7 +1240,7 @@ def _apply_vault(
     # The namespace asked, as Vault writes one: the root one is "/", and with none recorded it is not known.
     namespace = _told(probe["namespace"]) + "/" if isinstance(probe.get("namespace"), str) else ""
     for name, mount in mounts.items():
-        top: dict = next((f for f in mount["folders"] if f["path"] == ""), {})
+        top: dict[str, Any] = next((f for f in mount["folders"] if f["path"] == ""), {})
         mount_ids[name] = facts.node(
             scoped(
                 vault_kv_mount(
@@ -1430,7 +1431,7 @@ def _apply_vault(
     return gaps
 
 
-def vault_scope(probe: dict) -> str:
+def vault_scope(probe: dict[str, Any]) -> str:
     """A Vault probe's scope: the server's address without its scheme, and the namespace asked under it.
 
     Args:
@@ -1446,7 +1447,7 @@ def vault_scope(probe: dict) -> str:
     return f"{address}/{namespace}" if namespace else address
 
 
-def probe_scope(probe: dict) -> str:
+def probe_scope(probe: dict[str, Any]) -> str:
     """What one of several probes of a kind is named by, from the store's own identifier: never its file.
 
     Args:
@@ -1477,9 +1478,9 @@ def _sites(facts: Facts, ids: set[str]) -> dict[str, set[str]]:
 def _apply_several(
     facts: Facts,
     kind: str,
-    probes: Sequence[dict],
+    probes: Sequence[dict[str, Any]],
     stated: Sequence[tuple[str, int]],
-    join: Callable[[dict, list[Node]], list[dict[str, str]]],
+    join: Callable[[dict[str, Any], list[Node]], list[dict[str, str]]],
 ) -> list[dict[str, str]]:
     """Join several probes of one kind, each to the references it is meant for, and say what that leaves.
 
@@ -1619,7 +1620,7 @@ def _retired(facts: Facts) -> list[dict[str, str]]:
     return gaps
 
 
-def _aws_listed(entry: dict) -> tuple[str, ...]:
+def _aws_listed(entry: dict[str, Any]) -> tuple[str, ...]:
     """Every way a reference can name a listed secret: its name, its ARN, and its ARN without the six characters AWS adds."""
     arn = entry["arn"]
     partial = arn[:-7] if len(arn) > 7 and arn[-7] == "-" else ""
@@ -1627,7 +1628,10 @@ def _aws_listed(entry: dict) -> tuple[str, ...]:
 
 
 def _apply_aws(
-    facts: Facts, probe: dict, scoped: bool = False, references: Sequence[Node] | None = None
+    facts: Facts,
+    probe: dict[str, Any],
+    scoped: bool = False,
+    references: Sequence[Node] | None = None,
 ) -> list[dict[str, str]]:
     """Join what a probe of Secrets Manager and Parameter Store listed to what the files and code reference.
 
@@ -1656,10 +1660,10 @@ def _apply_aws(
         references = sorted(
             n for n in facts.nodes.values() if n.kind in ("aws-secretsmanager", "aws-ssm")
         )
-    named: dict[str, list[tuple[str, dict]]] = defaultdict(
+    named: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(
         list
     )  # by every name a secret answers to: (region, entry)
-    parameters: dict[str, list[tuple[str, dict]]] = defaultdict(list)
+    parameters: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
     listed_regions: dict[str, set[str]] = {"secrets": set(), "parameters": set()}
     set_aside: set[str] = (
         set()
@@ -1853,7 +1857,7 @@ def _apply_aws(
     return gaps
 
 
-def _apply_azure(facts: Facts, probe: dict) -> list[dict[str, str]]:
+def _apply_azure(facts: Facts, probe: dict[str, Any]) -> list[dict[str, str]]:
     """Join what a probe of Azure Key Vault listed to what the files and code reference.
 
     A reference names its vault and its secret, so it meets the listed secret by both; Key Vault
@@ -1876,7 +1880,7 @@ def _apply_azure(facts: Facts, probe: dict) -> list[dict[str, str]]:
     )
     # A vault name is a DNS label, as `azure_secret` keeps it: a record that wrote one in capitals still meets its references.
     vaults = {vault["vault"].lower(): vault for vault in probe["vaults"]}
-    stored: dict[str, dict] = {}
+    stored: dict[str, dict[str, Any]] = {}
     by_name: dict[tuple[str, str], str] = {}  # (vault, name in lower case) -> the listed secret
     for name, vault in vaults.items():
         store = facts.node(
@@ -2039,7 +2043,7 @@ def _apply_azure(facts: Facts, probe: dict) -> list[dict[str, str]]:
     return gaps
 
 
-def _apply_azure_entra(facts: Facts, probe: dict) -> list[dict[str, str]]:
+def _apply_azure_entra(facts: Facts, probe: dict[str, Any]) -> list[dict[str, str]]:
     """Join an `azure-entra` probe's Graph/API permissions, RBAC assignments, and credential expiry."""
     file = _told(probe.get("file"))
     finished = _told(probe.get("finished_at"))
@@ -2143,7 +2147,7 @@ def _apply_azure_entra(facts: Facts, probe: dict) -> list[dict[str, str]]:
     return gaps
 
 
-def _apply_gcp(facts: Facts, probe: dict) -> list[dict[str, str]]:
+def _apply_gcp(facts: Facts, probe: dict[str, Any]) -> list[dict[str, str]]:
     """Join what a probe of Google Secret Manager listed to what the files and code reference.
 
     A reference names its project by id or by number, and both are the project asked; a regional
@@ -2163,7 +2167,9 @@ def _apply_gcp(facts: Facts, probe: dict) -> list[dict[str, str]]:
     mine = {project, number} - {""}
     references = sorted(n for n in facts.nodes.values() if n.kind == "gcp-secretmanager")
     records = {record["location"]: record for record in probe["locations"]}
-    stored: dict[tuple[str, str], tuple[str, dict]] = {}  # (location, name) -> the listed secret
+    stored: dict[
+        tuple[str, str], tuple[str, dict[str, Any]]
+    ] = {}  # (location, name) -> the listed secret
     for location, record in records.items():
         where = f"{project}@{location}" if location else project
         store = facts.node(
@@ -2313,7 +2319,9 @@ def runtime_reader(store: str, name: str, address: str) -> Node:
     )
 
 
-def _apply_vault_audit(facts: Facts, record: dict, probes: Sequence[dict] = ()) -> None:
+def _apply_vault_audit(
+    facts: Facts, record: dict[str, Any], probes: Sequence[dict[str, Any]] = ()
+) -> None:
     """Each secret a Vault audit log says was read, joined in as read by whoever read it (`read-at-runtime`).
 
     It is applied before a probe of Vault is, so that a secret read at runtime is referenced as a
@@ -2354,7 +2362,9 @@ def _apply_vault_audit(facts: Facts, record: dict, probes: Sequence[dict] = ()) 
             )
 
 
-def _apply_aws_reads(facts: Facts, record: dict, probes: Sequence[dict] = ()) -> None:
+def _apply_aws_reads(
+    facts: Facts, record: dict[str, Any], probes: Sequence[dict[str, Any]] = ()
+) -> None:
     """Each secret CloudTrail says was read, joined in as read by whoever read it (`read-at-runtime`).
 
     It is applied before a probe of Secrets Manager is, so that the secret is referenced as a
@@ -2425,12 +2435,15 @@ def _resolve_received(facts: Facts) -> None:
             )
 
 
-def _github_listings(probe: dict, repository: str, stated: str = "") -> dict | None:
+def _github_listings(
+    probe: dict[str, Any], repository: str, stated: str = ""
+) -> dict[str, Any] | None:
     """Return the GitHub probe listing matching a scanned repository, if present.
 
     Matches cloned `HOST/OWNER/NAME` paths as well as explicit `--address` overrides.
     """
-    for entry in probe["repositories"]:
+    repos: list[dict[str, Any]] = probe["repositories"]
+    for entry in repos:
         address = f"{probe['host']}/{entry['repository']}".lower()
         if (
             repository.lower() == address
@@ -2441,18 +2454,18 @@ def _github_listings(probe: dict, repository: str, stated: str = "") -> dict | N
     return None
 
 
-def _github_names(record: dict) -> set[str]:
+def _github_names(record: dict[str, Any]) -> set[str]:
     """The names one listing holds, as GitHub stores them: in upper case."""
     return {str(stored["name"]).upper() for stored in record["secrets"]}
 
 
-def _github_visibility(stored: dict) -> str:
+def _github_visibility(stored: dict[str, Any]) -> str:
     """Which repositories an organisation's secret is given to, as its listing says; empty when it does not say."""
     visibility = stored.get("visibility")
     return visibility if visibility in GITHUB_VISIBILITIES else ""
 
 
-def _own_listings_made(entry: dict) -> bool:
+def _own_listings_made(entry: dict[str, Any]) -> bool:
     """Whether a repository's own listings were all made, with no name set aside: its secrets, its environments, and each environment's secrets."""
     return all(
         record["outcome"] == "listed" and not record.get("names_not_plain", 0)
@@ -2460,7 +2473,7 @@ def _own_listings_made(entry: dict) -> bool:
     )
 
 
-def _environments_listed(entry: dict) -> str:
+def _environments_listed(entry: dict[str, Any]) -> str:
     """How a repository's environments were listed: `listed` when they and each one's secrets were, with no name set aside; else how one was not."""
     for record in (entry["environments"], *entry["environment_secrets"]):
         if record["outcome"] != "listed":
@@ -2472,7 +2485,7 @@ def _environments_listed(entry: dict) -> str:
 
 def _organisation_secrets(
     facts: Facts,
-    probes: Sequence[dict],
+    probes: Sequence[dict[str, Any]],
     repositories: Sequence[str],
     addresses: Mapping[str, str],
 ) -> None:
@@ -2559,7 +2572,7 @@ def _unnamed_reads(facts: Facts, repository: str) -> list[tuple[str, str, int]]:
 
 def _apply_github(
     facts: Facts,
-    probe: dict,
+    probe: dict[str, Any],
     repositories: Sequence[str],
     addresses: Mapping[str, str] | None = None,
 ) -> list[dict[str, str]]:
@@ -2857,7 +2870,7 @@ def _resolve_rust_calls(facts: Facts) -> None:
         )
 
 
-def _tagged(probe: dict, scoped: bool = False) -> tuple[str, list[tuple[str, object]]]:
+def _tagged(probe: dict[str, Any], scoped: bool = False) -> tuple[str, list[tuple[str, object]]]:
     """The reader of a probe, and each entry it listed with the credential its tag names: an entry as its own join names it.
 
     `scoped`, when this is one of several probes of its kind, names each entry by its scope, as `_apply_aws` and `_apply_vault` do.
@@ -2900,7 +2913,9 @@ def _tagged(probe: dict, scoped: bool = False) -> tuple[str, list[tuple[str, obj
     return "", []
 
 
-def _copies(facts: Facts, probes: Sequence[dict], stated: dict | None) -> list[dict[str, str]]:
+def _copies(
+    facts: Facts, probes: Sequence[dict[str, Any]], stated: dict[str, Any] | None
+) -> list[dict[str, str]]:
     """Each entry a tag or the statement calls a copy of a credential points at it; one called a copy of two is a gap.
 
     A tag is read only on an entry its probe listed. An entry the statement names that nothing
@@ -3154,7 +3169,7 @@ def credential_sinks(document: Mapping[str, object]) -> set[str]:
     return sinks
 
 
-def apply_value_shapes(document: dict, shapes: Mapping[str, str]) -> dict:
+def apply_value_shapes(document: dict[str, Any], shapes: Mapping[str, str]) -> dict[str, Any]:
     """Return a copy of `document` annotated with remote `value_shape` classifications and updated `non_secret` tags.
 
     Never stores raw secret values, prefixes, digests, or lengths. Never demotes entries whose shape
@@ -3175,7 +3190,7 @@ def apply_value_shapes(document: dict, shapes: Mapping[str, str]) -> dict:
         if not isinstance(nid, str) or label_value not in VALUE_SHAPE_LABELS:
             raise ValueError(f"unknown value shape {bounded(str(label_value))!r}")
     out = deepcopy(document)
-    nodes_by_id: dict[str, dict] = {
+    nodes_by_id: dict[str, dict[str, Any]] = {
         str(node["id"]): node
         for node in out.get("nodes", [])
         if isinstance(node, dict) and "id" in node
@@ -3237,7 +3252,7 @@ def apply_value_shapes(document: dict, shapes: Mapping[str, str]) -> dict:
         if node is not None and isinstance(node.get("attrs"), dict):
             node["attrs"].pop("non_secret", None)
 
-    def _safe_config_name(node: dict) -> bool:
+    def _safe_config_name(node: dict[str, Any]) -> bool:
         own = _store_own_name(
             str(node.get("kind", "")), node.get("attrs") or {}, str(node.get("id", ""))
         )
@@ -3413,9 +3428,9 @@ def _mark_non_secrets(facts: Facts, non_secrets: Sequence[str] = ()) -> None:
             facts.nodes[nid] = Node(nid, node.kind, attrs(**(na | {"non_secret": "yes"})))
 
 
-def _workflow_env_unused(facts: Facts) -> list[dict]:
+def _workflow_env_unused(facts: Facts) -> list[dict[str, Any]]:
     """Detect GitHub Actions `env: VAR: ${{ secrets.X }}` bindings never referenced in their workflow scope or repository code."""
-    gaps: list[dict] = []
+    gaps: list[dict[str, Any]] = []
     for we in sorted(set(facts.workflow_envs)):
         target = facts.nodes.get(we.secret_id)
         if target is not None and dict(target.attrs).get("non_secret") == "yes":
@@ -3560,13 +3575,13 @@ def _kustomize_store_kinds(
 
 
 def _downgrade_for_kustomize(
-    facts: Facts, gaps: list[dict], repositories: Sequence[str] = ()
-) -> list[dict]:
+    facts: Facts, gaps: list[dict[str, Any]], repositories: Sequence[str] = ()
+) -> list[dict[str, Any]]:
     """Downgrade dead/ambiguous gaps in uncertain Kustomize units to `kustomization-not-applied`."""
     if not facts.kustomize_uncertain:
         return gaps
     store_risks = _kustomize_store_kinds(facts, repositories)
-    updated: list[dict] = []
+    updated: list[dict[str, Any]] = []
     for gap in gaps:
         kind = gap.get("kind")
         node = facts.nodes.get(str(gap.get("node", "")))
@@ -3609,8 +3624,8 @@ def _downgrade_for_kustomize(
 
 
 def _downgrade_for_unread(
-    facts: Facts, gaps: list[dict], repositories: Sequence[str]
-) -> list[dict]:
+    facts: Facts, gaps: list[dict[str, Any]], repositories: Sequence[str]
+) -> list[dict[str, Any]]:
     """Downgrade dead-candidate gaps to `file-not-read` (`Not known`) when an unread file in their scope may reference them."""
     store_files, gh_repo_files, code_repo_files, k8s_repo_files = _unread_scopes(
         facts.notes, repositories
@@ -3618,7 +3633,7 @@ def _downgrade_for_unread(
     if not (store_files or gh_repo_files or code_repo_files or k8s_repo_files):
         return gaps
     repos = frozenset(repositories)
-    updated: list[dict] = []
+    updated: list[dict[str, Any]] = []
     for gap in gaps:
         kind = gap.get("kind")
         files: list[str] = []
@@ -3661,9 +3676,9 @@ def _downgrade_for_unread(
     return updated
 
 
-def _said_of_reads(same_key: dict) -> dict:
+def _said_of_reads(same_key: dict[str, Any]) -> dict[str, Any]:
     """A statement of reads as the graph keeps it: its file, and each read with the entry it was said of, in one order."""
-    reads: list[dict] = [
+    reads: list[dict[str, Any]] = [
         {
             "entry": _told(read["entry"]),
             "read": _told(read["read"]),
@@ -3682,17 +3697,17 @@ def link(
     facts: Facts,
     files_read: int,
     repositories: Sequence[str] = (),
-    probes: Sequence[dict] = (),
+    probes: Sequence[dict[str, Any]] = (),
     avp_backend: str = "",
     deploys: Sequence[tuple[str, str]] = (),
-    copies: dict | None = None,
+    copies: dict[str, Any] | None = None,
     non_secrets: Sequence[str] = (),
     addresses: Sequence[tuple[str, str]] = (),
-    same_key: dict | None = None,
+    same_key: dict[str, Any] | None = None,
     serves: Sequence[tuple[str, str, str]] = (),
     probe_for: Sequence[tuple[str, int]] = (),
     renders: Sequence[tuple[str, str]] = (),
-) -> dict:
+) -> dict[str, Any]:
     """The finished graph as a plain document, sorted so that the same tree gives the same bytes.
 
     `probe_for` states which of several probes of a kind holds the references read under a
@@ -3741,7 +3756,7 @@ def link(
     _organisation_secrets(facts, probes, repositories, dict(addresses))
     _drop_repeated_mentions(facts)
     _part_of(facts)
-    gaps: list[dict] = list(_gaps(facts))
+    gaps: list[dict[str, Any]] = list(_gaps(facts))
     gaps += _bind_env(facts, repositories, deploys)
     gaps += _retired(facts)
     gaps += _keys_in_files(facts)

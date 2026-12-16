@@ -40,6 +40,7 @@ import re
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from ..model import bounded
 from .check import _parse_compliant
@@ -112,7 +113,7 @@ class PlannedEntry:
     new: str
     references: int
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this entry's move into a JSON-compatible dictionary.
 
         Returns:
@@ -148,7 +149,7 @@ def _standardized(policy: Policy, name: str) -> bool:
     return _parse_compliant(policy, name, "") is not None
 
 
-def copies_of(document: dict, label: str) -> list[str]:
+def copies_of(document: dict[str, Any], label: str) -> list[str]:
     """The entries the graph shows are copies of a credential, as the statement or a tag names them.
 
     Args:
@@ -169,8 +170,8 @@ def copies_of(document: dict, label: str) -> list[str]:
 
 
 def twins(
-    document: dict, label: str, policy: Policy
-) -> tuple[list[tuple[Entry, Entry]], list[dict]]:
+    document: dict[str, Any], label: str, policy: Policy
+) -> tuple[list[tuple[Entry, Entry]], list[dict[str, Any]]]:
     """Each old entry of a credential and its standardized twin; and the entries that have none, with why.
 
     Args:
@@ -196,7 +197,7 @@ def twins(
         if node.get("kind") == "databricks" and (attrs := node.get("attrs") or {}).get("workspace")
     }
     pairs: list[tuple[Entry, Entry]] = []
-    skipped: list[dict] = []
+    skipped: list[dict[str, Any]] = []
     for (kind, *_), entries in sorted(by_place.items()):
         standard = [entry for entry in entries if _standardized(policy, entry.name)]
         holder = "secret" if kind == "vault" else "scope"
@@ -232,7 +233,7 @@ def twins(
     return pairs, skipped
 
 
-def _skip(entry: Entry, status: str, detail: str) -> dict:
+def _skip(entry: Entry, status: str, detail: str) -> dict[str, Any]:
     return {"repository": "", "name": entry.spec, "status": status, "detail": bounded(detail)}
 
 
@@ -255,7 +256,7 @@ def _vault_path_of(path: str, mount: str, key: str) -> bool | None:
     return None
 
 
-def references(document: dict, old: Entry) -> list[_Reference]:
+def references(document: dict[str, Any], old: Entry) -> list[_Reference]:
     """The graph's nodes that name an old entry, or, for a Vault field, its secret.
 
     Args:
@@ -298,7 +299,7 @@ def references(document: dict, old: Entry) -> list[_Reference]:
     return found
 
 
-def stored(document: dict, entry: Entry) -> set[str]:
+def stored(document: dict[str, Any], entry: Entry) -> set[str]:
     """The graph's nodes that are an entry itself, as the statement or a probe names it, in any workspace.
 
     Args:
@@ -337,7 +338,7 @@ class Site:
     reference: _Reference
 
 
-def sites(document: dict, found: Sequence[_Reference]) -> list[Site]:
+def sites(document: dict[str, Any], found: Sequence[_Reference]) -> list[Site]:
     """Each file and line that refers to one of the nodes found, once.
 
     Args:
@@ -636,7 +637,7 @@ def _line_edit(rel: str, raw: bytes, site: Site, old: Entry, new: Entry) -> list
 
 
 def edits(
-    root: str, document: dict, old: Entry, new: Entry
+    root: str, document: dict[str, Any], old: Entry, new: Entry
 ) -> tuple[list[EditSpan], list[ManualHit]]:
     """The edits that move every reference to an old entry to its twin; and the references that cannot be moved, for review.
 

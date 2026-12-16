@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import tomllib
+from typing import Any
 
 from .copies import MAX_BYTES, MAX_ENTRY, kind_of
 from .model import bounded, open_regular, unshown
@@ -41,7 +42,7 @@ def _unshown(where: str, text: object) -> None:
         raise ValueError(f"{where}: an entry {unshown(text)}")
 
 
-def load(path: str) -> dict:
+def load(path: str) -> dict[str, Any]:
     """A statement read and checked: its file name, and each (entry, read, same or other, line) it states.
 
     Args:
@@ -66,7 +67,7 @@ def load(path: str) -> dict:
             "a statement of reads has a [same] table, an [other] table, or both: under each, a store entry and the reads that hold its key, or another"
         )
     lines = text.split("\n")
-    reads: list[dict] = []
+    reads: list[dict[str, Any]] = []
     seen: dict[tuple[str, str], str] = {}
     for key, same in TABLES:
         for entry, stated in tables[key].items():

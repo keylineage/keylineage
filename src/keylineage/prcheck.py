@@ -17,8 +17,10 @@ import os
 import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from datetime import date
+from typing import Any
 
-from . import sarif
+from . import ignore, sarif
 from .diff import PR_KINDS, comment, pr_findings
 from .model import bounded
 from .progress import QUIET, Progress
@@ -46,11 +48,13 @@ def check(
     root: str,
     base: str,
     kinds: Sequence[str] = PR_KINDS,
-    probes: Sequence[dict] = (),
+    probes: Sequence[dict[str, Any]] = (),
     git: Git = run_git,
     addresses: Sequence[tuple[str, str]] = (),
     progress: Progress = QUIET,
     output_format: str = "markdown",
+    ignore_file: ignore.IgnoreFile | None = None,
+    as_of: date | None = None,
 ) -> tuple[str, int]:
     """The report for a change from `base` to the tree at `root`, and how many findings of `kinds` it makes.
 
@@ -66,6 +70,8 @@ def check(
         addresses: The (directory, repository) pairs stating which repository a directory is.
         progress: Reports progress as the work runs.
         output_format: Output format: `"markdown"`, `"sarif"`, or `"json"`.
+        ignore_file: Optional loaded `.keylineage-ignore.toml` suppression file.
+        as_of: Optional reference date for checking suppression `expires` dates.
 
     Returns:
         The formatted report for the change, and how many findings of `kinds` it makes.
@@ -170,9 +176,13 @@ def check(
         new = scan(root, probes=probes, addresses=addresses, progress=progress)
     progress.stage("comparing the two")
     if output_format == "sarif":
-        doc, count = sarif.pr_check_sarif(old, new, tuple(kinds), base=base)
+        doc, count = sarif.pr_check_sarif(
+            old, new, tuple(kinds), base=base, ignore_file=ignore_file, as_of=as_of
+        )
         return sarif.dumps(doc), count
     if output_format == "json":
-        report = pr_findings(old, new, tuple(kinds), base=base)
+        report = pr_findings(
+            old, new, tuple(kinds), base=base, ignore_file=ignore_file, as_of=as_of
+        )
         return to_json(report), int(report["count"])
-    return comment(old, new, tuple(kinds))
+    return comment(old, new, tuple(kinds), ignore_file=ignore_file, as_of=as_of)

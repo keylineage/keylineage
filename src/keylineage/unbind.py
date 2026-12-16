@@ -24,6 +24,7 @@ import difflib
 import os
 import re
 from collections.abc import Sequence
+from typing import Any
 
 import yaml
 
@@ -124,7 +125,7 @@ def _without(before: object, after: object, name: str) -> bool:
     return False
 
 
-def _parsed(text: str) -> list | None:
+def _parsed(text: str) -> list[Any] | None:
     """The documents of a YAML file; a file left empty is one empty document, as it was one before."""
     try:
         return list(yaml.safe_load_all(text)) or [None]
@@ -169,7 +170,7 @@ def _removal(text: str, line: int, name: str, kind: str) -> tuple[int, int] | st
     return start, end
 
 
-def bindings(document: dict) -> list[tuple[str, str, int, str, str]]:
+def bindings(document: dict[str, Any]) -> list[tuple[str, str, int, str, str]]:
     """Each place a `bound-not-named` or `workflow-env-unused` binding is written: (file, name, line, edge kind, node).
 
     Args:
@@ -212,7 +213,7 @@ def bindings(document: dict) -> list[tuple[str, str, int, str, str]]:
     return sorted(found)
 
 
-def patch(root: str, document: dict, names: Sequence[str] = ()) -> tuple[str, list[str]]:
+def patch(root: str, document: dict[str, Any], names: Sequence[str] = ()) -> tuple[str, list[str]]:
     """The unified diff removing each dead binding (of `names`, if given), and a line for each binding not patched.
 
     Args:

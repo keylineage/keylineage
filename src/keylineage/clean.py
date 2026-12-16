@@ -44,6 +44,7 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from datetime import date
+from typing import Any
 
 from . import aws_probe, azure_probe, vault_probe
 from .audit import _Index, findings
@@ -79,7 +80,7 @@ def _is_day(text: str) -> bool:
     return True
 
 
-def _held_in(index: _Index, node_id: str, kind: str) -> list[dict]:
+def _held_in(index: _Index, node_id: str, kind: str) -> list[dict[str, Any]]:
     """The attributes of each store a probe listed an entry in (`in-store`, `in-mount`), as it found them."""
     stores = {str(e.get("dst", "")) for e in index.out.get(node_id, []) if e.get("kind") == kind}
     return [index.nodes.get(store, {}).get("attrs") or {} for store in sorted(stores)]
@@ -95,7 +96,7 @@ def _namespace(namespace: str | None) -> str:
     )
 
 
-def _plain(node: dict, **found: tuple[str, re.Pattern[str]]) -> None:
+def _plain(node: dict[str, Any], **found: tuple[str, re.Pattern[str]]) -> None:
     """Refuse an entry when a name or place taken from its graph is not as its probe writes one: it goes on a command line."""
     for what, (value, pattern) in found.items():
         if not pattern.fullmatch(value) or value.startswith("-"):
@@ -104,7 +105,9 @@ def _plain(node: dict, **found: tuple[str, re.Pattern[str]]) -> None:
             )
 
 
-def _steps(index: _Index, node: dict, number: int, environ: Mapping[str, str] | None) -> list[Step]:
+def _steps(
+    index: _Index, node: dict[str, Any], number: int, environ: Mapping[str, str] | None
+) -> list[Step]:
     """The check and the recoverable delete for one entry. A PlanError when its store has no undo."""
     kind, attrs = node.get("kind", ""), node.get("attrs") or {}
     step = f"e{number}"
@@ -222,7 +225,7 @@ def _mine(item: str, entry: str) -> bool:
     return item == entry or item.startswith(entry + "#")
 
 
-def _copies_of(document: dict, entries: Iterable[str]) -> list[dict]:
+def _copies_of(document: dict[str, Any], entries: Iterable[str]) -> list[dict[str, Any]]:
     """Each credential one of the entries is a copy of, as the audit lists it: every copy, where it is, and its state."""
     chosen = list(entries)
     return [
@@ -232,12 +235,12 @@ def _copies_of(document: dict, entries: Iterable[str]) -> list[dict]:
     ]
 
 
-def _copy(item: dict) -> str:
+def _copy(item: dict[str, Any]) -> str:
     """One copy: its id, its state, and the store, scope or mount a probe listed it in (a copy no probe listed is "seen by no probe")."""
     return f"{bounded(item['node'])} ({item['state']}{', in ' + ', '.join(map(bounded, item['where'])) if item['where'] else ''})"
 
 
-def copies(document: dict, entries: list[str]) -> list[str]:
+def copies(document: dict[str, Any], entries: list[str]) -> list[str]:
     """Lines to print beside a plan: each credential it removes a copy of, with every copy, where it is, and whether it goes.
 
     Args:
@@ -256,7 +259,7 @@ def copies(document: dict, entries: list[str]) -> list[str]:
     return lines
 
 
-def _in_use_elsewhere(document: dict, entry: str, remove_copies: set[str]) -> bool:
+def _in_use_elsewhere(document: dict[str, Any], entry: str, remove_copies: set[str]) -> bool:
     """Whether the entry is a copy of a credential another copy of which is in use. A PlanError when it is and is not named for it."""
     found = False
     for credential in _copies_of(document, [entry]):
@@ -276,7 +279,7 @@ def _in_use_elsewhere(document: dict, entry: str, remove_copies: set[str]) -> bo
 
 
 def plan(
-    document: dict,
+    document: dict[str, Any],
     entries: list[str],
     unread_since: str = "",
     environ: Mapping[str, str] | None = None,
@@ -325,8 +328,8 @@ def plan(
                 f"--accept-unread names {bounded(entry)!r}, which no --entry names: it only lets an entry chosen be removed"
             )
     index = _Index(document)
-    dead: dict[str, list[dict]] = {}
-    unread_blocked: dict[str, list[dict]] = {}
+    dead: dict[str, list[dict[str, Any]]] = {}
+    unread_blocked: dict[str, list[dict[str, Any]]] = {}
     dead_code_refs: dict[str, list[str]] = {}
     for gap in document.get("gaps", []):
         gkind = gap.get("kind")

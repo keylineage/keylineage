@@ -1,0 +1,39 @@
+name: Nightly AST Mutation
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      max_mutants:
+        description: "Maximum AST mutants to execute"
+        required: false
+        default: "250"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-mutation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nightly-ast-mutation:
+    name: AST mutation sweep
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run AST mutation sweep
+        env:
+          MAX_MUTANTS: ${{ inputs.max_mutants || '250' }}
+        run: uv run python scripts/mutation_check.py --max-mutants "$MAX_MUTANTS"

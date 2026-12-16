@@ -25,6 +25,7 @@ import os
 import re
 from collections.abc import Callable
 from datetime import datetime
+from typing import Any
 
 from .aws_probe import when
 from .copies import label
@@ -77,7 +78,7 @@ def probe_azure(
     sleep: Callable[[float], None],
     pause_seconds: float = DEFAULT_PAUSE_SECONDS,
     max_vaults: int = DEFAULT_MAX_VAULTS,
-) -> dict:
+) -> dict[str, Any]:
     """Ask the subscription the `az` tool is set to, and give the record of what it answered.
 
     Args:
@@ -94,7 +95,7 @@ def probe_azure(
         raise ValueError(
             "pause must be between 0 and 3600 seconds, and max-vaults between 1 and 100000"
         )
-    document: dict = {
+    document: dict[str, Any] = {
         MARKER_KEY: "probe",
         "schema": PROBE_SCHEMA,
         "kind": KIND,
@@ -113,7 +114,7 @@ def probe_azure(
         "problems": [],
     }
 
-    def finish() -> dict:
+    def finish() -> dict[str, Any]:
         document["finished_at"] = _stamp(now())
         document["complete"] = not document["problems"]
         return document
@@ -139,7 +140,7 @@ def probe_azure(
     stopped = ""
     requests = 0
 
-    def ask(command: tuple[str, ...], record: dict) -> list | None:
+    def ask(command: tuple[str, ...], record: dict[str, Any]) -> list[Any] | None:
         nonlocal stopped, requests
         if stopped:
             record["said"] = stopped
@@ -189,12 +190,12 @@ def probe_azure(
     )
     document["vaults_listing"]["names_not_plain"] = len(vaults) - len(names)
     for index, vault in enumerate(names):
-        entry: dict = {"vault": vault.lower()}
+        entry: dict[str, Any] = {"vault": vault.lower()}
         for key, command, query in (
             ("secrets", "list", SECRETS_QUERY),
             ("deleted", "list-deleted", DELETED_QUERY),
         ):
-            record: dict = {
+            record: dict[str, Any] = {
                 "outcome": "not-asked",
                 "said": "",
                 "asked_at": "",
@@ -256,7 +257,7 @@ def probe_azure(
     return finish()
 
 
-def summary(document: dict) -> str:
+def summary(document: dict[str, Any]) -> str:
     """Format a human-readable summary of an Azure Key Vault probe document.
 
     Args:
@@ -286,7 +287,7 @@ def summary(document: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def load(path: str) -> dict:
+def load(path: str) -> dict[str, Any]:
     """A probe document read back and checked for shape. Its file name goes with it, as its evidence.
 
     Args:

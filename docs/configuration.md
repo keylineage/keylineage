@@ -42,7 +42,7 @@ of a plan that runs `gh` then stops, naming the file. A plan that runs no `gh` d
 
 Every input of a scan can be named in one TOML file, so the same answer can be reproduced by anyone
 from one place. Commands that read a tree take the file in the tree's place: `scan`, `audit`,
-`who-uses`, `explain`, `diagram`, `ui` and `suggest`.
+`who-uses`, `explain`, `diagram`, `ui`, `suggest` and `naming check`.
 
 ```toml
 keylineage = "workspace"
@@ -56,12 +56,14 @@ deploys = ["deploy/prod=github.com/acme/api"]
 serves = ["api.acme.com/v1=github.com/acme/api"]
 copies = "statements/copies.toml"
 same_key = "statements/same-key.toml"
+ignore = ".keylineage-ignore.toml"          # baseline / suppression rules
 non_secret = ["NODE_ENV"]
 rendered = ["charts/api=renders/prod.yaml"]
 ```
 
 ```sh
-keylineage audit keylineage.toml
+keylineage init .                           # auto-discover workspace, renders, and var files
+keylineage audit keylineage.toml --by-risk  # rank findings Critical -> Info
 ```
 
 Rules:
@@ -71,9 +73,49 @@ Rules:
 - **A path is from the workspace file's folder.** So the file means the same wherever it is checked
   out, and wherever keylineage is run from.
 - **Flags given beside it add to its lists.** A single-value key (`avp_backend`, `copies`,
-  `same_key`) given both ways is refused: which was meant is not known.
+  `same_key`, `ignore`) given both ways is refused: which was meant is not known.
 - **The same answer.** A workspace gives the same bytes as its inputs given as flags. The graph keeps
   no path of either.
+
+### Auto-discovering a workspace (`keylineage init`)
+
+Rather than writing `keylineage.toml` by hand, run `keylineage init [ROOT]` to inspect a single
+repository or a multi-repository tree and generate a ready-to-use workspace file:
+
+```sh
+keylineage init .                           # read-only discovery -> writes keylineage.toml
+keylineage init . --dry-run                 # preview summary and TOML without writing files
+keylineage init . --render-helm             # also run `helm template` locally for unrendered charts
+keylineage init . --baseline                # also write .keylineage-ignore.toml capturing current findings
+```
+
+By default `keylineage init` makes no network requests, follows no symlinks, and executes no external
+tools. It automatically discovers:
+
+- Git repositories and origin remote addresses from `.git/config` (`address = [...]`).
+- Helm charts (`Chart.yaml`), existing `helm template` renders matching `# Source:`, and opt-in
+  local rendering (`--render-helm`, written to `.keylineage/renders/`).
+- Terraform root modules and explicit `.tfvars` files (`var_file = [...]`, or commented choices when
+  several environment `.tfvars` files exist in one module).
+- Kustomize overlays (`overlays/<env>`, `envs/<env>`, `environments/<env>`) as commented
+  `[environments.<env>]` skeletons.
+- Existing probe records, `copies.toml`, `same-key.toml`, and `.keylineage-ignore.toml` files.
+- Inferred `deploys` and `serves` statements from `suggest` (disable with `--no-suggestions`), plus
+  copyable `keylineage probe` commands for unprobed stores referenced in the tree.
+
+### Versioned JSON Schemas (`keylineage schema`)
+
+`keylineage` bundles Draft 2020-12 JSON Schemas for all versioned JSON and TOML artifacts (`graph`,
+`audit`, `pr-check`, `rotation-plan`, `workspace`, and `ignore`) and validates them locally with zero
+external dependencies:
+
+```sh
+keylineage schema list                             # list bundled schemas and canonical $ids
+keylineage schema show graph --out graph.schema.json
+keylineage schema validate workspace keylineage.toml
+keylineage schema validate ignore .keylineage-ignore.toml
+keylineage schema validate audit audit.json
+```
 
 ### Several roots
 
@@ -135,6 +177,7 @@ A probe named in `probe_for` must also be listed in `probe`. See [probing secret
 | `--avp-backend vault` (`avp_backend`) | argocd-vault-plugin placeholders read from this Vault. Without it, a placeholder's secret is "backend not stated". |
 | `--copies FILE` (`copies`) | Statements that store entries hold the same credential. |
 | `--same-key FILE` (`same_key`) | Statements that a read holds an entry's key, or another. |
+| `--ignore FILE` (`ignore`) | Baseline and suppression rules (`.keylineage-ignore.toml`) applied by `audit` and `pr-check`. |
 | `--github-owner DIR=ORG` (`github_owner`) | A Terraform root module at DIR manages a GitHub organisation's secrets (`github_actions_organization_secret`). States which organisation, over what the provider block or the workflows say. |
 | `--non-secret NAME` (`non_secret`) | A store entry or environment name that is configuration, not a credential. Such names are kept out of the key lists and hidden on the UI canvas by default. A whole Vault or Secrets Manager secret is named by a path, whose last part says what it is for and not what it holds (`prod/rds/app-user`): it is configuration only when that last part is named here. What is sent as a key, or is a copy of a credential, is never configuration, whatever is named. |
 
@@ -152,6 +195,51 @@ Secret empty or a template switched off, and the result then says nothing about 
 ## Statements a person makes
 
 A statement records a fact the files cannot show. It is a question that is then not put twice.
+
+### Baselines and suppressions (`.keylineage-ignore.toml`)
+
+To adopt `keylineage audit` and `keylineage pr-check` incrementally without fixing every legacy
+finding on day one, baseline existing findings or suppress known false positives in a
+`.keylineage-ignore.toml` file:
+
+```toml
+keylineage = "ignore"
+version = 1
+
+[[suppress]]
+kind = "no-binding-read"                    # finding kind, or "*" with a narrower selector
+node = "env:.:SMOKE_*"                      # exact node id or glob (*, ?, **)
+path = "ci/**"                              # optional source path glob
+reason = "CI smoke settings, not a credential"
+expires = "2027-06-01"                      # optional YYYY-MM-DD expiry date
+owner = "platform-team"                     # optional owner or ticket reference
+```
+
+Generate a baseline for an existing repository in one command:
+
+```sh
+keylineage audit . --write-baseline .keylineage-ignore.toml --baseline-expires 2027-06-01
+```
+
+When `.keylineage-ignore.toml` sits at the scanned root (or is named by `ignore = "..."` in
+`keylineage.toml`), `audit` and `pr-check` apply it automatically unless `--no-ignore` is passed.
+Every rule requires a `reason` and a concrete selector (blanket `kind = "*"` rules without `node`,
+`name`, `repository`, or `path` are refused). Expired rules (`expires < today`, or `< --as-of DATE`)
+stop suppressing automatically and are surfaced explicitly. Pass `--show-suppressed` to list
+suppressed findings in text output or emit OASIS SARIF `suppressions` metadata.
+
+### Risk-ranked findings (`--by-risk` and `--min-risk`)
+
+Every finding is deterministically scored (`0` to `100`) into five risk tiers (`critical`, `high`,
+`medium`, `low`, `info`) from facts already in the graph (finding kind, credential proof rank,
+active workload/route exposure, probe `never retrieved` confirmation, reference breadth, and
+local/gitignored `.env` signals):
+
+```sh
+keylineage audit . --by-risk                # group and sort Critical -> Info with reasons
+keylineage audit . --min-risk medium        # omit low/info config noise on first run
+keylineage audit . --format sarif --min-risk high --out keylineage.sarif
+```
 
 ### Copies of one credential (`--copies`)
 
@@ -286,6 +374,7 @@ role = "admin"
 
 ```sh
 keylineage naming check DIR [--policy naming.toml]
+keylineage naming check keylineage.toml [--policy naming.toml]     # a workspace file, in the tree's place
 keylineage naming plan DIR [--policy naming.toml] --out names.json
 keylineage naming apply names.json --approve HASH --root DIR
 ```
@@ -300,6 +389,9 @@ repository's key. `naming purgeable` without `--policy` takes the providers the 
 way, so a twin `plan --entries` moved references to is a twin to it too.
 `naming check` always exits 0 once its policy is read; it reports and does not fail. A policy whose
 `[naming.keys]` value is not a valid segment is refused when it is read, with the key named.
+`naming check` reads a directory or a [workspace file](#the-workspace-file); `naming plan`,
+`naming purgeable` and `naming apply` name the files of one repository, so they take its directory
+and refuse a workspace file, saying what to give instead.
 
 ### When a step that makes a key fails
 
