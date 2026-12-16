@@ -3,10 +3,13 @@
 Done when a container's `secrets` written in `jsonencode([...])` or a heredoc of JSON is bound as
 the ECS reader binds one, `valueFrom` read by ECS's own rules or as the secret or parameter block
 it names (with a JSON key after a secret's ARN); a computed field beside it hides nothing; and what
-cannot be read (a file, a value worked out elsewhere) is unresolved with why.
+cannot be read (a file, a value worked out elsewhere) is unresolved with why, and never with the
+text written beside the name.
 """
 
 from __future__ import annotations
+
+import json
 
 import pytest
 from conftest import write_tree
@@ -197,6 +200,54 @@ resource "aws_ecs_task_definition" "t" {{
     )
     ((line,),) = [[u] for u in unresolved(document)]
     assert line.startswith(said)
+
+
+@pytest.mark.parametrize(
+    ("secret", "said"),
+    [
+        ('{ name = "DB_PASSWORD", value = "PLANTED" }', "DB_PASSWORD"),
+        ('{ name = "DB.PASSWORD", value = "PLANTED" }', "DB.PASSWORD"),
+        ('{ name = "API_KEY", valueFrom = "PLANTED VALUE" }', "API_KEY"),
+        ('{ name = "API_KEY" }', "API_KEY"),
+        ('{ value = "PLANTED" }', ""),
+        ('{ valueFrom = "PLANTED VALUE" }', ""),
+    ],
+)
+def test_a_secret_item_says_its_name_and_never_what_is_written_beside_it(tmp_path, secret, said):
+    # A plaintext `value` where a `valueFrom` belongs is a mistake people make, and a `valueFrom`
+    # that names no entry may be a plaintext too. The report says the name the item is written
+    # under, and an item written under none says nothing; neither quotes the text back.
+    document = read(
+        tmp_path,
+        f"""
+resource "aws_ecs_task_definition" "t" {{
+  container_definitions = jsonencode([{{ name = "api", secrets = [{secret}] }}])
+}}
+""",
+    )
+    assert unresolved(document) == [f"the name or the value is computed, or not written | {said}"]
+    assert "PLANTED" not in json.dumps(document)
+
+
+def test_a_valuefrom_that_is_not_a_reference_is_not_quoted_back(tmp_path):
+    document = read(
+        tmp_path,
+        """
+resource "aws_ecs_task_definition" "t" {
+  container_definitions = <<EOT
+[{"name": "api", "secrets": [
+  {"name": "API_KEY", "valueFrom": {"Not": "PLANTED"}},
+  {"valueFrom": {"Not": "PLANTED"}}
+]}]
+EOT
+}
+""",
+    )
+    assert unresolved(document) == [
+        "the name or the value is computed, or not written | ",
+        "the name or the value is computed, or not written | API_KEY",
+    ]
+    assert "PLANTED" not in json.dumps(document)
 
 
 def test_a_secret_with_no_value_and_a_name_that_is_computed_are_unresolved(tmp_path):
