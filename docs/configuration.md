@@ -42,7 +42,7 @@ of a plan that runs `gh` then stops, naming the file. A plan that runs no `gh` d
 
 Every input of a scan can be named in one TOML file, so the same answer can be reproduced by anyone
 from one place. Commands that read a tree take the file in the tree's place: `scan`, `audit`,
-`who-uses`, `explain`, `diagram`, `ui` and `suggest`.
+`who-uses`, `explain`, `diagram`, `ui`, `suggest` and `naming check`.
 
 ```toml
 keylineage = "workspace"
@@ -286,6 +286,7 @@ role = "admin"
 
 ```sh
 keylineage naming check DIR [--policy naming.toml]
+keylineage naming check keylineage.toml [--policy naming.toml]     # a workspace file, in the tree's place
 keylineage naming plan DIR [--policy naming.toml] --out names.json
 keylineage naming apply names.json --approve HASH --root DIR
 ```
@@ -300,6 +301,9 @@ repository's key. `naming purgeable` without `--policy` takes the providers the 
 way, so a twin `plan --entries` moved references to is a twin to it too.
 `naming check` always exits 0 once its policy is read; it reports and does not fail. A policy whose
 `[naming.keys]` value is not a valid segment is refused when it is read, with the key named.
+`naming check` reads a directory or a [workspace file](#the-workspace-file); `naming plan`,
+`naming purgeable` and `naming apply` name the files of one repository, so they take its directory
+and refuse a workspace file, saying what to give instead.
 
 ### When a step that makes a key fails
 
