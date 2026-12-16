@@ -560,11 +560,23 @@ class _Scope:
             str, ast.expr
         ] = {}  # a parameter bound nowhere else: what it is annotated as
         self.imports: dict[str, str] = {}  # local or module imports bound in this scope
+        self.non_import_bound: set[str] = (
+            set()
+        )  # names bound by non-import statements in this scope
         self.depends: dict[
             str, ast.expr
         ] = {}  # parameter name -> Depends(fn) / Security(fn) target
 
-    def bind(self, name: str, value: ast.expr | None, annotation: ast.expr | None = None) -> None:
+    def bind(
+        self,
+        name: str,
+        value: ast.expr | None,
+        annotation: ast.expr | None = None,
+        *,
+        is_import: bool = False,
+    ) -> None:
+        if not is_import:
+            self.non_import_bound.add(name)
         self.all_bindings.setdefault(name, []).append(value)
         if name in self.bound:
             self.spoil(name)
@@ -621,10 +633,10 @@ class _Scope:
         """Resolve `name` as an import in lexical scope, returning None if shadowed by a non-import binding."""
         scope: _Scope | None = self
         while scope is not None:
+            if name in scope.non_import_bound:
+                return None
             if name in scope.imports:
                 return scope.imports[name]
-            if name in scope.bound:
-                return None
             scope = scope.parent
         return None
 
@@ -777,7 +789,11 @@ class _File:
             resolved = scope.import_of(node.id)
             if resolved is not None:
                 return ".".join([resolved, *reversed(parts)])
-            if node.id in scope.bound:
+            if (
+                node.id in scope.bound
+                or scope.shadowed_by_enclosing_function(node.id)
+                or node.id in self.module.non_import_bound
+            ):
                 return ""
         return ".".join([self.imports.get(node.id, node.id), *reversed(parts)])
 
@@ -3861,8 +3877,8 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
     f = _File(rel, repository, facts, index)
     module = f.module
 
-    def give(scope: _Scope, name: str, value: ast.expr | None) -> None:
-        scope.bind(name, value)
+    def give(scope: _Scope, name: str, value: ast.expr | None, *, is_import: bool = False) -> None:
+        scope.bind(name, value, is_import=is_import)
 
     # Every node is visited once, with the scope it is in. Imports and assignments are gathered
     # first, so that a name may be used above the line that assigns it.
@@ -3942,13 +3958,11 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
             ast.Import | ast.ImportFrom | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
         ):
             # An import, a function and a class each bind a name where they stand, like any assignment.
-            names = (
-                [alias.asname or alias.name.split(".")[0] for alias in node.names]
-                if isinstance(node, ast.Import | ast.ImportFrom)
-                else [node.name]
-            )
-            for name in names:
-                give(scope, name, None)
+            if isinstance(node, ast.Import | ast.ImportFrom):
+                for alias in node.names:
+                    give(scope, alias.asname or alias.name.split(".")[0], None, is_import=True)
+            else:
+                give(scope, node.name, None)
         inner = scope
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ClassDef):
             inner = _Scope(
