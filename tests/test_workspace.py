@@ -251,6 +251,22 @@ def test_a_workspace_that_is_not_there_is_said_so(tmp_path, capsys):
     assert code == 1 and "No such file" in err
 
 
+def test_what_names_one_repository_s_files_refuses_a_workspace_file(tmp_path, capsys):
+    """`naming plan`, `purgeable` and `apply` name one repository's files: a workspace's tree is not that."""
+    path = write(tmp_path, 'keylineage = "workspace"\nversion = 1\nroot = "."\n')
+    plan = tmp_path / "plan.json"
+    plan.write_text("{}\n")
+
+    for command in (
+        ["naming", "plan", path],
+        ["naming", "purgeable", path, "--copies", str(tmp_path / "copies.toml")],
+        ["naming", "apply", str(plan), "--approve", "0", "--root", path],
+    ):
+        code, out, err = run(capsys, *command)
+        assert (code, out) == (1, "")
+        assert f"{path} is a workspace file, which is not taken here" in err
+
+
 def test_the_sample_s_workspace_gives_its_recorded_audit(capsys):
     examples = Path(__file__).parent.parent / "examples"
     code, out, _ = run(capsys, "audit", str(examples / "sample.workspace.toml"))
