@@ -24,6 +24,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - **Refreshed `README.md` and UI screenshot** (`README.md`, `docs/images/ui-sample.jpg`): replaced the `v0.2.1` screenshot with the `v0.2.4` showcase graph, added a "not a secret scanner / not a secret manager" positioning note and a sample `keylineage audit` output excerpt, and listed LangSmith and Datadog alongside OpenAI for `curl`-based rotation recipes.
 
+### Fixed
+- **JavaScript/TypeScript: a key a spread written after it may replace is no longer sent** (`readers/javascript.py`): an object spread into headers gives its keys with the later property winning, but a spread the reader cannot read that comes after a key was passed over, so `{ headers: { Authorization: KEY, ...extra } }` sent `KEY` to the endpoint as though `extra` could not put its own `Authorization` there. Such a header is now left unresolved, as when the whole headers object cannot be read, and a key option of a known client written the same way (`new OpenAI({ apiKey: KEY, ...overrides })`) is listed as unresolved rather than sent. A spread written before the key cannot replace it, so that key is still sent.
+
 ## [0.2.4] - 2026-12-12
 
 ### Added
