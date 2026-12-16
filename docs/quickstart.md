@@ -113,9 +113,14 @@ keylineage ui --diff before.json after.json --out changes.html
 ## 5. Use your own repository
 
 ```sh
-keylineage audit ~/src/my-service
-keylineage ui ~/src/my-service --out my-service.html
+keylineage init ~/src/my-service             # auto-discover keylineage.toml
+keylineage audit ~/src/my-service/keylineage.toml --by-risk --min-risk medium
+keylineage ui ~/src/my-service/keylineage.toml --out my-service.html
 ```
+
+On an existing codebase with legacy findings, generate a `.keylineage-ignore.toml` baseline with
+`keylineage init . --baseline` (or `keylineage audit . --write-baseline .keylineage-ignore.toml`) so
+subsequent `audit` and `pr-check` runs focus strictly on new issues.
 
 Some directories are never read: `.venv`, `node_modules`, `.terraform`, `.worktrees` and the like.
 Code in a language keylineage does not read, and an image built elsewhere, are invisible to it. The

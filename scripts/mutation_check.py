@@ -4812,6 +4812,19 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ('go-http: the calls of a chain are taken in the order they are found', GO, '                self.on_variable.get(self.variable(node) or ("", -1), []), key=_written_at\n', '                self.on_variable.get(self.variable(node) or ("", -1), []),\n                key=lambda call: call.start_byte,\n'),
     ('go-http: no setting is in the block of the call it is on: none surely runs', GO, '        while outer is not None and outer.type != "block":\n', '        while False:\n'),
     ('ui: the page has no Content Security Policy', UI, '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; connect-src \'none\'; img-src \'none\'; base-uri \'none\'; form-action \'none\'">\n', ''),
+    # Risk scoring, `.keylineage-ignore.toml`, and `keylineage init`.
+    ('risk: workload exposure does not raise risk score', 'src/keylineage/risk.py', '        score += 10\n        reasons.append("reaches active workload or route")', '        reasons.append("reaches active workload or route")'),
+    ('risk: never-retrieved dead secret does not raise risk score', 'src/keylineage/risk.py', '    if kind in _DEAD_STORE_KINDS and str(record.get("retrieved", "")) == "never":\n        score += 10', '    if False:\n        score += 10'),
+    ('risk: local gitignored env does not lower risk score', 'src/keylineage/risk.py', '    if kind in _RANKED_KINDS and node and node in local_nodes:\n        score -= 15', '    if False:\n        score -= 15'),
+    ('risk: min_risk filter lets lower-risk findings through', 'src/keylineage/risk.py', '    return TIER_ORDER.get(tier, len(TIERS)) <= TIER_ORDER[threshold]', '    return True'),
+    ('ignore: blanket wildcard rule without selector is allowed', 'src/keylineage/ignore.py', '        if kind == "*" and not (node or name or repository or path_pat):', '        if False:'),
+    ('ignore: expired rule still suppresses findings', 'src/keylineage/ignore.py', '        return as_of is not None and self.expires_date is not None and self.expires_date < as_of', '        return False'),
+    ('ignore: symlinked .keylineage-ignore.toml is auto-discovered', 'src/keylineage/ignore.py', '    return candidate if stat.S_ISREG(info.st_mode) else ""', '    return candidate'),
+    ('ignore: unknown key in ignore file is silently accepted', 'src/keylineage/ignore.py', '    unknown = sorted(set(found) - TOP_KEYS)\n    if unknown:', '    unknown = sorted(set(found) - TOP_KEYS)\n    if False:'),
+    ('ignore: path glob does not strip #rendered: suffix', 'src/keylineage/ignore.py', '                found.append(raw.split("#rendered:", 1)[0])', '                found.append(raw)'),
+    ('init: git config follows symlinks', 'src/keylineage/init_workspace.py', '        with open_regular(config_path, follow=False) as handle:', '        with open_regular(config_path, follow=True) as handle:'),
+    ('init: helm template output without # Source: is accepted', 'src/keylineage/init_workspace.py', '        if rendered._SOURCE.search(text) is None:', '        if False:'),
+    ('init: auto-loaded terraform.tfvars is wired as explicit var_file', 'src/keylineage/init_workspace.py', '        if not name.lower().endswith((".tfvars", ".tfvars.json")) or _is_auto_tfvars(name):', '        if not name.lower().endswith((".tfvars", ".tfvars.json")):'),
 ]
 
 
