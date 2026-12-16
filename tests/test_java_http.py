@@ -240,6 +240,32 @@ def test_spring_clients_send_their_defaults_and_each_request_its_own_headers(tmp
     document = scanned(tmp_path, {"src/Svc.java": SPRING})
 
     assert sent(document) == [
+        # `@Value("${app.api-key}")` reads both names a Spring property with a dash can have in the
+        # environment, so each header it fills is sent under either.
+        (
+            "APP_APIKEY",
+            "endpoint:GET:spring.example.com/api/v1/items/{}",
+            24,
+            "WebClient get(header X-Api-Key)",
+        ),
+        (
+            "APP_APIKEY",
+            "endpoint:POST:rest.example.com/v1/x/{}",
+            31,
+            "RestTemplate exchange(header X-Api-Key)",
+        ),
+        (
+            "APP_APIKEY",
+            "endpoint:POST:rest.example.com/v1/y",
+            32,
+            "RestTemplate postForObject(header X-Api-Key)",
+        ),
+        (
+            "APP_APIKEY",
+            "endpoint:POST:spring.example.com/api/v1/items",
+            25,
+            "WebClient post(header X-Api-Key)",
+        ),
         (
             "APP_API_KEY",
             "endpoint:GET:spring.example.com/api/v1/items/{}",

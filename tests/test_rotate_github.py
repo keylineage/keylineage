@@ -104,6 +104,18 @@ def test_a_secret_not_a_repository_s_named_plainly_is_refused(spec):
         stores.parse(spec)
 
 
+def test_an_owner_with_an_underscore_is_a_repository_s_owner():
+    """An Enterprise Managed User login is `name_shortcode`, and one can own a repository."""
+    spec = "gh-secret:github.com/jdoe_acme/notes:PINECONE_API_KEY"
+    store = stores.parse(spec)
+    assert store.github == ("github.com", "jdoe_acme", "notes", "PINECONE_API_KEY")
+    # A plan's own write is read back as this store, so the underscore survives the round trip too.
+    assert stores.github_store(store.put()) == store
+    # Never as the first character: `_` is not how GitHub begins a login.
+    with pytest.raises(PlanError, match="a GitHub Actions secret is a repository's"):
+        stores.parse("gh-secret:github.com/_jdoe/notes:PINECONE_API_KEY")
+
+
 # --- The plan ---------------------------------------------------------------------------------------
 
 

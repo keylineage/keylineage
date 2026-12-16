@@ -19,7 +19,9 @@ Two forms of a task definition are read: one written as JSON or YAML, whole or u
 `AWS::ECS::TaskDefinition`. Terraform's `aws_ecs_task_definition` is the Terraform reader's, which
 reads each `valueFrom` by `entry` here.
 Each name is bound to its entry where `valueFrom` is written, as a written reference with a
-name is; a value CloudFormation computes (`!Sub`, `Fn::Join`) is unresolved.
+name is; a value CloudFormation computes (`!Sub`, `Fn::Join`) is unresolved, and so is a scalar
+that carries an intrinsic's tag (`!Ref`, `!GetAtt`, `!ImportValue`): its text is the intrinsic's
+argument — a logical id, an attribute, or an export name — and not the entry's written value.
 """
 
 from __future__ import annotations
@@ -149,7 +151,11 @@ def _containers(
             name, value = scalar(name_node), scalar(value_node)
             at = value_node or secret
             line = index.line_of(at.start_mark.index)
-            found = entry(value) if isinstance(value_node, yaml.ScalarNode) else None
+            found = (
+                entry(value)
+                if isinstance(value_node, yaml.ScalarNode) and value_node.tag in _YAML_SCALAR_TAGS
+                else None
+            )
             if not _ENV.fullmatch(name) or isinstance(found, str) or found is None:
                 reason = (
                     found
