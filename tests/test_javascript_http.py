@@ -562,6 +562,31 @@ def test_a_spread_in_property_written_again_is_not_what_was_spread_in(tmp_path):
     ]
 
 
+def test_a_key_header_a_spread_in_after_it_may_replace_is_not_sent(tmp_path):
+    document = scanned(
+        tmp_path,
+        """
+        const superagent = require("superagent");
+        const base = { Authorization: `Bearer ${process.env.SPREAD_KEY}` };
+        fetch("https://a.example.com/v1", { headers: { ...base, Accept: "x" } });
+        fetch("https://b.example.com/v1", { headers: { Authorization: process.env.UNDER_KEY, ...later } });
+        fetch("https://c.example.com/v1", { headers: { ...extra, Authorization: process.env.OVER_KEY } });
+        superagent.get("https://d.example.com/v1").set({ Authorization: process.env.SET_KEY, ...later });
+        """,
+    )
+    # A spread of a literal in gives its keys. A spread written after a key header may put its own
+    # value there, so that header is not one the call certainly sends; one written before it cannot
+    # replace it, so the key there is still sent.
+    assert sent(document) == [
+        ("env:.:OVER_KEY", "endpoint:GET:c.example.com/v1", 5, "fetch(headers[Authorization]"),
+        ("env:.:SPREAD_KEY", "endpoint:GET:a.example.com/v1", 3, "fetch(headers[Authorization]"),
+    ]
+    assert gaps(document) == [
+        (4, OPAQUE, "fetch(headers)"),
+        (6, OPAQUE, "superagent.get(headers)"),
+    ]
+
+
 def test_spreads_nested_deeper_than_followed_are_said_to_be_unread(tmp_path):
     document = scanned(
         tmp_path,
