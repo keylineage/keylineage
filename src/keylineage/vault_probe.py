@@ -40,6 +40,7 @@ import re
 from collections import deque
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
+from typing import Any
 
 from .copies import TAG, label
 from .model import MARKER_KEY, NOT_DOTS, VAULT_MAX_DEPTH, bounded, read_json
@@ -112,7 +113,7 @@ def _kv_mounts(output: bytes) -> dict[str, str] | None:
     return mounts
 
 
-def _names(output: bytes) -> list | None:
+def _names(output: bytes) -> list[Any] | None:
     """The names one listing gave: the tool's JSON list, or the API's object around it."""
     found = _json(output)
     if found == {}:
@@ -127,7 +128,7 @@ def _when(value: object) -> str:
     return value if isinstance(value, str) and _TIME.fullmatch(value) else ""
 
 
-def _metadata(output: bytes) -> dict | None:
+def _metadata(output: bytes) -> dict[str, Any] | None:
     """When a secret was made and last written, the state of its versions, and of its custom metadata the credential it is a copy of."""
     found = _json(output)
     data = found.get("data", found) if isinstance(found, dict) else None
@@ -181,7 +182,7 @@ def asked(environ: Mapping[str, str] | None = None) -> tuple[str, str | None]:
 
 
 def elsewhere(
-    document: dict, entries: Collection[str], environ: Mapping[str, str] | None = None
+    document: dict[str, Any], entries: Collection[str], environ: Mapping[str, str] | None = None
 ) -> str:
     """Why a Vault secret is not asked from this shell: its probe asked another server or namespace. Empty when it may be.
 
@@ -228,7 +229,7 @@ def probe_vault(
     max_requests: int = DEFAULT_MAX_REQUESTS,
     metadata: bool = False,
     environ: Mapping[str, str] | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Ask the server the `vault` tool is logged in to, and give the record of what it answered.
 
     Args:
@@ -255,7 +256,7 @@ def probe_vault(
         if not MOUNT.fullmatch(mount):
             raise ValueError(f"{bounded(mount)!r} is not a plain mount name")
     address, namespace = asked(environ)
-    document: dict = {
+    document: dict[str, Any] = {
         MARKER_KEY: "probe",
         "schema": PROBE_SCHEMA,
         "kind": KIND,
@@ -274,7 +275,7 @@ def probe_vault(
     ):  # with none recorded, the namespace asked is not known: "" is the root one
         document["namespace"] = namespace
 
-    def finish() -> dict:
+    def finish() -> dict[str, Any]:
         document["finished_at"] = _stamp(now())
         document["complete"] = not document["problems"]
         return document
@@ -303,7 +304,7 @@ def probe_vault(
 
     stopped = ""
 
-    def ask(command: tuple[str, ...], record: dict) -> bytes | None:
+    def ask(command: tuple[str, ...], record: dict[str, Any]) -> bytes | None:
         """Run one request for a record, within the bound and after the pause. None when it gave no answer."""
         nonlocal stopped
         if not stopped and document["requests"] >= max_requests:
@@ -335,7 +336,7 @@ def probe_vault(
         return None
 
     for mount in chosen:
-        entry: dict = {
+        entry: dict[str, Any] = {
             "mount": bounded(mount),
             "version": visible.get(mount, ""),
             "folders": [],
@@ -344,12 +345,12 @@ def probe_vault(
         }
         document["mounts"].append(entry)
         plain = MOUNT.fullmatch(mount) is not None
-        secrets: dict[str, dict] = {}
+        secrets: dict[str, dict[str, Any]] = {}
         queue: deque[str] = deque([""])
         seen = {""}
         while queue:
             folder = queue.popleft()
-            record: dict = {
+            record: dict[str, Any] = {
                 "path": folder,
                 "outcome": "not-asked",
                 "said": "",
@@ -426,7 +427,7 @@ def probe_vault(
     return finish()
 
 
-def summary(document: dict) -> str:
+def summary(document: dict[str, Any]) -> str:
     """Format a human-readable summary of a Vault KV probe document.
 
     Args:
@@ -462,7 +463,7 @@ def summary(document: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def load(path: str) -> dict:
+def load(path: str) -> dict[str, Any]:
     """A probe document read back and checked for shape. Its file name goes with it, as its evidence.
 
     Args:

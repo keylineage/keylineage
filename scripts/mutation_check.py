@@ -1,26 +1,20 @@
-"""Break one guarantee at a time in a copy of the tree and say whether a test notices.
+"""AST-based mutation testing engine with diff-scoped CI execution (plus legacy catalog).
 
-    uv run python scripts/mutation_check.py              # every mutation, one per core at a time
-    uv run python scripts/mutation_check.py walk link    # only those whose label or file matches a word
-    uv run python scripts/mutation_check.py --jobs 4     # four at once
-    uv run python scripts/mutation_check.py --full       # each against the whole suite: slower, for a last check
+Primary AST mode (default):
+    uv run python scripts/mutation_check.py --diff origin/main --max-mutants 40
+    uv run python scripts/mutation_check.py --files src/keylineage/risk.py --tests tests/test_risk.py
+    uv run python scripts/mutation_check.py --dry-run
+
+Legacy literal-patch catalog mode (`--legacy` or `--full`):
+    uv run python scripts/mutation_check.py --legacy              # every legacy mutation
+    uv run python scripts/mutation_check.py --legacy walk link    # matching legacy entries
+    uv run python scripts/mutation_check.py --full                # legacy entries against whole suite
 
 A line reading SURVIVED means a deliberate bug went unnoticed: add a test, then run this again.
 A line reading ERROR means the tests did not run to a verdict (interrupted, an internal error, a signal):
 it is neither caught nor missed, and it fails the run. A bug is caught only when a test fails (exit 1),
 or when it breaks an import (exit 2, "errors during collection"). No bytecode is written, so a bug put
 back within the second is never tested again from a stale `.pyc`.
-A line reading DID NOT APPLY means the source moved: fix the entry below. Either one fails the run.
-The suite is run once with nothing broken first, with each test's coverage recorded. If that fails
-the script stops: every bug would look caught, and none would have been tested.
-Each bug is then run against only the tests that run a line it changes; for a line run only on
-import (a constant, a pattern), the tests that run any line of its file. A bug those tests miss is
-run against the whole suite before it is called a survivor. Fewer tests can only miss a bug the
-whole suite would catch, never catch one it would miss: so the verdicts are those of --full.
-The generated tests run with fewer cases here (KEYLINEAGE_FUZZ_CASES=25) to keep this to minutes.
-The tree is copied once, when the run starts, and once more for each worker; each bug is put back
-after its run, so the tree may be edited while this runs. The bugs wait in one queue, the longest
-first, and each worker takes the next when it is done.
 """
 
 from __future__ import annotations
@@ -320,7 +314,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("vault join: a version 2 path keeps data/ in the secret's name", L, '                return mount, rest.removeprefix("data/")', "                return mount, rest"),
     ("vault join: a placeholder is joined with no backend stated", L, '        if node.kind == "avp" and avp_backend != "vault":', "        if False:"),
     ("vault join: a secret a placeholder may name is called unreferenced", L, "                unstated.add(stored)", "                pass"),
-    ("vault join: a reference under a folder not listed is called absent", L, '        if outcome != "listed":\n            return outcome', '        if False:\n            return outcome'),
+    ("vault join: a reference under a folder not listed is called absent", L, '        if outcome != "listed":\n            return str(outcome)', '        if False:\n            return str(outcome)'),
     ("vault join: a mount never asked is called listed", L, '            return "listed" if 0 < depth <= VAULT_MAX_DEPTH else "not-asked"', '            return "listed" if depth <= VAULT_MAX_DEPTH else "not-asked"'),
     ('vault join: an unreferenced secret is not a gap', L, '            gaps.append(gap | {"state": gone[node_id]} if node_id in gone else gap)\n    return gaps\n\n\ndef vault_scope(', '            pass\n    return gaps\n\n\ndef vault_scope('),
     ('vault join: a mount nothing points at is dropped', L, '        in (\n            "databricks-scope",\n            "vault-mount",\n            "github-store",\n            "aws-store",\n            "azure-vault",\n            "gcp-store",\n        )\n', '        in ("databricks-scope", "github-store", "aws-store", "azure-vault", "gcp-store")\n'),
@@ -736,7 +730,7 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     ("azp: the pause is not kept", AZP, "        if requests:\n            sleep(pause_seconds)", "        if False:\n            sleep(pause_seconds)"),
     ('azp: throttling does not stop the probe',  AZP, '            if any(word.lower() in error.lower() for word in _SLOW_DOWN):', '            if False:'),
     ("azp: the bound on vaults is not kept", AZP, "            if index >= max_vaults:", "            if False:"),
-    ("azp: a vault name keeps its case", AZP, '        entry: dict = {"vault": vault.lower()}', '        entry: dict = {"vault": vault}'),
+    ("azp: a vault name keeps its case", AZP, '        entry: dict[str, Any] = {"vault": vault.lower()}', '        entry: dict[str, Any] = {"vault": vault}'),
     ("azp: a disabled secret is enabled", AZP, '"enabled": item.get("enabled") is not False,', '"enabled": True,'),
     ("azure join: a disabled secret is usable", L, '            if not entry["enabled"]:\n', '            if False:\n'),
     ("azure join: an expired secret is usable", L, '            elif entry["expires"] and finished and entry["expires"] < finished:', "            elif False:"),
@@ -4887,6 +4881,16 @@ def _reaching(base: Path, env: dict[str, str]) -> dict[str, dict[int, set[str]]]
 
 
 def main(words: list[str]) -> int:
+    if "--legacy" not in words and "--full" not in words:
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import ast_mutation
+
+        ast_args = [w for w in words if w != "--ast"]
+        return ast_mutation.main(ast_args)
+
+    words = [w for w in words if w != "--legacy"]
     full = "--full" in words
     jobs = os.cpu_count() or 1
     if "--jobs" in words:

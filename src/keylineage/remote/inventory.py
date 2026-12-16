@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 from ..model import MARKER_KEY
 from .discover import Discovery
@@ -14,7 +15,7 @@ INVENTORY_FILE = "keylineage-inventory.json"
 
 def to_document(
     discoveries: Sequence[Discovery], fetched: Sequence[Fetched] = (), unlisted: Sequence[str] = ()
-) -> dict:
+) -> dict[str, Any]:
     """The inventory as a plain document, sorted. It holds no token.
 
     `fetched` adds where each repository was put and the commit that was read. `unlisted` names
@@ -74,7 +75,7 @@ def to_document(
     }
 
 
-def complete(document: dict) -> bool:
+def complete(document: dict[str, Any]) -> bool:
     """Every source answered in full and every chosen repository that was fetched arrived.
 
     Args:
@@ -88,7 +89,7 @@ def complete(document: dict) -> bool:
     )
 
 
-def summary(document: dict) -> str:
+def summary(document: dict[str, Any]) -> str:
     """Format a human-readable summary of a remote repository inventory document.
 
     Args:

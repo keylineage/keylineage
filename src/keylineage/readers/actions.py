@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+from typing import Any
 
 import yaml
 
@@ -290,8 +291,8 @@ def _triggers(root: yaml.Node | None) -> set[str]:
 def _values(
     node: yaml.Node,
     path: tuple[object, ...],
-    found: list[tuple[yaml.ScalarNode, tuple[object, ...], dict]],
-    context: dict,
+    found: list[tuple[yaml.ScalarNode, tuple[object, ...], dict[str, Any]]],
+    context: dict[str, Any],
     depth: int = 0,
     budget: list[int] | None = None,
 ) -> None:
@@ -332,7 +333,7 @@ def _values(
                 _values(value, (*path, key.value), found, inner, depth + 1, budget)
 
 
-def _environment_of(context: dict) -> str:
+def _environment_of(context: dict[str, Any]) -> str:
     """Whose environment secrets a value may be given: the environment its job names, none (empty), or any (`*`).
 
     A value outside any job (the workflow's `env:`) is evaluated for each job, and a job whose
@@ -454,7 +455,7 @@ def read(rel: str, text: str, repository: str, facts: Facts, index: LineIndex) -
     received = _triggers(root) == {"workflow_call"}
     terraform_runs(rel, root, repository, facts, index)
     source = file_node(rel)
-    values: list[tuple[yaml.ScalarNode, tuple[object, ...], dict]] = []
+    values: list[tuple[yaml.ScalarNode, tuple[object, ...], dict[str, Any]]] = []
     budget = [MAX_VISITS]
     _values(root, (), values, {}, 0, budget)
     if budget[0] < 0:
@@ -751,7 +752,7 @@ def _run(
     root: yaml.Node,
     node: yaml.ScalarNode,
     path: tuple[object, ...],
-    context: dict,
+    context: dict[str, Any],
     repository: str,
     facts: Facts,
     index: LineIndex,

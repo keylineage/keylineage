@@ -13,7 +13,7 @@ import re
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import IO
+from typing import IO, Any
 
 SCHEMA = "1.10"  # 1.10: Entra ID permissions, token scopes, and allowed Azure endpoints (entra-app, azure-scope, azure-permission) (1.9: the folders that hold a kustomization file are listed (`kustomizations`) (1.8: a Kustomize object a `namePrefix` or `nameSuffix` renames is listed (`kustomize.renamed`), and a plain `namespace:` is applied to what a kustomization takes in (1.7: a Pinecone index a client opens is a node of its own, `pinecone-index:HOST` (1.6: `--serves` joins an endpoint to the route that serves it (`served-by`), and the keys on the two sides are compared (1.5: a Kustomize base's files are read in the unit of each overlay that takes them in, so their nodes are named by that unit (1.4: an organisation's GitHub Actions secret is one entry, `gh-org-secret:HOST/OWNER:NAME`, not one for each repository (1.3: shell scripts, a workflow's env, Compose files, Dockerfiles and .env files are read; 1.2: a Databricks key a probe listed is named by its workspace)))))))
 # A Pinecone index's host, as Pinecone gives one: `NAME-SUFFIX.svc[.private].REGION.pinecone.io`
@@ -623,7 +623,7 @@ def read_json(path: str, limit: int, what: str) -> object:
         raise ValueError(f"the {what} file nests too deeply to be one keylineage wrote") from None
 
 
-def texts(item: dict, *keys: str) -> bool:
+def texts(item: dict[str, Any], *keys: str) -> bool:
     """Whether each key is in a record's item as text: what a join reads with `item[key]` (the second audit, contracts).
 
     Args:

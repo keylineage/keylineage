@@ -114,6 +114,7 @@ only-include = [
     "ci",
     "examples",
     "pyproject.toml",
+    "scripts/ast_mutation.py",
     "scripts/build_showcase.sh",
     "scripts/gen_cli_docs.py",
     "scripts/homebrew_formula.py",
@@ -127,7 +128,11 @@ only-include = [
 testpaths = ["tests"]
 pythonpath = ["src"]
 # Every core, by default: `-n 0` runs in one process (to use a debugger, or for `-x` to stop at once).
-addopts = ["-n", "auto"]
+# Live container/runner integration tests are opt-in via `-m integration`.
+addopts = ["-n", "auto", "-m", "not integration"]
+markers = [
+    "integration: live integration tests requiring HashiCorp Vault, LocalStack, kind, or a hosted CI runner",
+]
 
 [tool.coverage.run]
 branch = true
@@ -173,10 +178,7 @@ line-ending = "lf"
 [tool.mypy]
 python_version = "3.11"
 files = ["src/keylineage"]
-warn_unused_ignores = true
-warn_redundant_casts = true
-no_implicit_optional = true
-check_untyped_defs = true
+strict = true
 ignore_missing_imports = true
 
 [tool.deptry]

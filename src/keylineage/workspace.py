@@ -82,6 +82,7 @@ import os
 import re
 import tomllib
 from dataclasses import dataclass, field
+from typing import Any
 
 from .model import bounded, open_regular, unshown
 from .rotate import kubectl, kubernetes
@@ -252,7 +253,7 @@ def load(path: str) -> Workspace:
     def one(key: str) -> str:
         return place(key, _text(key, found[key])) if key in found else ""
 
-    def many(key: str, table: dict = found) -> tuple[str, ...]:
+    def many(key: str, table: dict[str, Any] = found) -> tuple[str, ...]:
         values = table.get(key, [])
         if not isinstance(values, list) or len(values) > MAX_ITEMS:
             raise ValueError(f"the workspace's {key} is a list of at most {MAX_ITEMS}")
@@ -331,7 +332,7 @@ def _environments(name: str, tables: object, here: str) -> tuple[Environment, ..
             key: str,
             pattern: str,
             what: str,
-            entry: dict = entry,
+            entry: dict[str, Any] = entry,
             env: str = env,
             label: str = "",
         ) -> tuple[str, ...]:

@@ -303,7 +303,7 @@ def scalar(node: yaml.Node | None) -> str:
     """
     if not isinstance(node, yaml.ScalarNode) or node.tag == _NULL_TAG:
         return ""
-    return node.value
+    return str(node.value)
 
 
 # --- The reader ------------------------------------------------------------------------------

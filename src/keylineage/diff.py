@@ -14,6 +14,7 @@ takes the base in), so a change between them can be a rename; the diff says so f
 from __future__ import annotations
 
 from datetime import date
+from typing import Any
 
 from . import ignore, risk
 from .audit import BROKEN, DEAD, NOT_KNOWN
@@ -54,7 +55,7 @@ MAX_ROWS = 50
 MAX_PLACES = 3
 
 
-def _facts(document: dict) -> set[tuple[str, str, str, str]]:
+def _facts(document: dict[str, Any]) -> set[tuple[str, str, str, str]]:
     return {
         (
             str(e.get("kind", "")),
@@ -70,7 +71,7 @@ def _facts(document: dict) -> set[tuple[str, str, str, str]]:
 Gap = tuple[str, str, str, str]  # kind, node, the name a binding binds, its repository
 
 
-def _gaps(document: dict) -> dict[Gap, str]:
+def _gaps(document: dict[str, Any]) -> dict[Gap, str]:
     return {
         (
             str(g.get("kind", "")),
@@ -97,7 +98,7 @@ def _group(kind: str) -> str:
     return next((name for name, kinds in GROUPS if kind in {entry[0] for entry in kinds}), "other")
 
 
-def diff(old: dict, new: dict) -> str:
+def diff(old: dict[str, Any], new: dict[str, Any]) -> str:
     """The changes from `old` to `new`, as text: one line for each, grouped, most pressing first.
 
     Args:
@@ -157,7 +158,7 @@ def diff(old: dict, new: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def overlay(old: dict, new: dict) -> dict:
+def overlay(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     """Structured diff data between `old` and `new` for the interactive UI diff overlay.
 
     Compares nodes by id, edges by `(kind, src, dst)`, facts by `FACTS`, and findings by
@@ -178,8 +179,8 @@ def overlay(old: dict, new: dict) -> dict:
     removed_node_ids = sorted(old_nodes.keys() - new_nodes.keys())
     removed_nodes = [old_nodes[node_id] for node_id in removed_node_ids]
 
-    def edge_map(document: dict) -> dict[tuple[str, str, str], dict]:
-        found: dict[tuple[str, str, str], dict] = {}
+    def edge_map(document: dict[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
+        found: dict[tuple[str, str, str], dict[str, Any]] = {}
         for edge in document.get("edges", []):
             key = (str(edge.get("kind", "")), str(edge.get("src", "")), str(edge.get("dst", "")))
             found.setdefault(key, edge)
@@ -275,7 +276,11 @@ def _code(text: object) -> str:
 
 
 def _gap_places(
-    document: dict, gap: Gap, limit: int | None = MAX_PLACES, *, exclude_records: bool = False
+    document: dict[str, Any],
+    gap: Gap,
+    limit: int | None = MAX_PLACES,
+    *,
+    exclude_records: bool = False,
 ) -> list[tuple[str, int]]:
     """Where a finding is written as `(file, line)` pairs, a binding's own place first."""
     _kind, node, name, _repository = gap
@@ -304,7 +309,7 @@ def _gap_places(
     return seen if limit is None else seen[:limit]
 
 
-def places(document: dict, gap: Gap, limit: int = MAX_PLACES) -> list[str]:
+def places(document: dict[str, Any], gap: Gap, limit: int = MAX_PLACES) -> list[str]:
     """Where a finding is written: the places of the edges at its node, a binding's own first.
 
     Args:
@@ -319,14 +324,14 @@ def places(document: dict, gap: Gap, limit: int = MAX_PLACES) -> list[str]:
 
 
 def pr_findings(
-    old: dict,
-    new: dict,
+    old: dict[str, Any],
+    new: dict[str, Any],
     kinds: tuple[str, ...] = PR_KINDS,
     base: str = "",
     *,
     ignore_file: ignore.IgnoreFile | None = None,
     as_of: date | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Structured pull-request findings introduced between `old` and `new` for `kinds`.
 
     Args:
@@ -393,8 +398,8 @@ def pr_findings(
 
 
 def comment(
-    old: dict,
-    new: dict,
+    old: dict[str, Any],
+    new: dict[str, Any],
     kinds: tuple[str, ...] = PR_KINDS,
     *,
     ignore_file: ignore.IgnoreFile | None = None,

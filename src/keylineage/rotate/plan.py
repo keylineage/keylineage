@@ -9,6 +9,7 @@ import re
 import shlex
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from ..model import _NOT_SHOWN, MARKER_KEY, bounded
 from . import argv, http, kubectl
@@ -456,7 +457,7 @@ def fitting(texts: Iterable[str]) -> str:
     return next((text for text in found if len(text) <= MAX_FAILS), found[-1])
 
 
-def step_document(step: Step) -> dict:
+def step_document(step: Step) -> dict[str, Any]:
     """Serialize a `Step` (and any `undo` steps) into a JSON-compatible dictionary.
 
     Args:
@@ -638,7 +639,7 @@ class Plan:
         )
         return PLAN_SCHEMA_1_1 if newer else PLAN_SCHEMA
 
-    def _body(self) -> dict:
+    def _body(self) -> dict[str, Any]:
         return {
             MARKER_KEY: "rotation-plan",
             "schema": self.schema,
@@ -658,7 +659,7 @@ class Plan:
         text = json.dumps(self._body(), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         return hashlib.sha256(text.encode("ascii")).hexdigest()
 
-    def document(self) -> dict:
+    def document(self) -> dict[str, Any]:
         """Return the complete `rotation-plan` JSON document including `hash`.
 
         Returns:

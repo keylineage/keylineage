@@ -29,6 +29,7 @@ import os
 import re
 from collections.abc import Callable
 from datetime import datetime
+from typing import Any
 
 from .aws_probe import when
 from .model import MARKER_KEY, bounded, read_json, texts
@@ -80,7 +81,7 @@ def probe_gcp(
     now: Callable[[], datetime],
     sleep: Callable[[float], None],
     pause_seconds: float = DEFAULT_PAUSE_SECONDS,
-) -> dict:
+) -> dict[str, Any]:
     """Ask one project what secrets it holds, and give the record of what it answered.
 
     Args:
@@ -105,7 +106,7 @@ def probe_gcp(
     bad = [where for where in locations if not GCP_LOCATION.fullmatch(where)]
     if bad:
         raise ValueError(f"{bounded(bad[0])!r} is not a location")
-    document: dict = {
+    document: dict[str, Any] = {
         MARKER_KEY: "probe",
         "schema": PROBE_SCHEMA,
         "kind": KIND,
@@ -118,7 +119,7 @@ def probe_gcp(
         "problems": [],
     }
 
-    def finish() -> dict:
+    def finish() -> dict[str, Any]:
         document["finished_at"] = _stamp(now())
         document["complete"] = not document["problems"]
         return document
@@ -165,7 +166,7 @@ def probe_gcp(
         )
 
     for location in ["", *dict.fromkeys(locations)]:
-        record: dict = {
+        record: dict[str, Any] = {
             "location": location,
             "outcome": "not-asked",
             "said": "",
@@ -249,7 +250,7 @@ def probe_gcp(
     return finish()
 
 
-def summary(document: dict) -> str:
+def summary(document: dict[str, Any]) -> str:
     """Format a human-readable summary of a GCP Secret Manager probe document.
 
     Args:
@@ -271,7 +272,7 @@ def summary(document: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def load(path: str) -> dict:
+def load(path: str) -> dict[str, Any]:
     """A probe document read back and checked for shape. Its file name goes with it, as its evidence.
 
     Args:

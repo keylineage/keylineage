@@ -12,6 +12,7 @@ import tomllib
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
+from typing import Any
 
 LANGUAGES = frozenset({"python", "javascript", "go", "java", "rust", "cpp"})
 KINDS = frozenset({"client-ctor", "connect-call", "http-client", "stdlib-net"})
@@ -59,14 +60,14 @@ class Sink:
     direct_client: bool = False
 
 
-def _non_empty_str(entry: dict, field: str) -> str:
+def _non_empty_str(entry: dict[str, Any], field: str) -> str:
     value = entry.get(field)
     if not isinstance(value, str) or not value:
         raise ValueError(f"sink entry missing non-empty string field {field!r}")
     return value
 
 
-def _str_tuple(entry: dict, field: str) -> tuple[str, ...]:
+def _str_tuple(entry: dict[str, Any], field: str) -> tuple[str, ...]:
     value = entry.get(field, [])
     if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
         raise ValueError(f"sink field {field!r} must be a list of non-empty strings")
@@ -75,7 +76,7 @@ def _str_tuple(entry: dict, field: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _pos_tuple(entry: dict) -> tuple[int, ...]:
+def _pos_tuple(entry: dict[str, Any]) -> tuple[int, ...]:
     value = entry.get("credential_positions", [])
     if not isinstance(value, list) or not all(
         isinstance(item, int) and not isinstance(item, bool) and item >= 0 for item in value
@@ -86,7 +87,7 @@ def _pos_tuple(entry: dict) -> tuple[int, ...]:
     return tuple(value)
 
 
-def _defaults_tuple(entry: dict) -> tuple[DefaultEnv, ...]:
+def _defaults_tuple(entry: dict[str, Any]) -> tuple[DefaultEnv, ...]:
     value = entry.get("defaults", [])
     if not isinstance(value, list):
         raise ValueError("sink field 'defaults' must be a list of tables")

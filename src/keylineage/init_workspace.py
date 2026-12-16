@@ -15,6 +15,7 @@ import re
 import tomllib
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from . import github_probe, ignore, probes, rendered, suggest
 from .model import MARKER_KEY, bounded, open_regular, open_to_write, unshown
@@ -380,7 +381,7 @@ def _discover_keylineage_files(
     return sorted(found_probes), found_copies, found_same_key, found_ignore
 
 
-def recommend_probes(document: dict) -> tuple[str, ...]:
+def recommend_probes(document: dict[str, Any]) -> tuple[str, ...]:
     """Return copyable `keylineage probe` commands for unprobed stores referenced in `document`.
 
     Args:

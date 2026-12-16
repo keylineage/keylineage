@@ -103,6 +103,20 @@ tools. It automatically discovers:
 - Inferred `deploys` and `serves` statements from `suggest` (disable with `--no-suggestions`), plus
   copyable `keylineage probe` commands for unprobed stores referenced in the tree.
 
+### Versioned JSON Schemas (`keylineage schema`)
+
+`keylineage` bundles Draft 2020-12 JSON Schemas for all versioned JSON and TOML artifacts (`graph`,
+`audit`, `pr-check`, `rotation-plan`, `workspace`, and `ignore`) and validates them locally with zero
+external dependencies:
+
+```sh
+keylineage schema list                             # list bundled schemas and canonical $ids
+keylineage schema show graph --out graph.schema.json
+keylineage schema validate workspace keylineage.toml
+keylineage schema validate ignore .keylineage-ignore.toml
+keylineage schema validate audit audit.json
+```
+
 ### Several roots
 
 A `[[roots]]` table reads several directories as one tree. Use it when a local checkout should sit

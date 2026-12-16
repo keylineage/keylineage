@@ -18,6 +18,7 @@ import sys
 import time
 from collections.abc import Iterator, Sequence
 from datetime import UTC, date, datetime
+from typing import Any
 
 from . import (
     __version__,
@@ -52,6 +53,7 @@ from . import copies as copies_module
 from . import ignore as ignore_module
 from . import probe as probe_module
 from . import risk as risk_module
+from . import schemas as schemas_module
 from .audit import audit, structured
 from .diagram import markdown
 from .diff import PR_KINDS, diff
@@ -175,7 +177,7 @@ MAKING = {
 }
 
 
-def _load_graph(path: str, *, allow_projected: bool = True) -> dict:
+def _load_graph(path: str, *, allow_projected: bool = True) -> dict[str, Any]:
     document = read_json(path, MAX_GRAPH_BYTES, "graph")
     # A probe record, an inventory or a plan is a keylineage document too, and none of them is a graph.
     if not isinstance(document, dict) or document.get(MARKER_KEY) != "graph":
@@ -192,7 +194,7 @@ def _load_graph(path: str, *, allow_projected: bool = True) -> dict:
             f"the graph file has schema {document.get('schema')!r}; this build reads {SCHEMA}"
         )
 
-    def records(key: str, text_fields: tuple[str, ...]) -> list:
+    def records(key: str, text_fields: tuple[str, ...]) -> list[Any]:
         found = document.get(key, [])
         if not isinstance(found, list) or not all(
             isinstance(item, dict)
@@ -958,7 +960,7 @@ def _aws_place(profile: str, run_tool: probe_module.Runner, services: tuple[str,
     )
 
 
-def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict, str]:
+def _ask(args: argparse.Namespace, run_tool: probe_module.Runner) -> tuple[dict[str, Any], str]:
     """The record of the probe asked for, and its summary as text."""
 
     def now() -> datetime:
@@ -1102,12 +1104,12 @@ def _deploys(stated: Sequence[str]) -> list[tuple[str, str]]:
     return pairs
 
 
-def _inputs(source: str, args: argparse.Namespace) -> tuple[str | tuple[Root, ...], dict]:
+def _inputs(source: str, args: argparse.Namespace) -> tuple[str | tuple[Root, ...], dict[str, Any]]:
     """The tree to read and the inputs of its scan: a workspace file's with the flags beside it, or the flags alone.
 
     The tree is a directory, or a workspace's several roots.
     """
-    given: dict = {key: list(getattr(args, key, [])) for key in workspace.LISTS} | {
+    given: dict[str, Any] = {key: list(getattr(args, key, [])) for key in workspace.LISTS} | {
         key: getattr(args, key, "") for key in ("avp_backend", "copies", "same_key")
     }
     if not workspace.is_workspace(source):
@@ -1130,15 +1132,18 @@ def _inputs(source: str, args: argparse.Namespace) -> tuple[str | tuple[Root, ..
 
 def _scan(
     source: str, args: argparse.Namespace, progress: Progress
-) -> tuple[dict, list[rendered.Render]]:
+) -> tuple[dict[str, Any], list[rendered.Render]]:
     """Read a tree, or a workspace's, with every input the command was given; and the renders read with it."""
     root, given = _inputs(source, args)
     return _read_tree(root, given, args, progress)
 
 
 def _read_tree(
-    root: str | tuple[Root, ...], given: dict, args: argparse.Namespace, progress: Progress
-) -> tuple[dict, list[rendered.Render]]:
+    root: str | tuple[Root, ...],
+    given: dict[str, Any],
+    args: argparse.Namespace,
+    progress: Progress,
+) -> tuple[dict[str, Any], list[rendered.Render]]:
     """Read the tree the inputs name, with every input beside them; and the renders read with it.
 
     A command that has read the inputs already, so that it may add to them, takes this rather than `_scan`.
@@ -1207,17 +1212,17 @@ def _probe_for(stated: Sequence[str], given: Sequence[str]) -> list[tuple[str, i
     return pairs
 
 
-def _copies(path: str) -> dict | None:
+def _copies(path: str) -> dict[str, Any] | None:
     """The statement of copies a command was given, read and checked; None when it was given none."""
     return copies_module.load(path) if path else None
 
 
-def _same_key(path: str) -> dict | None:
+def _same_key(path: str) -> dict[str, Any] | None:
     """The statement of reads a command was given, read and checked; None when it was given none."""
     return samekey.load(path) if path else None
 
 
-def _who_uses(document: dict, entries: Sequence[str]) -> list[str]:
+def _who_uses(document: dict[str, Any], entries: Sequence[str]) -> list[str]:
     """What a graph says of who uses each entry a plan touches, to print over the plan's hash. No part of the plan."""
     lines: list[str] = []
     known = set(whouses.entries(document))
@@ -1376,7 +1381,7 @@ def _environments(args: argparse.Namespace) -> list[tuple[workspace.Environment,
     return plans
 
 
-def _graphs(args: argparse.Namespace, plans: list, declared: Sequence[str]) -> dict[str, str]:
+def _graphs(args: argparse.Namespace, plans: list[Any], declared: Sequence[str]) -> dict[str, str]:
     """The graph each plan is found in, by its environment's name: "" for a plan of none, or for every one.
 
     One scan reads one render of a chart, so the environments of a chart are found each in a graph of
@@ -1453,7 +1458,7 @@ def _kubernetes_sync(args: argparse.Namespace) -> int:
         for env in declared
     }
     graphs = _graphs(args, plans, list(scopes))
-    loaded: dict[str, dict] = {}
+    loaded: dict[str, dict[str, Any]] = {}
     made: list[tuple[str, rotate_plan.Plan, list[str], workspace.Environment | None, str]] = []
     chain: list[tuple[workspace.Environment | None, str]] = [*plans] or [(None, args.namespace)]
     # Each namespace of an environment with nothing of the credential in it, and what it lists.
@@ -1724,7 +1729,7 @@ def _narrowed(
     plans: list[tuple[workspace.Environment, str]],
     scopes: dict[str, kubernetes.Scope],
     graphs: dict[str, str],
-    loaded: dict[str, dict],
+    loaded: dict[str, dict[str, Any]],
 ) -> None:
     """Say each namespace `--namespace` leaves out of a chain that holds anything of the credential, and what."""
     for env in dict.fromkeys(env for env, _ in plans):
@@ -2025,7 +2030,7 @@ def _as_interrupt() -> Iterator[None]:
             signal.signal(number, handler)
 
 
-def _view(args: argparse.Namespace, document: dict) -> str | None:
+def _view(args: argparse.Namespace, document: dict[str, Any]) -> str | None:
     """What a command makes of a graph, as text; None when `explain` finds no such node."""
     if args.command == "audit":
         min_risk = risk_module.validate_tier(getattr(args, "min_risk", ""))
@@ -2121,7 +2126,9 @@ def _view(args: argparse.Namespace, document: dict) -> str | None:
     return explain(document, args.name)
 
 
-def _add_evidence_parser(subparsers: argparse._SubParsersAction, help_text: str) -> None:
+def _add_evidence_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser], help_text: str
+) -> None:
     """Attach the shared `evidence` subcommand parser to `rotate` and `clean`."""
     ev_parser = subparsers.add_parser("evidence", help=help_text)
     ev_parser.add_argument(
@@ -3444,7 +3451,58 @@ def build_parser() -> argparse.ArgumentParser:
         "export structured JSON, CSV, or OpenTelemetry compliance evidence from rotation plans and logs",
     )
 
+    schema_parser = commands.add_parser(
+        "schema", help="inspect and validate versioned JSON Schemas for keylineage documents"
+    )
+    schema_commands = schema_parser.add_subparsers(dest="schema_command", required=True)
+    schema_commands.add_parser("list", help="list all bundled versioned JSON Schemas")
+    schema_show = schema_commands.add_parser(
+        "show", help="print a bundled Draft 2020-12 JSON Schema"
+    )
+    schema_show.add_argument(
+        "name",
+        choices=tuple(schemas_module.SCHEMAS),
+        help="schema name to print",
+    )
+    schema_show.add_argument(
+        "--out",
+        default="",
+        metavar="FILE",
+        help="write the schema JSON to FILE instead of printing it",
+    )
+    schema_validate = schema_commands.add_parser(
+        "validate", help="validate a JSON or TOML file against a bundled keylineage schema"
+    )
+    schema_validate.add_argument(
+        "name",
+        choices=tuple(schemas_module.SCHEMAS),
+        help="schema name to validate against",
+    )
+    schema_validate.add_argument("file", help="path to the JSON or TOML file to validate")
+
     return parser
+
+
+def _schema(args: argparse.Namespace) -> int:
+    if args.schema_command == "list":
+        for info in schemas_module.list_schemas():
+            sys.stdout.write(f"{info.name:<15} v{info.version:<6} {info.schema_id}\n")
+        return 0
+    if args.schema_command == "show":
+        text = schemas_module.schema_json(args.name)
+        if args.out:
+            with open_to_write(args.out) as handle:
+                handle.write(text)
+        else:
+            sys.stdout.write(text)
+        return 0
+    errors = schemas_module.validate_file(args.name, args.file)
+    if errors:
+        for err in errors:
+            sys.stderr.write(f"keylineage: {args.file}: {err}\n")
+        return 1
+    sys.stdout.write(f"{args.file}: valid ({args.name})\n")
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -3483,6 +3541,8 @@ def _main(argv: Sequence[str] | None) -> int:
             return _repos(args)
         if args.command == "init":
             return _init(args)
+        if args.command == "schema":
+            return _schema(args)
         if args.command == "scan":
             with Progress(sys.stderr) as progress:
                 document, renders = _scan(args.root, args, progress)

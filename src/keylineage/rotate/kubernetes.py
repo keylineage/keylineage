@@ -69,6 +69,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
+from typing import Any
 
 from ..model import NOT_WRITTEN, bounded
 from ..readers.k8s import READER_RENAMED as RENAMED
@@ -426,7 +427,7 @@ def _remote(entry: str) -> tuple[str, str]:
     return (found[1].strip("/"), found[2] or "") if found else ("", "")
 
 
-def _may_copy(attrs: dict, copies: set[str]) -> bool:
+def _may_copy(attrs: dict[str, Any], copies: set[str]) -> bool:
     """Whether a remote key whose store the scan did not find has the key, and field, of a copy of the credential."""
     key, field = str(attrs.get("key", "")).strip("/"), str(attrs.get("property", ""))
     for copy_key, copy_field in map(_remote, copies):
@@ -438,7 +439,7 @@ def _may_copy(attrs: dict, copies: set[str]) -> bool:
     return False
 
 
-def _named(edge: dict) -> list[str]:
+def _named(edge: dict[str, Any]) -> list[str]:
     """The ExternalSecrets an edge says fill its Secret key, comma-separated in the graph.
 
     An ExternalSecret whose own name a template writes is no name a plan may use: it is left out.
@@ -447,13 +448,13 @@ def _named(edge: dict) -> list[str]:
     return [bounded(name) for name in written.split(",") if name and name != TEMPLATED]
 
 
-def _unnamed(edge: dict) -> bool:
+def _unnamed(edge: dict[str, Any]) -> bool:
     """Whether an edge names an ExternalSecret a template writes: the object is there, but a plan may not name it."""
     written = str((edge.get("attrs") or {}).get("external_secret", ""))
     return TEMPLATED in written.split(",")
 
 
-def _where(edge: dict) -> str:
+def _where(edge: dict[str, Any]) -> str:
     evidence = edge.get("evidence") or [{}]
     return bounded(f"{evidence[0].get('file', '?')}:{evidence[0].get('line', '?')}")
 
@@ -530,7 +531,7 @@ class Scope:
         }
 
 
-def overlapping(document: dict, scopes: Sequence[Scope]) -> str:
+def overlapping(document: dict[str, Any], scopes: Sequence[Scope]) -> str:
     """Why two environments take in one object, when they may not both; else "".
 
     Two environments that deploy one folder to two clusters (an overlay, or plain `shared/` manifests)
@@ -601,7 +602,8 @@ def overlapping(document: dict, scopes: Sequence[Scope]) -> str:
 
 
 def _recorded(
-    document: dict, objects: Sequence[tuple[dict, dict, str, list[str]]]
+    document: dict[str, Any],
+    objects: Sequence[tuple[dict[str, Any], dict[str, Any], str, list[str]]],
 ) -> tuple[_Kustomized, dict[str, list[str]]]:
     """What the scan recorded of the kustomizations, and each unit objects were read in, with their files."""
     recorded = document.get("kustomizations")
@@ -626,7 +628,7 @@ def _recorded(
     return _Kustomized(folders, takes_in, taken_by), read
 
 
-def folds(document: dict, scope: Scope, others: Sequence[Scope]) -> list[str]:
+def folds(document: dict[str, Any], scope: Scope, others: Sequence[Scope]) -> list[str]:
     """Each kustomization a glob this environment names with another is taken as a base of, each on a line.
 
     The tree cannot say whether a base is deployed on its own too, nor tell `deploy/base` under
@@ -912,7 +914,9 @@ def _unread_kustomizations(every: set[str], recorded: set[str]) -> set[str]:
     return {folder for folder in recorded if folder not in every and folder not in holding}
 
 
-def _objects(document: dict, nodes: dict[str, dict]) -> list[tuple[dict, dict, str, list[str]]]:
+def _objects(
+    document: dict[str, Any], nodes: dict[str, dict[str, Any]]
+) -> list[tuple[dict[str, Any], dict[str, Any], str, list[str]]]:
     """Each edge that is an object a plan takes (an ExternalSecret's, a workload's): its source, unit and files."""
     found = []
     for edge in document.get("edges", []):
@@ -925,14 +929,14 @@ def _objects(document: dict, nodes: dict[str, dict]) -> list[tuple[dict, dict, s
     return found
 
 
-def _what(edge: dict, source: dict) -> str:
+def _what(edge: dict[str, Any], source: dict[str, Any]) -> str:
     """The object an edge is, as a plan names it."""
     if edge.get("kind") == "synced-from":
         return f"the ExternalSecret {_names(_named(edge))}"
     return f"the {bounded(source.get('workload_kind', ''))} {bounded(source.get('name', ''))}"
 
 
-def shared(document: dict, scope: Scope, others: Sequence[Scope]) -> list[str]:
+def shared(document: dict[str, Any], scope: Scope, others: Sequence[Scope]) -> list[str]:
     """The objects this environment's plan takes that another environment's takes in too, each on a line.
 
     Args:
@@ -963,8 +967,8 @@ def shared(document: dict, scope: Scope, others: Sequence[Scope]) -> list[str]:
 
 
 def _scoped(
-    document: dict, scope: Scope, others: Sequence[Scope]
-) -> tuple[dict, dict, dict[int, str], int]:
+    document: dict[str, Any], scope: Scope, others: Sequence[Scope]
+) -> tuple[dict[str, Any], dict[str, Any], dict[int, str], int]:
     """The graph as one plan sees it; as it sees it with what it may not plan added; why each may not; and a count.
 
     An object of another environment is left out: it is another cluster's. So is what the scan could
@@ -972,8 +976,8 @@ def _scoped(
     file in, or by the file alone when it shows nothing of it; those are counted.
     """
     nodes = {str(node.get("id", "")): node.get("attrs") or {} for node in document.get("nodes", [])}
-    common: list[dict] = []
-    mine: list[dict] = []
+    common: list[dict[str, Any]] = []
+    mine: list[dict[str, Any]] = []
     listed: dict[int, str] = {}
     unplaced = UNPLACED.format(name=scope.name)
     nowhere = NOWHERE
@@ -1005,7 +1009,7 @@ def _scoped(
                 for found in edge.get("evidence", []):
                     read_in[str(found.get("file", ""))].add(str(nodes.get(end, {}).get("unit", "")))
 
-    def anothers(entry: dict) -> bool:
+    def anothers(entry: dict[str, Any]) -> bool:
         file = str(entry.get("file", ""))
         units = read_in.get(file) or {""}
         return not any(scope.takes(unit, [file]) for unit in units) and any(
@@ -1027,7 +1031,7 @@ def _scoped(
 
 
 def from_graph(
-    document: dict,
+    document: dict[str, Any],
     label: str,
     namespace: str,
     scope: Scope | None = None,
@@ -1089,7 +1093,7 @@ def from_graph(
         _found(
             seen | {"edges": theirs}, label, namespace, None, scope.name, 0, covered, held, apart
         )
-    chosen: list[dict] = []
+    chosen: list[dict[str, Any]] = []
     _, _, not_handled = _found(
         seen, label, namespace, chosen, scope.name, elsewhere, covered, None, apart
     )
@@ -1162,10 +1166,10 @@ def _count(number: int, one: str, many: str) -> str:
 
 
 def _found(
-    document: dict,
+    document: dict[str, Any],
     label: str,
     namespace: str,
-    chosen: list[dict] | None = None,
+    chosen: list[dict[str, Any]] | None = None,
     env: str = "",
     elsewhere_count: int = 0,
     covered: Sequence[str] = (),
@@ -1208,7 +1212,7 @@ def _found(
             entry == f or entry.startswith(f"{f}#") or f.startswith(f"{entry}#") for f in forms
         )
 
-    def place(attrs: dict, node: str = "") -> tuple[str, str, str]:
+    def place(attrs: dict[str, Any], node: str = "") -> tuple[str, str, str]:
         # A graph may be edited by hand: what it names is shown in the plan, so it is made one plain line.
         written = bounded(str(attrs.get("namespace", "")))
         return (
@@ -1387,7 +1391,7 @@ def _found(
     )
 
 
-def _namespaces(document: dict) -> dict[str, set[str]]:
+def _namespaces(document: dict[str, Any]) -> dict[str, set[str]]:
     """The namespaces each file's Kubernetes objects are in, as the graph shows them: none for a file it shows nothing of."""
     nodes = {str(node.get("id", "")): node.get("attrs") or {} for node in document.get("nodes", [])}
     found: dict[str, set[str]] = defaultdict(set)
@@ -1403,7 +1407,7 @@ def _namespaces(document: dict) -> dict[str, set[str]]:
 
 
 def _unread(
-    document: dict,
+    document: dict[str, Any],
     secrets: set[tuple[str, str, str]],
     place: Callable[..., tuple[str, str, str]],
     namespace: str,

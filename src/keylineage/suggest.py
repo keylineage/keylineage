@@ -34,6 +34,7 @@ import re
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import yaml
 
@@ -91,7 +92,7 @@ def image_name(ref: str) -> str:
     return ref
 
 
-def suggest(root: str | Sequence[Root], exclude: Sequence[str] = ()) -> dict:
+def suggest(root: str | Sequence[Root], exclude: Sequence[str] = ()) -> dict[str, Any]:
     """The statements the tree suggests, each with the lines it rests on; applied to nothing.
 
     Args:
@@ -252,7 +253,7 @@ def _workflow_steps(document: yaml.Node) -> list[yaml.Node]:
     ]
 
 
-def _statements(found: _Found) -> dict:
+def _statements(found: _Found) -> dict[str, Any]:
     deploys: dict[tuple[str, str], list[str]] = defaultdict(list)
     for image, directory, run_in, line, where, _ in found.run:
         running = where.split("\0", 1)[0]
@@ -292,7 +293,7 @@ def _statements(found: _Found) -> dict:
     }
 
 
-def text(document: dict) -> str:
+def text(document: dict[str, Any]) -> str:
     """The suggestions as lines to read, each with what it rests on.
 
     Args:
@@ -315,7 +316,7 @@ def text(document: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def to_json(document: dict) -> str:
+def to_json(document: dict[str, Any]) -> str:
     """The suggestions as canonical JSON.
 
     Args:

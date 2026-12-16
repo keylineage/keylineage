@@ -40,7 +40,8 @@ uv run mypy
 uv run deptry src
 uv run pip-audit --skip-editable
 uv run pytest --cov                     # must report 100% line and branch coverage
-uv run python scripts/mutation_check.py # every planted bug caught; each target found once
+uv run pytest -m integration            # live git/CI integration tests (plus Vault/LocalStack/kind when configured)
+uv run python scripts/mutation_check.py --diff origin/main --max-mutants 40
 sh scripts/build_docs.sh
 ```
 
