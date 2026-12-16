@@ -643,25 +643,30 @@ def _naming_policy(path: str | None) -> naming.Policy:
     return policy
 
 
+def _workspace_not_taken(path: str) -> ValueError:
+    """The refusal of a workspace file by `naming plan`, `purgeable` and `apply`.
+
+    The three name the files of one repository: a plan's edits, what may be purged, and where they
+    are applied. A workspace names a tree to read, of one root or several, and is not taken in its place.
+    """
+    return ValueError(
+        f"{bounded(path)} is a workspace file, which is not taken here: give the directory of one repository"
+    )
+
+
 def _naming(args: argparse.Namespace) -> int:
     """Check naming compliance, build a deterministic rename plan, or apply an approved plan."""
     if args.naming_command == "check":
+        tree = os.path.isdir(args.source) or workspace.is_workspace(args.source)
         with Progress(sys.stderr) as progress:
-            if os.path.isdir(args.source):
+            if tree:
                 policy = _naming_policy(args.policy)
-                loaded = [probes.load(path) for path in args.probe]
-                document = scan(
-                    args.source,
-                    args.exclude,
-                    loaded,
-                    args.avp_backend,
-                    _deploys(args.deploys),
-                    _copies(args.copies),
-                    (*policy.non_secrets, *args.non_secret),
-                    progress=progress,
-                )
+                root, given = _inputs(args.source, args)
+                # `[naming].non_secrets` names configuration its keys never hold: the scan is told too.
+                given["non_secret"] += [*policy.non_secrets]
+                document, _ = _read_tree(root, given, args, progress)
                 progress.stage("checking names")
-                words = naming.collect_repo_words(args.source, args.exclude)
+                words = naming.collect_repo_words(root, given["exclude"])
             else:
                 if args.probe or args.avp_backend or args.deploys or args.copies or args.non_secret:
                     raise ValueError(ALREADY_MADE)
@@ -680,6 +685,8 @@ def _naming(args: argparse.Namespace) -> int:
         )
         return 0
     if args.naming_command == "purgeable":
+        if workspace.is_workspace(args.root):
+            raise _workspace_not_taken(args.root)
         if not os.path.isdir(args.root):
             raise ValueError(f"{args.root} is not a directory")
         policy = _naming_policy(args.policy)
@@ -709,6 +716,8 @@ def _naming(args: argparse.Namespace) -> int:
         )
         return 0
     if args.naming_command == "plan":
+        if workspace.is_workspace(args.root):
+            raise _workspace_not_taken(args.root)
         if not os.path.isdir(args.root):
             raise ValueError(f"{args.root} is not a directory")
         if args.end_state:
@@ -813,6 +822,8 @@ def _naming(args: argparse.Namespace) -> int:
                 handle.write(naming.plan_to_json(plan))
         sys.stdout.write(naming.render_plan(args.root, plan, args.out or "rename-plan.json"))
         return 0
+    if workspace.is_workspace(args.root):
+        raise _workspace_not_taken(args.root)
     plan = naming.load_plan(args.plan)
     loaded = [probes.load(path) for path in args.probe]
     with Progress(sys.stderr) as progress:
@@ -1124,6 +1135,19 @@ def _scan(
 ) -> tuple[dict[str, Any], list[rendered.Render]]:
     """Read a tree, or a workspace's, with every input the command was given; and the renders read with it."""
     root, given = _inputs(source, args)
+    return _read_tree(root, given, args, progress)
+
+
+def _read_tree(
+    root: str | tuple[Root, ...],
+    given: dict[str, Any],
+    args: argparse.Namespace,
+    progress: Progress,
+) -> tuple[dict[str, Any], list[rendered.Render]]:
+    """Read the tree the inputs name, with every input beside them; and the renders read with it.
+
+    A command that has read the inputs already, so that it may add to them, takes this rather than `_scan`.
+    """
     for path in [root] if isinstance(root, str) else [item.path for item in root]:
         if not os.path.isdir(path):
             raise ValueError(f"{path} is not a directory")
@@ -2723,7 +2747,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="check env-var names against a naming policy (or the default); changes nothing",
     )
     naming_check.add_argument(
-        "source", help="a directory to scan, or a graph saved by `scan --json`"
+        "source",
+        help="a directory to read, a graph written by `scan --json`, or a workspace file (.toml)",
     )
     naming_check.add_argument(
         "--policy",

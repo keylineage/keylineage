@@ -18,6 +18,7 @@ from ..providers import vendor_product_key
 from ..readers.python import KEY_HEADERS
 from ..readers.shell import SHELL_OWN
 from ..walk import (
+    Root,
     is_go,
     is_java,
     is_javascript,
@@ -27,6 +28,7 @@ from ..walk import (
     read_text,
     repository_of,
     walk,
+    walk_roots,
 )
 from .policy import (
     _CAMEL_A,
@@ -81,17 +83,25 @@ SECRET_STORES = frozenset(
 )
 
 
-def collect_repo_words(root: str, exclude: Sequence[str] = ()) -> dict[str, set[str]]:
+def collect_repo_words(
+    root: str | Sequence[Root], exclude: Sequence[str] = ()
+) -> dict[str, set[str]]:
     """Collect casefolded identifier words from source files per repository (matching `scan.py`).
 
     Args:
-        root: The tree to read.
+        root: The tree to read, or several roots read as one tree, each under its `as`, as `scan`
+            reads a workspace's (`walk.Root`): the words are named as the graph names repositories.
         exclude: Path globs to leave out.
 
     Returns:
         The casefolded identifier words of each repository's source files.
     """
-    files, _, repositories = walk(root, exclude)
+    if isinstance(root, str):
+        files, _, repositories = walk(root, exclude)
+        places = {rel: (root, rel) for rel in files}
+    else:
+        files, _, repositories, where = walk_roots(list(root), exclude)
+        places = where
     words: dict[str, set[str]] = {}
     for rel in files:
         if not (
@@ -103,7 +113,8 @@ def collect_repo_words(root: str, exclude: Sequence[str] = ()) -> dict[str, set[
             or is_shell(rel)
         ):
             continue
-        text = read_text(root, rel)
+        base, inner = places[rel]
+        text = read_text(base, rel, inner)
         if not isinstance(text, str):
             continue
         repo = repository_of(rel, repositories)

@@ -615,6 +615,10 @@ def read_json(path: str, limit: int, what: str) -> object:
         raise ValueError(f"the {what} file is too large")
     try:
         return json.loads(data)
+    except json.JSONDecodeError as err:
+        raise ValueError(
+            f"{bounded(os.path.basename(path))} is not JSON: {bounded(str(err))}"
+        ) from None
     except RecursionError:
         raise ValueError(f"the {what} file nests too deeply to be one keylineage wrote") from None
 

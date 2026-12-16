@@ -9,10 +9,11 @@ from pathlib import Path
 from conftest import write_tree
 from test_ui import everything_in
 
-from keylineage import providers, sinks
+from keylineage import link, providers, sinks
 from keylineage.audit import audit
 from keylineage.diff import comment as pr_comment
 from keylineage.diff import diff
+from keylineage.model import Evidence
 from keylineage.naming.apply import apply_plan
 from keylineage.naming.check import evaluate
 from keylineage.naming.plan import build_plan
@@ -20,7 +21,13 @@ from keylineage.naming.policy import load_policy_bytes
 from keylineage.readers import rust
 from keylineage.scan import scan, to_json
 from keylineage.ui import page, rotations
-from keylineage.walk import MAX_GITIGNORE_RULES, Root, gitignored_dotenvs, walk_roots
+from keylineage.walk import (
+    MAX_GITIGNORE_PATTERN,
+    MAX_GITIGNORE_RULES,
+    Root,
+    gitignored_dotenvs,
+    walk_roots,
+)
 
 # --- Phase 1: Catalog hygiene & API -----------------------------------------------------------------
 
@@ -61,10 +68,20 @@ def test_reviewed_catalog_provider_slugs_and_vendor_product_key_filtering():
     rule_entry_name = next(name for name, e in cat.items() if e.status == "rule")
     assert providers.vendor_product_key(rule_entry_name) is None
 
-    # package_tokens extracts meaningful package names without stop words.
+    # package_tokens extracts meaningful package names without stop words, including scoped/module paths.
     openai_tokens = providers.package_tokens(providers.vendor_product_key("OPENAI_API_KEY"))
     assert "openai" in openai_tokens
     assert "sdk" not in openai_tokens and "api" not in openai_tokens
+    scoped_tokens = providers.package_tokens(
+        providers.Entry(
+            "openai",
+            "key",
+            "reviewed",
+            ("@openai/sdk", "go:github.com/sashabaranov/go-openai", "ai", "sdk"),
+        )
+    )
+    assert {"openai", "sashabaranov"} <= scoped_tokens
+    assert "ai" not in scoped_tokens and "sdk" not in scoped_tokens
 
 
 def test_rust_defaults_match_sinks_toml():
@@ -328,6 +345,115 @@ def test_gitignore_rule_count_cap_fails_closed(tmp_path: Path):
     )
     files, _, repos, where = walk_roots([Root(root)])
     assert gitignored_dotenvs(files, where, repos) == frozenset()
+
+
+def test_gitignore_parser_and_walk_edge_cases(tmp_path: Path):
+    # Trailing spaces (unescaped stripped, backslash-escaped preserved, double-backslash stripped),
+    # escaped leading #/!, degenerate patterns (`!`, `/`, `//`, over-length), binary .gitignore,
+    # and defensive absolute-path termination in `_ancestors`.
+    root = write_tree(
+        tmp_path / "edge",
+        {
+            ".gitignore": (
+                ".env   \n"
+                "sp\\ \n"
+                ".env.bs\\\\ \n"
+                "\\#.env\n"
+                "\\!.env\n"
+                "!\n"
+                f"{'a' * (MAX_GITIGNORE_PATTERN + 1)}\n"
+                "/\n"
+                "//\n"
+            ),
+            ".env": "K=1\n",
+            "sp /.env": "K=1\n",
+            ".env.bs\\": "K=1\n",
+            "#.env": "K=1\n",
+            "!.env": "K=1\n",
+        },
+    )
+    files, _, repos, where = walk_roots([Root(root)])
+    ignored = gitignored_dotenvs(files, where, repos)
+    assert ".env" in ignored
+    assert "sp /.env" in ignored
+
+    # Binary / non-UTF-8 `.gitignore` is skipped cleanly when `read_text` returns a `Note`.
+    bin_root = write_tree(tmp_path / "binary_gi", {".env": "K=1\n"})
+    (Path(bin_root) / ".gitignore").write_bytes(b"\x00\x80\x81.env\n")
+    bin_files, _, bin_repos, bin_where = walk_roots([Root(bin_root)])
+    assert gitignored_dotenvs(bin_files, bin_where, bin_repos) == frozenset()
+
+    # Absolute POSIX paths passed directly to `gitignored_dotenvs` terminate cleanly at `/`.
+    abs_root = write_tree(tmp_path / "abs_gi", {".gitignore": ".env\n", ".env": "K=1\n"})
+    assert (
+        gitignored_dotenvs(
+            ["/.gitignore", "/.env"],
+            {"/.gitignore": (str(abs_root), ".gitignore")},
+        )
+        == frozenset()
+    )
+
+
+def test_gitignored_non_literal_audit_and_local_signal_edge_cases(tmp_path: Path):
+    # 1. Gitignored `.env` with a non-literal `set-in` (`how="empty"`) renders `(gitignored)` in audit.
+    gi_empty_root = write_tree(
+        tmp_path / "gi_empty",
+        {
+            ".gitignore": ".env\n",
+            ".env": "OPENAI_API_KEY=\n",
+            "app.py": 'import os\nos.environ["OPENAI_API_KEY"]\n',
+        },
+    )
+    gi_empty_doc = scan(gi_empty_root)
+    assert "empty in (gitignored) .env:1" in audit(gi_empty_doc)
+
+    # 2. CommonJS `require("dotenv/config")` records a local loader; non-dotenv `source` does not.
+    cjs_root = write_tree(
+        tmp_path / "cjs_and_shell",
+        {
+            "app.js": 'require("dotenv/config");\nconst k = process.env.OPENAI_API_KEY;\n',
+            "run.sh": "source ./helpers.sh\n. /etc/profile\n",
+        },
+    )
+    cjs_gap = next(g for g in scan(cjs_root)["gaps"] if g["node"] == "env:.:OPENAI_API_KEY")
+    assert cjs_gap["local_signals"] == ["dotenv/config in app.js:1"]
+
+    # 3. Case-insensitive (`case_any=True`) read joins developer-shell signals from `.mcp.json`.
+    case_root = write_tree(
+        tmp_path / "case_shell",
+        {
+            "settings.py": (
+                "from pydantic_settings import BaseSettings\n"
+                "class S(BaseSettings):\n"
+                "    openai_api_key: str\n"
+            ),
+            ".mcp.json": json.dumps(
+                {
+                    "mcpServers": {
+                        "local-ai": {
+                            "command": "npx",
+                            "env": {"OPENAI_API_KEY": "${OPENAI_API_KEY}"},
+                        }
+                    }
+                }
+            ),
+        },
+    )
+    case_gap = next(
+        g for g in scan(case_root)["gaps"] if g["node"].casefold() == "env:.:openai_api_key"
+    )
+    assert case_gap["local_signals"] == ["developer shell in .mcp.json:1"]
+
+    # 4. `_local_signals` deduplicates identical `(file, line, text)` loaders from distinct readers.
+    dup_loaders = {
+        ".": {
+            Evidence("app.py", 1, "python-env", "load_dotenv()"),
+            Evidence("app.py", 1, "other-reader", "load_dotenv()"),
+        }
+    }
+    assert link._local_signals(dup_loaders, ".", "OPENAI_API_KEY", False, {}) == [
+        "load_dotenv() in app.py:1"
+    ]
 
 
 def test_audit_ignores_malformed_vendor_default_and_handles_deploys_local_signals_and_empty_loaders(

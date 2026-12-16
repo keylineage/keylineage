@@ -73,6 +73,7 @@ from typing import Any
 
 from ..model import NOT_WRITTEN, bounded
 from ..readers.k8s import READER_RENAMED as RENAMED
+from ..readers.k8s import TEMPLATED
 from ..rendered import MARK
 from ..walk import Glob, compile_glob
 from . import kubectl
@@ -439,9 +440,18 @@ def _may_copy(attrs: dict[str, Any], copies: set[str]) -> bool:
 
 
 def _named(edge: dict[str, Any]) -> list[str]:
-    """The ExternalSecrets an edge says fill its Secret key, comma-separated in the graph."""
+    """The ExternalSecrets an edge says fill its Secret key, comma-separated in the graph.
+
+    An ExternalSecret whose own name a template writes is no name a plan may use: it is left out.
+    """
     written = str((edge.get("attrs") or {}).get("external_secret", ""))
-    return [bounded(name) for name in written.split(",") if name]
+    return [bounded(name) for name in written.split(",") if name and name != TEMPLATED]
+
+
+def _unnamed(edge: dict[str, Any]) -> bool:
+    """Whether an edge names an ExternalSecret a template writes: the object is there, but a plan may not name it."""
+    written = str((edge.get("attrs") or {}).get("external_secret", ""))
+    return TEMPLATED in written.split(",")
 
 
 def _where(edge: dict[str, Any]) -> str:
@@ -1255,14 +1265,19 @@ def _found(
             secret = nodes.get(str(edge.get("src", "")), {})
             at = place(secret, str(edge.get("src", "")))
             names = _named(edge)
+            # An ExternalSecret whose own name a template writes is named by no name the plan may refresh:
+            # it is not taken, and `_unread` lists it as not known.
             made_by = _names(names)
+            unnamed = _unnamed(edge)
             pinned = bounded(str((edge.get("attrs") or {}).get("version", "")))
-            if not made_by and "eso.external-secret" in readers:
+            if not made_by and not unnamed and "eso.external-secret" in readers:
                 raise PlanError(
                     f"the graph does not name the ExternalSecret at {_where(edge)}: it was made before keylineage "
                     "kept an ExternalSecret's name; scan again"
                 )
             if not made_by:
+                if unnamed:
+                    continue
                 elsewhere[at] = next(
                     (why for reader, why in FILLED_ELSEWHERE.items() if reader in readers),
                     "written another way, not by an ExternalSecret",
@@ -1330,6 +1345,10 @@ def _found(
             continue
         at = place(target, str(edge.get("dst", "")))
         kind, name = bounded(source.get("workload_kind", "")), bounded(source.get("name", ""))
+        if name == TEMPLATED:
+            # A workload the plan cannot name is not restarted: `_unread` lists it as not known.
+            read.add(at)
+            continue
         keys = by_operator.get(at)
         if keys is not None:
             # A key the refresh does not write is not read anew: a workload that reads only such a key is left as it is.

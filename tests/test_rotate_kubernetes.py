@@ -1604,3 +1604,29 @@ def test_a_plan_s_lines_are_printed_with_what_would_reorder_a_terminal_s_text_bl
     err = capfd.readouterr().err
     assert "keylineage: not handled: ok evil \n" in err and "keylineage: shared: a b\n" in err
     assert not re.search("[\u202e\x9b\u2060]", err)
+
+
+def test_an_external_secret_with_a_templated_name_is_neither_refreshed_nor_called_elsewhere():
+    document = {
+        "nodes": [
+            {
+                "id": "k8s-secret:.:ml/app#k",
+                "kind": "k8s-secret",
+                "attrs": {"unit": ".", "namespace": "ml", "name": "app", "key": "k"},
+            },
+            {"id": "vault:[s]k#f", "kind": "vault", "attrs": {}},
+        ],
+        "edges": [
+            {"src": "vault:[s]k#f", "dst": "credential:c", "kind": "copy-of"},
+            {
+                "src": "k8s-secret:.:ml/app#k",
+                "dst": "vault:[s]k#f",
+                "kind": "synced-from",
+                "attrs": {"external_secret": "(templated)"},
+                "evidence": [
+                    {"file": "es.yaml", "line": 4, "reader": "eso.external-secret", "text": ""}
+                ],
+            },
+        ],
+    }
+    assert kubernetes.from_graph(document, "c", "ml") == ([], [], [])
