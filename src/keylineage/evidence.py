@@ -21,7 +21,7 @@ import re
 from datetime import UTC, date, datetime
 from typing import Any
 
-from . import __version__, clean
+from . import __version__, clean, ignore
 from .audit import structured
 from .model import MARKER_KEY, bounded, open_regular, scrubbed
 from .rotate import plan as rotate_plan
@@ -35,6 +35,8 @@ AUDIT_CSV_COLUMNS = (
     "group",
     "kind",
     "severity",
+    "risk",
+    "risk_score",
     "node",
     "node_kind",
     "name",
@@ -174,20 +176,41 @@ def _otel_envelope(scope_name: str, log_records: list[dict[str, Any]]) -> str:
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
-def audit_json(document: dict, repository: str = "", include_non_secrets: bool = False) -> str:
+def audit_json(
+    document: dict,
+    repository: str = "",
+    include_non_secrets: bool = False,
+    *,
+    ignore_file: ignore.IgnoreFile | None = None,
+    as_of: date | None = None,
+    min_risk: str = "",
+    sort_by: str = "group",
+) -> str:
     """Serialize a graph's audit findings as structured compliance JSON.
 
     Args:
         document: A graph document, as `scan` writes it.
         repository: Only the findings about this repository; empty for all.
         include_non_secrets: Whether non-secret configuration in secret stores is included in normal groups.
+        ignore_file: Optional loaded `.keylineage-ignore.toml` suppression file.
+        as_of: Optional reference date for checking suppression `expires` dates.
+        min_risk: Optional minimum risk tier (`critical`, `high`, `medium`, `low`, `info`).
+        sort_by: Ordering for findings (`"group"` or `"risk"`).
 
     Returns:
         Canonical indented JSON text with `$keylineage: "audit"`.
     """
     return (
         json.dumps(
-            structured(document, repository, include_non_secrets),
+            structured(
+                document,
+                repository,
+                include_non_secrets,
+                ignore_file=ignore_file,
+                as_of=as_of,
+                min_risk=min_risk,
+                sort_by=sort_by,
+            ),
             indent=2,
             sort_keys=True,
             ensure_ascii=False,
@@ -196,18 +219,39 @@ def audit_json(document: dict, repository: str = "", include_non_secrets: bool =
     )
 
 
-def audit_csv(document: dict, repository: str = "", include_non_secrets: bool = False) -> str:
+def audit_csv(
+    document: dict,
+    repository: str = "",
+    include_non_secrets: bool = False,
+    *,
+    ignore_file: ignore.IgnoreFile | None = None,
+    as_of: date | None = None,
+    min_risk: str = "",
+    sort_by: str = "group",
+) -> str:
     """Serialize a graph's audit findings as a compliance-ready CSV table.
 
     Args:
         document: A graph document, as `scan` writes it.
         repository: Only the findings about this repository; empty for all.
         include_non_secrets: Whether non-secret configuration in secret stores is included in normal groups.
+        ignore_file: Optional loaded `.keylineage-ignore.toml` suppression file.
+        as_of: Optional reference date for checking suppression `expires` dates.
+        min_risk: Optional minimum risk tier (`critical`, `high`, `medium`, `low`, `info`).
+        sort_by: Ordering for findings (`"group"` or `"risk"`).
 
     Returns:
         UTF-8 CSV text with header row and formula-safe cells.
     """
-    report = structured(document, repository, include_non_secrets)
+    report = structured(
+        document,
+        repository,
+        include_non_secrets,
+        ignore_file=ignore_file,
+        as_of=as_of,
+        min_risk=min_risk,
+        sort_by=sort_by,
+    )
     buffer = io.StringIO()
     writer = csv.DictWriter(buffer, fieldnames=AUDIT_CSV_COLUMNS, lineterminator="\n")
     writer.writeheader()
@@ -220,6 +264,8 @@ def audit_csv(document: dict, repository: str = "", include_non_secrets: bool = 
                 "group": _csv_safe(item.get("group", "")),
                 "kind": _csv_safe(item.get("kind", "")),
                 "severity": _csv_safe(item.get("severity", "")),
+                "risk": _csv_safe(item.get("risk", "")),
+                "risk_score": _csv_safe(item.get("risk_score", "")),
                 "node": _csv_safe(item.get("node", "")),
                 "node_kind": _csv_safe(item.get("node_kind", "")),
                 "name": _csv_safe(item.get("name", "")),
@@ -241,6 +287,11 @@ def audit_otel(
     repository: str = "",
     include_non_secrets: bool = False,
     generated_at: str = "",
+    *,
+    ignore_file: ignore.IgnoreFile | None = None,
+    as_of: date | None = None,
+    min_risk: str = "",
+    sort_by: str = "group",
 ) -> str:
     """Serialize a graph's audit findings as an OpenTelemetry OTLP/JSON `LogsData` payload.
 
@@ -250,11 +301,23 @@ def audit_otel(
         include_non_secrets: Whether non-secret configuration in secret stores is included in normal groups.
         generated_at: Optional ISO-8601 UTC timestamp. Without it the records carry time `0`, which
             OTLP reads as unset, so the same graph always produces the same bytes.
+        ignore_file: Optional loaded `.keylineage-ignore.toml` suppression file.
+        as_of: Optional reference date for checking suppression `expires` dates.
+        min_risk: Optional minimum risk tier (`critical`, `high`, `medium`, `low`, `info`).
+        sort_by: Ordering for findings (`"group"` or `"risk"`).
 
     Returns:
         OTLP/JSON formatted text with one log record per finding.
     """
-    report = structured(document, repository, include_non_secrets)
+    report = structured(
+        document,
+        repository,
+        include_non_secrets,
+        ignore_file=ignore_file,
+        as_of=as_of,
+        min_risk=min_risk,
+        sort_by=sort_by,
+    )
     time_nano = _iso_to_unix_nano(generated_at, generated_at) if generated_at else "0"
     log_records: list[dict[str, Any]] = []
     for item in report["findings"]:
@@ -272,12 +335,14 @@ def audit_otel(
             ("name", "keylineage.binding.name"),
             ("repository", "keylineage.repository"),
             ("rank", "keylineage.rank"),
+            ("risk", "keylineage.risk"),
             ("written", "keylineage.secret.written"),
             ("retrieved", "keylineage.secret.retrieved"),
             ("state", "keylineage.secret.state"),
         ):
             if item.get(field):
                 attrs.append(_otel_attr(attr_key, item[field]))
+        attrs.append(_otel_attr("keylineage.risk.score", int(item["risk_score"])))
         if first.get("file"):
             attrs.append(_otel_attr("code.filepath", first["file"]))
         line_val = _positive_int(first.get("line", 0))

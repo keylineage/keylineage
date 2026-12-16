@@ -17,7 +17,7 @@ import stat
 import sys
 import time
 from collections.abc import Iterator, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 from . import (
     __version__,
@@ -30,6 +30,7 @@ from . import (
     evidence,
     gcp_probe,
     github_probe,
+    init_workspace,
     naming,
     prcheck,
     probes,
@@ -48,8 +49,10 @@ from . import (
 )
 from . import classify as classify_module
 from . import copies as copies_module
+from . import ignore as ignore_module
 from . import probe as probe_module
-from .audit import audit
+from . import risk as risk_module
+from .audit import audit, structured
 from .diagram import markdown
 from .diff import PR_KINDS, diff
 from .link import apply_value_shapes
@@ -442,9 +445,168 @@ def _classify_values(args: argparse.Namespace) -> int:
     return code
 
 
+def _resolve_ignore(source: str, args: argparse.Namespace) -> ignore_module.IgnoreFile | None:
+    """Resolve the active `.keylineage-ignore.toml` from flags, workspace, or root auto-discovery."""
+    explicit = getattr(args, "ignore", "")
+    disabled = getattr(args, "no_ignore", False)
+    if disabled:
+        if explicit:
+            raise ValueError("--ignore and --no-ignore cannot be used together")
+        return None
+    ws_ignore = ""
+    auto_root = ""
+    if workspace.is_workspace(source):
+        loaded = workspace.load(source)
+        ws_ignore = loaded.ignore
+        if not ws_ignore and loaded.root:
+            auto_root = loaded.root
+    elif os.path.isdir(source):
+        auto_root = source
+    if ws_ignore and explicit:
+        raise ValueError("--ignore is given by the workspace and on the command line: say it once")
+    chosen = explicit or ws_ignore or (ignore_module.discover(auto_root) if auto_root else "")
+    return ignore_module.load(chosen) if chosen else None
+
+
+def _resolve_as_of(
+    args: argparse.Namespace, ignore_file: ignore_module.IgnoreFile | None
+) -> date | None:
+    """Resolve the calendar date used for checking suppression expiry dates."""
+    raw = getattr(args, "as_of", "")
+    if raw:
+        return ignore_module.validate_day(raw, "--as-of")
+    if ignore_file is not None and any(r.expires_date is not None for r in ignore_file.rules):
+        return datetime.now(UTC).date()
+    return None
+
+
+def _init(args: argparse.Namespace) -> int:
+    """Auto-discover a workspace, optional Helm renders, and optional baseline file."""
+    if not os.path.isdir(args.root):
+        raise ValueError(f"{bounded(args.root)} is not a directory")
+    root_abs = os.path.abspath(args.root)
+    stdout_only = args.out == "-"
+    if stdout_only and args.baseline:
+        raise ValueError("--out - cannot be combined with --baseline")
+    out_path = (
+        ""
+        if (args.dry_run or stdout_only)
+        else (args.out or os.path.join(args.root, init_workspace.DEFAULT_WORKSPACE))
+    )
+    out_dir = os.path.dirname(os.path.abspath(out_path)) if out_path else root_abs
+    if out_path and os.path.lexists(out_path) and not args.force:
+        raise ValueError(
+            f"{bounded(out_path)} already exists: pass --force to overwrite, or choose another path with --out"
+        )
+    baseline_path = ""
+    if args.baseline:
+        baseline_path = args.baseline_out or os.path.join(out_dir, ignore_module.DEFAULT_NAME)
+        if not args.dry_run and os.path.lexists(baseline_path) and not args.force:
+            raise ValueError(
+                f"{bounded(baseline_path)} already exists: pass --force to overwrite, or choose another path with --baseline-out"
+            )
+    if args.min_risk:
+        risk_module.validate_tier(args.min_risk)
+    if args.baseline_expires:
+        ignore_module.validate_day(args.baseline_expires, "--baseline-expires")
+
+    with Progress(sys.stderr) as progress:
+        progress.stage("discovering workspace")
+        found = init_workspace.discover(
+            args.root,
+            out_dir=out_dir,
+            exclude=args.exclude,
+            include_suggestions=not args.no_suggestions,
+            render_helm=args.render_helm,
+            renders_dir=args.renders_dir,
+            runner=probe_module.run_tool,
+        )
+        progress.stage("scanning discovered workspace")
+        loaded_renders = [
+            rendered.load(f"{chart}={os.path.normpath(os.path.join(out_dir, path))}")
+            for chart, path in found.rendered
+        ]
+        loaded_probes = [
+            probes.load(os.path.normpath(os.path.join(out_dir, path))) for path in found.probes
+        ]
+        loaded_vars = [
+            terraform_reader.load_var_file(
+                f"{tf_dir}={os.path.normpath(os.path.join(out_dir, path))}"
+            )
+            for tf_dir, path in found.var_files
+        ]
+        loaded_copies = (
+            _copies(os.path.normpath(os.path.join(out_dir, found.copies))) if found.copies else None
+        )
+        loaded_same = (
+            _same_key(os.path.normpath(os.path.join(out_dir, found.same_key)))
+            if found.same_key
+            else None
+        )
+        document = scan(
+            root_abs,
+            found.exclude,
+            loaded_probes,
+            deploys=_deploys([stmt for stmt, _ in found.deploys]),
+            copies=loaded_copies,
+            addresses=_addresses([f"{d}={a}" for d, a in found.addresses]),
+            same_key=loaded_same,
+            serves=[stmt for stmt, _ in found.serves],
+            progress=progress,
+            renders=loaded_renders,
+            var_files=loaded_vars,
+            jobs=args.jobs,
+        )
+        recommended = init_workspace.recommend_probes(document)
+        baseline_count = 0
+        baseline_text = ""
+        ignore_rel = found.ignore
+        if args.baseline:
+            report = structured(document, min_risk=args.min_risk)
+            baseline_count = len(report["findings"])
+            baseline_text = ignore_module.render_baseline(
+                report["findings"],
+                reason=args.baseline_reason,
+                expires=args.baseline_expires,
+            )
+            ignore_rel = init_workspace._rel_posix(os.path.abspath(baseline_path), out_dir)
+        found = dataclasses.replace(
+            found,
+            ignore=ignore_rel,
+            recommended_probes=recommended,
+        )
+        toml_text = init_workspace.render_toml(found)
+        if not args.dry_run and not stdout_only:
+            with open_to_write(out_path) as handle:
+                handle.write(toml_text)
+            workspace.load(out_path)
+            if args.baseline:
+                with open_to_write(baseline_path) as handle:
+                    handle.write(baseline_text)
+                ignore_module.load(baseline_path)
+
+    if stdout_only:
+        sys.stdout.write(toml_text)
+        return 0
+    sys.stdout.write(
+        init_workspace.render_summary(
+            found,
+            workspace_path=out_path or os.path.join(args.root, init_workspace.DEFAULT_WORKSPACE),
+            baseline_path=baseline_path if (args.baseline and not args.dry_run) else "",
+            baseline_count=baseline_count,
+            dry_run=args.dry_run,
+        )
+    )
+    if args.dry_run:
+        sys.stdout.write("\n" + toml_text)
+    return 0
+
+
 def _pr_check(args: argparse.Namespace) -> int:
     """0: the change makes no finding of the kinds asked; 1: it makes one or more; 2: the check could not be made."""
     try:
+        ignore_file = _resolve_ignore(args.root, args)
+        as_of = _resolve_as_of(args, ignore_file)
         # A root that is no repository fails where git is asked to check out the base in it.
         with Progress(sys.stderr) as progress:
             text, found = prcheck.check(
@@ -455,6 +617,8 @@ def _pr_check(args: argparse.Namespace) -> int:
                 addresses=_addresses(args.address),
                 progress=progress,
                 output_format=args.format,
+                ignore_file=ignore_file,
+                as_of=as_of,
             )
         if args.out:
             with open_to_write(args.out) as handle:
@@ -1843,17 +2007,81 @@ def _as_interrupt() -> Iterator[None]:
 def _view(args: argparse.Namespace, document: dict) -> str | None:
     """What a command makes of a graph, as text; None when `explain` finds no such node."""
     if args.command == "audit":
+        min_risk = risk_module.validate_tier(getattr(args, "min_risk", ""))
+        ignore_file = _resolve_ignore(args.source, args)
+        as_of = _resolve_as_of(args, ignore_file)
+        if getattr(args, "write_baseline", ""):
+            baseline_report = structured(
+                document,
+                args.repository,
+                args.include_non_secrets,
+                min_risk=min_risk,
+            )
+            baseline_text = ignore_module.render_baseline(
+                baseline_report["findings"],
+                reason=args.baseline_reason,
+                expires=args.baseline_expires,
+            )
+            with open_to_write(args.write_baseline) as handle:
+                handle.write(baseline_text)
+            sys.stderr.write(
+                f"keylineage: wrote baseline to {args.write_baseline} "
+                f"({len(baseline_report['findings'])} findings)\n"
+            )
+        sort_by = "risk" if getattr(args, "by_risk", False) else "group"
+        show_suppressed = getattr(args, "show_suppressed", False)
         if args.format == "sarif":
             return sarif.dumps(
-                sarif.audit_sarif(document, args.repository, args.include_non_secrets)
+                sarif.audit_sarif(
+                    document,
+                    args.repository,
+                    args.include_non_secrets,
+                    ignore_file=ignore_file,
+                    as_of=as_of,
+                    min_risk=min_risk,
+                    show_suppressed=show_suppressed,
+                )
             )
         if args.format == "json":
-            return evidence.audit_json(document, args.repository, args.include_non_secrets)
+            return evidence.audit_json(
+                document,
+                args.repository,
+                args.include_non_secrets,
+                ignore_file=ignore_file,
+                as_of=as_of,
+                min_risk=min_risk,
+                sort_by=sort_by,
+            )
         if args.format == "csv":
-            return evidence.audit_csv(document, args.repository, args.include_non_secrets)
+            return evidence.audit_csv(
+                document,
+                args.repository,
+                args.include_non_secrets,
+                ignore_file=ignore_file,
+                as_of=as_of,
+                min_risk=min_risk,
+                sort_by=sort_by,
+            )
         if args.format == "otel":
-            return evidence.audit_otel(document, args.repository, args.include_non_secrets)
-        return audit(document, args.repository, args.include_non_secrets)
+            return evidence.audit_otel(
+                document,
+                args.repository,
+                args.include_non_secrets,
+                ignore_file=ignore_file,
+                as_of=as_of,
+                min_risk=min_risk,
+                sort_by=sort_by,
+            )
+        return audit(
+            document,
+            args.repository,
+            args.include_non_secrets,
+            ignore_file=ignore_file,
+            as_of=as_of,
+            by_risk=getattr(args, "by_risk", False),
+            min_risk=min_risk,
+            show_suppressed=show_suppressed,
+        )
     if args.command == "who-uses":
         entry = whouses.resolve(document, args.entry)
         return whouses.render(whouses.who_uses(document, entry))
@@ -1938,6 +2166,80 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="GLOB",
         help="a path glob to leave unread (`**` crosses directories); may be repeated",
+    )
+    init_parser = commands.add_parser(
+        "init",
+        help="auto-discover workspace layout, Helm renders, Terraform var files, and write keylineage.toml",
+    )
+    init_parser.add_argument(
+        "root",
+        nargs="?",
+        default=".",
+        help="the directory to inspect (default: here)",
+    )
+    init_parser.add_argument(
+        "--out",
+        default="",
+        metavar="FILE",
+        help="where to write the workspace file (default: <root>/keylineage.toml); `-` prints TOML to stdout",
+    )
+    init_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite an existing workspace or baseline file",
+    )
+    init_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print discovered summary and generated TOML without writing any files",
+    )
+    init_parser.add_argument(
+        "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE
+    )
+    init_parser.add_argument(
+        "--render-helm",
+        action="store_true",
+        help="invoke `helm template` locally (read-only) for unrendered Helm charts and wire their renders",
+    )
+    init_parser.add_argument(
+        "--renders-dir",
+        default=init_workspace.DEFAULT_RENDERS_DIR,
+        metavar="DIR",
+        help="directory where --render-helm writes rendered YAML files (default: %(default)s)",
+    )
+    init_parser.add_argument(
+        "--no-suggestions",
+        action="store_true",
+        help="do not include inferred deploys and serves statements from `suggest`",
+    )
+    init_parser.add_argument(
+        "--baseline",
+        action="store_true",
+        help="also scan the discovered workspace and write a .keylineage-ignore.toml baseline wired into keylineage.toml",
+    )
+    init_parser.add_argument(
+        "--baseline-out",
+        default="",
+        metavar="FILE",
+        help="where to write the baseline file with --baseline (default: .keylineage-ignore.toml beside keylineage.toml)",
+    )
+    init_parser.add_argument(
+        "--baseline-reason",
+        default="Baselined existing finding",
+        metavar="TEXT",
+        help="reason recorded on each generated baseline suppression (default: %(default)s)",
+    )
+    init_parser.add_argument(
+        "--baseline-expires",
+        default="",
+        metavar="DATE",
+        help="optional YYYY-MM-DD expiry date recorded on each generated baseline suppression",
+    )
+    init_parser.add_argument(
+        "--min-risk",
+        default="",
+        choices=risk_module.TIERS,
+        help="with --baseline, only baseline findings at or above this risk tier",
     )
     suggest_parser = commands.add_parser(
         "suggest",
@@ -2130,6 +2432,23 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR=HOST/OWNER/NAME",
         help="which repository the checkout is, for a GitHub probe (.=github.com/$GITHUB_REPOSITORY)",
     )
+    check_parser.add_argument(
+        "--ignore",
+        default="",
+        metavar="FILE",
+        help="baseline/suppression file (.keylineage-ignore.toml); auto-discovered in --root when omitted",
+    )
+    check_parser.add_argument(
+        "--no-ignore",
+        action="store_true",
+        help="ignore any auto-discovered .keylineage-ignore.toml file",
+    )
+    check_parser.add_argument(
+        "--as-of",
+        default="",
+        metavar="DATE",
+        help="reference date (YYYY-MM-DD) for evaluating suppression expiry dates",
+    )
     audit_parser = commands.add_parser(
         "audit", help="say what nothing uses, what is broken and what is in use"
     )
@@ -2159,6 +2478,57 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         metavar="FILE",
         help="write the output to FILE instead of printing it",
+    )
+    audit_parser.add_argument(
+        "--ignore",
+        default="",
+        metavar="FILE",
+        help="baseline/suppression file (.keylineage-ignore.toml); auto-discovered in the scanned root or workspace when omitted",
+    )
+    audit_parser.add_argument(
+        "--no-ignore",
+        action="store_true",
+        help="ignore any .keylineage-ignore.toml file in the scanned root or workspace",
+    )
+    audit_parser.add_argument(
+        "--show-suppressed",
+        action="store_true",
+        help="list suppressed findings in a Suppressed section (text) or with SARIF suppression metadata",
+    )
+    audit_parser.add_argument(
+        "--as-of",
+        default="",
+        metavar="DATE",
+        help="reference date (YYYY-MM-DD) for evaluating suppression expiry dates",
+    )
+    audit_parser.add_argument(
+        "--by-risk",
+        action="store_true",
+        help="group and sort findings by risk tier (Critical to Info) with risk reasons",
+    )
+    audit_parser.add_argument(
+        "--min-risk",
+        default="",
+        choices=risk_module.TIERS,
+        help="only show findings at or above this risk tier (critical, high, medium, low, info)",
+    )
+    audit_parser.add_argument(
+        "--write-baseline",
+        default="",
+        metavar="FILE",
+        help="write current audit findings to FILE as a .keylineage-ignore.toml baseline",
+    )
+    audit_parser.add_argument(
+        "--baseline-reason",
+        default="Baselined existing finding",
+        metavar="TEXT",
+        help="reason recorded on each rule written by --write-baseline (default: %(default)s)",
+    )
+    audit_parser.add_argument(
+        "--baseline-expires",
+        default="",
+        metavar="DATE",
+        help="optional YYYY-MM-DD expiry date recorded on each rule written by --write-baseline",
     )
     audit_parser.add_argument(
         "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
@@ -2323,6 +2693,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--exclude", action="append", default=[], metavar="GLOB", help=HELP_EXCLUDE_TREE
     )
     for with_jobs in (
+        init_parser,
         scan_parser,
         audit_parser,
         who_parser,
@@ -3088,6 +3459,8 @@ def _main(argv: Sequence[str] | None) -> int:
             return _probe(args)
         if args.command == "repos":
             return _repos(args)
+        if args.command == "init":
+            return _init(args)
         if args.command == "scan":
             with Progress(sys.stderr) as progress:
                 document, renders = _scan(args.root, args, progress)

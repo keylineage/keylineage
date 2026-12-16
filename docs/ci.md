@@ -147,10 +147,14 @@ For full-repository Code Scanning, DefectDojo, SIEM / OpenTelemetry pipelines, a
 
 ```sh
 # Full repository audit as SARIF 2.1.0, structured JSON, spreadsheet-safe CSV, or OTLP/JSON
-keylineage audit . --format sarif --out keylineage.sarif
-keylineage audit . --format json  --out audit-evidence.json
+keylineage audit . --format sarif --min-risk medium --out keylineage.sarif
+keylineage audit . --format json  --by-risk --out audit-evidence.json
 keylineage audit . --format csv   --out audit-evidence.csv
 keylineage audit . --format otel  --out audit-otel.json
+
+# Baseline legacy findings so CI fails only on new or expired issues
+keylineage audit . --write-baseline .keylineage-ignore.toml --baseline-expires 2027-06-01
+keylineage pr-check --base origin/main --ignore .keylineage-ignore.toml
 
 # Rotation and dead-secret cleanup evidence from hash-verified plans and execution logs
 keylineage rotate evidence ./plans/ --since 2026-01-01 --until 2026-03-31 --format csv --out q1-rotations.csv

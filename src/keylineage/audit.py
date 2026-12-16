@@ -21,8 +21,9 @@ rest: an order, so that a key is not lost among `PATH` and the test settings.
 from __future__ import annotations
 
 import posixpath
+from datetime import date
 
-from . import __version__
+from . import __version__, ignore, risk
 from .copies import TAG
 from .link import CONSUMES, FILLS, NON_UNREAD_NOTES, RECORD_READERS, serves
 from .model import MARKER_KEY, SCHEMA, says_key, scrubbed
@@ -1003,20 +1004,13 @@ def _analyze(document: dict, repository: str = "", include_non_secrets: bool = F
     }
 
 
-def findings(document: dict, repository: str = "", include_non_secrets: bool = False) -> dict:
-    """The audit as data: its summary line, what it rests on, its groups with a line for each finding, and what is in use.
-
-    Each finding keeps the id of the node it is about, so a page can link to it. `audit` prints this.
-
-    Args:
-        document: A graph document, as `scan` writes it.
-        repository: Only the findings about this repository, as the graph names it; empty for all.
-        include_non_secrets: Whether non-secret configuration in secret stores is listed in the usual groups.
-
-    Returns:
-        The audit as a plain document: the summary, what it rests on, its groups, and what is in use.
-    """
-    data = _analyze(document, repository, include_non_secrets)
+def _build_groups(
+    data: dict,
+    *,
+    kept_keys: set[tuple[str, str, str, str]] | None = None,
+    repository: str = "",
+) -> list[dict]:
+    """Assemble text-view audit groups, optionally filtered to `kept_keys`."""
     index = data["index"]
     repositories = data["repositories"]
     several = data["several"]
@@ -1026,6 +1020,29 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
     shared_only_dead = data["shared_only_dead"]
     proof = data["proof"]
     configuration = data["configuration"]
+
+    if kept_keys is not None:
+        gaps = [
+            gap
+            for gap in gaps
+            if (
+                str(gap.get("kind", "")),
+                _show(gap.get("node", "")),
+                _show(gap["name"]) if gap.get("name") else "",
+                _repository(index, gap, repositories),
+            )
+            in kept_keys
+        ]
+        only_dead = [
+            item
+            for item in only_dead
+            if ("only-dead", _show(item["node"]), "", repository) in kept_keys
+        ]
+        shared_only_dead = [
+            item
+            for item in shared_only_dead
+            if ("organisation-only-dead", _show(item["node"]), "", repository) in kept_keys
+        ]
 
     def count(kinds: tuple[tuple[str, ...], ...]) -> int:
         wanted = {kind[0] for kind in kinds}
@@ -1105,6 +1122,24 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
                 }
             )
         groups.append({"title": title, "total": total, "sections": sections})
+    return groups
+
+
+def findings(document: dict, repository: str = "", include_non_secrets: bool = False) -> dict:
+    """The audit as data: its summary line, what it rests on, its groups with a line for each finding, and what is in use.
+
+    Each finding keeps the id of the node it is about, so a page can link to it. `audit` prints this.
+
+    Args:
+        document: A graph document, as `scan` writes it.
+        repository: Only the findings about this repository, as the graph names it; empty for all.
+        include_non_secrets: Whether non-secret configuration in secret stores is listed in the usual groups.
+
+    Returns:
+        The audit as a plain document: the summary, what it rests on, its groups, and what is in use.
+    """
+    data = _analyze(document, repository, include_non_secrets)
+    groups = _build_groups(data, repository=repository)
     return {
         "summary": data["summary"],
         "rests_on": data["rests_on"],
@@ -1115,18 +1150,66 @@ def findings(document: dict, repository: str = "", include_non_secrets: bool = F
     }
 
 
-def structured(document: dict, repository: str = "", include_non_secrets: bool = False) -> dict:
+def _record_key(rec: dict[str, object]) -> tuple[str, str, str, str]:
+    return (
+        str(rec.get("kind", "")),
+        str(rec.get("node", "")),
+        str(rec.get("name", "")),
+        str(rec.get("repository", "")),
+    )
+
+
+def _format_summary(
+    scope: str,
+    in_use: int,
+    dead: int,
+    broken: int,
+    not_known: int,
+    *,
+    suppressed: int = 0,
+    filtered_below: int = 0,
+    min_risk: str = "",
+) -> str:
+    line = (
+        f"keylineage audit: {scope}; {_count(in_use, 'store entry', 'store entries')} in use, "
+        f"{_count(dead, 'dead candidate', 'dead candidates')}, "
+        f"{_count(broken, 'broken reference', 'broken references')}, {not_known} not known"
+    )
+    if suppressed:
+        line += f"; {suppressed} suppressed"
+    if filtered_below:
+        line += f"; {filtered_below} below {min_risk} omitted"
+    return line
+
+
+def structured(
+    document: dict,
+    repository: str = "",
+    include_non_secrets: bool = False,
+    *,
+    ignore_file: ignore.IgnoreFile | None = None,
+    as_of: date | None = None,
+    min_risk: str = "",
+    sort_by: str = "group",
+) -> dict:
     """Structured compliance-friendly audit document for JSON, CSV, SARIF, and OTel exports.
 
     Args:
         document: A graph document, as `scan` writes it.
         repository: Only the findings about this repository, as the graph names it; empty for all.
         include_non_secrets: Whether non-secret configuration in secret stores is listed in the usual groups.
+        ignore_file: Optional loaded `.keylineage-ignore.toml` suppression file.
+        as_of: Optional reference date for evaluating suppression `expires` dates.
+        min_risk: Optional minimum risk tier (`critical`, `high`, `medium`, `low`, `info`).
+        sort_by: Ordering for `findings`: `"group"` (default) or `"risk"` (highest risk first).
 
     Returns:
-        Structured audit document containing counts, probes, findings with source locations,
-        in-use store entries, and credential copy inventories.
+        Structured audit document containing counts, probes, risk-scored findings with source
+        locations, suppression metadata, in-use store entries, and credential copy inventories.
     """
+    threshold = risk.validate_tier(min_risk)
+    if sort_by not in ("group", "risk"):
+        raise ValueError("sort_by must be 'group' or 'risk'")
     data = _analyze(document, repository, include_non_secrets)
     index = data["index"]
     repositories = data["repositories"]
@@ -1227,6 +1310,66 @@ def structured(document: dict, repository: str = "", include_non_secrets: bool =
             }
         )
 
+    active_nodes = risk.active_exposure_nodes(document)
+    local_nodes = risk.local_env_nodes(document)
+    for rec in records:
+        tier, score, reasons = risk.score_finding(
+            rec, active_nodes=active_nodes, local_nodes=local_nodes
+        )
+        rec["risk"] = tier
+        rec["risk_score"] = score
+        rec["risk_reasons"] = reasons
+
+    evaluation = ignore.apply(records, ignore_file, as_of=as_of)
+    kept = [
+        rec for rec in evaluation.active if risk.meets_min_risk(str(rec.get("risk", "")), threshold)
+    ]
+    filtered_below = len(evaluation.active) - len(kept)
+    if sort_by == "risk":
+        kept.sort(key=risk.sort_key)
+
+    rests_on = [line.strip() for line in data["rests_on"]]
+    if ignore_file is not None and evaluation.suppressed:
+        rests_on.append(
+            f"suppressed: {_count(len(evaluation.suppressed), 'finding', 'findings')} by "
+            f"{ignore_file.source} (use --show-suppressed to list, --no-ignore to disable)"
+        )
+    if ignore_file is not None and evaluation.expired_rules:
+        day_note = f" before {as_of.isoformat()}" if as_of is not None else ""
+        rests_on.append(
+            f"expired suppressions: {_count(len(evaluation.expired_rules), 'rule', 'rules')} in "
+            f"{ignore_file.source} expired{day_note} and were not applied"
+        )
+    if filtered_below:
+        rests_on.append(
+            f"risk filter: showing {threshold} and above "
+            f"({_count(filtered_below, 'lower-risk finding', 'lower-risk findings')} omitted)"
+        )
+
+    dead_count = sum(1 for rec in kept if rec["group"] == "dead")
+    broken_count = sum(1 for rec in kept if rec["group"] == "broken")
+    not_known_count = sum(1 for rec in kept if rec["group"] == "not-known")
+    config_count = sum(1 for rec in kept if rec["group"] == "config-in-secrets")
+    scope_label = (
+        f"repository {_show(repository)}"
+        if repository
+        else _count(len(repositories) or 1, "repository", "repositories")
+    )
+    summary_text = (
+        _format_summary(
+            scope_label,
+            len(data["in_use"]),
+            dead_count,
+            broken_count,
+            not_known_count,
+            suppressed=len(evaluation.suppressed),
+            filtered_below=filtered_below,
+            min_risk=threshold,
+        )
+        if (evaluation.suppressed or filtered_below)
+        else data["summary"]
+    )
+
     copies_clean = [
         {
             "credential": _show(cred["node"].removeprefix("credential:")),
@@ -1242,6 +1385,9 @@ def structured(document: dict, repository: str = "", include_non_secrets: bool =
         }
         for cred in data["copies"]
     ]
+    by_risk_counts = {
+        tier: sum(1 for rec in kept if rec.get("risk") == tier) for tier in risk.TIERS
+    }
     return {
         MARKER_KEY: "audit",
         "schema": "1.0",
@@ -1249,8 +1395,8 @@ def structured(document: dict, repository: str = "", include_non_secrets: bool =
         "tool": {"name": "keylineage", "version": __version__},
         "scope": repository or "all",
         "repositories": sorted(repositories) if repositories else ["."],
-        "summary": data["summary"],
-        "rests_on": [line.strip() for line in data["rests_on"]],
+        "summary": summary_text,
+        "rests_on": rests_on,
         "probes": [
             {
                 "kind": _show(probe.get("kind", "")),
@@ -1261,8 +1407,34 @@ def structured(document: dict, repository: str = "", include_non_secrets: bool =
             }
             for probe in document.get("probes", [])
         ],
-        "counts": data["counts"] | {"copies": len(copies_clean)},
-        "findings": records,
+        "counts": {
+            "in_use": len(data["in_use"]),
+            "dead": dead_count,
+            "broken": broken_count,
+            "not_known": not_known_count,
+            "config_in_secrets": config_count,
+            "copies": len(copies_clean),
+            "suppressed": len(evaluation.suppressed),
+            "filtered_below_min_risk": filtered_below,
+            "by_risk": by_risk_counts,
+        },
+        "suppressions": {
+            "source": ignore_file.source if ignore_file is not None else "",
+            "suppressed": len(evaluation.suppressed),
+            "expired": [
+                {
+                    "rule_index": rule.index,
+                    "kind": rule.kind,
+                    "node": rule.node,
+                    "expires": rule.expires,
+                    "reason": rule.reason,
+                }
+                for rule in evaluation.expired_rules
+            ],
+            "filtered_below_min_risk": filtered_below,
+        },
+        "findings": kept,
+        "suppressed": evaluation.suppressed,
         "in_use": data["in_use_records"],
         "copies": copies_clean,
     }
@@ -1368,18 +1540,101 @@ def _copies(
     return found
 
 
-def audit(document: dict, repository: str = "", include_non_secrets: bool = False) -> str:
-    """The audit as text. With `repository`, only what is about that one repository.
+def _format_places(places: object) -> str:
+    if not isinstance(places, list) or not places:
+        return ""
+    shown = [
+        f"{_show(p['file'])}:{p['line']}" if p.get("line") else _show(p["file"])
+        for p in places[:MAX_PLACES]
+        if isinstance(p, dict) and p.get("file")
+    ]
+    if len(places) > MAX_PLACES:
+        shown.append(f"+{len(places) - MAX_PLACES} more")
+    return ", ".join(shown)
 
-    Args:
-        document: A graph document, as `scan` writes it.
-        repository: Only what is about this repository, as the graph names it; empty for all.
-        include_non_secrets: Whether non-secret configuration in secret stores is listed in the usual groups.
 
-    Returns:
-        The audit as text, as `keylineage audit` prints it.
-    """
-    found = findings(document, repository, include_non_secrets)
+def _format_suppressed_section(suppressed: list[dict[str, object]]) -> list[str]:
+    if not suppressed:
+        return []
+    lines = ["", f"Suppressed ({len(suppressed)})"]
+    for item in suppressed:
+        sup = item.get("suppression")
+        reason = _show(sup.get("reason", "")) if isinstance(sup, dict) else ""
+        expires = (
+            _show(sup.get("expires", "")) if isinstance(sup, dict) and sup.get("expires") else ""
+        )
+        suffix = f" (expires {expires})" if expires else ""
+        name = f"   as {_show(item['name'])}" if item.get("name") else ""
+        lines.append(
+            f"  {_show(item.get('kind', ''))}   {_show(item.get('node', ''))}{name}   reason: {reason}{suffix}"
+        )
+    return lines
+
+
+def _format_by_risk(
+    report: dict,
+    data: dict,
+    *,
+    show_suppressed: bool = False,
+) -> str:
+    """Render an audit report grouped by risk tier (`Critical` → `Info`), highest risk first."""
+    lines = [report["summary"], *(f"  {line}" for line in report["rests_on"])]
+    by_tier: dict[str, list[dict[str, object]]] = {tier: [] for tier in risk.TIERS}
+    for rec in report["findings"]:
+        if rec.get("group") == "config-in-secrets":
+            continue
+        by_tier.setdefault(str(rec.get("risk", "info")), []).append(rec)
+    for tier in risk.TIERS:
+        items = by_tier[tier]
+        if not items:
+            continue
+        lines += ["", f"{risk.TIER_TITLES[tier]} ({len(items)})"]
+        for rec in items:
+            parts = [
+                f"  [{tier} {rec.get('risk_score', 0)}] {_show(rec.get('kind', ''))}",
+                _show(rec.get("node", "")),
+            ]
+            if rec.get("name"):
+                parts.append(f"as {_show(rec['name'])}")
+            places = _format_places(rec.get("places"))
+            if places:
+                parts.append(places)
+            lines.append("   ".join(parts))
+            reasons = rec["risk_reasons"]
+            assert isinstance(reasons, list)
+            lines.append(f"    why: {'; '.join(_show(r) for r in reasons)}")
+    if show_suppressed:
+        lines += _format_suppressed_section(report["suppressed"])
+    if data["in_use"]:
+        lines += [
+            "",
+            f"In use ({len(data['in_use'])}): something that was read references it",
+            *(item["line"] for item in data["in_use"]),
+        ]
+    if data["copies"]:
+        lines += [
+            "",
+            f"Copies of one credential ({len(data['copies'])}): stated, or tagged {TAG} in their store; a rotation replaces every copy",
+        ]
+        for credential in data["copies"]:
+            lines += [credential["line"], *(item["line"] for item in credential["items"])]
+    kept_config_nodes = {
+        str(rec["node"]) for rec in report["findings"] if rec.get("group") == "config-in-secrets"
+    }
+    shown_config = [
+        item for item in data["config_in_secrets"] if _show(item["node"]) in kept_config_nodes
+    ]
+    if shown_config:
+        lines += [
+            "",
+            f"Config in secrets ({len(shown_config)}): stored in secret stores, looks like non-secret configuration; consider moving to plain config or Actions vars.*",
+            *(item["line"] for item in shown_config),
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def _render_audit_document(found: dict, suppressed: list[dict[str, object]] | None = None) -> str:
+    """Render an audit dictionary in the standard group layout."""
     lines = [found["summary"], *found["rests_on"]]
     for group in found["groups"]:
         lines += ["", f"{group['title']} ({group['total']})"]
@@ -1389,6 +1644,8 @@ def audit(document: dict, repository: str = "", include_non_secrets: bool = Fals
                 lines += [rank["line"], *(item["line"] for item in rank["items"])]
             if not section.get("ranks"):
                 lines += [item["line"] for item in section["items"]]
+    if suppressed:
+        lines += _format_suppressed_section(suppressed)
     if found["in_use"]:
         lines += [
             "",
@@ -1409,3 +1666,66 @@ def audit(document: dict, repository: str = "", include_non_secrets: bool = Fals
             *(item["line"] for item in found["config_in_secrets"]),
         ]
     return "\n".join(lines) + "\n"
+
+
+def audit(
+    document: dict,
+    repository: str = "",
+    include_non_secrets: bool = False,
+    *,
+    ignore_file: ignore.IgnoreFile | None = None,
+    as_of: date | None = None,
+    by_risk: bool = False,
+    min_risk: str = "",
+    show_suppressed: bool = False,
+) -> str:
+    """The audit as text. With `repository`, only what is about that one repository.
+
+    Args:
+        document: A graph document, as `scan` writes it.
+        repository: Only what is about this repository, as the graph names it; empty for all.
+        include_non_secrets: Whether non-secret configuration in secret stores is listed in the usual groups.
+        ignore_file: Optional loaded `.keylineage-ignore.toml` suppression file.
+        as_of: Optional reference date for evaluating suppression `expires` dates.
+        by_risk: When True, group and sort findings by risk tier (`Critical` to `Info`).
+        min_risk: Optional minimum risk tier (`critical`, `high`, `medium`, `low`, `info`).
+        show_suppressed: When True, append a `Suppressed` section listing suppressed findings.
+
+    Returns:
+        The audit as text, as `keylineage audit` prints it.
+    """
+    threshold = risk.validate_tier(min_risk)
+    if ignore_file is None and not by_risk and not threshold and not show_suppressed:
+        return _render_audit_document(findings(document, repository, include_non_secrets))
+
+    data = _analyze(document, repository, include_non_secrets)
+    report = structured(
+        document,
+        repository,
+        include_non_secrets,
+        ignore_file=ignore_file,
+        as_of=as_of,
+        min_risk=threshold,
+        sort_by="risk" if by_risk else "group",
+    )
+    if by_risk:
+        return _format_by_risk(report, data, show_suppressed=show_suppressed)
+
+    kept_keys = {_record_key(rec) for rec in report["findings"]}
+    groups = _build_groups(data, kept_keys=kept_keys, repository=repository)
+    shown_config = [
+        item
+        for item in data["config_in_secrets"]
+        if ("config-in-secrets", _show(item["node"]), "", repository) in kept_keys
+    ]
+    return _render_audit_document(
+        {
+            "summary": report["summary"],
+            "rests_on": [f"  {line}" for line in report["rests_on"]],
+            "groups": groups,
+            "in_use": data["in_use"],
+            "copies": data["copies"],
+            "config_in_secrets": shown_config,
+        },
+        suppressed=report["suppressed"] if show_suppressed else None,
+    )
