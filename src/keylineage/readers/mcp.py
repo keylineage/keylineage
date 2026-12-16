@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 from urllib.parse import urlsplit
 
 from ..lines import LineIndex
@@ -210,7 +211,7 @@ def _server(
     facts: Facts,
     source: Node,
     name: str,
-    entry: dict,
+    entry: dict[str, Any],
     start: int,
     bare: bool,
 ) -> None:

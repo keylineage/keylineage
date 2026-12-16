@@ -8,7 +8,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Sequence
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from . import deadcode, rendered, serving
 from .lines import LineIndex
@@ -130,13 +130,13 @@ WRITTEN = frozenset(
 def scan(
     root: str | Sequence[Root],
     exclude: Sequence[str] = (),
-    probes: Sequence[dict] = (),
+    probes: Sequence[dict[str, Any]] = (),
     avp_backend: str = "",
     deploys: Sequence[tuple[str, str]] = (),
-    copies: dict | None = None,
+    copies: dict[str, Any] | None = None,
     non_secrets: Sequence[str] = (),
     addresses: Sequence[tuple[str, str]] = (),
-    same_key: dict | None = None,
+    same_key: dict[str, Any] | None = None,
     serves: Sequence[str] = (),
     progress: Progress = QUIET,
     probe_for: Sequence[tuple[str, int]] = (),
@@ -144,7 +144,7 @@ def scan(
     var_files: Sequence[terraform.VarFile] = (),
     github_owners: Sequence[tuple[str, str]] = (),
     jobs: int | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """The graph of a directory. Reads files only; opens no connection and changes nothing.
 
     `root` is the directory, or several roots read as one tree (`walk.Root`): each under its `as`,
@@ -988,7 +988,7 @@ def _merge_facts(target: Facts, source: Facts) -> None:
     target.suppressed_defaults.update(source.suppressed_defaults)
 
 
-def to_json(document: dict) -> str:
+def to_json(document: dict[str, Any]) -> str:
     """The graph as text. Sorted keys and a fixed layout: the same graph is the same bytes.
 
     Args:

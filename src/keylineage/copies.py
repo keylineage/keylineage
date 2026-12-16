@@ -31,6 +31,7 @@ import os
 import re
 import tomllib
 from collections.abc import Iterable
+from typing import Any
 
 from .entra import ENTRA_HOST_PROVIDERS
 from .model import bounded, open_regular, unshown
@@ -86,7 +87,7 @@ class Sent:
     entries are worth comparing when the copies of one are looked for.
     """
 
-    def __init__(self, document: dict) -> None:
+    def __init__(self, document: dict[str, Any]) -> None:
         """Read the edges of a graph once.
 
         Args:
@@ -206,7 +207,7 @@ def kind_of(entry: str) -> str:
     return KINDS.get(entry.split(":", 1)[0], "") if ":" in entry else ""
 
 
-def load(path: str) -> dict:
+def load(path: str) -> dict[str, Any]:
     """A statement of copies read and checked: its file name, and each (label, entry, line) it states.
 
     Args:

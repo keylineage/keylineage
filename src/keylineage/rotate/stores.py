@@ -89,7 +89,9 @@ from .. import settings
 from ..gcp_probe import PROJECT_ID as _GCP_PROJECT
 from ..readers.written import GCP_LOCATION as _GCP_LOCATION
 from ..vault_probe import MOUNT
-from .base import NOT_EMPTY, STRIP_NEWLINES, PlanError
+from .base import NOT_EMPTY as NOT_EMPTY
+from .base import STRIP_NEWLINES as STRIP_NEWLINES
+from .base import PlanError
 from .http import ENTERPRISE_TOKENS as ENTERPRISE_TOKENS
 from .http import GITHUB_TOKENS as GITHUB_TOKENS
 

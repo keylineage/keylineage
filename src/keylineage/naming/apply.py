@@ -10,6 +10,7 @@ import tempfile
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from ..model import bounded
 from ..progress import QUIET, Progress
@@ -94,7 +95,10 @@ def _has_symlink(root: str, rel: str) -> bool:
 
 
 def _env_summary(
-    document: dict, repository: str, name: str, closure_repos: frozenset[str] = frozenset()
+    document: dict[str, Any],
+    repository: str,
+    name: str,
+    closure_repos: frozenset[str] = frozenset(),
 ) -> _EnvSummary:
     """Summarize one `(repository, name)` env variable's reads, bound targets (active or bound-only), and proven providers."""
     nodes = {
@@ -158,7 +162,7 @@ def _env_summary(
     )
 
 
-def _parse_notes(document: dict) -> set[tuple[str, str]]:
+def _parse_notes(document: dict[str, Any]) -> set[tuple[str, str]]:
     return {
         (str(n.get("file", "")), str(n.get("kind", "")))
         for n in document.get("notes", [])
@@ -167,7 +171,7 @@ def _parse_notes(document: dict) -> set[tuple[str, str]]:
     }
 
 
-def _gap_keys(document: dict, kind: str) -> set[tuple[str, str]]:
+def _gap_keys(document: dict[str, Any], kind: str) -> set[tuple[str, str]]:
     return {
         (str(g.get("node", "")), str(g.get("name", "")))
         for g in document.get("gaps", [])
@@ -179,8 +183,8 @@ def _verify_in_memory(
     target_root: str,
     plan: NamingPlan,
     patched_by_rel: Mapping[str, bytes],
-    probes: Sequence[dict],
-    copies: dict | None,
+    probes: Sequence[dict[str, Any]],
+    copies: dict[str, Any] | None,
     progress: Progress = QUIET,
 ) -> None:
     """Re-scan a patched temporary copy of the tree and assert parse safety, graph isomorphism, and idempotency."""
@@ -325,7 +329,7 @@ def _verify_in_memory(
             )
 
 
-def _check_parsed(before_doc: dict, after_doc: dict) -> None:
+def _check_parsed(before_doc: dict[str, Any], after_doc: dict[str, Any]) -> None:
     """No file the edits touched fails to parse where it parsed before."""
     new_parse_errors = _parse_notes(after_doc) - _parse_notes(before_doc)
     if new_parse_errors:
@@ -335,7 +339,9 @@ def _check_parsed(before_doc: dict, after_doc: dict) -> None:
         )
 
 
-def _file_edges(document: dict, renamed: Mapping[str, str]) -> set[tuple[str, str, str, str, int]]:
+def _file_edges(
+    document: dict[str, Any], renamed: Mapping[str, str]
+) -> set[tuple[str, str, str, str, int]]:
     """Each edge a file shows, by its kind, ends, file and line: an old entry's node by the id it has once moved.
 
     The statement of copies is left out: it names the old entries and their twins alike, and the move changes neither.
@@ -356,7 +362,11 @@ def _file_edges(document: dict, renamed: Mapping[str, str]) -> set[tuple[str, st
 
 
 def _verify_entries(
-    plan: NamingPlan, before_doc: dict, after_doc: dict, before_root: str, after_root: str
+    plan: NamingPlan,
+    before_doc: dict[str, Any],
+    after_doc: dict[str, Any],
+    before_root: str,
+    after_root: str,
 ) -> None:
     """After the edits, nothing refers to an old entry, its twin gains exactly the references moved, and nothing else changed."""
     renamed: dict[str, str] = {}
@@ -691,8 +701,8 @@ def apply_plan(
     plan: NamingPlan,
     approve: str,
     root: str,
-    probes: Sequence[dict] = (),
-    copies: dict | None = None,
+    probes: Sequence[dict[str, Any]] = (),
+    copies: dict[str, Any] | None = None,
     create_pr: bool = False,
     base: str = "main",
     draft: bool = False,

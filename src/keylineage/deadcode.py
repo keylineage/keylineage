@@ -14,7 +14,7 @@ from __future__ import annotations
 import ast
 import re
 import warnings
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import tree_sitter_bash
 import tree_sitter_go
@@ -111,7 +111,7 @@ def _ts_walk(node: Syntax) -> Iterable[Syntax]:
         stack.extend((child, depth + 1) for child in reversed(curr.children))
 
 
-def _run_ts(raw: bytes, fn) -> None:
+def _run_ts(raw: bytes, fn: Callable[[], None]) -> None:
     megabyte = 1024 * 1024
     stack = max(MIN_STACK_BYTES, -(-len(raw) * STACK_BYTES_PER_INPUT_BYTE // megabyte) * megabyte)
     _on_own_stack(stack, fn)

@@ -177,7 +177,7 @@ def _otel_envelope(scope_name: str, log_records: list[dict[str, Any]]) -> str:
 
 
 def audit_json(
-    document: dict,
+    document: dict[str, Any],
     repository: str = "",
     include_non_secrets: bool = False,
     *,
@@ -220,7 +220,7 @@ def audit_json(
 
 
 def audit_csv(
-    document: dict,
+    document: dict[str, Any],
     repository: str = "",
     include_non_secrets: bool = False,
     *,
@@ -283,7 +283,7 @@ def audit_csv(
 
 
 def audit_otel(
-    document: dict,
+    document: dict[str, Any],
     repository: str = "",
     include_non_secrets: bool = False,
     generated_at: str = "",

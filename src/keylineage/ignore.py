@@ -19,6 +19,7 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
+from typing import Any
 
 from .model import bounded, open_regular, unshown
 from .walk import Glob, compile_glob
@@ -125,8 +126,8 @@ class IgnoreFile:
 class Evaluation:
     """Result of applying an `IgnoreFile` to a sequence of finding records."""
 
-    active: list[dict]
-    suppressed: list[dict]
+    active: list[dict[str, Any]]
+    suppressed: list[dict[str, Any]]
     expired_rules: tuple[Rule, ...]
     unmatched_rules: tuple[Rule, ...]
 
@@ -301,7 +302,7 @@ def rule_matches(rule: Rule, finding: Mapping[str, object]) -> bool:
 
 
 def apply(
-    findings: Sequence[dict],
+    findings: Sequence[dict[str, Any]],
     ignore_file: IgnoreFile | None,
     *,
     as_of: date | None = None,
@@ -322,8 +323,8 @@ def apply(
     live_rules = [rule for rule in ignore_file.rules if not rule.is_expired(as_of)]
     expired_rules = tuple(rule for rule in ignore_file.rules if rule.is_expired(as_of))
     matched_indices: set[int] = set()
-    active: list[dict] = []
-    suppressed: list[dict] = []
+    active: list[dict[str, Any]] = []
+    suppressed: list[dict[str, Any]] = []
     for item in findings:
         matched = next((rule for rule in live_rules if rule_matches(rule, item)), None)
         if matched is None:

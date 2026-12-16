@@ -303,7 +303,7 @@ def _to_sarif(
 
 
 def audit_sarif(
-    document: dict,
+    document: dict[str, Any],
     repository: str = "",
     include_non_secrets: bool = False,
     *,
@@ -350,8 +350,8 @@ def audit_sarif(
 
 
 def pr_check_sarif(
-    old: dict,
-    new: dict,
+    old: dict[str, Any],
+    new: dict[str, Any],
     kinds: tuple[str, ...] = PR_KINDS,
     base: str = "",
     *,

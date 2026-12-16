@@ -21,6 +21,7 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from .model import bounded
 from .probe import REFUSED, Runner
@@ -169,7 +170,7 @@ def _first_line(output: bytes) -> str:
     return bounded(lines[0]) if lines else ""
 
 
-def check(tool: Tool, run: Runner) -> dict:
+def check(tool: Tool, run: Runner) -> dict[str, Any]:
     """One tool's state: installed or not, its version, and who it is logged in as.
 
     Args:

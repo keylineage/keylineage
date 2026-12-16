@@ -18,6 +18,7 @@ import os
 import re
 from collections.abc import Callable
 from datetime import datetime
+from typing import Any
 
 from . import entra
 from .aws_probe import when
@@ -65,7 +66,7 @@ def _json(output: bytes) -> object:
         return None
 
 
-def _empty_record() -> dict:
+def _empty_record() -> dict[str, Any]:
     return {
         "outcome": "not-asked",
         "said": "",
@@ -82,7 +83,7 @@ def probe_azure_entra(
     sleep: Callable[[float], None],
     pause_seconds: float = DEFAULT_PAUSE_SECONDS,
     max_apps: int = DEFAULT_MAX_APPS,
-) -> dict:
+) -> dict[str, Any]:
     """Ask the signed-in tenant and subscription for Entra apps, API permissions, and RBAC roles.
 
     Args:
@@ -99,7 +100,7 @@ def probe_azure_entra(
         raise ValueError(
             "pause must be between 0 and 3600 seconds, and max-apps between 1 and 10000"
         )
-    document: dict = {
+    document: dict[str, Any] = {
         MARKER_KEY: "probe",
         "schema": PROBE_SCHEMA,
         "kind": KIND,
@@ -121,7 +122,7 @@ def probe_azure_entra(
         "problems": [],
     }
 
-    def finish() -> dict:
+    def finish() -> dict[str, Any]:
         document["finished_at"] = _stamp(now())
         document["complete"] = not document["problems"]
         return document
@@ -157,7 +158,7 @@ def probe_azure_entra(
     stopped = ""
     requests = 0
 
-    def ask_raw(command: tuple[str, ...], record: dict) -> object | None:
+    def ask_raw(command: tuple[str, ...], record: dict[str, Any]) -> object | None:
         nonlocal stopped, requests
         if stopped:
             record["said"] = stopped
@@ -204,7 +205,7 @@ def probe_azure_entra(
 
     for index, item in enumerate(apps):
         app_id = item["appId"].lower()
-        creds: list[dict] = []
+        creds: list[dict[str, Any]] = []
         for c in item.get("passwordCredentials") or []:
             if (
                 isinstance(c, dict)
@@ -220,7 +221,7 @@ def probe_azure_entra(
                 )
         creds.sort(key=lambda c: c["key_id"])
 
-        required: list[dict] = []
+        required: list[dict[str, Any]] = []
         for req in item.get("requiredResourceAccess") or []:
             if not isinstance(req, dict):
                 continue
@@ -348,7 +349,7 @@ def probe_azure_entra(
     return finish()
 
 
-def summary(document: dict) -> str:
+def summary(document: dict[str, Any]) -> str:
     """Format a human-readable summary of an Azure Entra ID probe document.
 
     Args:
@@ -376,7 +377,7 @@ def summary(document: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def load(path: str) -> dict:
+def load(path: str) -> dict[str, Any]:
     """Read and validate an `azure-entra` probe document from disk.
 
     Args:

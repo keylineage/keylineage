@@ -46,11 +46,14 @@ from dataclasses import dataclass
 from .model import _CREDENTIAL_SHAPES, _SHAPES, bounded, scrubbed
 from .readers.written import _SSM_NAME, GCP_PROJECT, GCP_SECRET
 from .rotate import stores
-from .rotate.http import asked_environment, aws_environment, aws_place_refusal, unset, unshared
-from .rotate.http import aws_setting as history_command
+from .rotate.http import asked_environment, aws_place_refusal, unset, unshared
+from .rotate.http import aws_environment as aws_environment
+from .rotate.http import aws_setting as _aws_setting
 from .rotate.plan import PlanError
 from .vault_probe import MOUNT
 from .workdir import anchored, root
+
+history_command = _aws_setting
 
 TIMEOUT_SECONDS = 60
 MAX_VALUE_BYTES = 1024 * 1024

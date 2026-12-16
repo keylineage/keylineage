@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import posixpath
 from collections import defaultdict
+from typing import Any
 
 from .audit import ENTRY_KINDS, _at, _Uses
 from .link import CONSUMES
@@ -44,7 +45,7 @@ POSSIBLY = "may hold the same key; not joined to this entry, and counted nowhere
 UNUSED = "listed, and no consumer"
 
 
-def entries(document: dict) -> list[str]:
+def entries(document: dict[str, Any]) -> list[str]:
     """Every store entry of a graph, by id: what `who-uses` can be asked about.
 
     Args:
@@ -61,7 +62,7 @@ def entries(document: dict) -> list[str]:
     )
 
 
-def resolve(document: dict, name: str) -> str:
+def resolve(document: dict[str, Any], name: str) -> str:
     """The one store entry a name means: its id in full, or text that only one entry's id contains. A ValueError otherwise.
 
     Args:
@@ -85,7 +86,7 @@ def resolve(document: dict, name: str) -> str:
     )
 
 
-def _where(edges: list[dict]) -> str:
+def _where(edges: list[dict[str, Any]]) -> str:
     """The files and lines a link was read at, each once, no more of them than any other line lists."""
     found = sorted({_at(place) for edge in edges for place in edge.get("evidence", [])})
     shown = [f"{_show(file)}:{line}" for file, line in found[:MAX_PLACES]]
@@ -94,19 +95,21 @@ def _where(edges: list[dict]) -> str:
     return ", ".join(shown)
 
 
-def _row(depth: int, what: str, node: str, note: str = "", edges: tuple[dict, ...] = ()) -> dict:
+def _row(
+    depth: int, what: str, node: str, note: str = "", edges: tuple[dict[str, Any], ...] = ()
+) -> dict[str, Any]:
     return {"depth": depth, "what": what, "node": node, "note": note, "places": _where(list(edges))}
 
 
 class _Walk:
     """One graph, indexed to follow a key from the entry that holds it to what reads it and where it is sent."""
 
-    def __init__(self, document: dict) -> None:
+    def __init__(self, document: dict[str, Any]) -> None:
         self.document = document
         self.index = _Index(document)
         self.repositories = frozenset(str(name) for name in document.get("repositories", []))
         self.uses = _Uses(document, self.index, self.repositories)
-        self.calls: dict[str, list[dict]] = defaultdict(list)  # by the key a call carries
+        self.calls: dict[str, list[dict[str, Any]]] = defaultdict(list)  # by the key a call carries
         self.fields: dict[str, set[str]] = defaultdict(
             set
         )  # by entry: a node of its kind named `ENTRY#key`
@@ -124,7 +127,7 @@ class _Walk:
     def kind(self, node_id: str) -> str:
         return str(self.index.nodes.get(node_id, {}).get("kind", ""))
 
-    def told(self, node_id: str) -> dict:
+    def told(self, node_id: str) -> dict[str, Any]:
         found = self.index.nodes.get(node_id, {}).get("attrs")
         return found if isinstance(found, dict) else {}
 
@@ -138,7 +141,7 @@ class _Walk:
         # A reference to one field of the entry (`#key`) is joined to it by a probe alone; without one it is still a field.
         return [entry, *sorted(fields | self.fields.get(entry, set()))]
 
-    def repository(self, node_id: str, edges: tuple[dict, ...] = ()) -> str:
+    def repository(self, node_id: str, edges: tuple[dict[str, Any], ...] = ()) -> str:
         """The repository a consumer is of: the one it says (a name is its code's), or that of the file its link was read in."""
         told = self.told(node_id)
         if told.get("repository"):
@@ -164,9 +167,9 @@ class _Walk:
                 )
         return found
 
-    def sent(self, depth: int, node_id: str) -> list[dict]:
+    def sent(self, depth: int, node_id: str) -> list[dict[str, Any]]:
         """What a name or an entry is sent to, and each route of ours that makes such a call with it."""
-        rows: list[dict] = []
+        rows: list[dict[str, Any]] = []
         for edge in self.index.out.get(node_id, []):
             if edge.get("kind") != "sent-to":
                 continue
@@ -195,7 +198,7 @@ class _Walk:
         ]
         return rows
 
-    def name(self, env_id: str, bindings: list[dict]) -> list[dict]:
+    def name(self, env_id: str, bindings: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """A name code reads, with how it is bound, each file and route that reads it, and what it is sent to."""
         notes = []
         for edge in bindings:
@@ -221,11 +224,13 @@ class _Walk:
             )
         return rows + self.sent(1, env_id)
 
-    def consumers(self, entry: str) -> tuple[dict[str, list[dict]], list[dict], dict[str, str]]:
+    def consumers(
+        self, entry: str
+    ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], dict[str, str]]:
         """What uses an entry, by repository; the references nothing read uses; and each name bound to it, with its repository."""
-        by_repository: dict[str, list[dict]] = defaultdict(list)
-        unused: list[dict] = []
-        names: dict[str, list[dict]] = defaultdict(list)
+        by_repository: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        unused: list[dict[str, Any]] = []
+        names: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for related_id in self.related(entry):
             for edge in self.index.into.get(related_id, []):
                 kind, src = str(edge.get("kind", "")), str(edge.get("src", ""))
@@ -241,7 +246,7 @@ class _Walk:
                         by_repository[self.repository("", (edge,))].append(
                             _row(0, "encrypts", src, "", (edge,))
                         )
-                        sops_names: dict[str, list[dict]] = defaultdict(list)
+                        sops_names: dict[str, list[dict[str, Any]]] = defaultdict(list)
                         self.through(src, by_repository, sops_names)
                         for env_id, bindings in sorted(sops_names.items()):
                             by_repository[self.repository(env_id)] += self.name(env_id, bindings)
@@ -273,7 +278,10 @@ class _Walk:
         return by_repository, unused, {env_id: self.repository(env_id) for env_id in names}
 
     def through(
-        self, secret: str, by_repository: dict[str, list[dict]], names: dict[str, list[dict]]
+        self,
+        secret: str,
+        by_repository: dict[str, list[dict[str, Any]]],
+        names: dict[str, list[dict[str, Any]]],
     ) -> None:
         """What reads a Kubernetes Secret an entry fills: the workloads that take it, and the names bound to it.
 
@@ -341,7 +349,7 @@ class _Walk:
         product = vendor_product_key(str(self.told(env_id).get("name", "")))
         return f"default key name for {product.provider}; {base}" if product is not None else base
 
-    def same_name(self, proven: dict[str, str]) -> list[dict]:
+    def same_name(self, proven: dict[str, str]) -> list[dict[str, Any]]:
         """Reads of a name an entry's consumers read, sent to the same provider or host, and traced to no store entry."""
         sinks: dict[str, set[str]] = defaultdict(set)
         for env_id in proven:
@@ -363,7 +371,7 @@ class _Walk:
             )
         return found
 
-    def same_secret(self, entry: str) -> list[dict]:
+    def same_secret(self, entry: str) -> list[dict[str, Any]]:
         """For a GitHub secret: the nodes of the same name that the listings could not tell from it.
 
         For an organisation's: a repository's own node of that name, which says the organisation
@@ -449,7 +457,7 @@ def _copies(walk: _Walk, entry: str) -> list[tuple[str, str]]:
     )
 
 
-def every(document: dict) -> dict[str, dict]:
+def every(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Who uses each store entry of a graph that anything is said of: what a page holds, to show for the entry picked.
 
     Args:
@@ -467,7 +475,7 @@ def every(document: dict) -> dict[str, dict]:
     }
 
 
-def who_uses(document: dict, entry: str, walk: _Walk | None = None) -> dict:
+def who_uses(document: dict[str, Any], entry: str, walk: _Walk | None = None) -> dict[str, Any]:
     """Who uses one store entry, as data: its consumers by repository, its copies', and what may also hold the key.
 
     `entry` is the id of a node of the graph (`resolve` finds it from part of one). `walk` is the
@@ -525,7 +533,7 @@ def who_uses(document: dict, entry: str, walk: _Walk | None = None) -> dict:
     }
 
 
-def _grouped(by_repository: dict[str, list[dict]]) -> list[dict]:
+def _grouped(by_repository: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
     return [
         {"repository": repository, "rows": rows}
         for repository, rows in sorted(by_repository.items())
@@ -533,12 +541,12 @@ def _grouped(by_repository: dict[str, list[dict]]) -> list[dict]:
     ]
 
 
-def _line(row: dict, indent: str) -> str:
+def _line(row: dict[str, Any], indent: str) -> str:
     where = f"   {row['places']}" if row["places"] else ""
     return f"{indent}{'  ' * row['depth']}{_show(row['what'])}  {_show(row['node'])}{row['note']}{where}"
 
 
-def _uses_lines(groups: list[dict], indent: str) -> list[str]:
+def _uses_lines(groups: list[dict[str, Any]], indent: str) -> list[str]:
     lines = []
     for group in groups:
         lines.append(f"{indent}{_show(group['repository']) or 'in no repository'}")
@@ -546,13 +554,13 @@ def _uses_lines(groups: list[dict], indent: str) -> list[str]:
     return lines
 
 
-def _heading(groups: list[dict]) -> str:
+def _heading(groups: list[dict[str, Any]]) -> str:
     names = [_show(group["repository"]) for group in groups if group["repository"]]
     count = f"{len(names)} {'repository' if len(names) == 1 else 'repositories'}"
     return f"{count} ({', '.join(names)})" if names else (NO_USE if not groups else "a record")
 
 
-def lists(found: dict) -> list[str]:
+def lists(found: dict[str, Any]) -> list[str]:
     """The answer as lines: who uses the entry, what references it to no use, its copies, and what may also hold the key.
 
     Args:
@@ -586,7 +594,7 @@ def lists(found: dict) -> list[str]:
     return lines
 
 
-def render(found: dict) -> str:
+def render(found: dict[str, Any]) -> str:
     """The answer as text for a terminal.
 
     Args:

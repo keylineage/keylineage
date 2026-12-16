@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://keylineage.dev/schemas/graph.v1.schema.json",
+  "title": "keylineage Graph Document (v1)",
+  "description": "Versioned lineage graph emitted by `keylineage scan`.",
+  "type": "object",
+  "required": [
+    "$keylineage",
+    "schema",
+    "view",
+    "files",
+    "repositories",
+    "stated",
+    "probes",
+    "nodes",
+    "edges",
+    "gaps",
+    "unresolved",
+    "notes"
+  ],
+  "properties": {
+    "$keylineage": { "const": "graph" },
+    "schema": { "type": "string", "pattern": "^1\\.[0-9]+$" },
+    "view": { "type": "string", "minLength": 1 },
+    "files": {
+      "type": "object",
+      "required": ["read"],
+      "properties": {
+        "read": { "type": "integer", "minimum": 0 },
+        "skipped": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "repositories": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "kustomizations": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "kustomization_resources": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": { "type": "string" }
+      }
+    },
+    "stated": {
+      "type": "object",
+      "required": ["avp_backend", "deploys"],
+      "properties": {
+        "avp_backend": { "type": "string" },
+        "deploys": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["directory", "code"],
+            "properties": {
+              "directory": { "type": "string" },
+              "code": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "probes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "file", "of", "as", "finished_at", "complete"],
+        "properties": {
+          "kind": { "type": "string" },
+          "file": { "type": "string" },
+          "of": { "type": "string" },
+          "as": { "type": "string" },
+          "finished_at": { "type": "string" },
+          "complete": { "type": "boolean" }
+        },
+        "additionalProperties": true
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/node" }
+    },
+    "edges": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/edge" }
+    },
+    "gaps": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/gap" }
+    },
+    "unresolved": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/unresolvedItem" }
+    },
+    "notes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/note" }
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "evidence": {
+      "type": "object",
+      "required": ["file", "line", "reader", "text"],
+      "properties": {
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 0 },
+        "reader": { "type": "string", "minLength": 1 },
+        "text": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "node": {
+      "type": "object",
+      "required": ["id", "kind", "attrs"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "minLength": 1 },
+        "attrs": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
+    "edge": {
+      "type": "object",
+      "required": ["src", "dst", "kind", "name", "attrs", "evidence"],
+      "properties": {
+        "src": { "type": "string", "minLength": 1 },
+        "dst": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "attrs": { "type": "object" },
+        "evidence": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evidence" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "gap": {
+      "type": "object",
+      "required": ["kind", "detail"],
+      "properties": {
+        "kind": { "type": "string", "minLength": 1 },
+        "node": { "type": "string" },
+        "detail": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "unresolvedItem": {
+      "type": "object",
+      "required": ["file", "line", "reader", "reason", "text", "candidates"],
+      "properties": {
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 0 },
+        "reader": { "type": "string" },
+        "reason": { "type": "string" },
+        "text": { "type": "string" },
+        "candidates": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "note": {
+      "type": "object",
+      "required": ["file", "kind", "detail"],
+      "properties": {
+        "file": { "type": "string" },
+        "kind": { "type": "string" },
+        "detail": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

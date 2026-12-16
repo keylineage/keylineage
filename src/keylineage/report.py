@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from typing import Any
 
 from .link import FILLS
 from .model import bounded
@@ -37,7 +38,7 @@ def _show(value: object) -> str:
     return bounded(str(value))
 
 
-def files_read(document: dict) -> int:
+def files_read(document: dict[str, Any]) -> int:
     """How many files the graph says were read: a number, whatever a graph read back from a file holds there.
 
     Args:
@@ -51,7 +52,7 @@ def files_read(document: dict) -> int:
     return read if isinstance(read, int) and not isinstance(read, bool) and read >= 0 else 0
 
 
-def _places(edge: dict) -> str:
+def _places(edge: dict[str, Any]) -> str:
     found = [
         f"{_show(e.get('file', ''))}:{_show(e.get('line', ''))}" for e in edge.get("evidence", [])
     ]
@@ -60,12 +61,12 @@ def _places(edge: dict) -> str:
     return ", ".join(found)
 
 
-def _label(edge: dict) -> str:
+def _label(edge: dict[str, Any]) -> str:
     name = edge.get("name", "")
     return f"{_show(edge.get('kind', ''))} {_show(name)}" if name else _show(edge.get("kind", ""))
 
 
-def _binding_note(edge: dict) -> str:
+def _binding_note(edge: dict[str, Any]) -> str:
     """Format the multi-binding annotation for a `bound-to` edge, or empty string."""
     told = edge.get("attrs") or {}
     if told.get("binding") != "one-of-several":
@@ -76,10 +77,10 @@ def _binding_note(edge: dict) -> str:
 
 
 class _Index:
-    def __init__(self, document: dict) -> None:
+    def __init__(self, document: dict[str, Any]) -> None:
         self.nodes = {n.get("id", ""): n for n in document.get("nodes", [])}
-        self.out: dict[str, list[dict]] = defaultdict(list)
-        self.into: dict[str, list[dict]] = defaultdict(list)
+        self.out: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self.into: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for edge in document.get("edges", []):
             self.out[edge.get("src", "")].append(edge)
             self.into[edge.get("dst", "")].append(edge)
@@ -106,7 +107,7 @@ class _Index:
         )
 
 
-def summary(document: dict) -> str:
+def summary(document: dict[str, Any]) -> str:
     """Format a human-readable overview of a scanned secrets graph.
 
     Args:
@@ -237,7 +238,7 @@ def summary(document: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def explain(document: dict, name: str) -> str | None:
+def explain(document: dict[str, Any], name: str) -> str | None:
     """Every node whose id contains `name`, with what it reads and what reads it. None when nothing matches.
 
     Args:

@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://keylineage.dev/schemas/pr-check.v1.schema.json",
+  "title": "keylineage PR-Check Report Document (v1)",
+  "description": "Structured JSON report emitted by `keylineage pr-check --format json`.",
+  "type": "object",
+  "required": [
+    "$keylineage",
+    "schema",
+    "base",
+    "kinds",
+    "count",
+    "findings",
+    "suppressed_count",
+    "suppressed",
+    "expired_suppressions",
+    "other_broken",
+    "other_findings"
+  ],
+  "properties": {
+    "$keylineage": { "const": "pr-check" },
+    "schema": { "type": "string", "pattern": "^1\\.[0-9]+$" },
+    "base": { "type": "string" },
+    "kinds": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "count": { "type": "integer", "minimum": 0 },
+    "findings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/prFinding" }
+    },
+    "suppressed_count": { "type": "integer", "minimum": 0 },
+    "suppressed": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/prFinding" }
+    },
+    "expired_suppressions": { "type": "integer", "minimum": 0 },
+    "other_broken": { "type": "integer", "minimum": 0 },
+    "other_findings": { "type": "integer", "minimum": 0 }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "prFinding": {
+      "type": "object",
+      "required": ["kind", "detail", "risk", "risk_score", "risk_reasons"],
+      "properties": {
+        "kind": { "type": "string", "minLength": 1 },
+        "node": { "type": "string" },
+        "detail": { "type": "string" },
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 0 },
+        "risk": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
+        "risk_score": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "risk_reasons": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

@@ -31,6 +31,7 @@ import json
 import re
 import shlex
 from collections.abc import Iterable
+from typing import Any
 
 from . import aws_probe, azure_probe, vault_probe
 from . import clean as clean_module
@@ -2737,7 +2738,9 @@ overview();
 """
 
 
-def _writes(node: dict, profiles: dict[str, str]) -> tuple[str, tuple[str, ...], str] | None:
+def _writes(
+    node: dict[str, Any], profiles: dict[str, str]
+) -> tuple[str, tuple[str, ...], str] | None:
     """How `rotate plan` names a store entry a recipe can write to, the options it needs, and its Databricks workspace; None for any other."""
     kind, attrs = node.get("kind"), node.get("attrs") or {}
     if (
@@ -2765,7 +2768,7 @@ def _writes(node: dict, profiles: dict[str, str]) -> tuple[str, tuple[str, ...],
     return found if _STORE_SPEC.fullmatch(found[0]) else None
 
 
-def _profiles(nodes: Iterable[dict]) -> dict[str, str]:
+def _profiles(nodes: Iterable[dict[str, Any]]) -> dict[str, str]:
     """By workspace host, the profile its probe asked with."""
     return {
         str(a["host"]): str(a["profile"])
@@ -2776,7 +2779,7 @@ def _profiles(nodes: Iterable[dict]) -> dict[str, str]:
     }
 
 
-def not_offered(document: dict) -> dict[str, list[str]]:
+def not_offered(document: dict[str, Any]) -> dict[str, list[str]]:
     """Why each store entry a recipe could write is offered no rotation: what the graph says against it.
 
     Args:
@@ -2794,7 +2797,7 @@ def not_offered(document: dict) -> dict[str, list[str]]:
     return found
 
 
-def rotations(document: dict) -> dict[str, dict]:
+def rotations(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Compute rotation recipe options and commands for each writable store entry.
 
     Fields (`#key`) rotate with their parent entry, and credential copies (`copies.py`)
@@ -2814,7 +2817,7 @@ def rotations(document: dict) -> dict[str, dict]:
         if edge.get("kind") == "copy-of":
             holders.setdefault(str(edge.get("dst", "")), set()).add(str(edge.get("src", "")))
             held.setdefault(str(edge.get("src", "")), set()).add(str(edge.get("dst", "")))
-    found: dict[str, dict] = {}
+    found: dict[str, dict[str, Any]] = {}
     by_id = {str(node.get("id", "")): node for node in document.get("nodes", [])}
     profiles = _profiles(by_id.values())
     graph = guard.Lookup(document)
@@ -2928,7 +2931,9 @@ def rotations(document: dict) -> dict[str, dict]:
     return found
 
 
-def naming_view(document: dict, policy: Policy, policy_path: str = "naming.toml") -> dict:
+def naming_view(
+    document: dict[str, Any], policy: Policy, policy_path: str = "naming.toml"
+) -> dict[str, Any]:
     """Naming compliance data for the page: all repositories, each repository, and per-node lookup with copyable commands.
 
     Args:
@@ -2942,7 +2947,7 @@ def naming_view(document: dict, policy: Policy, policy_path: str = "naming.toml"
     repositories = sorted(str(name) for name in document.get("repositories", []))
     all_report = naming_evaluate(document, policy)
     quoted_policy = shlex.quote(policy_path or "naming.toml")
-    by_node: dict[str, dict] = {}
+    by_node: dict[str, dict[str, Any]] = {}
     for item in all_report["items"]:
         enriched = dict(item)
         if item["status"] in ("rename", "wrong-provider") and item["target"]:
@@ -2977,7 +2982,7 @@ def naming_view(document: dict, policy: Policy, policy_path: str = "naming.toml"
     return {"policy_sha256": policy.policy_sha256, "by_repo": by_repo, "by_node": by_node}
 
 
-def _non_secrets(document: dict, policy: Policy | None = None) -> list[str]:
+def _non_secrets(document: dict[str, Any], policy: Policy | None = None) -> list[str]:
     """Node ids hidden on the canvas by default: non-secret config in stores and plain non-secret env reads.
 
     A name is never hidden for its spelling alone when it may hold a key: one bound to a store entry
@@ -3010,11 +3015,11 @@ def _non_secrets(document: dict, policy: Policy | None = None) -> list[str]:
     return sorted(hidden)
 
 
-def _clean_supported(index: _Index, node: dict) -> bool:
+def _clean_supported(index: _Index, node: dict[str, Any]) -> bool:
     """Whether `clean.plan` can build a recoverable delete for `node` from the graph's probe metadata."""
     kind, attrs = node.get("kind", ""), node.get("attrs") or {}
 
-    def held_in(edge_kind: str) -> list[dict]:
+    def held_in(edge_kind: str) -> list[dict[str, Any]]:
         targets = sorted(
             {
                 str(e.get("dst", ""))
@@ -3068,7 +3073,9 @@ def _clean_supported(index: _Index, node: dict) -> bool:
     return False
 
 
-def clean_plans(document: dict, audit_report: dict | None = None) -> dict[str, dict]:
+def clean_plans(
+    document: dict[str, Any], audit_report: dict[str, Any] | None = None
+) -> dict[str, dict[str, Any]]:
     """Compute copyable `clean plan` and `clean bindings` commands per node.
 
     Args:
@@ -3115,7 +3122,7 @@ def clean_plans(document: dict, audit_report: dict | None = None) -> dict[str, d
                 return True
         return False
 
-    found: dict[str, dict] = {}
+    found: dict[str, dict[str, Any]] = {}
     for entry in sorted(dead | unread_blocked):
         node = index.nodes.get(entry)
         if node is None:
@@ -3175,11 +3182,11 @@ def clean_plans(document: dict, audit_report: dict | None = None) -> dict[str, d
 
 
 def data(
-    document: dict,
+    document: dict[str, Any],
     policy: Policy | None = None,
     policy_path: str = "naming.toml",
-    base: dict | None = None,
-) -> dict:
+    base: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """What the page holds: the graph, the audit of all of it and of each repository, the rotation and clean commands, optional naming compliance, and optional diff overlay.
 
     Args:
@@ -3215,7 +3222,7 @@ def data(
     return payload
 
 
-def embedded(document: dict) -> str:
+def embedded(document: dict[str, Any]) -> str:
     """The data as JSON that is safe inside a script element: no `<`, `>` or `&` survives as itself.
 
     Args:
@@ -3229,11 +3236,11 @@ def embedded(document: dict) -> str:
 
 
 def page(
-    document: dict,
+    document: dict[str, Any],
     title: str = "Where secrets are referenced and stored",
     policy: Policy | None = None,
     policy_path: str = "naming.toml",
-    base: dict | None = None,
+    base: dict[str, Any] | None = None,
 ) -> str:
     """Render a standalone interactive HTML report embedding the graph document.
 

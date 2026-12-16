@@ -27,6 +27,7 @@ import os
 import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from typing import Any
 
 from .copies import label
 from .model import AWS_SECRET_NAME, MARKER_KEY, bounded, read_json, texts
@@ -78,7 +79,7 @@ def when(value: object) -> str:
     return ""
 
 
-def _listing(output: bytes) -> list | None:
+def _listing(output: bytes) -> list[Any] | None:
     if len(output) > MAX_OUTPUT_BYTES:
         return None
     try:
@@ -145,7 +146,7 @@ def probe_aws(
     now: Callable[[], datetime],
     sleep: Callable[[float], None],
     pause_seconds: float = DEFAULT_PAUSE_SECONDS,
-) -> dict:
+) -> dict[str, Any]:
     """Ask the account a profile of the `aws` tool is logged in to, region by region, and give the record of what it answered.
 
     Args:
@@ -166,7 +167,7 @@ def probe_aws(
     for region in regions:
         if not REGION.fullmatch(region):
             raise ValueError(f"{bounded(region)!r} is not a region name")
-    document: dict = {
+    document: dict[str, Any] = {
         MARKER_KEY: "probe",
         "schema": PROBE_SCHEMA,
         "kind": KIND,
@@ -179,7 +180,7 @@ def probe_aws(
         "problems": [],
     }
 
-    def finish() -> dict:
+    def finish() -> dict[str, Any]:
         document["finished_at"] = _stamp(now())
         document["complete"] = not document["problems"]
         return document
@@ -211,7 +212,7 @@ def probe_aws(
     stopped = ""
     requests = 0
 
-    def ask(command: tuple[str, ...], record: dict) -> list | None:
+    def ask(command: tuple[str, ...], record: dict[str, Any]) -> list[Any] | None:
         nonlocal stopped, requests
         if stopped:
             record["said"] = stopped
@@ -243,7 +244,7 @@ def probe_aws(
         return found
 
     for region in chosen:
-        secrets: dict = {
+        secrets: dict[str, Any] = {
             "outcome": "not-asked",
             "said": "",
             "asked_at": "",
@@ -290,7 +291,7 @@ def probe_aws(
                     "credential": label(tagged),
                 }
             )
-        parameters: dict = {
+        parameters: dict[str, Any] = {
             "outcome": "not-asked",
             "said": "",
             "asked_at": "",
@@ -332,7 +333,7 @@ def probe_aws(
     return finish()
 
 
-def summary(document: dict) -> str:
+def summary(document: dict[str, Any]) -> str:
     """Format a human-readable summary of an AWS secrets/SSM probe document.
 
     Args:
@@ -376,7 +377,7 @@ def _record_ok(record: object, name: re.Pattern[str], told: tuple[str, ...]) -> 
     )
 
 
-def load(path: str) -> dict:
+def load(path: str) -> dict[str, Any]:
     """A probe document read back and checked for shape. Its file name goes with it, as its evidence.
 
     Args:

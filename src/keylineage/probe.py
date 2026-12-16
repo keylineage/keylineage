@@ -28,6 +28,7 @@ import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
+from typing import Any
 
 from .model import MARKER_KEY, PROBE_NAME, bounded, read_json
 from .rotate.http import (
@@ -151,7 +152,7 @@ def _said(error: str, code: int) -> str:
     return bounded(lines[0]) if lines else f"exit code {code}"
 
 
-def _listing(output: bytes, key: str) -> list | None:
+def _listing(output: bytes, key: str) -> list[Any] | None:
     """The tool's JSON list, whether it printed the list itself or an object that holds it."""
     if len(output) > MAX_OUTPUT_BYTES:
         return None
@@ -243,7 +244,7 @@ def probe_scopes(
     max_scopes: int = DEFAULT_MAX_SCOPES,
     profile: str = "",
     environ: Mapping[str, str] | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Ask the workspace a profile of the `databricks` tool names, and give the record of what it answered.
 
     `workspace` is a short label for it; empty, it is the first part of the workspace's host.
@@ -269,7 +270,7 @@ def probe_scopes(
         raise ValueError(
             "pause must be between 0 and 3600 seconds, and max-scopes between 1 and 100000"
         )
-    document: dict = {
+    document: dict[str, Any] = {
         MARKER_KEY: "probe",
         "schema": SCHEMA,
         "kind": KIND,
@@ -284,7 +285,7 @@ def probe_scopes(
         "problems": [],
     }
 
-    def finish() -> dict:
+    def finish() -> dict[str, Any]:
         document["finished_at"] = _stamp(now())
         document["complete"] = not document["problems"]
         return document
@@ -326,7 +327,7 @@ def probe_scopes(
         document["problems"].append(f"the scopes could not be listed ({_said(error, code)})")
         return finish()
 
-    scopes: dict[str, dict] = {}
+    scopes: dict[str, dict[str, Any]] = {}
     for item in listed:
         name = item.get("name") if isinstance(item, dict) else None
         if not isinstance(name, str):
@@ -410,7 +411,7 @@ def probe_scopes(
     return finish()
 
 
-def summary(document: dict) -> str:
+def summary(document: dict[str, Any]) -> str:
     """Format a human-readable summary of a Databricks secret-scopes probe document.
 
     Args:
@@ -437,7 +438,7 @@ def summary(document: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def load(path: str) -> dict:
+def load(path: str) -> dict[str, Any]:
     """A probe document read back and checked for shape. Its file name goes with it, as its evidence.
 
     Args:

@@ -18,6 +18,7 @@ import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date
+from typing import Any
 
 from . import ignore, sarif
 from .diff import PR_KINDS, comment, pr_findings
@@ -47,7 +48,7 @@ def check(
     root: str,
     base: str,
     kinds: Sequence[str] = PR_KINDS,
-    probes: Sequence[dict] = (),
+    probes: Sequence[dict[str, Any]] = (),
     git: Git = run_git,
     addresses: Sequence[tuple[str, str]] = (),
     progress: Progress = QUIET,

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import posixpath
 from datetime import date
+from typing import Any
 
 from . import __version__, ignore, risk
 from .copies import TAG
@@ -29,7 +30,8 @@ from .link import CONSUMES, FILLS, NON_UNREAD_NOTES, RECORD_READERS, serves
 from .model import MARKER_KEY, SCHEMA, says_key, scrubbed
 from .naming.check import secret_proof
 from .providers import vendor_key, vendor_not_key, vendor_product_key
-from .report import MAX_PLACES, _Index, _show
+from .report import MAX_PLACES, _show
+from .report import _Index as _Index
 from .walk import repository_of
 
 ENTRY_KINDS = frozenset(
@@ -238,7 +240,7 @@ GIVEN_TO = {
 }
 
 
-def _repository(index: _Index, gap: dict, repositories: frozenset[str]) -> str:
+def _repository(index: _Index, gap: dict[str, Any], repositories: frozenset[str]) -> str:
     """The repository a gap is about; empty for a store entry, which belongs to none."""
     if gap.get("repository"):
         return str(gap["repository"])
@@ -251,7 +253,7 @@ def _repository(index: _Index, gap: dict, repositories: frozenset[str]) -> str:
     return ""
 
 
-def _about(index: _Index, gap: dict, repositories: frozenset[str]) -> set[str]:
+def _about(index: _Index, gap: dict[str, Any], repositories: frozenset[str]) -> set[str]:
     """The repositories a gap is about: its own, or for a store entry those whose files reference it."""
     own = _repository(index, gap, repositories)
     if own:
@@ -283,7 +285,7 @@ def _earlier(schema: object) -> bool:
     )
 
 
-def _from_a_record(place: dict) -> bool:
+def _from_a_record(place: dict[str, Any]) -> bool:
     """Whether evidence cites a record (a probe's, a statement of copies), not a file of the tree: it is no repository's."""
     return place.get("reader") in RECORD_READERS
 
@@ -309,7 +311,7 @@ def _owners(
     )  # a record's place is no repository's
 
 
-def _at(place: dict) -> tuple[str, int]:
+def _at(place: dict[str, Any]) -> tuple[str, int]:
     """The file and line of one piece of evidence, whatever a saved graph put there."""
     line = place.get("line")
     return str(place.get("file", "")), line if isinstance(line, int) and not isinstance(
@@ -322,7 +324,7 @@ def _for(file: str, own: str, deploys: tuple[tuple[str, str], ...]) -> tuple[str
     return serves(file, deploys) or (own,)
 
 
-def _stated(document: dict) -> tuple[tuple[str, str], ...]:
+def _stated(document: dict[str, Any]) -> tuple[tuple[str, str], ...]:
     stated = document.get("stated") or {}
     return tuple(
         (str(pair.get("directory", "")), str(pair.get("code", "")))
@@ -332,7 +334,7 @@ def _stated(document: dict) -> tuple[tuple[str, str], ...]:
 
 def _places(
     index: _Index,
-    gap: dict,
+    gap: dict[str, Any],
     repositories: frozenset[str],
     deploys: tuple[tuple[str, str], ...] = (),
 ) -> str:
@@ -397,7 +399,9 @@ def _set_how(index: _Index, node: str) -> str:
     return f"set: {'; '.join(said)}" if said else ""
 
 
-def _rank(index: _Index, gap: dict, proof: dict[str, str], configuration: set[str]) -> str:
+def _rank(
+    index: _Index, gap: dict[str, Any], proof: dict[str, str], configuration: set[str]
+) -> str:
     """Where a name code reads comes in its group: in use as a key, spelled like one, or the rest.
 
     The first is what the graph shows (`naming.check.secret_proof`: a store binds it, or it is sent
@@ -419,7 +423,7 @@ def _rank(index: _Index, gap: dict, proof: dict[str, str], configuration: set[st
 
 def _line(
     index: _Index,
-    gap: dict,
+    gap: dict[str, Any],
     repositories: frozenset[str],
     several: bool,
     deploys: tuple[tuple[str, str], ...] = (),
@@ -501,7 +505,9 @@ def _count(number: int, one: str, many: str) -> str:
 class _Uses:
     """Who references each store entry, with the references that are themselves unused told apart."""
 
-    def __init__(self, document: dict, index: _Index, repositories: frozenset[str]) -> None:
+    def __init__(
+        self, document: dict[str, Any], index: _Index, repositories: frozenset[str]
+    ) -> None:
         self.index, self.repositories, self.deploys = index, repositories, _stated(document)
         gaps = document.get("gaps", [])
         # A Kubernetes Secret nothing reads, and a name nothing in its repository holds: a
@@ -564,7 +570,7 @@ class _Uses:
             if gap.get("kind") in ("not-in-store", "scope-not-listed")
         }
 
-    def _unnamed(self, edge: dict) -> bool:
+    def _unnamed(self, edge: dict[str, Any]) -> bool:
         """Whether every place an edge was written is a binding to a name nothing holds."""
         places = edge.get("evidence", [])
         return bool(places) and all(
@@ -648,7 +654,7 @@ class _Uses:
 
 def _finding_places(
     index: _Index,
-    gap: dict,
+    gap: dict[str, Any],
     repositories: frozenset[str],
     deploys: tuple[tuple[str, str], ...] = (),
 ) -> list[dict[str, object]]:
@@ -721,7 +727,9 @@ def _node_places(
     return [{"file": file, "line": line} for file, line in found]
 
 
-def _analyze(document: dict, repository: str = "", include_non_secrets: bool = False) -> dict:
+def _analyze(
+    document: dict[str, Any], repository: str = "", include_non_secrets: bool = False
+) -> dict[str, Any]:
     """Shared audit analysis powering both text (`findings`) and structured (`structured`) views."""
     index = _Index(document)
     repositories = frozenset(str(name) for name in document.get("repositories", []))
@@ -1005,11 +1013,11 @@ def _analyze(document: dict, repository: str = "", include_non_secrets: bool = F
 
 
 def _build_groups(
-    data: dict,
+    data: dict[str, Any],
     *,
     kept_keys: set[tuple[str, str, str, str]] | None = None,
     repository: str = "",
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Assemble text-view audit groups, optionally filtered to `kept_keys`."""
     index = data["index"]
     repositories = data["repositories"]
@@ -1048,7 +1056,7 @@ def _build_groups(
         wanted = {kind[0] for kind in kinds}
         return sum(1 for gap in gaps if gap.get("kind") in wanted)
 
-    groups: list[dict] = []
+    groups: list[dict[str, Any]] = []
     for title, kinds in (
         ("Dead candidates", DEAD),
         ("Broken references", BROKEN),
@@ -1061,7 +1069,7 @@ def _build_groups(
         )
         if not total:
             continue
-        sections: list[dict] = []
+        sections: list[dict[str, Any]] = []
         for kind, heading, *caveat in kinds:
             found = [gap for gap in gaps if gap.get("kind") == kind]
             if found:
@@ -1073,7 +1081,10 @@ def _build_groups(
                     }
                     for gap in found
                 ]
-                section: dict = {"kind": kind, "line": f"  {heading} ({len(found)}){said}"}
+                section: dict[str, Any] = {
+                    "kind": kind,
+                    "line": f"  {heading} ({len(found)}){said}",
+                }
                 ranks = (
                     [_rank(index, gap, proof, configuration) for gap in found]
                     if kind in RANKED
@@ -1125,7 +1136,9 @@ def _build_groups(
     return groups
 
 
-def findings(document: dict, repository: str = "", include_non_secrets: bool = False) -> dict:
+def findings(
+    document: dict[str, Any], repository: str = "", include_non_secrets: bool = False
+) -> dict[str, Any]:
     """The audit as data: its summary line, what it rests on, its groups with a line for each finding, and what is in use.
 
     Each finding keeps the id of the node it is about, so a page can link to it. `audit` prints this.
@@ -1183,7 +1196,7 @@ def _format_summary(
 
 
 def structured(
-    document: dict,
+    document: dict[str, Any],
     repository: str = "",
     include_non_secrets: bool = False,
     *,
@@ -1191,7 +1204,7 @@ def structured(
     as_of: date | None = None,
     min_risk: str = "",
     sort_by: str = "group",
-) -> dict:
+) -> dict[str, Any]:
     """Structured compliance-friendly audit document for JSON, CSV, SARIF, and OTel exports.
 
     Args:
@@ -1442,12 +1455,12 @@ def structured(
 
 def _copies(
     index: _Index,
-    gaps: list[dict],
+    gaps: list[dict[str, Any]],
     in_use: list[dict[str, str]],
     only_dead: list[dict[str, str]],
     repository: str,
     elsewhere: set[str],
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Each credential held in more than one entry: its copies, and of each whether it is in use, dead, or seen by no probe.
 
     A rotation replaces every copy, so the copies are listed together even when only one is in use.
@@ -1457,7 +1470,7 @@ def _copies(
     dead = {
         str(gap.get("node", "")) for gap in gaps if gap.get("kind") in {kind[0] for kind in DEAD}
     } | {item["node"] for item in only_dead}
-    found: list[dict] = []
+    found: list[dict[str, Any]] = []
     for credential_id in sorted(
         node_id for node_id, node in index.nodes.items() if node.get("kind") == "credential"
     ):
@@ -1572,8 +1585,8 @@ def _format_suppressed_section(suppressed: list[dict[str, object]]) -> list[str]
 
 
 def _format_by_risk(
-    report: dict,
-    data: dict,
+    report: dict[str, Any],
+    data: dict[str, Any],
     *,
     show_suppressed: bool = False,
 ) -> str:
@@ -1633,7 +1646,9 @@ def _format_by_risk(
     return "\n".join(lines) + "\n"
 
 
-def _render_audit_document(found: dict, suppressed: list[dict[str, object]] | None = None) -> str:
+def _render_audit_document(
+    found: dict[str, Any], suppressed: list[dict[str, object]] | None = None
+) -> str:
     """Render an audit dictionary in the standard group layout."""
     lines = [found["summary"], *found["rests_on"]]
     for group in found["groups"]:
@@ -1669,7 +1684,7 @@ def _render_audit_document(found: dict, suppressed: list[dict[str, object]] | No
 
 
 def audit(
-    document: dict,
+    document: dict[str, Any],
     repository: str = "",
     include_non_secrets: bool = False,
     *,

@@ -8,6 +8,7 @@ page.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from .model import bounded
 from .report import files_read
@@ -112,7 +113,7 @@ def label(text: object) -> str:
     return "".join(_ENTITIES.get(char, char) for char in bounded(str(text)))
 
 
-def _node_label(node: dict) -> str:
+def _node_label(node: dict[str, Any]) -> str:
     attrs, kind = node.get("attrs", {}), node.get("kind", "")
     if kind == "workload":
         where = "" if attrs.get("unit", ".") == "." else f" ({attrs.get('unit')})"
@@ -162,7 +163,7 @@ def _node_label(node: dict) -> str:
     return str(node.get("id", "")).split(":", 1)[-1]
 
 
-def mermaid(document: dict) -> str:
+def mermaid(document: dict[str, Any]) -> str:
     """The flowchart. Nodes are numbered in id order, so the text does not depend on anything else.
 
     Args:
@@ -200,7 +201,9 @@ def _listed(items: list[str]) -> list[str]:
     return items[:MAX_LISTED] + extra
 
 
-def markdown(document: dict, title: str = "Where secrets are referenced and stored") -> str:
+def markdown(
+    document: dict[str, Any], title: str = "Where secrets are referenced and stored"
+) -> str:
     """A page for a repository: the chart, then what joined to nothing and what could not be read.
 
     Args:

@@ -40,6 +40,7 @@ from ..model import (
     Edge,
     Evidence,
     Facts,
+    Node,
     Note,
     Place,
     Unresolved,
@@ -121,7 +122,7 @@ class _Pipeline:
     def line(self, node: yaml.Node) -> int:
         return self.index.line_of(node.start_mark.index)
 
-    def bind(self, at: yaml.Node, variable: str, target, how: str) -> None:
+    def bind(self, at: yaml.Node, variable: str, target: Node, how: str) -> None:
         """A variable the job runs with, set from a store entry: the file reads the entry, and binds the variable to it."""
         self.facts.node(self.source)
         target_id = self.facts.node(target)

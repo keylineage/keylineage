@@ -9,6 +9,7 @@ the same graph always produces byte-identical risk scores and ordering.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from typing import Any
 
 TIERS: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
 TIER_ORDER: dict[str, int] = {tier: index for index, tier in enumerate(TIERS)}
@@ -151,7 +152,7 @@ def meets_min_risk(tier: str, min_risk: str) -> bool:
     return TIER_ORDER.get(tier, len(TIERS)) <= TIER_ORDER[threshold]
 
 
-def active_exposure_nodes(document: dict) -> frozenset[str]:
+def active_exposure_nodes(document: dict[str, Any]) -> frozenset[str]:
     """Return node ids reachable from live `workload` or `route` nodes in `document`.
 
     Follows consumer-to-store edges (`reads`, `env`, `env-from`, `mount`, `image-pull`, `bound-to`,
@@ -197,7 +198,7 @@ def active_exposure_nodes(document: dict) -> frozenset[str]:
     return frozenset(reached)
 
 
-def local_env_nodes(document: dict) -> frozenset[str]:
+def local_env_nodes(document: dict[str, Any]) -> frozenset[str]:
     """Return `env` node ids whose bindings or gap signals indicate a local/gitignored dev file.
 
     Args:

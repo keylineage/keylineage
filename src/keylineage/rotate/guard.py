@@ -30,6 +30,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 from ..model import bounded
 from ..readers.terraform import READER_RESOURCE, WRITES
@@ -54,7 +55,7 @@ def _same(node_id: str) -> str:
     return node_id.lower() if node_id.startswith("azure-kv:") else node_id
 
 
-def _gcp_aliases(edges: Sequence[dict], store: str) -> set[str]:
+def _gcp_aliases(edges: Sequence[dict[str, Any]], store: str) -> set[str]:
     """Graph aliases (`in-secret` sources, such as project-number or unplaced nodes) for a `gcp-sm:` store."""
     if not store.startswith("gcp-sm:"):
         return set()
@@ -67,7 +68,7 @@ def _gcp_aliases(edges: Sequence[dict], store: str) -> set[str]:
     }
 
 
-def _place(evidence: dict) -> str:
+def _place(evidence: dict[str, Any]) -> str:
     """Where a piece of evidence is written, in brackets; nothing where a saved graph does not say: a graph is a file like any other."""
     file, line = evidence.get("file"), evidence.get("line")
     if not isinstance(file, str) or not file:
@@ -78,15 +79,21 @@ def _place(evidence: dict) -> str:
 class Lookup:
     """A graph indexed once, for asking `refusals` of many stores: each is then asked of its own records alone."""
 
-    def __init__(self, document: dict) -> None:
+    def __init__(self, document: dict[str, Any]) -> None:
         self._projected = bool(document.get("projected"))
-        self._writers: dict[str, list[dict]] = defaultdict(list)  # `manages` edges, by the entry
-        self._sources: dict[str, list[dict]] = defaultdict(list)  # `copied-from` edges, by the copy
+        self._writers: dict[str, list[dict[str, Any]]] = defaultdict(
+            list
+        )  # `manages` edges, by the entry
+        self._sources: dict[str, list[dict[str, Any]]] = defaultdict(
+            list
+        )  # `copied-from` edges, by the copy
         self._aliases: dict[str, set[str]] = defaultdict(
             set
         )  # GCP `in-secret` aliases, by listed secret
-        self._held: dict[str, list[dict]] = defaultdict(list)  # nodes, by their id without a scope
-        self._gaps: dict[str, list[dict]] = defaultdict(list)  # gaps, by their node
+        self._held: dict[str, list[dict[str, Any]]] = defaultdict(
+            list
+        )  # nodes, by their id without a scope
+        self._gaps: dict[str, list[dict[str, Any]]] = defaultdict(list)  # gaps, by their node
         for edge in document.get("edges", []):
             if edge["kind"] == "manages":
                 self._writers[_same(edge["dst"])].append(edge)
@@ -126,7 +133,7 @@ class Lookup:
 
 
 def refusals(
-    document: dict,
+    document: dict[str, Any],
     stores: Sequence[str],
     environ: Mapping[str, str] | None = None,
     *,
@@ -208,7 +215,7 @@ def refusals(
     return found
 
 
-def pinned(document: dict, stores: Sequence[str]) -> list[str]:
+def pinned(document: dict[str, Any], stores: Sequence[str]) -> list[str]:
     """The reads of a parameter or Google secret the plan writes that name one version of it: each keeps the old value.
 
     A write makes a new version, and a reader of `NAME:VERSION` (`{{resolve:ssm-secure:NAME:3}}`, or a Secret Manager
@@ -247,7 +254,7 @@ def pinned(document: dict, stores: Sequence[str]) -> list[str]:
     ]
 
 
-def environments_unlisted(document: dict, stores: Sequence[str]) -> list[str]:
+def environments_unlisted(document: dict[str, Any], stores: Sequence[str]) -> list[str]:
     """The repository secrets a plan writes whose repository's environments the graph has not all listed. No part of the plan.
 
     A job is given an environment's secret before the repository's, and a plan writes the repository's alone: a copy
