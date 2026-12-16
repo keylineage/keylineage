@@ -123,9 +123,10 @@ _VAULT = re.compile(
     r"#(?P<field>[A-Za-z0-9_.][A-Za-z0-9_.-]{0,127})"
 )
 # A repository's GitHub Actions secret: the host, owner and repository as `gh --repo` takes them, then the name as
-# GitHub stores it, in capitals (`[A-Z0-9_]`, never starting with a digit or `GITHUB_`).
+# GitHub stores it, in capitals (`[A-Z0-9_]`, never starting with a digit or `GITHUB_`). The owner may hold `_`: an
+# Enterprise Managed User's login is `name_shortcode`, and never begins with one (`github_probe.OWNER` allows the same).
 _GH_SECRET = re.compile(
-    r"(?P<repo>(?P<host>[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)/(?P<owner>[A-Za-z0-9][A-Za-z0-9-]{0,38})"
+    r"(?P<repo>(?P<host>[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+)/(?P<owner>[A-Za-z0-9][A-Za-z0-9_-]{0,38})"
     r"/(?P<name>(?!\.\.?:)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99})):(?P<secret>(?!GITHUB_)[A-Z_][A-Z0-9_]{0,254})"
 )
 # A Google Secret Manager secret, global (`gcp-sm:PROJECT/NAME`) or regional (`gcp-sm:PROJECT@LOCATION/NAME`).
