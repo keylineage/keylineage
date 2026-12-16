@@ -261,18 +261,42 @@ def test_copies_verify_exits_2_for_an_error(tmp_path, capsys):
     assert "keylineage:" in capsys.readouterr().err
 
 
-def test_only_a_regular_file_is_cut_before_it_is_written(tmp_path, monkeypatch):
-    """Linux refuses to cut a FIFO or a device (EINVAL); macOS lets it be. Either way only a regular file is cut."""
+def test_only_a_regular_file_is_staged_and_replaced_atomically(tmp_path, monkeypatch):
+    """Devices (`/dev/null`) are written directly; regular files are staged and moved into place."""
 
-    cut: list[int] = []
-    real = os.ftruncate
-    monkeypatch.setattr(os, "ftruncate", lambda fd, size: (cut.append(fd), real(fd, size))[1])
+    replaced: list[tuple[str, str]] = []
+    real_replace = os.replace
+    monkeypatch.setattr(
+        os,
+        "replace",
+        lambda src, dst: (replaced.append((str(src), str(dst))), real_replace(src, dst))[1],
+    )
     with model.open_to_write(os.devnull) as handle:
         handle.write("x")
-    assert cut == []
-    with model.open_to_write(str(tmp_path / "out.txt")) as handle:
-        handle.write("x")
-    assert len(cut) == 1
+    assert replaced == []
+
+    target = tmp_path / "out.txt"
+    with model.open_to_write(str(target)) as handle:
+        handle.write("first\n")
+        assert not target.exists()  # staged beside target until clean close
+    assert len(replaced) == 1 and target.read_text() == "first\n"
+
+    # Existing permissions are preserved on overwrite, and a failed write keeps the previous file intact.
+    target.chmod(0o600)
+    with pytest.raises(UnicodeEncodeError), model.open_to_write(str(target)) as handle:
+        handle.write("partial\n")
+        handle.write("\udce9")
+    assert target.read_text() == "first\n"
+    assert (target.stat().st_mode & 0o777) == 0o600
+    assert list(tmp_path.iterdir()) == [target]  # no leftover staged temp file
+
+    with model.open_to_write(str(target)) as handle:
+        handle.write("second\n")
+    assert target.read_text() == "second\n"
+    assert (target.stat().st_mode & 0o777) == 0o600
+
+    with pytest.raises(FileNotFoundError), model.open_to_write(""):
+        pass
 
 
 def test_a_log_is_added_to_only_when_it_is_a_regular_file_and_not_a_link(tmp_path):

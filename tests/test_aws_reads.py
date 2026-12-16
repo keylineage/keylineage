@@ -133,8 +133,9 @@ def test_each_secret_read_is_counted_with_who_read_it_from_where_and_when():
         "AttributeKey=EventName,AttributeValue=GetSecretValue",
         "--start-time",
         "2026-10-30T21:00:01Z",
-        "--max-items",
-        "500",
+        "--no-paginate",
+        "--max-results",
+        "50",
         "--output",
         "json",
     )
@@ -198,7 +199,96 @@ def test_a_region_whose_read_timed_out_says_why_and_the_probe_is_incomplete():
     document = aws_reads.probe_reads("default", ["us-east-1"], run, Clock().now, Clock().sleep)
     record = document["regions"][0]
     assert record["outcome"] == "not-listed" and not document["complete"]
-    assert "lower --max-events" in record["said"] and "60 seconds" in record["said"]
+    assert "no answer in time" in record["said"] and "60 seconds" in record["said"]
+
+
+def test_pages_are_fetched_with_next_token_and_later_timeout_keeps_earlier_events():
+    pages = iter(
+        [
+            (0, {"Events": [event("prod/a"), event("prod/b")], "NextToken": "tok-1"}, ""),
+            (0, {"Events": [], "NextToken": "tok-2"}, ""),  # sparse page with no matching events
+            (124, b"", "no answer in time"),
+        ]
+    )
+    asked: list[tuple[str, ...]] = []
+
+    def run(command):
+        if "sts" in command:
+            return 0, b'"arn:aws:iam::123456789012:user/ci"', ""
+        asked.append(tuple(command))
+        code, out, err = next(pages)
+        return code, (out if isinstance(out, bytes) else json.dumps(out).encode()), err
+
+    clock = Clock()
+    document = aws_reads.probe_reads(
+        "default", ["us-east-1"], run, clock.now, clock.sleep, max_events=60, pause_seconds=0.25
+    )
+    assert [s["secret_id"] for s in document["secrets"]] == ["prod/a", "prod/b"]
+    record = document["regions"][0]
+    assert record["outcome"] == "listed" and record["events"] == 2
+    assert "no answer in time" in record["said"] and "60 seconds" in record["said"]
+    assert document["complete"] is False
+    assert document["problems"] == [
+        "us-east-1: stopped after 2 events (no answer in time (page timed out after 60 seconds)); the rest were not read"
+    ]
+    assert len(asked) == 3 and clock.slept == [0.25, 0.25]
+    assert "--next-token=tok-1" in asked[1] and "--next-token=tok-2" in asked[2]
+    assert "--max-results" in asked[0] and asked[0][asked[0].index("--max-results") + 1] == "50"
+
+
+def test_later_page_errors_bad_tokens_and_exact_or_overflow_max_events():
+    # Bad JSON on page 2 keeps page 1 events.
+    seq = iter(
+        [
+            (0, {"Events": [event("prod/a")], "NextToken": "t1"}, ""),
+            (0, b"not json", ""),
+        ]
+    )
+
+    def run_seq(command):
+        if "sts" in command:
+            return 0, b'""', ""
+        code, out, err = next(seq)
+        return code, (out if isinstance(out, bytes) else json.dumps(out).encode()), err
+
+    doc = aws_reads.probe_reads("default", ["us-east-1"], run_seq, Clock().now, Clock().sleep)
+    assert [s["secret_id"] for s in doc["secrets"]] == ["prod/a"]
+    assert doc["regions"][0]["outcome"] == "listed" and not doc["complete"]
+    assert "not a list of events" in doc["problems"][0]
+
+    # Exact fit (len == max_events, no NextToken) is complete; overflow truncates and records problem.
+    run_exact, _ = runner({"us-east-1": (0, {"Events": [event("prod/a"), event("prod/b")]}, "")})
+    exact = aws_reads.probe_reads(
+        "default", ["us-east-1"], run_exact, Clock().now, Clock().sleep, max_events=2
+    )
+    assert exact["complete"] is True and exact["regions"][0]["events"] == 2
+
+    overflow = aws_reads.probe_reads(
+        "default", ["us-east-1"], run_exact, Clock().now, Clock().sleep, max_events=1
+    )
+    assert overflow["complete"] is False and overflow["regions"][0]["events"] == 1
+    assert overflow["problems"] == ["us-east-1: more than 1 events; the rest were not read"]
+
+    # Unusable or repeated NextToken stops cleanly and keeps earlier events.
+    for bad_token in (123, "bad\ntoken", "t1"):
+        token_seq = iter(
+            [
+                (0, {"Events": [event("prod/a")], "NextToken": "t1"}, ""),
+                (0, {"Events": [event("prod/b")], "NextToken": bad_token}, ""),
+            ]
+        )
+
+        def run_tok(command, it=token_seq):
+            if "sts" in command:
+                return 0, b'""', ""
+            code, out, err = next(it)
+            return code, json.dumps(out).encode(), err
+
+        bad_doc = aws_reads.probe_reads(
+            "default", ["us-east-1"], run_tok, Clock().now, Clock().sleep
+        )
+        assert [s["secret_id"] for s in bad_doc["secrets"]] == ["prod/a", "prod/b"]
+        assert bad_doc["complete"] is False and "unusable NextToken" in bad_doc["problems"][0]
 
 
 def test_a_reply_too_large_is_not_read(monkeypatch):
