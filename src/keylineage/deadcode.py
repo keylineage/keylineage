@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import re
 import warnings
+from bisect import bisect_left
 from collections.abc import Iterable
 
 import tree_sitter_bash
@@ -130,16 +131,29 @@ def _text(raw: bytes, node: Syntax | None) -> str:
     )
 
 
-def _count_ident(
-    raw: bytes,
-    root: Syntax,
-    name: str,
-    types: tuple[str, ...] = ("identifier", "shorthand_property_identifier"),
-) -> int:
-    target = name.encode("utf-8")
-    return sum(
-        1 for n in _ts_walk(root) if n.type in types and raw[n.start_byte : n.end_byte] == target
-    )
+class _IdentIndex:
+    """Per-file index of identifier byte offsets for O(log n) scoped occurrence counts."""
+
+    __slots__ = ("_offsets",)
+
+    def __init__(
+        self,
+        raw: bytes,
+        root: Syntax,
+        types: tuple[str, ...] = ("identifier", "shorthand_property_identifier"),
+    ) -> None:
+        offsets: dict[bytes, list[int]] = {}
+        for n in _ts_walk(root):
+            if n.type in types:
+                offsets.setdefault(raw[n.start_byte : n.end_byte], []).append(n.start_byte)
+        self._offsets = offsets
+
+    def count(self, scope: Syntax, name: str) -> int:
+        """Return the number of identifier occurrences of `name` within `scope`."""
+        positions = self._offsets.get(name.encode("utf-8"))
+        if not positions:
+            return 0
+        return bisect_left(positions, scope.end_byte) - bisect_left(positions, scope.start_byte)
 
 
 # --- Python ----------------------------------------------------------------------------------
@@ -449,6 +463,7 @@ def _analyze_js(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
         else ("ts" if lower.endswith((".ts", ".mts", ".cts")) else "js")
     )
     root = Parser(_TS_LANGS[lang_key]).parse(raw).root_node
+    idents = _IdentIndex(raw, root)
     fn_types = {
         "function_declaration",
         "arrow_function",
@@ -482,7 +497,7 @@ def _analyze_js(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                 continue
             if lhs.type == "identifier" and (env_name := _js_secret_read(raw, rhs)):
                 var = raw[lhs.start_byte : lhs.end_byte].decode("utf-8", "replace")
-                if _count_ident(raw, scope, var) <= 1:
+                if idents.count(scope, var) <= 1:
                     kind = "local" if scope is not root else "module-const"
                     facts.dead_reads.append(
                         DeadRead(
@@ -503,7 +518,7 @@ def _analyze_js(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                 for child in lhs.named_children:
                     if child.type == "shorthand_property_identifier_pattern":
                         var = raw[child.start_byte : child.end_byte].decode("utf-8", "replace")
-                        if _count_ident(raw, scope, var) == 0:
+                        if idents.count(scope, var) == 0:
                             kind = "local" if scope is not root else "module-const"
                             facts.dead_reads.append(
                                 DeadRead(
@@ -521,7 +536,7 @@ def _analyze_js(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                         if k is not None and v is not None and v.type == "identifier":
                             env_name = raw[k.start_byte : k.end_byte].decode("utf-8", "replace")
                             var = raw[v.start_byte : v.end_byte].decode("utf-8", "replace")
-                            if _count_ident(raw, scope, var) <= 1:
+                            if idents.count(scope, var) <= 1:
                                 kind = "local" if scope is not root else "module-const"
                                 facts.dead_reads.append(
                                     DeadRead(
@@ -536,11 +551,7 @@ def _analyze_js(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                                 )
         elif node.type == "function_declaration" and not _is_exported(node):
             fname = _text(raw, node.child_by_field_name("name"))
-            if (
-                fname
-                and fname.lower() not in _ENTRYPOINT_NAMES
-                and _count_ident(raw, root, fname) <= 1
-            ):
+            if fname and fname.lower() not in _ENTRYPOINT_NAMES and idents.count(root, fname) <= 1:
                 for inner in _ts_walk(node):
                     if env_name := _js_secret_read(raw, inner):
                         facts.dead_reads.append(
@@ -590,6 +601,7 @@ def _rust_secret_read(raw: bytes, node: Syntax) -> str | None:
 
 def _analyze_rust(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
     root = Parser(_TS_LANGS["rust"]).parse(raw).root_node
+    idents = _IdentIndex(raw, root)
 
     def _has_pub(node: Syntax) -> bool:
         return any(c.type == "visibility_modifier" for c in node.children)
@@ -614,7 +626,7 @@ def _analyze_rust(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                         if env_name:
                             var = raw[pat.start_byte : pat.end_byte].decode("utf-8", "replace")
                             if var == "_" or (
-                                _count_ident(raw, node, var) <= 1
+                                idents.count(node, var) <= 1
                                 and not _rust_inline_format_use(raw, node, var)
                             ):
                                 facts.dead_reads.append(
@@ -630,7 +642,7 @@ def _analyze_rust(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                                 )
             if name_node is not None and not _has_pub(node) and not _has_attr(node):
                 fname = raw[name_node.start_byte : name_node.end_byte].decode("utf-8", "replace")
-                if fname.lower() not in _ENTRYPOINT_NAMES and _count_ident(raw, root, fname) <= 1:
+                if fname.lower() not in _ENTRYPOINT_NAMES and idents.count(root, fname) <= 1:
                     for inner in _ts_walk(node):
                         if env_name := _rust_secret_read(raw, inner):
                             facts.dead_reads.append(
@@ -652,7 +664,7 @@ def _analyze_rust(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                 if val is not None
                 else None
             )
-            if env_name and var and _count_ident(raw, root, var) <= 1:
+            if env_name and var and idents.count(root, var) <= 1:
                 facts.dead_reads.append(
                     DeadRead(
                         repository,
@@ -684,6 +696,7 @@ def _go_secret_read(raw: bytes, node: Syntax) -> str | None:
 
 def _analyze_go(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
     root = Parser(_TS_LANGS["go"]).parse(raw).root_node
+    idents = _IdentIndex(raw, root)
     for node in _ts_walk(root):
         if node.type in ("function_declaration", "method_declaration"):
             for inner in _ts_walk(node):
@@ -703,7 +716,7 @@ def _analyze_go(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                     # `_, ok := os.LookupEnv(NAME)` uses the read through `ok`: dead only when no name is used
                     if env_name and names and all(n.type == "identifier" for n in names):
                         texts = [_text(raw, n) for n in names]
-                        if all(var == "_" or _count_ident(raw, node, var) <= 1 for var in texts):
+                        if all(var == "_" or idents.count(node, var) <= 1 for var in texts):
                             var = ", ".join(texts)
                             facts.dead_reads.append(
                                 DeadRead(
@@ -722,7 +735,7 @@ def _analyze_go(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                     fname
                     and fname[0].islower()
                     and fname not in _ENTRYPOINT_NAMES
-                    and _count_ident(raw, root, fname) <= 1
+                    and idents.count(root, fname) <= 1
                 ):
                     for inner in _ts_walk(node):
                         if env_name := _go_secret_read(raw, inner):
@@ -745,7 +758,7 @@ def _analyze_go(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                 if val is not None
                 else None
             )
-            if env_name and var and var[0].islower() and _count_ident(raw, root, var) <= 1:
+            if env_name and var and var[0].islower() and idents.count(root, var) <= 1:
                 facts.dead_reads.append(
                     DeadRead(
                         repository,
@@ -795,6 +808,7 @@ def _java_modifiers(raw: bytes, node: Syntax) -> tuple[bool, set[str]]:
 
 def _analyze_java(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
     root = Parser(_TS_LANGS["java"]).parse(raw).root_node
+    idents = _IdentIndex(raw, root)
     for cls in _ts_walk(root):
         if cls.type != "class_declaration":
             continue
@@ -824,7 +838,7 @@ def _analyze_java(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                                         var = raw[name_node.start_byte : name_node.end_byte].decode(
                                             "utf-8", "replace"
                                         )
-                                        if _count_ident(raw, member, var) <= 1:
+                                        if idents.count(member, var) <= 1:
                                             facts.dead_reads.append(
                                                 DeadRead(
                                                     repository,
@@ -841,10 +855,7 @@ def _analyze_java(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                     mname = raw[name_node.start_byte : name_node.end_byte].decode(
                         "utf-8", "replace"
                     )
-                    if (
-                        mname.lower() not in _ENTRYPOINT_NAMES
-                        and _count_ident(raw, cls, mname) <= 1
-                    ):
+                    if mname.lower() not in _ENTRYPOINT_NAMES and idents.count(cls, mname) <= 1:
                         for inner in _ts_walk(member):
                             if env_name := _java_secret_read(raw, inner):
                                 facts.dead_reads.append(
@@ -884,7 +895,7 @@ def _analyze_java(rel: str, raw: bytes, repository: str, facts: Facts) -> None:
                             if val is not None
                             else ""
                         )
-                        if env_name and var and _count_ident(raw, cls, var) <= 1:
+                        if env_name and var and idents.count(cls, var) <= 1:
                             facts.dead_reads.append(
                                 DeadRead(
                                     repository,

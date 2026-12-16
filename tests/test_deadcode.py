@@ -586,3 +586,67 @@ def test_an_unused_rust_local_is_still_dead_when_a_format_string_only_escapes_it
     facts = Facts()
     deadcode.analyze_file("main.rs", code, ".", facts)
     assert [d.detail for d in facts.dead_reads] == ["assigned to unused local variable api_token"]
+
+
+@pytest.mark.parametrize(
+    ("rel", "code", "expected_dead"),
+    [
+        (
+            "client.js",
+            "\n".join(
+                f'function f{i}() {{ const t = process.env["TOKEN"]; return t.length; }}'
+                for i in range(200)
+            )
+            + "\nexport function main() { return f0(); }\n",
+            199,
+        ),
+        (
+            "main.rs",
+            "\n".join(
+                f'fn f{i}() {{ let t = std::env::var("TOKEN").unwrap(); println!("{{}}", t.len()); }}'
+                for i in range(200)
+            )
+            + "\npub fn main() { f0(); }\n",
+            199,
+        ),
+        (
+            "client.go",
+            'package client\nimport "os"\n'
+            + "\n".join(
+                f'func f{i}() int {{ t := os.Getenv("TOKEN"); return len(t) }}' for i in range(200)
+            )
+            + "\nfunc Main() int { return f0() }\n",
+            199,
+        ),
+        (
+            "Client.java",
+            "public class Client {\n"
+            + "\n".join(
+                f'    private int f{i}() {{ String t = System.getenv("TOKEN"); return t.length(); }}'
+                for i in range(200)
+            )
+            + "\n    public int main() { return f0(); }\n}\n",
+            199,
+        ),
+    ],
+)
+def test_deadcode_ident_checks_walk_linearly_not_quadratically(
+    monkeypatch: pytest.MonkeyPatch, rel: str, code: str, expected_dead: int
+):
+    real_walk = deadcode._ts_walk
+    visited = 0
+
+    def counting_walk(node):
+        nonlocal visited
+        for item in real_walk(node):
+            visited += 1
+            yield item
+
+    monkeypatch.setattr(deadcode, "_ts_walk", counting_walk)
+
+    facts = Facts()
+    deadcode.analyze_file(rel, code, ".", facts)
+
+    assert len([d for d in facts.dead_reads if d.kind == "private-helper"]) == expected_dead
+    # With 200 functions (~5k-8k AST nodes), a quadratic per-function root walk visits >1,000,000 nodes.
+    assert visited < 50_000
