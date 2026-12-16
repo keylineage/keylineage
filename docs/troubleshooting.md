@@ -170,8 +170,9 @@ A probe stops at a limit or a failure, and records what it did not ask. Each pro
 - **Vault**: raise `--max-requests`, or name the mounts with `--mount`.
 - **GitHub**: raise `--max-requests`, or give the repositories with `--repository` instead of the
   whole inventory.
-- **AWS CloudTrail**: narrow `--days`, or lower `--max-events` for a busy region: one `aws` call reads a region's events and
-  has 60 seconds, and the events of a region that was not read in time are all lost, not only the excess.
+- **AWS CloudTrail**: raise `--max-events` or narrow `--days`. Each `aws` call reads one page of up to 50 events with its
+  own 60-second timeout, so if a later page times out, the events already read are kept and the probe reports what was not
+  read.
 - **Databricks**: raise `--max-scopes`, or lengthen `--pause` if the workspace is rate limiting you.
 - **Google**: the probe stops on a quota message. Wait, then rerun.
 

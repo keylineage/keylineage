@@ -7,11 +7,14 @@ evidence text is the reference as written, never the rest of its line.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import secrets
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import IO
 
@@ -397,22 +400,47 @@ def open_regular(path: str, follow: bool = True) -> IO[bytes]:
     return os.fdopen(descriptor, "rb")
 
 
-def open_to_write(path: str) -> IO[str]:
-    """A file keylineage writes, opened without following a link: a link planted where an output goes is refused, not written through.
+@contextmanager
+def open_to_write(path: str) -> Iterator[IO[str]]:
+    """A file keylineage writes, staged beside the target and moved into place on a clean close.
+
+    A link planted where an output goes is refused, not written through. A device (`/dev/null`) or
+    named pipe is written directly rather than replaced.
 
     Args:
         path: The file to write.
 
-    Returns:
-        The file, opened for writing as UTF-8 text, emptied first.
+    Yields:
+        The file, opened for writing as UTF-8 text.
     """
-    # Not blocking: a FIFO with no reader is refused at once (ENXIO), not waited on. A device (`/dev/null`) is written, not cut.
-    descriptor = os.open(
-        path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), 0o644
-    )
-    if stat.S_ISREG(os.fstat(descriptor).st_mode):
-        os.ftruncate(descriptor, 0)
-    return os.fdopen(descriptor, "w", encoding="utf-8")
+    if not path:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode):
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+        if not stat.S_ISREG(info.st_mode):
+            # Not blocking: a FIFO with no reader is refused at once (ENXIO), not waited on.
+            # A device (`/dev/null`) is written directly, not cut or replaced.
+            descriptor = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                yield handle
+            return
+    directory = os.path.dirname(path) or "."
+    staged = os.path.join(directory, f".keylineage.{os.getpid()}.{secrets.token_hex(8)}.tmp")
+    descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            if info is not None:
+                os.fchmod(handle.fileno(), stat.S_IMODE(info.st_mode) & 0o777)
+            yield handle
+        os.replace(staged, path)
+    except BaseException:
+        os.unlink(staged)
+        raise
 
 
 def open_to_append(path: str) -> IO[str]:

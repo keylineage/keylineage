@@ -1589,8 +1589,8 @@ def _write_whole(files: list[tuple[str, str]]) -> None:
                 os.path.dirname(out) or ".", f".{os.path.basename(out)}.{secrets.token_hex(4)}.tmp"
             )
             with open_to_write(beside) as handle:
-                written.append((beside, out))
                 handle.write(text)
+            written.append((beside, out))
     except BaseException:
         for beside, _ in written:
             os.unlink(beside)
@@ -2674,7 +2674,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-events",
         type=int,
         default=aws_reads.DEFAULT_MAX_EVENTS,
-        help="aws-secret-reads: stop reading a region's events after this many (the aws tool has 60 seconds for a region, about 50 events a page: a busier region needs a lower number)",
+        help="aws-secret-reads: stop reading a region's events after this many (fetched in pages of up to 50 events)",
     )
     probe_parser.add_argument(
         "--log",

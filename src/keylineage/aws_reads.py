@@ -7,10 +7,12 @@ from.
 
 What the documentation says (the AWS CLI reference for `lookup-events`, read 2026-11-29): "You can
 look up events that occurred in a Region within the last 90 days"; "The rate of lookup requests is
-limited to two per second, per account, per Region"; the operation is paginated, and the CLI asks
-for each page itself. What an event holds was read from this account's own events on 2026-11-29: a
-`GetSecretValue` event is a management event, its `requestParameters` holds `secretId` (as the
-caller wrote it: a name or an ARN), and its `responseElements` is null: no value is in it.
+limited to two per second, per account, per Region"; the operation is paginated (at most 50 events
+per page). Keylineage requests one page at a time (`--no-paginate --max-results`), so each page has
+its own tool timeout and a timeout or error on a later page keeps the events already read. What an
+event holds was read from this account's own events on 2026-11-29: a `GetSecretValue` event is a
+management event, its `requestParameters` holds `secretId` (as the caller wrote it: a name or an
+ARN), and its `responseElements` is null: no value is in it.
 
 Only these are taken from an event: its time, region, error code, `requestParameters.secretId`,
 the caller's ARN (`userIdentity.arn`) and `sourceIPAddress`. A call that failed (`errorCode`) read
@@ -30,14 +32,23 @@ from .probe import MAX_OUTPUT_BYTES, NO_ANSWER, PROBE_SCHEMA, TOOL_TIMEOUT_SECON
 
 KIND = "aws-secret-reads"
 DEFAULT_DAYS = 90
-# One `aws` process reads every page before it prints, and `run_tool` stops it after 60 seconds, losing the
-# events of the region. CloudTrail gives at most 50 events a page, at about two requests a second: 2,500 events
-# are 50 pages, about 25 seconds.
+# CloudTrail's `LookupEvents` returns at most 50 events per page (`MaxResults` max 50). Keylineage
+# pages one request at a time so each page has its own `TOOL_TIMEOUT_SECONDS` budget and a timeout
+# on a later page keeps the events already read.
+PAGE_SIZE = 50
 DEFAULT_MAX_EVENTS = 2_500
+MAX_TOKEN_BYTES = 4096
 MAX_READERS = 20
 DEFAULT_PAUSE_SECONDS = 1.0
 _SLOW_DOWN = ("ThrottlingException", "Rate exceeded")
 OUTCOMES = ("listed", "not-listed", "not-asked")
+
+
+def _valid_token(value: object) -> str:
+    """Return a usable CloudTrail pagination token, or an empty string when unusable."""
+    if not isinstance(value, str) or not value or len(value) > MAX_TOKEN_BYTES:
+        return ""
+    return "" if any(ord(ch) < 32 or ord(ch) == 127 for ch in value) else value
 
 
 def _json(output: bytes) -> object:
@@ -124,9 +135,11 @@ def probe_reads(
     account = ACCOUNT.match(arn) if isinstance(arn, str) else None
     if account is not None:
         document["account"] = account[1]
+    start_time = _stamp(started - timedelta(days=days))
     found: dict[tuple[str, str], dict] = {}
     stopped = ""
-    for count, region in enumerate(dict.fromkeys(regions)):
+    asked = 0
+    for region in dict.fromkeys(regions):
         record: dict = {
             "region": region,
             "outcome": "not-asked",
@@ -139,42 +152,92 @@ def probe_reads(
         if stopped:
             record["said"] = stopped
             continue
-        if count:
-            sleep(pause_seconds)
-        command = (
-            "aws", "cloudtrail", "lookup-events", *profile_words(profile), "--region", region,
-            "--lookup-attributes", "AttributeKey=EventName,AttributeValue=GetSecretValue",
-            "--start-time", _stamp(started - timedelta(days=days)), "--max-items", str(max_events), "--output", "json",
-        )  # fmt: skip
-        record["command"] = list(command)
-        code, output, error = run(command)
-        if code != 0:
-            record["outcome"], record["said"] = "not-listed", _said(error, code)
-            if code == NO_ANSWER[0]:
-                record["said"] += (
-                    f"; the tool has {TOOL_TIMEOUT_SECONDS} seconds for the whole region, and no event of"
-                    " it is kept: lower --max-events or --days"
-                )
-            if any(word in error for word in _SLOW_DOWN):
-                stopped = "not asked: AWS said to slow down"
+        collected: list[object] = []
+        next_token = ""
+        seen_tokens: set[str] = set()
+        pages = 0
+        while True:
+            if asked:
+                sleep(pause_seconds)
+            asked += 1
+            page_size = min(PAGE_SIZE, max_events - len(collected))
+            command = (
+                "aws",
+                "cloudtrail",
+                "lookup-events",
+                *profile_words(profile),
+                "--region",
+                region,
+                "--lookup-attributes",
+                "AttributeKey=EventName,AttributeValue=GetSecretValue",
+                "--start-time",
+                start_time,
+                "--no-paginate",
+                "--max-results",
+                str(page_size),
+                *((f"--next-token={next_token}",) if next_token else ()),
+                "--output",
+                "json",
+            )
+            if not record["command"]:
+                record["command"] = list(command)
+            code, output, error = run(command)
+            if code != 0:
+                reason = _said(error, code)
+                if code == NO_ANSWER[0]:
+                    reason += f" (page timed out after {TOOL_TIMEOUT_SECONDS} seconds)"
+                if pages == 0:
+                    record["outcome"], record["said"] = "not-listed", reason
+                else:
+                    record["said"] = reason
+                    document["problems"].append(
+                        f"{region}: stopped after {len(collected)} events ({reason}); the rest were not read"
+                    )
+                if any(word in error for word in _SLOW_DOWN):
+                    stopped = "not asked: AWS said to slow down"
+                    document["problems"].append(
+                        "stopped: AWS said to slow down; the rest were not asked"
+                    )
+                break
+            listed = _json(output)
+            events = listed.get("Events") if isinstance(listed, dict) else None
+            if not isinstance(events, list):
+                reason = "the tool's reply is not a list of events"
+                if pages == 0:
+                    record["outcome"], record["said"] = "not-listed", reason
+                else:
+                    record["said"] = reason
+                    document["problems"].append(
+                        f"{region}: stopped after {len(collected)} events ({reason}); the rest were not read"
+                    )
+                break
+            assert isinstance(listed, dict)
+            pages += 1
+            record["outcome"] = "listed"
+            remaining = max_events - len(collected)
+            truncated = len(events) > remaining
+            collected.extend(events[:remaining])
+            raw_token = listed.get("NextToken")
+            if len(collected) >= max_events:
+                if truncated or raw_token:
+                    document["problems"].append(
+                        f"{region}: more than {max_events} events; the rest were not read"
+                    )
+                break
+            if not raw_token:
+                break
+            token = _valid_token(raw_token)
+            if not token or token in seen_tokens:
                 document["problems"].append(
-                    "stopped: AWS said to slow down; the rest were not asked"
+                    f"{region}: stopped after {len(collected)} events (unusable NextToken); the rest were not read"
                 )
+                break
+            seen_tokens.add(token)
+            next_token = token
+        if record["outcome"] != "listed":
             continue
-        listed = _json(output)
-        events = listed.get("Events") if isinstance(listed, dict) else None
-        if not isinstance(events, list):
-            record["outcome"], record["said"] = (
-                "not-listed",
-                "the tool's reply is not a list of events",
-            )
-            continue
-        record["outcome"], record["events"] = "listed", len(events)
-        if isinstance(listed, dict) and listed.get("NextToken"):
-            document["problems"].append(
-                f"{region}: more than {max_events} events; the rest were not read"
-            )
-        for event in events:
+        record["events"] = len(collected)
+        for event in collected:
             detail = (
                 _json(event.get("CloudTrailEvent", "").encode())
                 if isinstance(event, dict) and isinstance(event.get("CloudTrailEvent"), str)

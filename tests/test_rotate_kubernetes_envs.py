@@ -978,6 +978,38 @@ def test_a_chain_half_written_leaves_nothing_behind(tmp_path, capfd, monkeypatch
     assert code == 1 and "disk full" in err
     assert not list(tmp_path.glob("*sync*"))
 
+    # A mid-write failure inside the real atomic open_to_write also cleans up earlier staged plans
+    # without masking the original error with FileNotFoundError.
+    monkeypatch.undo()
+    calls = 0
+    real_open = cli.open_to_write
+
+    class FailingWrite:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._handle = self._inner.__enter__()
+            return self
+
+        def write(self, text: str) -> int:
+            raise OSError("no space left")
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+    def fail_second_write(path: str):
+        nonlocal calls
+        calls += 1
+        cm = real_open(path)
+        return FailingWrite(cm) if calls == 2 else cm
+
+    monkeypatch.setattr(cli, "open_to_write", fail_second_write)
+    code, _, err = _plan(capfd, graph, space, "--env", "dev,stage", "--out", str(tmp_path / "sync.json"))  # fmt: skip
+    assert code == 1 and "no space left" in err
+    assert not list(tmp_path.glob("*sync*"))
+    assert not list(tmp_path.glob(".keylineage.*"))
+
 
 def test_a_run_whose_log_cannot_be_opened_is_not_started(tools, tmp_path, capfd, monkeypatch):  # noqa: F811
     graph, space = _tree(tmp_path)
