@@ -113,7 +113,23 @@ jobs:
               names = set(zf.namelist())
               assert "keylineage/py.typed" in names
               assert "keylineage/__init__.py" in names
-              for schema_name in ("graph", "audit", "pr-check", "rotation-plan", "workspace", "ignore"):
+              for schema_name in (
+                  "graph",
+                  "audit",
+                  "pr-check",
+                  "rotation-plan",
+                  "workspace",
+                  "ignore",
+                  "vault-kv",
+                  "aws-secrets",
+                  "aws-secret-reads",
+                  "azure-keyvault",
+                  "azure-entra",
+                  "gcp-secrets",
+                  "github-actions-secrets",
+                  "databricks-secret-scopes",
+                  "vault-audit",
+              ):
                   assert f"keylineage/schemas/{schema_name}.v1.schema.json" in names, schema_name
           with tarfile.open(sdists[0]) as tf:
               members = tf.getnames()
