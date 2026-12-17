@@ -14,6 +14,8 @@ import stat
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
+import icontract
+
 from .model import Note, bounded
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -1069,6 +1071,7 @@ def _on_disk(rel: str, roots: Sequence[Root]) -> str | None:
     return os.path.join(root.path, rel[len(root.name) + 1 :] if root.name else rel)
 
 
+@icontract.ensure(lambda repositories, result: result == "." or result in repositories)
 def repository_of(rel: str, repositories: frozenset[str]) -> str:
     """The nearest repository root above `rel`, else the scan root itself.
 
@@ -1085,6 +1088,9 @@ def repository_of(rel: str, repositories: frozenset[str]) -> str:
     return current
 
 
+@icontract.ensure(
+    lambda rel, roots, result: result == (posixpath.dirname(rel) or ".") or result in roots
+)
 def unit_of(rel: str, roots: frozenset[str], repository: str = ".") -> str:
     """The nearest directory above `rel` that is a unit root, else the file's own directory.
 

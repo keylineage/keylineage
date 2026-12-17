@@ -32,6 +32,8 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import icontract
+
 from ..model import bounded
 from ..readers.terraform import READER_RESOURCE, WRITES
 from ..vault_probe import elsewhere
@@ -44,12 +46,16 @@ NOT_CHECKED = (
 )
 
 
+@icontract.ensure(lambda node_id, result: ":" in result or ":" not in node_id)
 def _bare(node_id: str) -> str:
     """An id with the scope a probe puts in it taken out: `aws-sm:[A/R]x` is `aws-sm:x`."""
     head, _, rest = node_id.partition(":")
     return f"{head}:{rest.split(']', 1)[-1]}" if rest.startswith("[") else node_id
 
 
+@icontract.ensure(
+    lambda node_id, result: (not node_id.startswith("azure-kv:")) or result == node_id.lower()
+)
 def _same(node_id: str) -> str:
     """An id as its store tells entries apart: Key Vault tells no vault or secret names apart by case, so neither does this."""
     return node_id.lower() if node_id.startswith("azure-kv:") else node_id

@@ -17,6 +17,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+import icontract
 import tree_sitter_bash
 import tree_sitter_go
 import tree_sitter_java
@@ -172,6 +173,13 @@ class ManualHit:
         return {"file": self.file, "line": self.line, "excerpt": self.excerpt}
 
 
+@icontract.ensure(
+    lambda raw, result: (
+        len(result) == raw.count(b"\n") + 1
+        and result[0] == 0
+        and (len(result) == 1 or result[-1] <= len(raw))
+    )
+)
 def _line_starts(raw: bytes) -> list[int]:
     starts = [0]
     pos = 0
@@ -181,6 +189,7 @@ def _line_starts(raw: bytes) -> list[int]:
     return starts
 
 
+@icontract.ensure(lambda text, result: "".join(result) == text)
 def text_lines(text: str) -> list[str]:
     """`text`'s lines, each with its end, broken after a line feed alone, as `_line_starts` counts them.
 
@@ -207,6 +216,14 @@ def _char_to_byte_map(text: str) -> list[int]:
     return offsets
 
 
+@icontract.require(lambda starts, offset: len(starts) >= 1 and starts[0] == 0 and offset >= 0)
+@icontract.ensure(
+    lambda starts, offset, result: (
+        1 <= result <= len(starts)
+        and starts[result - 1] <= offset
+        and (result == len(starts) or offset < starts[result])
+    )
+)
 def _line_of_byte(starts: Sequence[int], offset: int) -> int:
     lo, hi = 0, len(starts) - 1
     while lo < hi:
@@ -1677,6 +1694,14 @@ def find_manual_review_hits(
     return sorted(set(hits))
 
 
+@icontract.ensure(
+    lambda raw, spans, result: (
+        len(result)
+        == len(raw)
+        - sum(len(s.old_text.encode("utf-8")) for s in spans)
+        + sum(len(s.new_text.encode("utf-8")) for s in spans)
+    )
+)
 def apply_spans(raw: bytes, spans: Sequence[EditSpan]) -> bytes:
     """Apply non-overlapping byte spans to `raw` in reverse offset order, verifying exact `old_text`.
 
@@ -1686,6 +1711,8 @@ def apply_spans(raw: bytes, spans: Sequence[EditSpan]) -> bytes:
 
     Returns:
         The file's bytes with the edits applied.
+
+    raises: ValueError
     """
     ordered = sorted(spans, key=lambda s: (s.start_byte, s.end_byte), reverse=True)
     prev_start = len(raw) + 1

@@ -33,6 +33,8 @@ import tomllib
 from collections.abc import Iterable
 from typing import Any
 
+import icontract
+
 from .entra import ENTRA_HOST_PROVIDERS
 from .model import bounded, open_regular, unshown
 
@@ -70,6 +72,7 @@ _HOST_PROVIDERS = (
 _EXACT_HOST_PROVIDERS = dict(ENTRA_HOST_PROVIDERS)
 
 
+@icontract.ensure(lambda result: result == "" or result == result.lower())
 def _provider_of_host(host: str) -> str:
     lower = host.lower().rstrip(".")
     if lower in _EXACT_HOST_PROVIDERS:
@@ -183,6 +186,7 @@ class Sent:
         return sorted({provider for reader in readers for provider in self._sent.get(reader, ())})
 
 
+@icontract.ensure(lambda result: result == "" or bool(LABEL.fullmatch(result)))
 def label(value: object) -> str:
     """A tag's value when it is a plain label, else nothing.
 
@@ -195,6 +199,7 @@ def label(value: object) -> str:
     return value if isinstance(value, str) and LABEL.fullmatch(value) else ""
 
 
+@icontract.ensure(lambda result: result == "" or result in KINDS.values())
 def kind_of(entry: str) -> str:
     """The kind of store entry a graph id names, or nothing when its prefix is not one of a store.
 

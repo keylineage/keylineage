@@ -18,6 +18,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import IO, Any
 
+import icontract
+
 SCHEMA = "1.10"  # 1.10: Entra ID permissions, token scopes, and allowed Azure endpoints (entra-app, azure-scope, azure-permission) (1.9: the folders that hold a kustomization file are listed (`kustomizations`) (1.8: a Kustomize object a `namePrefix` or `nameSuffix` renames is listed (`kustomize.renamed`), and a plain `namespace:` is applied to what a kustomization takes in (1.7: a Pinecone index a client opens is a node of its own, `pinecone-index:HOST` (1.6: `--serves` joins an endpoint to the route that serves it (`served-by`), and the keys on the two sides are compared (1.5: a Kustomize base's files are read in the unit of each overlay that takes them in, so their nodes are named by that unit (1.4: an organisation's GitHub Actions secret is one entry, `gh-org-secret:HOST/OWNER:NAME`, not one for each repository (1.3: shell scripts, a workflow's env, Compose files, Dockerfiles and .env files are read; 1.2: a Databricks key a probe listed is named by its workspace)))))))
 # A Pinecone index's host, as Pinecone gives one: `NAME-SUFFIX.svc[.private].REGION.pinecone.io`
 # ("Target an index", docs.pinecone.io, read 2026-12-01). What the suffix encodes is not said, so a
@@ -352,6 +354,7 @@ NOT_WRITTEN = "_"  # a namespace the manifest does not state; never a valid name
 _SOPS_CIPHERTEXT = re.compile(r"ENC\[[A-Za-z0-9_]+,.+\]", re.DOTALL)
 
 
+@icontract.ensure(lambda text, result: (result == "") == (_NOT_SHOWN.search(text) is None))
 def unshown(text: str) -> str:
     """Why a value written in a file keylineage reads is refused, if it holds a character `_NOT_SHOWN` names.
 
@@ -369,6 +372,11 @@ def unshown(text: str) -> str:
     )
 
 
+@icontract.ensure(lambda result: len(result) <= MAX_TEXT)
+@icontract.ensure(lambda result: "\n" not in result and "\r" not in result and "\t" not in result)
+@icontract.ensure(
+    lambda result: _NOT_SHOWN.search(result) is None and _SURROGATE.search(result) is None
+)
 def bounded(text: str) -> str:
     """Text from a scanned file, on one line, without control characters, at most MAX_TEXT long.
 
@@ -463,6 +471,7 @@ def open_to_append(path: str) -> IO[str]:
     return os.fdopen(descriptor, "a", encoding="utf-8")
 
 
+@icontract.ensure(lambda result: result == "" or result in CONFIG_SHAPES)
 def literal_shape(value: str) -> str:
     """Classify a plain configuration literal without storing its value.
 
@@ -504,6 +513,7 @@ def says_key(name: str) -> bool:
     )
 
 
+@icontract.ensure(lambda name, result: (not result) or says_key(name))
 def ends_as_key(name: str) -> bool:
     """Whether a name ends by saying it holds a key (`DB_PASSWORD`, `apiKey`), not only says so on the way (`AUTH_DOMAIN`, `TOKEN_TTL`).
 
@@ -544,6 +554,11 @@ def may_embed_key(name: str) -> bool:
     )
 
 
+@icontract.ensure(
+    lambda name, result: (
+        (not result) or (bool(name) and not says_key(name) and not may_embed_key(name))
+    )
+)
 def is_non_secret_name(name: str) -> bool:
     """Whether a name is plainly non-secret identity/location metadata (never says_key, never may_embed_key).
 
@@ -603,6 +618,13 @@ def _is_value(found: re.Match[str]) -> bool:
     )
 
 
+@icontract.ensure(
+    lambda result: (
+        len(result) <= MAX_TEXT
+        and _NOT_SHOWN.search(result) is None
+        and _SURROGATE.search(result) is None
+    )
+)
 def scrubbed(text: str) -> str:
     """Text quoted from a file, as `bounded`, with what may be a value in it replaced by `…`.
 
@@ -664,6 +686,7 @@ def texts(item: dict[str, Any], *keys: str) -> bool:
     return all(isinstance(item.get(key), str) for key in keys)
 
 
+@icontract.ensure(lambda result: all(bool(v) for _, v in result) and list(result) == sorted(result))
 def attrs(**pairs: str) -> Attrs:
     """Sorted attribute pairs; empty values are left out.
 

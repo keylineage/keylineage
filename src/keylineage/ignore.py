@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
+import icontract
+
 from .model import bounded, open_regular, unshown
 from .walk import Glob, compile_glob
 
@@ -102,6 +104,12 @@ class Rule:
     repository_glob: Glob | None = None
     path_glob: Glob | None = None
 
+    @icontract.ensure(
+        lambda self, as_of, result: (
+            (not result)
+            or (as_of is not None and self.expires_date is not None and self.expires_date < as_of)
+        )
+    )
     def is_expired(self, as_of: date | None) -> bool:
         """Return whether this rule expired before `as_of`.
 
@@ -132,6 +140,7 @@ class Evaluation:
     unmatched_rules: tuple[Rule, ...]
 
 
+@icontract.ensure(lambda value, result: result.isoformat() == value)
 def validate_day(value: str, label: str) -> date:
     """Parse and validate a strict `YYYY-MM-DD` calendar date string.
 
@@ -301,6 +310,24 @@ def rule_matches(rule: Rule, finding: Mapping[str, object]) -> bool:
     return True
 
 
+@icontract.ensure(
+    lambda findings, result: len(result.active) + len(result.suppressed) == len(findings)
+)
+@icontract.ensure(
+    lambda ignore_file, result: (
+        ignore_file is not None
+        or (not result.suppressed and not result.expired_rules and not result.unmatched_rules)
+    )
+)
+@icontract.ensure(
+    lambda ignore_file, result: (
+        ignore_file is None
+        or (
+            len(result.expired_rules) <= len(ignore_file.rules)
+            and len(result.unmatched_rules) <= len(ignore_file.rules)
+        )
+    )
+)
 def apply(
     findings: Sequence[dict[str, Any]],
     ignore_file: IgnoreFile | None,

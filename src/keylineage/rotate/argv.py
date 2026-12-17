@@ -34,6 +34,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import icontract
+
 from ..model import bounded
 
 # Each vault command names these, once each: its server, as the plan was made (both the same), and its namespace.
@@ -283,6 +285,12 @@ def writes_a_store(command: tuple[str, ...]) -> bool:
     return any(command[: len(path)] == path for path in WRITERS)
 
 
+@icontract.ensure(
+    lambda pipeline, result: (
+        (result[0] == -1 and result[1] == "")
+        or (0 <= result[0] < len(pipeline) and bool(result[1]))
+    )
+)
 def refused_at(
     pipeline: tuple[tuple[str, ...], ...], carries_secret: bool, profile: str | None = None
 ) -> tuple[int, str]:
@@ -312,6 +320,11 @@ def refused_at(
     return -1, ""
 
 
+@icontract.ensure(
+    lambda pipeline, carries_secret, profile, result: (
+        bool(result) == (refused_at(pipeline, carries_secret, profile)[0] >= 0)
+    )
+)
 def refusal(
     pipeline: tuple[tuple[str, ...], ...], carries_secret: bool, profile: str | None = None
 ) -> str:

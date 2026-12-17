@@ -15,6 +15,8 @@ from datetime import date
 from typing import Any
 from urllib.parse import quote
 
+import icontract
+
 from . import __version__, ignore
 from .audit import BROKEN, DEAD, NOT_KNOWN, ONLY_DEAD, ORGANISATION_ONLY_DEAD, structured
 from .diff import PR_KINDS, pr_findings
@@ -78,6 +80,7 @@ _REMEDIATION: dict[str, str] = {
 }
 
 
+@icontract.ensure(lambda result: bool(result))
 def _rule_name(rule_id: str) -> str:
     """Convert a hyphenated finding kind (`not-in-store`) into UpperCamelCase (`NotInStore`)."""
     return "".join(part.capitalize() for part in rule_id.split("-") if part) or "KeylineageFinding"
@@ -135,6 +138,13 @@ def _rule_descriptor(rule_id: str, group: str) -> dict[str, Any]:
     }
 
 
+@icontract.ensure(
+    lambda result: (
+        not result.startswith(("/", "./", "../"))
+        and "/../" not in f"/{result}/"
+        and "\n" not in result
+    )
+)
 def _normalize_uri(path: str) -> str:
     """Normalize and RFC 3986 percent-encode a repository-relative path for SARIF `artifactLocation.uri`."""
     cleaned = _RENDERED_SUFFIX.sub("", path).strip()
@@ -149,6 +159,7 @@ def _normalize_uri(path: str) -> str:
     return quote(norm, safe="/-._~")
 
 
+@icontract.ensure(lambda line, result: (line < 1) == ("region" not in result))
 def _physical_location(file: str, line: int) -> dict[str, Any]:
     """Build a SARIF `physicalLocation` object for a repo-relative file and 1-based line."""
     phys: dict[str, Any] = {"artifactLocation": {"uri": file}}
@@ -157,6 +168,7 @@ def _physical_location(file: str, line: int) -> dict[str, Any]:
     return phys
 
 
+@icontract.ensure(lambda result: len(result) == 32 and all(c in "0123456789abcdef" for c in result))
 def _fingerprint(rule_id: str, node: str, name: str, repository: str, uri: str) -> str:
     """Deterministic fingerprint so GitHub Code Scanning tracks alerts across line shifts."""
     raw = "\0".join((rule_id, node, name, repository, uri)).encode("utf-8")
