@@ -1,22 +1,27 @@
 """Versioned Draft 2020-12 JSON Schemas and zero-dependency validator for keylineage documents.
 
 Bundles formal schemas for every versioned JSON/TOML artifact produced or consumed by
-`keylineage` (`graph`, `audit`, `pr-check`, `rotation-plan`, `workspace`, and `ignore`)
-and exposes deterministic validation without third-party runtime dependencies.
+`keylineage` - the 6 core artifacts (`graph`, `audit`, `pr-check`, `rotation-plan`, `workspace`,
+and `ignore`) plus all 9 probe record formats (`vault-kv`, `aws-secrets`, `aws-secret-reads`,
+`azure-keyvault`, `azure-entra`, `gcp-secrets`, `github-actions-secrets`,
+`databricks-secret-scopes`, and `vault-audit`) - and exposes deterministic validation without
+third-party runtime dependencies.
 """
 
 from __future__ import annotations
 
 import importlib.resources
 import json
+import math
 import re
 import tomllib
 from dataclasses import dataclass
 from typing import Any
 
-from ..model import open_regular
+from ..model import bounded, open_regular
 
 MAX_VALIDATE_BYTES = 16 * 1024 * 1024
+MAX_SCHEMA_DEPTH = 64
 SCHEMA_DRAFT = "https://json-schema.org/draft/2020-12/schema"
 _TOML_SCHEMAS = frozenset({"workspace", "ignore"})
 
@@ -79,6 +84,69 @@ SCHEMAS: dict[str, SchemaInfo] = {
         schema_id="https://keylineage.dev/schemas/ignore.v1.schema.json",
         description="TOML suppression file (`.keylineage-ignore.toml`) for `audit` and `pr-check`.",
     ),
+    "vault-kv": SchemaInfo(
+        name="vault-kv",
+        version="1.0",
+        filename="vault-kv.v1.schema.json",
+        schema_id="https://keylineage.dev/schemas/vault-kv.v1.schema.json",
+        description="Metadata-only Vault KV v1/v2 probe record emitted by `keylineage probe vault-kv`.",
+    ),
+    "aws-secrets": SchemaInfo(
+        name="aws-secrets",
+        version="1.0",
+        filename="aws-secrets.v1.schema.json",
+        schema_id="https://keylineage.dev/schemas/aws-secrets.v1.schema.json",
+        description="Metadata-only AWS Secrets Manager and SSM probe record emitted by `keylineage probe aws-secrets`.",
+    ),
+    "aws-secret-reads": SchemaInfo(
+        name="aws-secret-reads",
+        version="1.0",
+        filename="aws-secret-reads.v1.schema.json",
+        schema_id="https://keylineage.dev/schemas/aws-secret-reads.v1.schema.json",
+        description="CloudTrail GetSecretValue access summary emitted by `keylineage probe aws-secret-reads`.",
+    ),
+    "azure-keyvault": SchemaInfo(
+        name="azure-keyvault",
+        version="1.0",
+        filename="azure-keyvault.v1.schema.json",
+        schema_id="https://keylineage.dev/schemas/azure-keyvault.v1.schema.json",
+        description="Metadata-only Azure Key Vault probe record emitted by `keylineage probe azure-keyvault`.",
+    ),
+    "azure-entra": SchemaInfo(
+        name="azure-entra",
+        version="1.0",
+        filename="azure-entra.v1.schema.json",
+        schema_id="https://keylineage.dev/schemas/azure-entra.v1.schema.json",
+        description="Metadata-only Azure Entra ID probe record emitted by `keylineage probe azure-entra`.",
+    ),
+    "gcp-secrets": SchemaInfo(
+        name="gcp-secrets",
+        version="1.0",
+        filename="gcp-secrets.v1.schema.json",
+        schema_id="https://keylineage.dev/schemas/gcp-secrets.v1.schema.json",
+        description="Metadata-only Google Secret Manager probe record emitted by `keylineage probe gcp-secrets`.",
+    ),
+    "github-actions-secrets": SchemaInfo(
+        name="github-actions-secrets",
+        version="1.0",
+        filename="github-actions-secrets.v1.schema.json",
+        schema_id="https://keylineage.dev/schemas/github-actions-secrets.v1.schema.json",
+        description="Metadata-only GitHub Actions secrets probe record emitted by `keylineage probe github-actions-secrets`.",
+    ),
+    "databricks-secret-scopes": SchemaInfo(
+        name="databricks-secret-scopes",
+        version="1.1",
+        filename="databricks-secret-scopes.v1.schema.json",
+        schema_id="https://keylineage.dev/schemas/databricks-secret-scopes.v1.schema.json",
+        description="Metadata-only Databricks secret scopes probe record emitted by `keylineage probe databricks-secret-scopes`.",
+    ),
+    "vault-audit": SchemaInfo(
+        name="vault-audit",
+        version="1.0",
+        filename="vault-audit.v1.schema.json",
+        schema_id="https://keylineage.dev/schemas/vault-audit.v1.schema.json",
+        description="Vault file audit device read summary emitted by `keylineage probe vault-audit`.",
+    ),
 }
 
 
@@ -137,7 +205,9 @@ def _matches_type(value: Any, expected: str) -> bool:
     if expected == "string":
         return isinstance(value, str)
     if expected == "integer":
-        return isinstance(value, int) and not isinstance(value, bool)
+        return type(value) is int
+    if expected == "number":
+        return type(value) in (int, float) and math.isfinite(value)
     if expected == "boolean":
         return isinstance(value, bool)
     return value is None
@@ -156,15 +226,20 @@ def _validate_node(
     root: dict[str, Any],
     path: str,
     errors: list[str],
+    depth: int = 0,
 ) -> None:
+    if depth > MAX_SCHEMA_DEPTH:
+        errors.append(f"{path}: nesting depth exceeds maximum {MAX_SCHEMA_DEPTH}")
+        return
+
     if "$ref" in subschema:
-        _validate_node(value, _resolve_ref(subschema["$ref"], root), root, path, errors)
+        _validate_node(value, _resolve_ref(subschema["$ref"], root), root, path, errors, depth)
         return
 
     if "anyOf" in subschema:
         for branch in subschema["anyOf"]:
             trial: list[str] = []
-            _validate_node(value, branch, root, path, trial)
+            _validate_node(value, branch, root, path, trial, depth)
             if not trial:
                 return
         errors.append(f"{path}: value does not match any allowed schema variant")
@@ -173,7 +248,7 @@ def _validate_node(
     if "const" in subschema:
         expected_const = subschema["const"]
         if type(value) is not type(expected_const) or value != expected_const:
-            errors.append(f"{path}: expected {expected_const!r}, got {value!r}")
+            errors.append(f"{path}: expected {expected_const!r}, got {bounded(repr(value))}")
         return
 
     raw_type = subschema["type"]
@@ -183,7 +258,7 @@ def _validate_node(
         return
 
     if "enum" in subschema and value not in subschema["enum"]:
-        errors.append(f"{path}: value {value!r} not in {subschema['enum']!r}")
+        errors.append(f"{path}: value {bounded(repr(value))} not in {subschema['enum']!r}")
 
     if isinstance(value, str):
         min_len = subschema.get("minLength")
@@ -191,15 +266,18 @@ def _validate_node(
             errors.append(f"{path}: string length {len(value)} is shorter than {min_len}")
         pattern = subschema.get("pattern")
         if pattern is not None and re.search(pattern, value) is None:
-            errors.append(f"{path}: string {value!r} does not match pattern {pattern!r}")
+            errors.append(
+                f"{path}: string {bounded(repr(value))} does not match pattern {pattern!r}"
+            )
 
-    if type(value) is int:
+    if type(value) in (int, float):
+        kind_label = "integer" if type(value) is int else "number"
         minimum = subschema.get("minimum")
         if minimum is not None and value < minimum:
-            errors.append(f"{path}: integer {value} is less than minimum {minimum}")
+            errors.append(f"{path}: {kind_label} {value} is less than minimum {minimum}")
         maximum = subschema.get("maximum")
         if maximum is not None and value > maximum:
-            errors.append(f"{path}: integer {value} exceeds maximum {maximum}")
+            errors.append(f"{path}: {kind_label} {value} exceeds maximum {maximum}")
 
     if isinstance(value, dict):
         for req in subschema.get("required", ()):
@@ -208,18 +286,19 @@ def _validate_node(
         props: dict[str, Any] = subschema.get("properties", {})
         additional = subschema.get("additionalProperties", True)
         for key, item in value.items():
-            child_path = f"{path}.{key}"
+            safe_key = bounded(str(key))
+            child_path = f"{path}.{safe_key}"
             if key in props:
-                _validate_node(item, props[key], root, child_path, errors)
+                _validate_node(item, props[key], root, child_path, errors, depth + 1)
             elif additional is False:
-                errors.append(f"{path}: unexpected key {key!r}")
+                errors.append(f"{path}: unexpected key {safe_key!r}")
             elif isinstance(additional, dict):
-                _validate_node(item, additional, root, child_path, errors)
+                _validate_node(item, additional, root, child_path, errors, depth + 1)
 
     if isinstance(value, list):
         item_schema = subschema["items"]
         for idx, item in enumerate(value):
-            _validate_node(item, item_schema, root, f"{path}[{idx}]", errors)
+            _validate_node(item, item_schema, root, f"{path}[{idx}]", errors, depth + 1)
 
 
 def validate(instance: Any, name: str) -> list[str]:
@@ -256,7 +335,7 @@ def validate_file(name: str, path: str) -> list[str]:
     try:
         with open_regular(path, follow=True) as handle:
             raw = handle.read(MAX_VALIDATE_BYTES + 1)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise SchemaError(f"cannot read {path}: {exc}") from exc
     if len(raw) > MAX_VALIDATE_BYTES:
         raise SchemaError(f"{path}: exceeds {MAX_VALIDATE_BYTES} bytes")

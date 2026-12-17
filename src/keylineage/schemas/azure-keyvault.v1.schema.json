@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://keylineage.dev/schemas/azure-keyvault.v1.schema.json",
+  "title": "keylineage Azure Key Vault Probe Record (v1)",
+  "description": "Metadata-only Azure Key Vault secrets probe record emitted by `keylineage probe azure-keyvault`.",
+  "type": "object",
+  "required": [
+    "$keylineage",
+    "schema",
+    "kind",
+    "subscription",
+    "as",
+    "started_at",
+    "finished_at",
+    "pause_seconds",
+    "complete",
+    "vaults_listing",
+    "vaults",
+    "problems"
+  ],
+  "properties": {
+    "$keylineage": { "const": "probe" },
+    "schema": { "type": "string", "pattern": "^1\\.[0-9]+$" },
+    "kind": { "const": "azure-keyvault" },
+    "subscription": { "type": "string" },
+    "as": { "type": "string" },
+    "started_at": { "type": "string", "minLength": 1 },
+    "finished_at": { "type": "string", "minLength": 1 },
+    "pause_seconds": { "type": "number", "minimum": 0, "maximum": 3600 },
+    "complete": { "type": "boolean" },
+    "file": { "type": "string" },
+    "vaults_listing": { "$ref": "#/$defs/vaultsListing" },
+    "vaults": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/vault" }
+    },
+    "problems": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "vaultsListing": {
+      "type": "object",
+      "required": ["outcome", "said", "asked_at", "command", "exit_code"],
+      "properties": {
+        "outcome": { "type": "string", "enum": ["listed", "not-listed", "not-asked"] },
+        "said": { "type": "string" },
+        "asked_at": { "type": "string" },
+        "command": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "exit_code": { "type": ["integer", "null"] },
+        "names_not_plain": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "secretEntry": {
+      "type": "object",
+      "required": ["name", "enabled", "created", "updated", "expires", "credential"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "enabled": { "type": "boolean" },
+        "created": { "type": "string" },
+        "updated": { "type": "string" },
+        "expires": { "type": "string" },
+        "managed": { "type": "boolean" },
+        "credential": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "deletedEntry": {
+      "type": "object",
+      "required": ["name", "deleted", "purge"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "deleted": { "type": "string" },
+        "purge": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "secretsListing": {
+      "type": "object",
+      "required": ["outcome", "said", "asked_at", "command", "exit_code", "names_not_plain", "entries"],
+      "properties": {
+        "outcome": { "type": "string", "enum": ["listed", "not-listed", "not-asked"] },
+        "said": { "type": "string" },
+        "asked_at": { "type": "string" },
+        "command": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "exit_code": { "type": ["integer", "null"] },
+        "names_not_plain": { "type": "integer", "minimum": 0 },
+        "entries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/secretEntry" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "deletedListing": {
+      "type": "object",
+      "required": ["outcome", "said", "asked_at", "command", "exit_code", "names_not_plain", "entries"],
+      "properties": {
+        "outcome": { "type": "string", "enum": ["listed", "not-listed", "not-asked"] },
+        "said": { "type": "string" },
+        "asked_at": { "type": "string" },
+        "command": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "exit_code": { "type": ["integer", "null"] },
+        "names_not_plain": { "type": "integer", "minimum": 0 },
+        "entries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/deletedEntry" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "vault": {
+      "type": "object",
+      "required": ["vault", "secrets", "deleted"],
+      "properties": {
+        "vault": { "type": "string", "minLength": 1 },
+        "secrets": { "$ref": "#/$defs/secretsListing" },
+        "deleted": { "$ref": "#/$defs/deletedListing" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

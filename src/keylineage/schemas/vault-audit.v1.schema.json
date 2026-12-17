@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://keylineage.dev/schemas/vault-audit.v1.schema.json",
+  "title": "keylineage Vault Audit Log Probe Record (v1)",
+  "description": "KV secret read-frequency summary extracted from a Vault file audit device log by `keylineage probe vault-audit`.",
+  "type": "object",
+  "required": [
+    "$keylineage",
+    "schema",
+    "kind",
+    "log",
+    "read_at",
+    "finished_at",
+    "lines",
+    "lines_not_read",
+    "complete",
+    "secrets",
+    "problems"
+  ],
+  "properties": {
+    "$keylineage": { "const": "probe" },
+    "schema": { "type": "string", "pattern": "^1\\.[0-9]+$" },
+    "kind": { "const": "vault-audit" },
+    "log": { "type": "string", "minLength": 1 },
+    "read_at": { "type": "string", "minLength": 1 },
+    "finished_at": { "type": "string", "minLength": 1 },
+    "lines": { "type": "integer", "minimum": 0 },
+    "lines_not_read": { "type": "integer", "minimum": 0 },
+    "complete": { "type": "boolean" },
+    "file": { "type": "string" },
+    "secrets": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/secretRead" }
+    },
+    "problems": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "reader": {
+      "type": "object",
+      "required": ["name", "address", "reads", "last"],
+      "properties": {
+        "name": { "type": "string" },
+        "address": { "type": "string" },
+        "reads": { "type": "integer", "minimum": 1 },
+        "last": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "secretRead": {
+      "type": "object",
+      "required": ["namespace", "mount", "path", "reads", "first", "last", "readers"],
+      "properties": {
+        "namespace": { "type": "string" },
+        "mount": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "reads": { "type": "integer", "minimum": 1 },
+        "first": { "type": "string" },
+        "last": { "type": "string" },
+        "readers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/reader" }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

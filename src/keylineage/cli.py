@@ -3486,7 +3486,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _schema(args: argparse.Namespace) -> int:
     if args.schema_command == "list":
         for info in schemas_module.list_schemas():
-            sys.stdout.write(f"{info.name:<15} v{info.version:<6} {info.schema_id}\n")
+            sys.stdout.write(f"{info.name:<26} v{info.version:<6} {info.schema_id}\n")
         return 0
     if args.schema_command == "show":
         text = schemas_module.schema_json(args.name)
