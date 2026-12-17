@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://keylineage.dev/schemas/vault-kv.v1.schema.json",
+  "title": "keylineage Vault KV Probe Record (v1)",
+  "description": "Metadata-only Vault KV v1/v2 probe record emitted by `keylineage probe vault-kv`.",
+  "type": "object",
+  "required": [
+    "$keylineage",
+    "schema",
+    "kind",
+    "server",
+    "address",
+    "as",
+    "started_at",
+    "finished_at",
+    "pause_seconds",
+    "metadata",
+    "requests",
+    "complete",
+    "mounts",
+    "problems"
+  ],
+  "properties": {
+    "$keylineage": { "const": "probe" },
+    "schema": { "type": "string", "pattern": "^1\\.[0-9]+$" },
+    "kind": { "const": "vault-kv" },
+    "server": { "type": "string" },
+    "address": { "type": "string" },
+    "namespace": { "type": "string" },
+    "as": { "type": "string" },
+    "started_at": { "type": "string", "minLength": 1 },
+    "finished_at": { "type": "string", "minLength": 1 },
+    "pause_seconds": { "type": "number", "minimum": 0, "maximum": 3600 },
+    "metadata": { "type": "boolean" },
+    "requests": { "type": "integer", "minimum": 0 },
+    "complete": { "type": "boolean" },
+    "file": { "type": "string" },
+    "mounts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/mount" }
+    },
+    "problems": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "folder": {
+      "type": "object",
+      "required": ["path", "outcome", "said", "asked_at", "command", "exit_code"],
+      "properties": {
+        "path": { "type": "string" },
+        "outcome": { "type": "string", "enum": ["listed", "not-listed", "not-asked"] },
+        "said": { "type": "string" },
+        "asked_at": { "type": "string" },
+        "command": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "exit_code": { "type": ["integer", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "secret": {
+      "type": "object",
+      "required": ["path", "created_at", "updated_at", "current_version", "versions", "state", "said"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "created_at": { "type": "string" },
+        "updated_at": { "type": "string" },
+        "current_version": { "type": ["integer", "null"] },
+        "versions": { "type": ["integer", "null"], "minimum": 0 },
+        "state": { "type": "string", "enum": ["", "deleted", "destroyed"] },
+        "credential": { "type": "string" },
+        "said": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "mount": {
+      "type": "object",
+      "required": ["mount", "version", "folders", "secrets", "names_not_plain"],
+      "properties": {
+        "mount": { "type": "string", "minLength": 1 },
+        "version": { "type": "string", "enum": ["", "1", "2"] },
+        "folders": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/folder" }
+        },
+        "secrets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/secret" }
+        },
+        "names_not_plain": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    }
+  }
+}

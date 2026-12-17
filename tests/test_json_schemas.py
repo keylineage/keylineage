@@ -3,11 +3,28 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from keylineage import audit, diff, ignore, init_workspace, schemas
+from keylineage import (
+    audit,
+    aws_probe,
+    aws_reads,
+    azure_entra_probe,
+    azure_probe,
+    diff,
+    gcp_probe,
+    github_probe,
+    ignore,
+    init_workspace,
+    probe,
+    probes,
+    schemas,
+    vault_audit,
+    vault_probe,
+)
 from keylineage.cli import main
 from keylineage.rotate import plan as rotate_plan
 from keylineage.scan import scan
@@ -24,7 +41,17 @@ def test_all_bundled_schemas_declare_draft_2020_12_and_ids() -> None:
         "rotation-plan",
         "workspace",
         "ignore",
+        "vault-kv",
+        "aws-secrets",
+        "aws-secret-reads",
+        "azure-keyvault",
+        "azure-entra",
+        "gcp-secrets",
+        "github-actions-secrets",
+        "databricks-secret-scopes",
+        "vault-audit",
     ]
+    assert set(probes.LOADERS) < set(schemas.SCHEMAS)
     for info in listed:
         doc = schemas.load_schema(info.name)
         assert doc["$schema"] == schemas.SCHEMA_DRAFT
@@ -128,6 +155,147 @@ def test_real_workspace_and_ignore_toml_validate(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert schemas.validate_file("ignore", str(ig_path)) == []
+
+
+def test_all_sample_and_fixture_probe_records_validate() -> None:
+    probe_files = [
+        ROOT / "examples" / "sample.vault-probe.json",
+        *sorted((ROOT / "examples" / "showcase" / "probes").glob("*.json")),
+        *sorted((ROOT / "tests" / "records").glob("*.json")),
+    ]
+    assert probe_files
+    for path in probe_files:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        kind = doc["kind"]
+        assert schemas.validate_file(kind, str(path)) == []
+        loaded = probes.load(str(path))
+        assert schemas.validate(loaded, kind) == []
+
+
+def test_live_probe_builder_documents_validate(tmp_path: Path) -> None:
+    def now() -> datetime:
+        return datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)
+
+    def sleep(_: float) -> None:
+        return None
+
+    def fail_run(_: object) -> tuple[int, bytes, str]:
+        return 127, b"", "tool not found"
+
+    docs = [
+        probe.probe_scopes(
+            "ws",
+            fail_run,
+            now,
+            sleep,
+            environ={"DATABRICKS_HOST": "https://adb.example.com"},
+        ),
+        vault_probe.probe_vault("srv", fail_run, now, sleep, environ={}),
+        github_probe.probe_github("github.com", ["acme/api"], fail_run, now, sleep, environ={}),
+        aws_probe.probe_aws("", ["us-east-1"], fail_run, now, sleep),
+        azure_probe.probe_azure(fail_run, now, sleep),
+        azure_entra_probe.probe_azure_entra(fail_run, now, sleep),
+        gcp_probe.probe_gcp("my-project", [], fail_run, now, sleep),
+        aws_reads.probe_reads("", ["us-east-1"], fail_run, now, sleep),
+    ]
+    audit_log = tmp_path / "vault-audit.log"
+    audit_log.write_text("not json\n", encoding="utf-8")
+    docs.append(vault_audit.read_log(str(audit_log), now()))
+
+    for doc in docs:
+        assert schemas.validate(doc, doc["kind"]) == []
+
+
+def test_probe_schema_constraint_violations_and_cli(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault_doc = json.loads(
+        (ROOT / "tests" / "records" / "vault-kv.json").read_text(encoding="utf-8")
+    )
+    vault_doc["kind"] = "aws-secrets"
+    vault_doc["pause_seconds"] = -0.5  # violates minimum 0 on number
+    vault_doc["mounts"][0]["version"] = "3"  # violates enum ["", "1", "2"]
+    vault_doc["mounts"][0]["folders"][0]["outcome"] = "broken"  # violates enum
+    vault_doc["unexpected_probe_field"] = 1
+    errors = schemas.validate(vault_doc, "vault-kv")
+    assert any("expected 'vault-kv'" in e for e in errors)
+    assert any("number -0.5 is less than minimum 0" in e for e in errors)
+    assert any("not in ['', '1', '2']" in e for e in errors)
+    assert any("not in ['listed', 'not-listed', 'not-asked']" in e for e in errors)
+    assert any("unexpected key 'unexpected_probe_field'" in e for e in errors)
+
+    # Boolean, NaN, inf, and out-of-range floats must fail `number` checks
+    aws_doc = json.loads(
+        (ROOT / "tests" / "records" / "aws-secrets.json").read_text(encoding="utf-8")
+    )
+    aws_doc["pause_seconds"] = 0.25
+    assert schemas.validate(aws_doc, "aws-secrets") == []
+    for bad_num in (True, float("nan"), float("inf")):
+        aws_doc["pause_seconds"] = bad_num
+        assert any("expected type number" in e for e in schemas.validate(aws_doc, "aws-secrets"))
+    aws_doc["pause_seconds"] = 9999.5
+    assert any(
+        "number 9999.5 exceeds maximum 3600" in e for e in schemas.validate(aws_doc, "aws-secrets")
+    )
+
+    # Optional fields: account/profile_from (aws-secret-reads), number_from (gcp-secrets), v1.0 string keys (databricks)
+    reads_doc = json.loads(
+        (ROOT / "tests" / "records" / "aws-secret-reads.json").read_text(encoding="utf-8")
+    )
+    reads_doc["account"] = "123456789012"
+    reads_doc["profile_from"] = "flag"
+    assert schemas.validate(reads_doc, "aws-secret-reads") == []
+
+    gcp_doc = json.loads(
+        (ROOT / "tests" / "records" / "gcp-secrets.json").read_text(encoding="utf-8")
+    )
+    gcp_doc["number_from"] = "the listing"
+    assert schemas.validate(gcp_doc, "gcp-secrets") == []
+
+    dbx_doc = json.loads(
+        (ROOT / "tests" / "records" / "databricks-secret-scopes.json").read_text(encoding="utf-8")
+    )
+    dbx_doc["schema"] = "1.0"
+    dbx_doc["scopes"][0]["keys"] = ["legacy-string-key"]
+    assert schemas.validate(dbx_doc, "databricks-secret-scopes") == []
+
+    # Control characters in invalid keys are scrubbed/bounded in errors
+    aws_doc["pause_seconds"] = 0.0
+    aws_doc["bad\x1bkey"] = 1
+    key_errors = schemas.validate(aws_doc, "aws-secrets")
+    assert all("\x1b" not in e for e in key_errors)
+
+    # Exact MAX_SCHEMA_DEPTH succeeds; exceeding it fails without RecursionError
+    monkeypatch.setattr(schemas, "MAX_SCHEMA_DEPTH", 1)
+    assert schemas.validate({"keylineage": "ignore", "version": 1}, "ignore") == []
+    depth_errors = schemas.validate(
+        {
+            "keylineage": "ignore",
+            "version": 1,
+            "suppress": [{"kind": "bound-not-named", "reason": "x"}],
+        },
+        "ignore",
+    )
+    assert any("nesting depth exceeds maximum 1" in e for e in depth_errors)
+    addl_depth_errors = schemas.validate(
+        {
+            "keylineage": "workspace",
+            "version": 1,
+            "environments": {"prod": {"context": "c", "namespaces": []}},
+        },
+        "workspace",
+    )
+    assert any("nesting depth exceeds maximum 1" in e for e in addl_depth_errors)
+    monkeypatch.undo()
+
+    # CLI show & validate for probe schemas
+    assert main(["schema", "show", "aws-secrets"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["$id"] == schemas.SCHEMAS["aws-secrets"].schema_id
+
+    vault_record_path = ROOT / "tests" / "records" / "vault-kv.json"
+    assert main(["schema", "validate", "vault-kv", str(vault_record_path)]) == 0
+    assert "valid (vault-kv)" in capsys.readouterr().out
 
 
 def test_validator_catches_every_constraint_violation() -> None:
@@ -266,13 +434,23 @@ def test_validate_file_error_handling(tmp_path: Path, monkeypatch: pytest.Monkey
     with pytest.raises(schemas.SchemaError, match="exceeds 4 bytes"):
         schemas.validate_file("graph", str(big))
 
+    with pytest.raises(schemas.SchemaError, match="cannot read"):
+        schemas.validate_file("graph", str(tmp_path))
+
 
 def test_cli_schema_list_show_and_validate(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(["schema", "list"]) == 0
     listed = capsys.readouterr().out
-    assert "graph" in listed and "rotation-plan" in listed and "workspace" in listed
+    assert (
+        "graph" in listed
+        and "rotation-plan" in listed
+        and "workspace" in listed
+        and "vault-kv" in listed
+        and "github-actions-secrets" in listed
+        and "databricks-secret-scopes" in listed
+    )
 
     assert main(["schema", "show", "ignore"]) == 0
     shown = json.loads(capsys.readouterr().out)

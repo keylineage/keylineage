@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Bundled JSON Schemas for all 9 probe record formats** (`src/keylineage/schemas/`, `cli.py`): added formal Draft 2020-12 schemas for `vault-kv`, `aws-secrets`, `aws-secret-reads`, `azure-keyvault`, `azure-entra`, `gcp-secrets`, `github-actions-secrets`, `databricks-secret-scopes`, and `vault-audit` alongside the 6 core schemas (`graph`, `audit`, `pr-check`, `rotation-plan`, `workspace`, `ignore`), added Draft 2020-12 `"number"` validation in `keylineage.schemas`, and widened `keylineage schema list` formatting.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

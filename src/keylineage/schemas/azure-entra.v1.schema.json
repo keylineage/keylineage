@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://keylineage.dev/schemas/azure-entra.v1.schema.json",
+  "title": "keylineage Azure Entra ID Probe Record (v1)",
+  "description": "Metadata-only Azure Entra applications, client secrets, and permissions probe record emitted by `keylineage probe azure-entra`.",
+  "type": "object",
+  "required": [
+    "$keylineage",
+    "schema",
+    "kind",
+    "subscription",
+    "tenant",
+    "cloud",
+    "graph_host",
+    "as",
+    "started_at",
+    "finished_at",
+    "pause_seconds",
+    "complete",
+    "apps_listing",
+    "apps",
+    "problems"
+  ],
+  "properties": {
+    "$keylineage": { "const": "probe" },
+    "schema": { "type": "string", "pattern": "^1\\.[0-9]+$" },
+    "kind": { "const": "azure-entra" },
+    "subscription": { "type": "string" },
+    "tenant": { "type": "string" },
+    "cloud": { "type": "string" },
+    "graph_host": { "type": "string" },
+    "as": { "type": "string" },
+    "started_at": { "type": "string", "minLength": 1 },
+    "finished_at": { "type": "string", "minLength": 1 },
+    "pause_seconds": { "type": "number", "minimum": 0, "maximum": 3600 },
+    "complete": { "type": "boolean" },
+    "file": { "type": "string" },
+    "apps_listing": { "$ref": "#/$defs/appsListing" },
+    "apps": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/app" }
+    },
+    "problems": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "appsListing": {
+      "type": "object",
+      "required": ["outcome", "said", "asked_at", "command", "exit_code"],
+      "properties": {
+        "outcome": { "type": "string", "enum": ["listed", "not-listed", "not-asked"] },
+        "said": { "type": "string" },
+        "asked_at": { "type": "string" },
+        "command": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "exit_code": { "type": ["integer", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "credential": {
+      "type": "object",
+      "required": ["key_id", "display_name", "expires"],
+      "properties": {
+        "key_id": { "type": "string", "minLength": 1 },
+        "display_name": { "type": "string" },
+        "expires": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "requiredAccess": {
+      "type": "object",
+      "required": ["resource_app_id", "id", "type"],
+      "properties": {
+        "resource_app_id": { "type": "string", "minLength": 1 },
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "appRoleEntry": {
+      "type": "object",
+      "required": ["app_role_id", "resource_id", "resource_display_name"],
+      "properties": {
+        "app_role_id": { "type": "string", "minLength": 1 },
+        "resource_id": { "type": "string" },
+        "resource_display_name": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "rbacEntry": {
+      "type": "object",
+      "required": ["role", "scope"],
+      "properties": {
+        "role": { "type": "string", "minLength": 1 },
+        "scope": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "appRolesListing": {
+      "type": "object",
+      "required": ["outcome", "said", "asked_at", "command", "exit_code", "entries"],
+      "properties": {
+        "outcome": { "type": "string", "enum": ["listed", "not-listed", "not-asked"] },
+        "said": { "type": "string" },
+        "asked_at": { "type": "string" },
+        "command": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "exit_code": { "type": ["integer", "null"] },
+        "entries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/appRoleEntry" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "rbacListing": {
+      "type": "object",
+      "required": ["outcome", "said", "asked_at", "command", "exit_code", "entries"],
+      "properties": {
+        "outcome": { "type": "string", "enum": ["listed", "not-listed", "not-asked"] },
+        "said": { "type": "string" },
+        "asked_at": { "type": "string" },
+        "command": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "exit_code": { "type": ["integer", "null"] },
+        "entries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/rbacEntry" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "app": {
+      "type": "object",
+      "required": [
+        "app_id",
+        "object_id",
+        "sp_id",
+        "display_name",
+        "sign_in_audience",
+        "credentials",
+        "required_resource_access",
+        "app_roles",
+        "rbac"
+      ],
+      "properties": {
+        "app_id": { "type": "string", "minLength": 1 },
+        "object_id": { "type": "string" },
+        "sp_id": { "type": "string" },
+        "display_name": { "type": "string" },
+        "sign_in_audience": { "type": "string" },
+        "credentials": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/credential" }
+        },
+        "required_resource_access": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/requiredAccess" }
+        },
+        "app_roles": { "$ref": "#/$defs/appRolesListing" },
+        "rbac": { "$ref": "#/$defs/rbacListing" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

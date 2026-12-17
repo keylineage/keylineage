@@ -105,16 +105,20 @@ tools. It automatically discovers:
 
 ### Versioned JSON Schemas (`keylineage schema`)
 
-`keylineage` bundles Draft 2020-12 JSON Schemas for all versioned JSON and TOML artifacts (`graph`,
-`audit`, `pr-check`, `rotation-plan`, `workspace`, and `ignore`) and validates them locally with zero
-external dependencies:
+`keylineage` bundles Draft 2020-12 JSON Schemas for all versioned JSON and TOML artifacts — the
+6 core schemas (`graph`, `audit`, `pr-check`, `rotation-plan`, `workspace`, and `ignore`) and all
+9 probe record schemas (`vault-kv`, `aws-secrets`, `aws-secret-reads`, `azure-keyvault`,
+`azure-entra`, `gcp-secrets`, `github-actions-secrets`, `databricks-secret-scopes`, and
+`vault-audit`) — and validates them locally with zero external dependencies:
 
 ```sh
 keylineage schema list                             # list bundled schemas and canonical $ids
 keylineage schema show graph --out graph.schema.json
+keylineage schema show vault-kv --out vault-kv.schema.json
 keylineage schema validate workspace keylineage.toml
 keylineage schema validate ignore .keylineage-ignore.toml
 keylineage schema validate audit audit.json
+keylineage schema validate vault-kv probes/vault.json
 ```
 
 ### Several roots
