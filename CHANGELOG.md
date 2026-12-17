@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Runtime contracts (`icontract`) on pure core functions** (`lines.py`, `risk.py`, `model.py`, `copies.py`, `ignore.py`, `sarif.py`, `evidence.py`, `walk.py`, `diff.py`, `naming/policy.py`, `naming/spans.py`, `rotate/argv.py`, `rotate/guard.py`): added `@icontract.require`, `@icontract.ensure`, and `@icontract.invariant` specifications turning index bounds, score thresholds and `[0, 100]` clamping, CSV formula-injection neutralization, SARIF path-traversal safety, text bounding/scrubbing, finding-partition conservation, and byte-span splicing invariants into executable checks that immediately kill mutants on violation.
+- **CrossHair Z3 symbolic execution & `hypothesis-crosshair` pairing** (`scripts/crosshair_check.py`, `tests/test_crosshair_properties.py`, `tests/test_crosshair_check.py`, `.github/workflows/ci.yml`): added Z3-backed symbolic verification across contracted pure targets (`--report-all`, `--diff BASE`), paired Hypothesis properties directly with `backend="crosshair"`, and updated `scripts/ast_mutation.py` to preserve `icontract` specification decorators intact while mutating implementation logic.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

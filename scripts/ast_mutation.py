@@ -99,8 +99,22 @@ def _is_type_checking_guard(node: ast.If) -> bool:
     return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
 
 
+def _is_contract_decorator(node: ast.expr) -> bool:
+    """Return whether `node` is an `icontract` runtime contract decorator."""
+    target = node.func if isinstance(node, ast.Call) else node
+    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+        return target.value.id == "icontract" and target.attr in (
+            "require",
+            "ensure",
+            "invariant",
+        )
+    if isinstance(target, ast.Name):
+        return target.id in ("require", "ensure", "invariant")
+    return False
+
+
 def _iter_executable_nodes(tree: ast.AST) -> list[ast.AST]:
-    """Deterministic preorder traversal of executable AST nodes (skipping annotations & TYPE_CHECKING)."""
+    """Deterministic preorder traversal of executable AST nodes (skipping annotations, contracts & TYPE_CHECKING)."""
     ordered: list[ast.AST] = []
 
     def visit(node: ast.AST) -> None:
@@ -109,12 +123,24 @@ def _iter_executable_nodes(tree: ast.AST) -> list[ast.AST]:
             return
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             for dec in node.decorator_list:
-                visit(dec)
+                if not _is_contract_decorator(dec):
+                    visit(dec)
             for default in (
                 *node.args.defaults,
                 *(d for d in node.args.kw_defaults if d is not None),
             ):
                 visit(default)
+            for stmt in node.body:
+                visit(stmt)
+            return
+        if isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                if not _is_contract_decorator(dec):
+                    visit(dec)
+            for base in node.bases:
+                visit(base)
+            for kw in node.keywords:
+                visit(kw)
             for stmt in node.body:
                 visit(stmt)
             return

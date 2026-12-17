@@ -16,6 +16,8 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
+import icontract
+
 from . import ignore, risk
 from .audit import BROKEN, DEAD, NOT_KNOWN
 from .link import RECORD_READERS
@@ -94,10 +96,12 @@ def _named(gap: Gap, bound: bool) -> str:
     return f"{_group(kind):9} {_show(kind)}  {_show(node)}{said}"
 
 
+@icontract.ensure(lambda result: result in ("broken", "dead", "not known", "other"))
 def _group(kind: str) -> str:
     return next((name for name, kinds in GROUPS if kind in {entry[0] for entry in kinds}), "other")
 
 
+@icontract.ensure(lambda result: result.startswith("keylineage diff: ") and result.endswith("\n"))
 def diff(old: dict[str, Any], new: dict[str, Any]) -> str:
     """The changes from `old` to `new`, as text: one line for each, grouped, most pressing first.
 

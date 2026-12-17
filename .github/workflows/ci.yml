@@ -89,6 +89,23 @@ jobs:
       - name: Run diff-scoped AST mutations against PR base
         run: uv run python scripts/mutation_check.py --diff "${{ github.event.pull_request.base.sha }}" --max-mutants 40
 
+  symbolic:
+    name: CrossHair symbolic execution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run CrossHair symbolic verification
+        run: uv run python scripts/crosshair_check.py --report-all
+
   package:
     name: Build & smoke-test package
     runs-on: ubuntu-latest

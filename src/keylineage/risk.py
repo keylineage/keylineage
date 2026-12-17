@@ -11,6 +11,8 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 from typing import Any
 
+import icontract
+
 TIERS: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
 TIER_ORDER: dict[str, int] = {tier: index for index, tier in enumerate(TIERS)}
 TIER_TITLES: dict[str, str] = {
@@ -99,6 +101,8 @@ _FOLLOW_OUT = frozenset(
 _MAX_HOPS = 6
 
 
+@icontract.ensure(lambda result: result == "" or result in TIER_ORDER)
+@icontract.ensure(lambda tier, result: bool(tier) or result == "")
 def validate_tier(tier: str) -> str:
     """Validate a risk tier name and return it normalized in lower case.
 
@@ -107,6 +111,8 @@ def validate_tier(tier: str) -> str:
 
     Returns:
         Normalized tier name, or empty string when `tier` is empty.
+
+    raises: ValueError
     """
     if not tier:
         return ""
@@ -116,6 +122,12 @@ def validate_tier(tier: str) -> str:
     return lower
 
 
+@icontract.ensure(lambda result: result in TIER_ORDER)
+@icontract.ensure(lambda score, result: (score < 90) or result == "critical")
+@icontract.ensure(lambda score, result: not (70 <= score < 90) or result == "high")
+@icontract.ensure(lambda score, result: not (45 <= score < 70) or result == "medium")
+@icontract.ensure(lambda score, result: not (20 <= score < 45) or result == "low")
+@icontract.ensure(lambda score, result: (score >= 20) or result == "info")
 def tier_of(score: int) -> str:
     """Map a numeric risk score (`0` to `100`) to its risk tier.
 
@@ -136,6 +148,7 @@ def tier_of(score: int) -> str:
     return "info"
 
 
+@icontract.ensure(lambda min_risk, result: bool(min_risk) or result is True)
 def meets_min_risk(tier: str, min_risk: str) -> bool:
     """Return whether `tier` is at least as severe as `min_risk`.
 
@@ -145,6 +158,8 @@ def meets_min_risk(tier: str, min_risk: str) -> bool:
 
     Returns:
         True when `min_risk` is empty or `tier` is at or above `min_risk`.
+
+    raises: ValueError
     """
     threshold = validate_tier(min_risk)
     if not threshold:
@@ -223,6 +238,9 @@ def local_env_nodes(document: dict[str, Any]) -> frozenset[str]:
     return frozenset(local)
 
 
+@icontract.ensure(
+    lambda result: result[0] == tier_of(result[1]) and 0 <= result[1] <= 100 and len(result[2]) >= 1
+)
 def score_finding(
     record: Mapping[str, object],
     *,
@@ -276,6 +294,11 @@ def score_finding(
     return tier_of(clamped), clamped, reasons
 
 
+@icontract.ensure(
+    lambda result: (
+        isinstance(result[0], int) and not isinstance(result[0], bool) and len(result) == 5
+    )
+)
 def sort_key(record: Mapping[str, object]) -> tuple[int, str, str, str, str]:
     """Deterministic highest-risk-first sort key for finding records.
 

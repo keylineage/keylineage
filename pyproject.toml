@@ -40,6 +40,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
+    "icontract>=2.7.3",
     "pyyaml>=6.0.2",
     "tree-sitter>=0.27.0",
     "tree-sitter-bash>=0.23",
@@ -66,8 +67,10 @@ keylineage = "keylineage.cli:main"
 [dependency-groups]
 dev = [
     "coverage>=7.17.5",
+    "crosshair-tool>=0.0.118",
     "deptry>=0.23",
     "hypothesis>=6",
+    "hypothesis-crosshair>=0.0.33",
     "mypy>=1.15",
     "pip-audit>=2.9",
     "pre-commit>=4.2",
@@ -116,6 +119,7 @@ only-include = [
     "pyproject.toml",
     "scripts/ast_mutation.py",
     "scripts/build_showcase.sh",
+    "scripts/crosshair_check.py",
     "scripts/gen_cli_docs.py",
     "scripts/homebrew_formula.py",
     "scripts/mutation_check.py",

@@ -84,6 +84,23 @@ def f(x: int) -> int:
     assert scoped[0].lineno == 8
 
 
+def test_generate_mutants_skips_icontract_decorators() -> None:
+    source = """import icontract
+
+@icontract.invariant(lambda self: self.value >= 0)
+class Counter:
+    @icontract.require(lambda delta: delta > 0)
+    @icontract.ensure(lambda self, result: result >= 1)
+    def bump(self, delta: int) -> int:
+        return self.value + 1
+"""
+    mutants = ast_mutation.generate_mutants(source, "src/keylineage/counter.py")
+    assert len(mutants) == 1
+    assert mutants[0].lineno == 8
+    assert mutants[0].kind == "binop"
+    assert mutants[0].op == "add_to_sub"
+
+
 def test_apply_mutant_error_paths() -> None:
     source = "x = 1 == 2\n"
     mutants = ast_mutation.generate_mutants(source, "src/keylineage/m.py")

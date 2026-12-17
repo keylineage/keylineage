@@ -15,6 +15,8 @@ import re
 import tomllib
 from dataclasses import dataclass
 
+import icontract
+
 from ..model import bounded, open_regular
 
 MAX_POLICY_BYTES = 1 * 1024 * 1024
@@ -147,6 +149,11 @@ class Policy:
         return lookup.get(name)
 
 
+@icontract.ensure(
+    lambda result: (
+        bool(_SEGMENT.fullmatch(result)) and "__" not in result and result == result.upper()
+    )
+)
 def normalize_segment(value: str) -> str:
     """Normalize a raw segment value to POSIX-safe UPPER_SNAKE_CASE.
 
@@ -155,6 +162,8 @@ def normalize_segment(value: str) -> str:
 
     Returns:
         The value in UPPER_SNAKE_CASE, safe in a POSIX variable name.
+
+    raises: PolicyError
     """
     if not isinstance(value, str) or not value.strip():
         raise PolicyError("a naming segment must be a non-empty string")
@@ -168,6 +177,7 @@ def normalize_segment(value: str) -> str:
     return text
 
 
+@icontract.ensure(lambda result: bool(result))
 def provider_segment(policy: Policy, raw_provider: str) -> str:
     """Canonical provider segment for a raw graph provider id.
 
@@ -177,6 +187,8 @@ def provider_segment(policy: Policy, raw_provider: str) -> str:
 
     Returns:
         The canonical segment for the provider.
+
+    raises: PolicyError
     """
     mapping = policy.provider_map()
     key = raw_provider.casefold()
@@ -225,6 +237,9 @@ def schema_for(policy: Policy, raw_provider: str) -> Schema:
     return schemas.get(canonical, policy.default_schema)
 
 
+@icontract.ensure(
+    lambda result: len(result) <= MAX_NAME_LENGTH and bool(_ENV_NAME.fullmatch(result))
+)
 def assemble(policy: Policy, schema: Schema, values: dict[str, str]) -> str:
     """Assemble and validate a canonical env-var name from schema + segment values.
 
@@ -235,6 +250,8 @@ def assemble(policy: Policy, schema: Schema, values: dict[str, str]) -> str:
 
     Returns:
         The assembled name, validated.
+
+    raises: PolicyError
     """
     parts: list[str] = []
     for field in schema.segments:

@@ -21,9 +21,11 @@ import re
 from datetime import UTC, date, datetime
 from typing import Any
 
+import icontract
+
 from . import __version__, clean, ignore
 from .audit import structured
-from .model import MARKER_KEY, bounded, open_regular, scrubbed
+from .model import MARKER_KEY, MAX_TEXT, bounded, open_regular, scrubbed
 from .rotate import plan as rotate_plan
 from .rotate import run as rotate_run
 
@@ -85,8 +87,14 @@ def _now_utc() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+@icontract.ensure(
+    lambda value, result: result == "" or (result == value and bool(DAY_PATTERN.fullmatch(result)))
+)
 def _validate_day(value: str, flag: str) -> str:
-    """Validate an optional `YYYY-MM-DD` calendar date flag."""
+    """Validate an optional `YYYY-MM-DD` calendar date flag.
+
+    raises: ValueError
+    """
     if not value:
         return ""
     if not DAY_PATTERN.fullmatch(value):
@@ -98,6 +106,11 @@ def _validate_day(value: str, flag: str) -> str:
     return value
 
 
+@icontract.ensure(
+    lambda result: (
+        len(result) <= MAX_TEXT + 1 and (not result or result[0] not in _FORMULA_PREFIXES)
+    )
+)
 def _csv_safe(value: object) -> str:
     """Scrub, bound, and neutralize spreadsheet formula prefixes for a CSV cell."""
     text = scrubbed(bounded(str(value))) if value is not None else ""
@@ -124,6 +137,15 @@ def _text(mapping: dict[str, Any], key: str) -> str:
     return val if isinstance(val, str) else ""
 
 
+@icontract.ensure(
+    lambda value, result: (
+        result >= 0
+        and (
+            result == 0
+            or (isinstance(value, int) and not isinstance(value, bool) and result == value)
+        )
+    )
+)
 def _positive_int(value: object) -> int:
     """Return `value` when it is a positive int (excluding bool), else `0`."""
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
