@@ -3709,3 +3709,45 @@ def test_a_credential_written_into_a_url_path_never_reaches_an_endpoint_id(tmp_p
     ]
     for planted in ("AAPLANTED", "ghp_PLANTED", "PLANTEDpass"):
         assert planted not in to_json(document)
+
+
+def test_additional_env_read_forms_and_whole_env_spread(tmp_path: Path):
+    files = {
+        "reads.js": """
+const { env: { NESTED_PROCESS_KEY } } = process;
+function withDefault(env = process.env) {
+    return env.PARAM_DEFAULT_KEY;
+}
+function withDestructuredDefault({ DESTRUCTURED_DEFAULT_KEY } = process.env) {
+    return DESTRUCTURED_DEFAULT_KEY;
+}
+const globalKey = globalThis.process.env.GLOBAL_THIS_KEY;
+const hasKey = "IN_CHECK_KEY" in process.env;
+const otherIn = "OTHER" in plainObj;
+const dynamicIn = keyName in process.env;
+const copy = { ...process.env };
+""",
+        "ts_reads.ts": """
+function readTs(env: Record<string, string | undefined> = process.env) {
+    return env.TS_PARAM_DEFAULT_KEY;
+}
+""",
+    }
+    document = scan(write_tree(tmp_path, files))
+    read_names = {
+        e["dst"].removeprefix("env:.:")
+        for e in edges(document, "reads")
+        if e["evidence"][0]["reader"] == "javascript.env-read"
+    }
+    assert read_names == {
+        "NESTED_PROCESS_KEY",
+        "PARAM_DEFAULT_KEY",
+        "DESTRUCTURED_DEFAULT_KEY",
+        "GLOBAL_THIS_KEY",
+        "IN_CHECK_KEY",
+        "TS_PARAM_DEFAULT_KEY",
+    }
+    assert sorted((u["file"], u["line"], u["text"]) for u in document["unresolved"]) == [
+        ("reads.js", 11, "process.env[...]"),
+        ("reads.js", 12, "{ ...process.env }"),
+    ]

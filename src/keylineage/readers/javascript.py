@@ -202,8 +202,10 @@ ENV_OBJECTS = {
     "process.env": "process.env",
     "process:env": "process.env",
     "node:process:env": "process.env",
+    "globalThis.process.env": "process.env",
     "import.meta.env": "import.meta.env",
     "Bun.env": "Bun.env",
+    "globalThis.Bun.env": "Bun.env",
 }
 
 # what is made or called -> (provider, the options that carry a key, the position of a key passed by position)
@@ -454,7 +456,10 @@ class _File:
         self.members: list[tuple[Syntax, _Scope]] = []
         self.assigns: list[tuple[Syntax, _Scope]] = []
         self.rebound: list[tuple[str, _Scope]] = []
-        self.destructured: list[tuple[Syntax, _Scope]] = []
+        self.destructured: list[tuple[Syntax, Syntax, _Scope]] = []
+        self.param_defaults: list[tuple[Syntax, Syntax, _Scope, _Scope]] = []
+        self.in_checks: list[tuple[Syntax, _Scope]] = []
+        self.spreads: list[tuple[Syntax, _Scope]] = []
         self.names: list[tuple[Syntax, _Scope]] = []
         self.classes: list[tuple[Syntax, _Scope, _Scope]] = []
         self.exports: list[tuple[Syntax, _Scope]] = []
@@ -1030,10 +1035,13 @@ def _follow(f: _File, node: Syntax, scope: _Scope) -> Found | None:
                 value, taken = bound[1]
                 if taken:
                     # `const { NAME } = process.env`: the name is that one property of what was taken apart.
-                    where = ENV_OBJECTS.get(_dotted(_ref(f, value, bound[0])))
+                    base = _ref(f, value, bound[0])
+                    if base is not None and len(taken) > 1:
+                        base = (base[0], (*base[1], *taken[:-1]))
+                    where = ENV_OBJECTS.get(_dotted(base))
                     if where:
-                        return _env_named(f, where, taken[0])
-                    held = _held(f, value, bound[0], taken[0])
+                        return _env_named(f, where, taken[-1])
+                    held = _held(f, value, bound[0], taken[0]) if len(taken) == 1 else None
                 else:
                     held = value, bound[0]
                 if isinstance(held, tuple) and len(held) == 3:
@@ -3222,6 +3230,24 @@ def _taken(pattern: Syntax) -> list[tuple[str | None, Syntax]]:
     return found
 
 
+def _bind_pattern(
+    f: _File, pattern: Syntax, value: Syntax, path: tuple[str, ...], scope: _Scope
+) -> None:
+    """Bind identifiers in `pattern` (including nested object patterns) to `(value, (*path, key))`."""
+    for key, target in _taken(pattern):
+        if key is not None and target.type in (
+            "identifier",
+            "shorthand_property_identifier_pattern",
+        ):
+            f.targets.add(target.id)
+            scope.bind(_str(target), (value, (*path, key)))
+        elif key is not None and target.type == "object_pattern":
+            _bind_pattern(f, target, value, (*path, key), scope)
+        else:
+            for bound in _pattern_names(target):
+                scope.bind(_str(bound), None)
+
+
 def _bind(f: _File, node: Syntax, scope: _Scope) -> None:
     """One declarator: what each name it binds was given."""
     name, value = _part(node, "name"), _field(node, "value")
@@ -3232,17 +3258,8 @@ def _bind(f: _File, node: Syntax, scope: _Scope) -> None:
         f.targets.add(name.id)
         scope.bind(_str(name), (value, ()))
     else:
-        f.destructured.append((node, scope))
-        for key, target in _taken(name):
-            if key is not None and target.type in (
-                "identifier",
-                "shorthand_property_identifier_pattern",
-            ):
-                f.targets.add(target.id)
-                scope.bind(_str(target), (value, (key,)))
-            else:
-                for bound in _pattern_names(target):
-                    scope.bind(_str(bound), None)
+        f.destructured.append((name, value, scope))
+        _bind_pattern(f, name, value, (), scope)
 
 
 def _import(f: _File, node: Syntax) -> None:
@@ -3360,6 +3377,26 @@ def _gather(f: _File, root: Syntax) -> None:
             for bound in _pattern_names(parameters) if parameters is not None else []:
                 inner.bind(_str(bound), None)
             for parameter in _named(parameters) if parameters is not None else []:
+                default_pat = (
+                    _field(parameter, "left")
+                    if parameter.type == "assignment_pattern"
+                    else _field(parameter, "pattern")
+                    if parameter.type in PARAMETERS
+                    else None
+                )
+                default_val = (
+                    _field(parameter, "right")
+                    if parameter.type == "assignment_pattern"
+                    else _field(parameter, "value")
+                    if parameter.type in PARAMETERS
+                    else None
+                )
+                if (
+                    default_pat is not None
+                    and default_val is not None
+                    and default_pat.type in ("identifier", "object_pattern")
+                ):
+                    f.param_defaults.append((default_pat, default_val, inner, scope))
                 declared = _type_name(parameter) if parameter.type in PARAMETERS else ""
                 names = _pattern_names(parameter) if parameter.type in PARAMETERS else []
                 if (
@@ -3409,6 +3446,10 @@ def _gather(f: _File, root: Syntax) -> None:
             )  # `process.env.hasOwnProperty(...)` calls a method, and reads no variable of that name
         elif kind in ("member_expression", "subscript_expression"):
             f.members.append((node, scope))
+        elif kind == "binary_expression" and _part(node, "operator").type == "in":
+            f.in_checks.append((node, scope))
+        elif kind == "spread_element":
+            f.spreads.append((node, scope))
         elif kind in NAMES:
             if scope.parent is not None:
                 f.names.append((node, scope))
@@ -3421,6 +3462,15 @@ def _gather(f: _File, root: Syntax) -> None:
                 if scope is module:
                     f.exports.append((node, scope))
         work.extend((child, inner) for child in node.named_children)
+
+    for default_pat, default_val, inner_scope, outer_scope in f.param_defaults:
+        dotted = _dotted(_ref(f, default_val, outer_scope))
+        if dotted in ENV_OBJECTS or dotted in ("process", "globalThis.process"):
+            if default_pat.type == "identifier":
+                inner_scope.bound[_str(default_pat)] = (default_val, ())
+            else:
+                _bind_pattern(f, default_pat, default_val, (), inner_scope)
+                f.destructured.append((default_pat, default_val, inner_scope))
 
     for node, scope in f.assigns:
         left = _part(node, "left")
@@ -3549,12 +3599,28 @@ def _read_tree(f: _File, grammar: Language, data: bytes) -> None:
         found = _source(f, node, scope) if node.id not in f.targets and not node.has_error else None
         if found is not None:
             _read(f, node, scope, found)
-    for node, scope in f.destructured:
-        # `const { NAME, OTHER: other } = process.env` reads each name it takes.
-        where = ENV_OBJECTS.get(_dotted(_ref(f, _part(node, "value"), scope)))
-        for key, target in _taken(_part(node, "name")) if where else ():
-            if target.type != "rest_pattern":
-                _read(f, target, scope, _env_named(f, where, key))  # type: ignore[arg-type]
+
+    def _read_destructured(pattern: Syntax, base_ref: Ref | None, scope: _Scope) -> None:
+        where = ENV_OBJECTS.get(_dotted(base_ref))
+        for key, target in _taken(pattern):
+            if where:
+                if target.type != "rest_pattern":
+                    _read(f, target, scope, _env_named(f, where, key))
+            elif key is not None and target.type == "object_pattern" and base_ref is not None:
+                _read_destructured(target, (base_ref[0], (*base_ref[1], key)), scope)
+
+    for pattern, value, scope in f.destructured:
+        # `const { NAME, OTHER: other } = process.env` and `const { env: { NAME } } = process` read each name taken.
+        _read_destructured(pattern, _ref(f, value, scope), scope)
+    for node, scope in f.in_checks:
+        where = ENV_OBJECTS.get(_dotted(_ref(f, _part(node, "right"), scope)))
+        if where:
+            _read(f, node, scope, _env_named(f, where, _text(_part(node, "left"))))
+    for node, scope in f.spreads:
+        arg = next(iter(_named(node)), None)
+        where = ENV_OBJECTS.get(_dotted(_ref(f, arg, scope))) if arg is not None else None
+        if where:
+            _read(f, node, scope, (READER_ENV, None, f"{{ ...{where} }}"))
     for node, scope in f.names if f.routes else ():
         # A route that uses a name given a secret elsewhere (a module constant) reads that secret too.
         served = _routes_at(f, scope)

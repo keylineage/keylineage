@@ -119,6 +119,9 @@ _SEGMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,99}")
 _TOKEN_CALL = re.compile(
     r'((?:::)?[A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*\(\s*"([^"\\\n]{0,256})"'
 )
+_TOKEN_BUILD_MACRO = re.compile(
+    r'((?:::)?[A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*!\s*[\(\[\{]\s*"([^"\\\n]{0,256})"'
+)
 MAX_DEPTH = 256
 
 # --- keys sent over HTTP (reqwest) -----------------------------------------------------------------
@@ -1114,9 +1117,9 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
             Evidence(rel, line, READER, bounded(f"{how}({name})")),
         )
 
-    work: list[tuple[Syntax, int]] = [(root, 0)]
+    work: list[tuple[Syntax, int, dict[str, str]]] = [(root, 0, uses)]
     while work:
-        node, depth = work.pop()
+        node, depth, scope_uses = work.pop()
         if depth > MAX_DEPTH:
             facts.notes.add(
                 Note(
@@ -1152,7 +1155,9 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
                     if inner is not None
                     else None
                 )
-            if name is not None and module is not None and _wrapper(node, uses):
+            body = node.child_by_field_name("body")
+            fn_uses = {**scope_uses, **_uses(body)} if body is not None else scope_uses
+            if name is not None and module is not None and _wrapper(node, fn_uses):
                 facts.rust_wrappers.add((repository, placed[0], module, _text(name)))
         elif node.type == "call_expression":
             http.call(node)
@@ -1164,7 +1169,7 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
                 else None
             )
             if called is not None and called.type in ("scoped_identifier", "identifier"):
-                path = _resolve(_text(called), uses)
+                path = _resolve(_text(called), scope_uses)
                 if path in READS:
                     read(node, named(first), path)
                 elif path in DEFAULTS:
@@ -1190,7 +1195,7 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
                         )
                     )
         elif node.type == "macro_invocation":
-            macro = _resolve(_text(node.child_by_field_name("macro")), uses)
+            macro = _resolve(_text(node.child_by_field_name("macro")), scope_uses)
             if macro in BUILD_MACROS:
                 tokens = [child for child in node.named_children if child.type == "token_tree"]
                 macro_args = tokens[0].named_children if tokens else []
@@ -1204,7 +1209,7 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
                 ):
                     written = _text(token_tree)
                     for found in _TOKEN_CALL.finditer(written):
-                        path = _resolve(re.sub(r"\s+", "", found[1]), uses)
+                        path = _resolve(re.sub(r"\s+", "", found[1]), scope_uses)
                         line = token_tree.start_point[0] + 1 + written[: found.start()].count("\n")
                         if path in READS:
                             read_at = Evidence(rel, line, READER, bounded(f"{path}({found[2]})"))
@@ -1231,8 +1236,33 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
                                     Evidence(rel, line, READER, bounded(f"{path}({shown})")),
                                 )
                             )
+                    for found in _TOKEN_BUILD_MACRO.finditer(written):
+                        path = _resolve(re.sub(r"\s+", "", found[1]), scope_uses)
+                        if path in BUILD_MACROS and not _CARGO_SETS.fullmatch(found[2]):
+                            line = (
+                                token_tree.start_point[0] + 1 + written[: found.start()].count("\n")
+                            )
+                            how = f"{path.rsplit('::', 1)[-1]}!"
+                            if _ENV_NAME.fullmatch(found[2]):
+                                facts.node(source)
+                                facts.edge(
+                                    Edge(
+                                        source.id,
+                                        facts.node(env(repository, found[2])),
+                                        "reads",
+                                        "",
+                                        attrs(when="build", inside="macro"),
+                                    ),
+                                    Evidence(rel, line, READER, bounded(f"{how}({found[2]})")),
+                                )
                 continue
-        work.extend((child, depth + 1) for child in node.named_children)
+        child_uses = (
+            {**scope_uses, **_uses(node)}
+            if node.type in ("block", "declaration_list")
+            and any(c.type == "use_declaration" for c in node.named_children)
+            else scope_uses
+        )
+        work.extend((child, depth + 1, child_uses) for child in node.named_children)
 
 
 def read(rel: str, text: str, repository: str, facts: Facts) -> None:
