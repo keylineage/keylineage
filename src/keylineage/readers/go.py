@@ -192,12 +192,9 @@ def _go_param_names(fn: Syntax) -> set[str]:
         plist = fn.child_by_field_name(field)
         if plist is not None and plist.type == "parameter_list":
             for param in plist.named_children:
-                if param.type in ("parameter_declaration", "variadic_parameter_declaration"):
-                    names.update(
-                        _text(c)
-                        for c in param.children_by_field_name("name")
-                        if c.type == "identifier"
-                    )
+                names.update(
+                    _text(c) for c in param.children_by_field_name("name") if c.type == "identifier"
+                )
     return names
 
 
@@ -205,21 +202,15 @@ def _go_stmt_bindings(node: Syntax) -> set[str]:
     """Identifiers newly bound by a Go declaration, short-var, range, or receive statement."""
     names: set[str] = set()
     kind = node.type
-    if kind == "short_var_declaration":
+    if kind in ("short_var_declaration", "range_clause", "receive_statement"):
         left = node.child_by_field_name("left")
         if left is not None:
             names.update(_text(c) for c in left.named_children if c.type == "identifier")
     elif kind in ("var_declaration", "const_declaration"):
-        spec_type = "var_spec" if kind == "var_declaration" else "const_spec"
         for spec in node.named_children:
-            if spec.type == spec_type:
-                names.update(
-                    _text(c) for c in spec.children_by_field_name("name") if c.type == "identifier"
-                )
-    elif kind in ("range_clause", "receive_statement"):
-        left = node.child_by_field_name("left")
-        if left is not None:
-            names.update(_text(c) for c in left.named_children if c.type == "identifier")
+            names.update(
+                _text(c) for c in spec.children_by_field_name("name") if c.type == "identifier"
+            )
     return names
 
 
@@ -312,10 +303,6 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
             "communication_case",
         ):
             local_shadowed = set(shadowed)
-            if kind == "communication_case":
-                comm = node.child_by_field_name("communication")
-                if comm is not None:
-                    local_shadowed.update(_go_stmt_bindings(comm))
             for child in node.named_children:
                 walk(child, depth + 1, frozenset(local_shadowed))
                 local_shadowed.update(_go_stmt_bindings(child))
@@ -336,11 +323,10 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
                         walk(part, depth + 2, frozenset(stmt_shadowed))
                         if part == init:
                             stmt_shadowed.update(_go_stmt_bindings(part))
-                elif child.type == "type_switch_guard":
-                    walk(child, depth + 1, frozenset(stmt_shadowed))
-                    alias = child.child_by_field_name("alias")
-                    if alias is not None:
-                        stmt_shadowed.add(_text(alias))
+                elif kind == "type_switch_statement" and child.type == "expression_list":
+                    stmt_shadowed.update(
+                        _text(c) for c in child.named_children if c.type == "identifier"
+                    )
                 else:
                     walk(child, depth + 1, frozenset(stmt_shadowed))
         else:

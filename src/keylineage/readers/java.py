@@ -329,12 +329,8 @@ def _java_bound_names(node: Syntax | None) -> set[str]:
         name = node.child_by_field_name("name")
         if name is not None:
             names.add(_text(name))
-        elif kind == "spread_parameter":
-            for child in node.named_children:
-                if child.type == "variable_declarator":
-                    vname = child.child_by_field_name("name")
-                    if vname is not None:
-                        names.add(_text(vname))
+        else:
+            names.update(_java_local_names(node))
     elif kind in ("formal_parameters", "inferred_parameters", "resources"):
         for child in node.named_children:
             names.update(_java_bound_names(child))

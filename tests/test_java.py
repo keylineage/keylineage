@@ -291,12 +291,32 @@ class B {
 }
 
 class EnvMapReader {
+    private static final Map<String, String> FIELD_ENV = System.getenv();
+
+    static String fromFieldMap() {
+        return FIELD_ENV.get("FIELD_MAP_KEY");
+    }
     static String fromMap() {
         Map<String, String> env = System.getenv();
         String a = env.get("MAP_GET_KEY");
         String b = env.getOrDefault("MAP_DEFAULT_KEY", "fallback");
         return a + b;
     }
+    static void varargsAndTry(String... NAME) throws Exception {
+        System.getenv(NAME[0]);
+        try (var res = open()) {
+            System.getenv(res);
+        } catch (Exception NAME2) {
+            System.getenv(NAME2);
+        }
+        for (String item : new String[] { "a" }) {
+            System.getenv(item);
+        }
+        for (String idx = "0"; idx.isEmpty(); ) {
+            System.getenv(idx);
+        }
+    }
+    static AutoCloseable open() { return null; }
     static Map<String, String> wholeEnv() {
         return System.getenv();
     }
@@ -304,8 +324,9 @@ class EnvMapReader {
 """
     document = scan(write_tree(tmp_path, {"src/main/java/a/A.java": code}))
     assert reads(document, java.READER) == [
-        ("MAP_DEFAULT_KEY", 30, {}),
-        ("MAP_GET_KEY", 29, {}),
+        ("FIELD_MAP_KEY", 30, {}),
+        ("MAP_DEFAULT_KEY", 35, {}),
+        ("MAP_GET_KEY", 34, {}),
         ("SERVICE_NAME", 6, {}),
     ]
     assert [(u["line"], u["text"]) for u in document["unresolved"]] == [
@@ -315,5 +336,10 @@ class EnvMapReader {
         (21, "System.getenv(...)"),
         (22, "System.getenv(...)"),
         (23, "System.getenv(...)"),
-        (34, "System.getenv()"),
+        (39, "System.getenv(...)"),
+        (41, "System.getenv(...)"),
+        (43, "System.getenv(...)"),
+        (46, "System.getenv(...)"),
+        (49, "System.getenv(...)"),
+        (54, "System.getenv()"),
     ]

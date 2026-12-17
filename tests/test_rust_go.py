@@ -414,11 +414,25 @@ const envKey = "DEFAULT_TOKEN"
 func direct() string { return os.Getenv(envKey) }
 func get(envKey string) string { return os.Getenv(envKey) }
 func other() string {
-    envKey := compute()
+    var envKey string = compute()
     return os.Getenv(envKey)
 }
-func withBlock() string {
+func withBlock(ch chan string, x any) string {
     if envKey := compute(); envKey != "" {
+        return os.Getenv(envKey)
+    }
+    for envKey := 0; envKey < 1; envKey++ {
+        _ = os.Getenv(envKey)
+    }
+    for range ch {
+    }
+    select {
+    case envKey := <-ch:
+        return os.Getenv(envKey)
+    case <-ch:
+    }
+    switch envKey := x.(type) {
+    case string:
         return os.Getenv(envKey)
     }
     return os.Getenv(envKey)
@@ -428,12 +442,15 @@ func compute() string { return "X" }
     document = scanned(tmp_path, {"main.go": code})
     assert reads(document, "go.env-read") == [
         ("DEFAULT_TOKEN", 6, {}),
-        ("DEFAULT_TOKEN", 16, {}),
+        ("DEFAULT_TOKEN", 30, {}),
     ]
     assert unresolved(document) == [
         ("main.go", 7, "os.Getenv(...)"),
         ("main.go", 10, "os.Getenv(...)"),
         ("main.go", 14, "os.Getenv(...)"),
+        ("main.go", 17, "os.Getenv(...)"),
+        ("main.go", 23, "os.Getenv(...)"),
+        ("main.go", 28, "os.Getenv(...)"),
     ]
 
 
@@ -443,6 +460,8 @@ fn main() {
     use std::env::var;
     let a = var("LOCAL_USE_KEY");
     let b = format!("prefix:{}", env!("FORMAT_ENV_KEY"));
+    let bad = format!("prefix:{}", env!("not-an-env-name"));
+    let cargo = format!("pkg:{}", env!("CARGO_PKG_NAME"));
     let c = concat!("x=", option_env!("CONCAT_OPTION_KEY"));
 }
 
@@ -452,7 +471,7 @@ fn other() {
 """
     document = scanned(tmp_path, {"src/main.rs": code})
     assert reads(document, "rust.env-read") == [
-        ("CONCAT_OPTION_KEY", 5, {"inside": "macro", "when": "build"}),
+        ("CONCAT_OPTION_KEY", 7, {"inside": "macro", "when": "build"}),
         ("FORMAT_ENV_KEY", 4, {"inside": "macro", "when": "build"}),
         ("LOCAL_USE_KEY", 3, {}),
     ]

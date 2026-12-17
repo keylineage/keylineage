@@ -3723,6 +3723,7 @@ function withDestructuredDefault({ DESTRUCTURED_DEFAULT_KEY } = process.env) {
 }
 const globalKey = globalThis.process.env.GLOBAL_THIS_KEY;
 const hasKey = "IN_CHECK_KEY" in process.env;
+const otherIn = "OTHER" in plainObj;
 const dynamicIn = keyName in process.env;
 const copy = { ...process.env };
 """,
@@ -3747,6 +3748,6 @@ function readTs(env: Record<string, string | undefined> = process.env) {
         "TS_PARAM_DEFAULT_KEY",
     }
     assert sorted((u["file"], u["line"], u["text"]) for u in document["unresolved"]) == [
-        ("reads.js", 10, "process.env[...]"),
-        ("reads.js", 11, "{ ...process.env }"),
+        ("reads.js", 11, "process.env[...]"),
+        ("reads.js", 12, "{ ...process.env }"),
     ]
