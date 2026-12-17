@@ -81,6 +81,7 @@ def test_java_reads_each_way_a_name_is_read_and_spring_names_by_springs_own_rule
         (15, "@Value(...)"),
         (25, "System.getenv(...)"),
         (26, "System.getenv(...)"),
+        (32, "System.getenv()"),
         (33, "System.getenv(...)"),
     ]
 
@@ -260,4 +261,59 @@ class A {
         for n, _, _ in reads(
             scan(write_tree(tmp_path / "n", {"src/main/java/a/A.java": none})), java.READER
         )
+    ]
+
+
+def test_java_constant_shadowing_non_static_final_and_env_map(tmp_path: Path):
+    code = """package a;
+import java.util.Map;
+
+class A {
+    static final String NAME = "SERVICE_NAME";
+    static String ok() { return System.getenv(NAME); }
+    static String shadowedParam(String NAME) { return System.getenv(NAME); }
+    static String shadowedLocal() {
+        String NAME = compute();
+        return System.getenv(NAME);
+    }
+    static String lambdaParam() {
+        java.util.function.Function<String, String> fn = NAME -> System.getenv(NAME);
+        return fn.apply("X");
+    }
+    static String compute() { return "X"; }
+}
+
+class B {
+    private final String KEY = "DEFAULT_KEY";
+    static String read(String KEY) { return System.getenv(KEY); }
+    static String crossClass() { return System.getenv(NAME); }
+    static String nonStaticFinal() { return System.getenv(KEY); }
+}
+
+class EnvMapReader {
+    static String fromMap() {
+        Map<String, String> env = System.getenv();
+        String a = env.get("MAP_GET_KEY");
+        String b = env.getOrDefault("MAP_DEFAULT_KEY", "fallback");
+        return a + b;
+    }
+    static Map<String, String> wholeEnv() {
+        return System.getenv();
+    }
+}
+"""
+    document = scan(write_tree(tmp_path, {"src/main/java/a/A.java": code}))
+    assert reads(document, java.READER) == [
+        ("MAP_DEFAULT_KEY", 30, {}),
+        ("MAP_GET_KEY", 29, {}),
+        ("SERVICE_NAME", 6, {}),
+    ]
+    assert [(u["line"], u["text"]) for u in document["unresolved"]] == [
+        (7, "System.getenv(...)"),
+        (10, "System.getenv(...)"),
+        (13, "System.getenv(...)"),
+        (21, "System.getenv(...)"),
+        (22, "System.getenv(...)"),
+        (23, "System.getenv(...)"),
+        (34, "System.getenv()"),
     ]

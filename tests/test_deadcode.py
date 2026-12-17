@@ -352,6 +352,7 @@ public class Service {
     private String plainValue;
 
     private String deadPropField = System.getProperty("JAVA_DEAD_PROP_KEY");
+    private String deadPropsField = props.getProperty("db.password");
     private String usedField = System.getenv("JAVA_USED_FIELD_KEY");
 
     public String run() {
@@ -389,7 +390,6 @@ public class Dto {
         "JAVA_DEAD_LOCAL_KEY",
         "JAVA_DEAD_PRIVATE_KEY",
         "JAVA_DEAD_FIELD_KEY",
-        "JAVA_DEAD_PROP_KEY",
     }
 
 
@@ -650,3 +650,48 @@ def test_deadcode_ident_checks_walk_linearly_not_quadratically(
     assert len([d for d in facts.dead_reads if d.kind == "private-helper"]) == expected_dead
     # With 200 functions (~5k-8k AST nodes), a quadratic per-function root walk visits >1,000,000 nodes.
     assert visited < 50_000
+
+
+def test_computed_env_names_and_non_env_properties_not_flagged(tmp_path: Path):
+    files = {
+        "app.js": """
+function run(region) {
+    const t = process.env["STRIPE_" + region + "_SECRET"];
+    const u = process.env[`STRIPE_${region}_KEY`];
+    const v = process.env["not-an-env-key"];
+    const ok = process.env[`JS_TEMPLATE_LITERAL_KEY`];
+}
+""",
+        "main.go": """
+package main
+import "os"
+func run(tenant string) {
+    k := os.Getenv("TENANT_" + tenant + "_API_KEY")
+    _ = k
+}
+""",
+        "App.java": """
+import java.util.Properties;
+public class App {
+    public void run(Properties props) {
+        String a = System.getenv("PREFIX_" + suffix() + "_TOKEN");
+        String ks = System.getProperty("javax.net.ssl.keyStorePassword");
+        String db = props.getProperty("db.password");
+    }
+    private String suffix() { return "A"; }
+}
+""",
+        "lib.rs": """
+pub fn run(suffix: &str) {
+    let r = std::env::var(format!("PREFIX_{}_KEY", suffix));
+}
+""",
+    }
+    document = scan(write_tree(tmp_path, files))
+    flagged = {g["name"] for g in _dead_reads(document)}
+    assert flagged == {"JS_TEMPLATE_LITERAL_KEY"}
+    assert not any(
+        n.get("kind") == "env"
+        and n.get("attrs", {}).get("name") in ("javax.net.ssl.keyStorePassword", "db.password")
+        for n in document["nodes"]
+    )

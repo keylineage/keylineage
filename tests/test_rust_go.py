@@ -403,3 +403,56 @@ def test_an_async_openai_client_reads_its_default_or_sends_the_key_it_is_given(t
         (19, "OpenAIConfig::new().with_api_key(...)"), (20, "OpenAIConfig::new().with_api_key(...)"), (21, "OpenAIConfig::new().with_api_key(...)"),
     ]  # fmt: skip
     assert "PLANTED" not in to_json(document)
+
+
+def test_go_constant_shadowed_by_parameter_or_local_is_unresolved(tmp_path):
+    code = """package main
+import "os"
+
+const envKey = "DEFAULT_TOKEN"
+
+func direct() string { return os.Getenv(envKey) }
+func get(envKey string) string { return os.Getenv(envKey) }
+func other() string {
+    envKey := compute()
+    return os.Getenv(envKey)
+}
+func withBlock() string {
+    if envKey := compute(); envKey != "" {
+        return os.Getenv(envKey)
+    }
+    return os.Getenv(envKey)
+}
+func compute() string { return "X" }
+"""
+    document = scanned(tmp_path, {"main.go": code})
+    assert reads(document, "go.env-read") == [
+        ("DEFAULT_TOKEN", 6, {}),
+        ("DEFAULT_TOKEN", 16, {}),
+    ]
+    assert unresolved(document) == [
+        ("main.go", 7, "os.Getenv(...)"),
+        ("main.go", 10, "os.Getenv(...)"),
+        ("main.go", 14, "os.Getenv(...)"),
+    ]
+
+
+def test_rust_nested_env_macro_and_function_local_use(tmp_path):
+    code = """
+fn main() {
+    use std::env::var;
+    let a = var("LOCAL_USE_KEY");
+    let b = format!("prefix:{}", env!("FORMAT_ENV_KEY"));
+    let c = concat!("x=", option_env!("CONCAT_OPTION_KEY"));
+}
+
+fn other() {
+    let d = var("NOT_STD_ENV_VAR");
+}
+"""
+    document = scanned(tmp_path, {"src/main.rs": code})
+    assert reads(document, "rust.env-read") == [
+        ("CONCAT_OPTION_KEY", 5, {"inside": "macro", "when": "build"}),
+        ("FORMAT_ENV_KEY", 4, {"inside": "macro", "when": "build"}),
+        ("LOCAL_USE_KEY", 3, {}),
+    ]

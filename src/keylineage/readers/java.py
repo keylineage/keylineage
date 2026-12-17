@@ -317,6 +317,40 @@ def _value_written(annotation: Syntax) -> str | None:
     return _string(first)
 
 
+def _java_bound_names(node: Syntax | None) -> set[str]:
+    """Identifier names bound by a Java parameter list, catch parameter, or resource list."""
+    if node is None:
+        return set()
+    names: set[str] = set()
+    kind = node.type
+    if kind == "identifier":
+        names.add(_text(node))
+    elif kind in ("formal_parameter", "spread_parameter", "catch_formal_parameter", "resource"):
+        name = node.child_by_field_name("name")
+        if name is not None:
+            names.add(_text(name))
+        elif kind == "spread_parameter":
+            for child in node.named_children:
+                if child.type == "variable_declarator":
+                    vname = child.child_by_field_name("name")
+                    if vname is not None:
+                        names.add(_text(vname))
+    elif kind in ("formal_parameters", "inferred_parameters", "resources"):
+        for child in node.named_children:
+            names.update(_java_bound_names(child))
+    return names
+
+
+def _java_local_names(decl_node: Syntax) -> set[str]:
+    """Variable names bound by a `local_variable_declaration` or `field_declaration`."""
+    return {
+        _text(name)
+        for child in decl_node.named_children
+        if child.type == "variable_declarator"
+        if (name := child.child_by_field_name("name")) is not None
+    }
+
+
 def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
     root = Parser(_JAVA).parse(data).root_node
     if root.has_error:
@@ -329,7 +363,6 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
         )
     imports: dict[str, str] = {}
     wildcards: set[str] = set()
-    constants: dict[str, str | None] = {}
     environments: set[str] = (
         set()
     )  # the names declared as Spring's Environment, anywhere in the file
@@ -381,30 +414,32 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
         if node.type in ("field_declaration", "local_variable_declaration", "formal_parameter"):
             declared = _text(node.child_by_field_name("type"))
             full = resolve_type(declared)
-            declarators = (
-                [node]
-                if node.type == "formal_parameter"
-                else [child for child in node.named_children if child.type == "variable_declarator"]
-            )
-            final = (
-                "final"
-                in _text(
-                    next(
-                        (child for child in node.named_children if child.type == "modifiers"), None
-                    )
-                ).split()
-            )
-            for declarator in declarators:
-                name = _text(declarator.child_by_field_name("name"))
-                if full in ENVIRONMENTS:
-                    environments.add(name)
-                if node.type == "field_declaration" and final:
-                    constants[name] = (
-                        None
-                        if name in constants
-                        else _string(declarator.child_by_field_name("value"))
-                    )
+            if full in ENVIRONMENTS:
+                declarators = (
+                    [node]
+                    if node.type == "formal_parameter"
+                    else [
+                        child
+                        for child in node.named_children
+                        if child.type == "variable_declarator"
+                    ]
+                )
+                for declarator in declarators:
+                    environments.add(_text(declarator.child_by_field_name("name")))
     source = file_node(rel)
+
+    def is_system_getenv_zero(call: Syntax | None) -> bool:
+        if call is None or call.type != "method_invocation" or call.has_error:
+            return False
+        if _text(call.child_by_field_name("name")) != "getenv":
+            return False
+        target = call.child_by_field_name("object")
+        if not (
+            _text(target) in ("System", "java.lang.System") or (target is None and static_getenv)
+        ):
+            return False
+        listed = call.child_by_field_name("arguments")
+        return listed is None or not listed.named_children
 
     def read(
         at: Syntax, name: str | None, how: str, reader: str = READER, spring: bool = False
@@ -433,22 +468,43 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
                 Evidence(rel, line, reader, bounded(f"{how}({name})")),
             )
 
-    def argument(call: Syntax, max_args: int = 1, min_args: int = 1) -> tuple[bool, str | None]:
-        """Whether a call has between `min_args` and `max_args` arguments, and the first argument's name: a string, or a constant of the file holding one."""
+    def argument(
+        call: Syntax,
+        constants: dict[str, str | None],
+        shadowed: frozenset[str],
+        max_args: int = 1,
+        min_args: int = 1,
+    ) -> tuple[bool, str | None]:
+        """Whether a call has between `min_args` and `max_args` arguments, and the first argument's name: a string, or a constant of the class holding one."""
         listed = call.child_by_field_name("arguments")
         given = listed.named_children if listed is not None else []
         if not min_args <= len(given) <= max_args:
             return False, None
         first = given[0]
-        return True, constants.get(_text(first)) if first.type == "identifier" else _string(first)
+        if first.type == "identifier":
+            ident = _text(first)
+            return True, None if ident in shadowed else constants.get(ident)
+        return True, _string(first)
 
-    for node in nodes:
-        if node.type == "method_invocation" and not node.has_error:
+    zero_arg_getenvs: list[tuple[Syntax, str | None]] = []
+    used_env_maps: set[str] = set()
+
+    def walk(
+        node: Syntax,
+        depth: int,
+        constants: dict[str, str | None],
+        shadowed: frozenset[str],
+        env_maps: frozenset[str],
+    ) -> None:
+        if depth > MAX_DEPTH:
+            return
+        kind = node.type
+        if kind == "method_invocation" and not node.has_error:
             target, method = (
                 node.child_by_field_name("object"),
                 _text(node.child_by_field_name("name")),
             )
-            one, env_name = argument(node)
+            one, env_name = argument(node, constants, shadowed)
             if (
                 method == "getenv"
                 and (
@@ -458,24 +514,45 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
                 and one
             ):
                 read(node, env_name, "System.getenv")
+            elif is_system_getenv_zero(node):
+                parent = node.parent
+                chained = (
+                    parent is not None
+                    and parent.type == "method_invocation"
+                    and parent.child_by_field_name("object") == node
+                    and _text(parent.child_by_field_name("name")) in ("get", "getOrDefault")
+                )
+                assigned_var = (
+                    _text(parent.child_by_field_name("name"))
+                    if parent is not None
+                    and parent.type == "variable_declarator"
+                    and parent.child_by_field_name("value") == node
+                    else None
+                )
+                if not chained:
+                    zero_arg_getenvs.append((node, assigned_var))
             elif (
                 method in ("get", "getOrDefault")
                 and target is not None
-                and target.type == "method_invocation"
-                and _text(target.child_by_field_name("name")) == "getenv"
-                and _text(target.child_by_field_name("object")) in ("System", "java.lang.System")
+                and (
+                    (target.type == "method_invocation" and is_system_getenv_zero(target))
+                    or _environment(target) in env_maps
+                )
             ):
                 arity = 2 if method == "getOrDefault" else 1
-                found, env_name = argument(node, max_args=arity, min_args=arity)
+                found, env_name = argument(
+                    node, constants, shadowed, max_args=arity, min_args=arity
+                )
                 if found:
+                    if target.type != "method_invocation":
+                        used_env_maps.add(_environment(target))
                     read(node, env_name, f"System.getenv().{method}")
             elif method in GETTERS and target is not None and _environment(target) in environments:
-                has_key, key_name = argument(node, max_args=3)
+                has_key, key_name = argument(node, constants, shadowed, max_args=3)
                 if has_key:
                     read(node, key_name, f"Environment.{method}", spring=True)
         elif (
-            node.type == "annotation"
-            and resolve_type(_text(node.child_by_field_name("name"))) == VALUE
+            kind == "annotation" and resolve_type(_text(node.child_by_field_name("name"))) == VALUE
         ):
             written = _value_written(node)
             if written is None:
@@ -484,9 +561,115 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
                         rel, node.start_point[0] + 1, READER, "the name is computed", "@Value(...)"
                     )
                 )
-                continue
+                return
             for name, _ in placeholders(written):
                 read(node, name, "@Value", READER, spring=True)
+
+        if kind in ("class_body", "enum_body", "interface_body"):
+            own_constants: dict[str, str | None] = {}
+            class_env_maps = set(env_maps)
+            class_shadowed = set(shadowed)
+            for child in node.named_children:
+                if child.type == "field_declaration":
+                    mods = _text(
+                        next((c for c in child.named_children if c.type == "modifiers"), None)
+                    ).split()
+                    static_final = "static" in mods and "final" in mods
+                    for decl in child.named_children:
+                        if decl.type == "variable_declarator":
+                            fname = _text(decl.child_by_field_name("name"))
+                            val = decl.child_by_field_name("value")
+                            if static_final:
+                                own_constants[fname] = (
+                                    None if fname in own_constants else _string(val)
+                                )
+                            else:
+                                class_shadowed.add(fname)
+                            if is_system_getenv_zero(val):
+                                class_env_maps.add(fname)
+            merged_constants = {**constants, **own_constants}
+            for child in node.named_children:
+                walk(
+                    child,
+                    depth + 1,
+                    merged_constants,
+                    frozenset(class_shadowed),
+                    frozenset(class_env_maps),
+                )
+        elif kind in (
+            "method_declaration",
+            "constructor_declaration",
+            "compact_constructor_declaration",
+            "lambda_expression",
+        ):
+            params = _java_bound_names(node.child_by_field_name("parameters"))
+            for child in node.named_children:
+                walk(
+                    child,
+                    depth + 1,
+                    constants,
+                    shadowed | params,
+                    env_maps - params,
+                )
+        elif kind == "catch_clause":
+            params = _java_bound_names(node.child_by_field_name("parameter"))
+            for child in node.named_children:
+                walk(child, depth + 1, constants, shadowed | params, env_maps - params)
+        elif kind == "enhanced_for_statement":
+            name_node = node.child_by_field_name("name")
+            bound = {_text(name_node)} if name_node is not None else set()
+            for child in node.named_children:
+                walk(child, depth + 1, constants, shadowed | bound, env_maps - bound)
+        elif kind == "for_statement":
+            init = node.child_by_field_name("init")
+            bound = _java_local_names(init) if init is not None else set()
+            for child in node.named_children:
+                if child == init:
+                    walk(child, depth + 1, constants, shadowed, env_maps)
+                else:
+                    walk(child, depth + 1, constants, shadowed | bound, env_maps - bound)
+        elif kind == "try_with_resources_statement":
+            bound = _java_bound_names(node.child_by_field_name("resources"))
+            for child in node.named_children:
+                walk(child, depth + 1, constants, shadowed | bound, env_maps - bound)
+        elif kind == "block":
+            local_shadowed = set(shadowed)
+            local_env_maps = set(env_maps)
+            for child in node.named_children:
+                walk(
+                    child,
+                    depth + 1,
+                    constants,
+                    frozenset(local_shadowed),
+                    frozenset(local_env_maps),
+                )
+                if child.type == "local_variable_declaration":
+                    for decl in child.named_children:
+                        if decl.type == "variable_declarator":
+                            vname = _text(decl.child_by_field_name("name"))
+                            val = decl.child_by_field_name("value")
+                            local_shadowed.add(vname)
+                            if is_system_getenv_zero(val):
+                                local_env_maps.add(vname)
+                            else:
+                                local_env_maps.discard(vname)
+        else:
+            for child in node.named_children:
+                walk(child, depth + 1, constants, shadowed, env_maps)
+
+    walk(root, 0, {}, frozenset(), frozenset())
+    for call_node, assigned_var in zero_arg_getenvs:
+        if assigned_var is not None and assigned_var in used_env_maps:
+            continue
+        facts.unresolved.add(
+            Unresolved(
+                rel,
+                call_node.start_point[0] + 1,
+                READER,
+                "reads the whole environment",
+                "System.getenv()",
+            )
+        )
 
     def value_reads(annotation: Syntax) -> list[str] | None:
         """What Spring's `@Value` reads, by the names of the environment variables; None for any other annotation."""

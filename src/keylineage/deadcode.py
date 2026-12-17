@@ -35,6 +35,7 @@ from .readers.javascript import (
     STACK_BYTES_PER_INPUT_BYTE,
     _on_own_stack,
 )
+from .readers.python import _ENV_NAME
 from .readers.python import env as env_node
 from .walk import is_go, is_java, is_javascript, is_python, is_rust, is_shell
 
@@ -58,6 +59,14 @@ _STORE_READ_CALLS = frozenset(
     {"get_secret_value", "get_secret", "read_secret_version", "access_secret_version"}
 )
 _CONFIG_SHAPES = CONFIG_SHAPES
+_STRING_LITERALS = frozenset(
+    {
+        "string",
+        "string_literal",
+        "interpreted_string_literal",
+        "raw_string_literal",
+    }
+)
 _SECRET_STORES = frozenset(
     {
         "vault",
@@ -119,9 +128,15 @@ def _run_ts(raw: bytes, fn: Callable[[], None]) -> None:
 
 
 def _unquote(raw: bytes, node: Syntax) -> str | None:
+    if node.type == "template_string":
+        if any(c.type == "template_substitution" for c in node.named_children):
+            return None
+    elif node.type not in _STRING_LITERALS:
+        return None
     lit = raw[node.start_byte : node.end_byte]
     if len(lit) >= 2 and b"\n" not in lit and lit[:1] in (b'"', b"'", b"`") and lit[-1:] == lit[:1]:
-        return lit[1:-1].decode("utf-8", "replace")
+        val = lit[1:-1].decode("utf-8", "replace")
+        return val if _ENV_NAME.fullmatch(val) else None
     return None
 
 
@@ -782,14 +797,15 @@ def _java_secret_read(raw: bytes, node: Syntax) -> str | None:
             node.child_by_field_name("object"),
             node.child_by_field_name("arguments"),
         )
-        if mname is not None and args is not None and args.named_children:
-            mt = raw[mname.start_byte : mname.end_byte]
-            if (
-                mt == b"getenv"
-                and obj is not None
-                and raw[obj.start_byte : obj.end_byte] == b"System"
-            ) or mt == b"getProperty":
-                return _unquote(raw, args.named_children[0])
+        if (
+            mname is not None
+            and raw[mname.start_byte : mname.end_byte] == b"getenv"
+            and obj is not None
+            and raw[obj.start_byte : obj.end_byte] in (b"System", b"java.lang.System")
+            and args is not None
+            and args.named_children
+        ):
+            return _unquote(raw, args.named_children[0])
     return None
 
 

@@ -185,6 +185,44 @@ def _constants(root: Syntax) -> dict[str, str]:
     return {name: text for name, text in found.items() if text is not None}
 
 
+def _go_param_names(fn: Syntax) -> set[str]:
+    """Parameter, receiver, and named-result identifiers bound by a Go function."""
+    names: set[str] = set()
+    for field in ("receiver", "parameters", "result"):
+        plist = fn.child_by_field_name(field)
+        if plist is not None and plist.type == "parameter_list":
+            for param in plist.named_children:
+                if param.type in ("parameter_declaration", "variadic_parameter_declaration"):
+                    names.update(
+                        _text(c)
+                        for c in param.children_by_field_name("name")
+                        if c.type == "identifier"
+                    )
+    return names
+
+
+def _go_stmt_bindings(node: Syntax) -> set[str]:
+    """Identifiers newly bound by a Go declaration, short-var, range, or receive statement."""
+    names: set[str] = set()
+    kind = node.type
+    if kind == "short_var_declaration":
+        left = node.child_by_field_name("left")
+        if left is not None:
+            names.update(_text(c) for c in left.named_children if c.type == "identifier")
+    elif kind in ("var_declaration", "const_declaration"):
+        spec_type = "var_spec" if kind == "var_declaration" else "const_spec"
+        for spec in node.named_children:
+            if spec.type == spec_type:
+                names.update(
+                    _text(c) for c in spec.children_by_field_name("name") if c.type == "identifier"
+                )
+    elif kind in ("range_clause", "receive_statement"):
+        left = node.child_by_field_name("left")
+        if left is not None:
+            names.update(_text(c) for c in left.named_children if c.type == "identifier")
+    return names
+
+
 def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
     root = Parser(_GO).parse(data).root_node
     if root.has_error:
@@ -199,9 +237,8 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
     source = file_node(rel)
     calls: list[Syntax] = []
     assignments: list[Syntax] = []
-    work: list[tuple[Syntax, int]] = [(root, 0)]
-    while work:
-        node, depth = work.pop()
+
+    def walk(node: Syntax, depth: int, shadowed: frozenset[str]) -> None:
         if depth > MAX_DEPTH:
             facts.notes.add(
                 Note(
@@ -210,57 +247,107 @@ def _read_tree(rel: str, repository: str, facts: Facts, data: bytes) -> None:
                     f"nested deeper than {MAX_DEPTH} levels; what is below that was not read",
                 )
             )
-            continue
-        work.extend((child, depth + 1) for child in node.named_children)
-        if node.type == "assignment_statement" and not node.has_error:
+            return
+        kind = node.type
+        if kind == "assignment_statement" and not node.has_error:
             assignments.append(node)
-        if node.type != "call_expression" or node.has_error:
-            continue
-        calls.append(node)
-        called = node.child_by_field_name("function")
-        if called is not None and called.type == "selector_expression":
-            operand, field = (
-                called.child_by_field_name("operand"),
-                called.child_by_field_name("field"),
-            )
-            path = (
-                f"{imports.get(_text(operand), '')}.{_text(field)}"
-                if operand is not None and operand.type == "identifier"
-                else ""
-            )
+        elif kind == "call_expression" and not node.has_error:
+            calls.append(node)
+            called = node.child_by_field_name("function")
+            if called is not None and called.type == "selector_expression":
+                operand, field = (
+                    called.child_by_field_name("operand"),
+                    called.child_by_field_name("field"),
+                )
+                path = (
+                    f"{imports.get(_text(operand), '')}.{_text(field)}"
+                    if operand is not None and operand.type == "identifier"
+                    else ""
+                )
+            else:
+                path = next(
+                    (
+                        f"{package}.{_text(called)}"
+                        for package in sorted(dotted)
+                        if f"{package}.{_text(called)}" in READS
+                    ),
+                    "",
+                )
+            if path in READS:
+                arguments = node.child_by_field_name("arguments")
+                first = (
+                    arguments.named_children[0]
+                    if arguments is not None and arguments.named_children
+                    else None
+                )
+                if first is not None and first.type == "identifier":
+                    ident = _text(first)
+                    name = None if ident in shadowed else constants.get(ident)
+                else:
+                    name = _string(first)
+                line = node.start_point[0] + 1
+                if name is None or not _ENV_NAME.fullmatch(name):
+                    facts.unresolved.add(
+                        Unresolved(
+                            rel, line, READER, "the name is computed", bounded(f"{path}(...)")
+                        )
+                    )
+                else:
+                    facts.node(source)
+                    facts.edge(
+                        Edge(source.id, facts.node(env(repository, name)), "reads"),
+                        Evidence(rel, line, READER, bounded(f"{path}({name})")),
+                    )
+
+        if kind in _FUNCTIONS:
+            child_shadowed = shadowed | _go_param_names(node)
+            for child in node.named_children:
+                walk(child, depth + 1, child_shadowed)
+        elif kind in (
+            "block",
+            "statement_list",
+            "expression_case",
+            "default_case",
+            "type_case",
+            "communication_case",
+        ):
+            local_shadowed = set(shadowed)
+            if kind == "communication_case":
+                comm = node.child_by_field_name("communication")
+                if comm is not None:
+                    local_shadowed.update(_go_stmt_bindings(comm))
+            for child in node.named_children:
+                walk(child, depth + 1, frozenset(local_shadowed))
+                local_shadowed.update(_go_stmt_bindings(child))
+        elif kind in (
+            "if_statement",
+            "for_statement",
+            "expression_switch_statement",
+            "type_switch_statement",
+        ):
+            stmt_shadowed = set(shadowed)
+            for child in node.named_children:
+                if child.type in ("short_var_declaration", "range_clause"):
+                    walk(child, depth + 1, frozenset(stmt_shadowed))
+                    stmt_shadowed.update(_go_stmt_bindings(child))
+                elif child.type == "for_clause":
+                    init = child.child_by_field_name("initializer")
+                    for part in child.named_children:
+                        walk(part, depth + 2, frozenset(stmt_shadowed))
+                        if part == init:
+                            stmt_shadowed.update(_go_stmt_bindings(part))
+                elif child.type == "type_switch_guard":
+                    walk(child, depth + 1, frozenset(stmt_shadowed))
+                    alias = child.child_by_field_name("alias")
+                    if alias is not None:
+                        stmt_shadowed.add(_text(alias))
+                else:
+                    walk(child, depth + 1, frozenset(stmt_shadowed))
         else:
-            path = next(
-                (
-                    f"{package}.{_text(called)}"
-                    for package in sorted(dotted)
-                    if f"{package}.{_text(called)}" in READS
-                ),
-                "",
-            )
-        if path not in READS:
-            continue
-        arguments = node.child_by_field_name("arguments")
-        first = (
-            arguments.named_children[0]
-            if arguments is not None and arguments.named_children
-            else None
-        )
-        name = (
-            constants.get(_text(first))
-            if first is not None and first.type == "identifier"
-            else _string(first)
-        )
-        line = node.start_point[0] + 1
-        if name is None or not _ENV_NAME.fullmatch(name):
-            facts.unresolved.add(
-                Unresolved(rel, line, READER, "the name is computed", bounded(f"{path}(...)"))
-            )
-            continue
-        facts.node(source)
-        facts.edge(
-            Edge(source.id, facts.node(env(repository, name)), "reads"),
-            Evidence(rel, line, READER, bounded(f"{path}({name})")),
-        )
+            for child in node.named_children:
+                walk(child, depth + 1, shadowed)
+
+    walk(root, 0, frozenset())
     calls.sort(key=lambda call: call.start_byte)
     assignments.sort(key=lambda statement: statement.start_byte)
     _Http(rel, repository, facts, root, (imports, dotted)).read(calls, assignments)
