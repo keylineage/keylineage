@@ -680,15 +680,15 @@ wheels = [
 
 [[package]]
 name = "hypothesis-crosshair"
-version = "0.0.33"
+version = "0.0.34"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "crosshair-tool" },
     { name = "hypothesis" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f2/09/321fa4de2b2c24af40502fcbcea7e84aa45497a8a8fc3ee12169f46f3e36/hypothesis_crosshair-0.0.33.tar.gz", hash = "sha256:871953b689b0bef2186172988ee1d6987d9abc8cb5ae45405d93b8cecbe676fd", size = 15924, upload-time = "2026-12-02T00:42:35.785Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d3/fd/ebf95c37933696bc7526567c81ede334b51b92050b4698451e6ca6086c18/hypothesis_crosshair-0.0.34.tar.gz", hash = "sha256:d6bd82700fc71bf55e8bfc9fe7b62ba3fde152e7982d15ce5ecd5c811c6f91b6", size = 17315, upload-time = "2026-12-26T18:23:43.146Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/09/09/d6bcd09505f1963ea36bea2464e44a198a436ece6b5b0cf4750f4a265023/hypothesis_crosshair-0.0.33-py3-none-any.whl", hash = "sha256:9078959983df3fed79f7cde4a35a2500838159cd7d6a9bd17a41a3fe142662d8", size = 18065, upload-time = "2026-12-02T00:42:35.019Z" },
+    { url = "https://files.pythonhosted.org/packages/19/e5/871be4b3b637f1902180bfba44032cad67cbab25f58303064f5c3fdf4692/hypothesis_crosshair-0.0.34-py3-none-any.whl", hash = "sha256:91b574b688953232bf7bac46f7073790dfc01adaf58c728a7ad4a17e11d7000d", size = 19600, upload-time = "2026-12-26T18:23:42.284Z" },
 ]
 
 [[package]]
